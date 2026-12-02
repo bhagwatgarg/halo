@@ -1,0 +1,29 @@
+# Exact pinned dependencies for the isolated AppWorld-UL evaluation & dev venv.
+#
+# Notes on pins:
+# 1. Upstream StonyBrookNLP/appworld is pinned at immutable commit 42b5bcf3cd334fee33f0c37c02070a9f5807add5
+#    (0.2.0.dev0). PyPI appworld==0.1.3.post1 requires pydantic<2.0.0 and sqlmodel<0.0.11, which is
+#    incompatible with Halo 1.3.0's Pydantic v2 stack (pydantic==2.12.3).
+# 2. sqlmodel==0.0.44 (<0.0.45): avoids StonyBrookNLP/appworld#229 where sqlmodel>=0.0.45 rejects naive
+#    FakeDatetime objects created by freezegun (breaking e.g. Amazon place_order).
+# 3. pydantic==2.12.3 (<2.14): avoids StonyBrookNLP/appworld#236 (pydantic#14055) where pydantic>=2.14
+#    fails schema generation under freezegun.freeze_time, and matches Halo 1.3.0's uv.lock.
+# 4. fastapi==0.136.3: matches Halo 1.3.0's uv.lock and preserves **extra on fastapi.Path() used by
+#    appworld/apps/__init__.py (fastapi>=0.165 removes **extra and fails with TypeError on embed=True).
+# 5. freezegun==1.5.1: pinned by AppWorld (<=1.5.1) for deterministic simulated clock control.
+
+appworld @ git+https://github.com/StonyBrookNLP/appworld.git@42b5bcf3cd334fee33f0c37c02070a9f5807add5
+sqlmodel==0.0.44
+pydantic==2.12.3
+pydantic-core==2.41.4
+pydantic-extra-types==2.11.1
+fastapi==0.136.3
+freezegun==1.5.1
+sqlalchemy==2.0.58
+sqlalchemy-utils==0.43.0
+openai==1.109.1
+pyyaml==6.0.4
+packaging==26.4
+pytest==9.2.0
+pytest-xdist==3.8.0
+ruff==0.9.10

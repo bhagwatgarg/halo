@@ -1,0 +1,102 @@
+"""Shared prompt conventions, Python block extraction, and observation formatting."""
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from projects.appworld_ul.scaffold.repl import ExecutionResult
+
+DEFAULT_MAX_OBSERVATION_CHARS = 8000
+VALID_COMPLETION_STATUSES = frozenset({"success", "fail", "infeasible"})
+
+_FENCED_CODE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
+
+SYSTEM_PROMPT_TEMPLATE = """You are an interactive Code Agent operating inside a Python REPL with stateful application APIs.
+
+Your workspace exposes an `apis` object with these methods and modules:
+1. API discovery:
+   - `apis.api_docs.show_app_descriptions()` -> list of available apps and descriptions.
+   - `apis.api_docs.show_api_descriptions(app_name="<app>")` -> list of endpoints in `<app>`.
+   - `apis.api_docs.show_api_doc(app_name="<app>", api_name="<fn>")` -> full schema, parameters, HTTP method, and response format.
+2. Application calls:
+   - `apis.<app>.<fn>(...)` -> authenticate (if needed), read, paginate, or mutate application state.
+3. User & task supervision:
+   - `apis.supervisor.show_profile()` -> returns user profile details.
+   - `apis.supervisor.ask_user(question)` -> asks the user a concise question and returns their answer string.
+   - `apis.supervisor.complete_task(answer=None, status="success", explanation=None)` -> ends the task.
+     * Pass `answer` when the instruction asks a question or requests a value.
+     * Use `status="success"` when the task is completed.
+     * Use `status="fail"` (or `status="infeasible"`) with a clear `explanation` when the task violates a constraint, lacks a required prerequisite, or cannot be safely completed.
+
+Interaction policy:
+- On each turn, output one Python code block inside triple backticks (` ```python ... ``` `) to inspect docs, call APIs, ask the user, or finish the task.
+- Only call `apis.supervisor.ask_user(question)` when essential user-specific details are missing or when a policy/high-impact mutating action requires explicit confirmation before execution. Do not ask unnecessary questions on fully specified tasks.
+- Always obtain user confirmation BEFORE executing any mutating call governed by a confirmation requirement.
+- If a task is infeasible or blocked by a constraint/denied confirmation, make zero state-changing mutations and call `apis.supervisor.complete_task(status="fail", explanation="<reason>")`.
+
+Available applications:
+{apps_block}
+
+User profile summary:
+{profile_block}"""
+
+
+def build_system_prompt(
+    app_descriptions: Sequence[Mapping[str, str]] | Mapping[str, str],
+    supervisor_profile: Mapping[str, Any],
+) -> str:
+    """Build the unified system prompt shared by synthetic training and held-out AppWorld-UL eval."""
+    if isinstance(app_descriptions, Mapping):
+        items = [{"name": str(k), "description": str(v)} for k, v in app_descriptions.items()]
+    else:
+        items = [{"name": str(entry["name"]), "description": str(entry["description"])} for entry in app_descriptions]
+    apps_block = "\n".join(f"- {entry['name']}: {entry['description']}" for entry in items)
+    profile_block = json.dumps(dict(supervisor_profile), ensure_ascii=False, sort_keys=True)
+    return SYSTEM_PROMPT_TEMPLATE.format(apps_block=apps_block, profile_block=profile_block)
+
+
+def extract_code_block(text: str) -> str | None:
+    """Extract the first fenced Python code block from an assistant response."""
+    if not text:
+        return None
+    for match in _FENCED_CODE_RE.finditer(text):
+        code = match.group(1).strip()
+        if code:
+            return code
+    return None
+
+
+def normalize_completion_status(status: str | None) -> str:
+    """Normalize and validate completion status across AppWorld and synthetic worlds."""
+    normalized = "success" if status is None else str(status).strip().lower()
+    if normalized not in VALID_COMPLETION_STATUSES:
+        raise ValueError(
+            f"Unsupported completion status {status!r}; expected one of {sorted(VALID_COMPLETION_STATUSES)}."
+        )
+    return normalized
+
+
+def format_execution_observation(
+    result: ExecutionResult,
+    max_chars: int = DEFAULT_MAX_OBSERVATION_CHARS,
+) -> str:
+    """Format a REPL execution result uniformly across synthetic and AppWorld-UL backends."""
+    parts: list[str] = []
+    stdout = result.stdout.strip()
+    if stdout:
+        parts.append(stdout)
+    if result.error:
+        parts.append(f"ExecutionError: {result.error.strip()}")
+    if result.completed and result.completion is not None:
+        parts.append(
+            f"[Task completed: status={result.completion.status}, "
+            f"answer={result.completion.answer!r}, explanation={result.completion.explanation!r}]"
+        )
+    if not parts:
+        parts.append("Execution successful.")
+    text = "\n".join(parts)
+    if max_chars > 0 and len(text) > max_chars:
+        dropped = len(text) - max_chars
+        text = text[:max_chars] + f"\n...[truncated {dropped} chars]"
+    return text
