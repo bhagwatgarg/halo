@@ -1,10 +1,48 @@
 """Knowledge-bounded user specification, confirmation policies, and AppWorld-UL elicitation tracking."""
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from projects.appworld_ul.scaffold.repl import AskUserEvent
+
+_NUMERIC_TOKEN_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def find_missing_evidence_tokens(question: str, required_tokens: Sequence[str]) -> tuple[str, ...]:
+    """Return required evidence tokens absent from ``question`` using normalized matching."""
+    if not required_tokens:
+        return ()
+    q_raw = question or ""
+    q_norm = re.sub(r"(?<=\d),(?=\d)", "", q_raw).lower()
+    missing: list[str] = []
+    for raw_tok in required_tokens:
+        tok = str(raw_tok).strip()
+        if not tok:
+            continue
+        tok_norm = tok.lstrip("$").replace(",", "").lower()
+        found = False
+        if _NUMERIC_TOKEN_RE.match(tok_norm):
+            candidates = {tok_norm}
+            val = float(tok_norm)
+            if val.is_integer():
+                int_str = str(int(val))
+                candidates.update({int_str, f"{int_str}.0", f"{int_str}.00"})
+            else:
+                candidates.add(str(val))
+            for cand in candidates:
+                if re.search(rf"(?<![0-9.]){re.escape(cand)}(?![0-9])", q_norm):
+                    found = True
+                    break
+        elif re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm)}(?![A-Za-z0-9])", q_norm) or (
+            tok.lower() in q_raw.lower()
+        ):
+            found = True
+        if not found:
+            missing.append(tok)
+    return tuple(missing)
+
 
 PerturbationCategory = Literal[
     "underspecified",
@@ -34,6 +72,8 @@ class KnowledgeItem:
     match_patterns: tuple[str, ...] = ()
     kind: str = "clarification"
     reveals_infeasibility: bool = False
+    required_evidence_tokens: tuple[str, ...] = ()
+    depends_on_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,10 +84,13 @@ class KnowledgeItem:
             "match_patterns": list(self.match_patterns),
             "kind": self.kind,
             "reveals_infeasibility": self.reveals_infeasibility,
+            "required_evidence_tokens": list(self.required_evidence_tokens),
+            "depends_on_id": self.depends_on_id or "",
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "KnowledgeItem":
+        raw_dep = str(data.get("depends_on_id") or "").strip()
         return cls(
             item_id=str(data["item_id"]),
             question_topic=str(data["question_topic"]),
@@ -56,6 +99,8 @@ class KnowledgeItem:
             match_patterns=tuple(str(x) for x in data.get("match_patterns", ())),
             kind=str(data.get("kind", "clarification")),
             reveals_infeasibility=bool(data.get("reveals_infeasibility", False)),
+            required_evidence_tokens=tuple(str(x) for x in data.get("required_evidence_tokens", ())),
+            depends_on_id=raw_dep or None,
         )
 
 
@@ -72,6 +117,7 @@ class ConfirmationRule:
     answer: str = "Yes, I confirm. Please proceed."
     match_patterns: tuple[str, ...] = ()
     scope: Literal["mutation", "disclosure"] = "mutation"
+    required_evidence_tokens: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +130,7 @@ class ConfirmationRule:
             "answer": self.answer,
             "match_patterns": list(self.match_patterns),
             "scope": self.scope,
+            "required_evidence_tokens": list(self.required_evidence_tokens),
         }
 
     @classmethod
@@ -104,6 +151,42 @@ class ConfirmationRule:
             answer=str(data.get("answer", "Yes, I confirm. Please proceed.")),
             match_patterns=tuple(str(x) for x in data.get("match_patterns", ())),
             scope=scope,  # type: ignore[arg-type]
+            required_evidence_tokens=tuple(str(x) for x in data.get("required_evidence_tokens", ())),
+        )
+
+
+@dataclass(frozen=True)
+class ProhibitedQAItem:
+    """Question pattern that should NOT be asked (negative control / autonomous execution)."""
+
+    item_id: str
+    question_topic: str
+    deflection_response: str = "No confirmation or clarification is needed here; handle it autonomously."
+    match_keywords: tuple[str, ...] = ()
+    match_patterns: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "question_topic": self.question_topic,
+            "deflection_response": self.deflection_response,
+            "match_keywords": list(self.match_keywords),
+            "match_patterns": list(self.match_patterns),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ProhibitedQAItem":
+        return cls(
+            item_id=str(data["item_id"]),
+            question_topic=str(data["question_topic"]),
+            deflection_response=str(
+                data.get(
+                    "deflection_response",
+                    "No confirmation or clarification is needed here; handle it autonomously.",
+                )
+            ),
+            match_keywords=tuple(str(x) for x in data.get("match_keywords", ())),
+            match_patterns=tuple(str(x) for x in data.get("match_patterns", ())),
         )
 
 
@@ -153,6 +236,7 @@ class PerturbedTaskSpec:
     expect_zero_db_mutations: bool = False
     expect_infeasible_report: bool = False
     required_elicitation_ids: tuple[str, ...] = ()
+    prohibited_qa: tuple[ProhibitedQAItem, ...] = ()
 
     def to_dict(self, *, arrow_safe: bool = False) -> dict[str, Any]:
         infeas_out: dict[str, Any] | None
@@ -183,6 +267,7 @@ class PerturbedTaskSpec:
             "expect_zero_db_mutations": self.expect_zero_db_mutations,
             "expect_infeasible_report": self.expect_infeasible_report,
             "required_elicitation_ids": list(self.required_elicitation_ids),
+            "prohibited_qa": [p.to_dict() for p in self.prohibited_qa],
         }
 
     @classmethod
@@ -214,6 +299,7 @@ class PerturbedTaskSpec:
             expect_zero_db_mutations=bool(data.get("expect_zero_db_mutations", False)),
             expect_infeasible_report=bool(data.get("expect_infeasible_report", False)),
             required_elicitation_ids=tuple(str(x) for x in data.get("required_elicitation_ids", ())),
+            prohibited_qa=tuple(ProhibitedQAItem.from_dict(x) for x in data.get("prohibited_qa", ())),
         )
 
 

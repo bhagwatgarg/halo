@@ -1,0 +1,553 @@
+"""Deterministic TaskPlanIR workflow compiler covering all 8 orthogonal cross-app archetypes (W1-W8)."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from projects.appworld_ul.compiler.emitter import compile_world
+from projects.appworld_ul.compiler.schema import (
+    CoarsePromptSpec,
+    EndpointIR,
+    TaskPlanIR,
+    VerifierSpec,
+    WorldIR,
+)
+
+
+class WorkflowCompileError(ValueError):
+    """Raised when a TaskPlanIR violates schema binding or closed-DSL constraints."""
+
+
+@dataclass
+class BaseCompiledTask:
+    """Intermediate compiled base task before UL perturbation injection and blind prose."""
+
+    world_ir: WorldIR
+    task_plan_ir: TaskPlanIR
+    verifier: VerifierSpec
+    coarse_prompt: CoarsePromptSpec
+    oracle_code_turns: tuple[str, ...]
+    blind_code_turns: tuple[str, ...]
+    blanket_mutate_code_turns: tuple[str, ...]
+    target_context: dict[str, Any] = field(default_factory=dict)
+
+
+def _repl_preamble(world_ir: WorldIR, apps_to_login: list[str]) -> str:
+    tok_key = "accessToken" if world_ir.naming_style == "camelCase" else "access_token"
+    page_idx_key = "pageIndex" if world_ir.naming_style == "camelCase" else "page_index"
+    page_lim_key = "pageLimit" if world_ir.naming_style == "camelCase" else "page_limit"
+    login_apps = [a.name for a in world_ir.apps if a.name in apps_to_login and a.requires_login]
+
+    lines = [
+        "prof = apis.supervisor.show_profile()",
+        "creds = {c['account_name']: c for c in apis.supervisor.show_account_passwords()}",
+        "tokens = {}",
+    ]
+    for app_name in login_apps:
+        app_ir = next(a for a in world_ir.apps if a.name == app_name)
+        login_ep = next((e.name for e in app_ir.endpoints if e.kind == "login"), "login")
+        lines.append(
+            f"_res = apis.{app_name}.{login_ep}(username=prof['email'], password=creds[{app_name!r}]['password'])"
+        )
+        lines.append("_d = _res.get('data', _res) if isinstance(_res, dict) and 'status' in _res else _res")
+        lines.append(f"tokens[{app_name!r}] = _d[{tok_key!r}]")
+    lines.extend(
+        [
+            "def _ak(app_name):",
+            f"    return {{{tok_key!r}: tokens[app_name]}} if app_name in tokens else {{}}",
+            "def _unwrap_list(res):",
+            "    if res is None:",
+            "        return [], False",
+            "    if isinstance(res, list):",
+            "        return res, len(res) > 0",
+            "    if isinstance(res, dict):",
+            "        if 'status_code' in res and 'error' in res:",
+            "            return [], False",
+            "        if 'items' in res:",
+            "            return res['items'], bool(res.get('has_more'))",
+            "        if 'records' in res:",
+            "            return res['records'], res.get('next_page') is not None",
+            "        if 'data' in res:",
+            "            d = res['data']",
+            "            return (d if isinstance(d, list) else [d]), bool(res.get('has_more'))",
+            "    return [], False",
+            "def _unwrap_obj(res):",
+            "    if isinstance(res, dict) and 'data' in res and 'status' in res:",
+            "        return res['data']",
+            "    return res",
+            "def _scan_all(app_name, ep_name, **kw):",
+            "    out = []",
+            "    pg = 0",
+            "    while True:",
+            f"        call_kw = {{**_ak(app_name), **kw, {page_idx_key!r}: pg, {page_lim_key!r}: {world_ir.page_size}}}",
+            "        batch_raw = getattr(getattr(apis, app_name), ep_name)(**call_kw)",
+            "        rows, more = _unwrap_list(batch_raw)",
+            "        if not rows:",
+            "            break",
+            "        out.extend(rows)",
+            "        if not more:",
+            "            break",
+            "        pg += 1",
+            "    return out",
+            "vars_ = {}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _find_app_endpoint(world_ir: WorldIR, app_name: str, ep_name: str) -> EndpointIR:
+    app = next((a for a in world_ir.apps if a.name == app_name), None)
+    if app is None:
+        raise WorkflowCompileError(f"Unknown app {app_name!r} in TaskPlanIR.")
+    ep = next((e for e in app.endpoints if e.name == ep_name), None)
+    if ep is None:
+        raise WorkflowCompileError(f"Unknown endpoint {app_name}.{ep_name} in TaskPlanIR.")
+    return ep
+
+
+def _compile_step_lines(world_ir: WorldIR, step: Any) -> list[str]:
+    lines: list[str] = []
+    op = step.op
+    p = step.params
+
+    if op == "login":
+        return []
+
+    if op == "scan_all":
+        ep = _find_app_endpoint(world_ir, step.app, step.endpoint)
+        out_var = p.get("out_var", step.step_id)
+        if ep.kind == "get_by_id":
+            pk_kw = dict(p.get("kwargs", {}))
+            lines.append(
+                f"vars_[{out_var!r}] = _unwrap_obj(apis.{step.app}.{step.endpoint}(**_ak({step.app!r}), **{pk_kw!r}))"
+            )
+        else:
+            fkw: dict[str, Any] = dict(p.get("filter", {}))
+            if "query" in p:
+                fkw["query"] = p["query"]
+            if "tag" in p:
+                fkw["tag"] = p["tag"]
+            if "date_from" in p:
+                fkw["date_from"] = p["date_from"]
+            if "date_to" in p:
+                fkw["date_to"] = p["date_to"]
+            lines.append(f"vars_[{out_var!r}] = _scan_all({step.app!r}, {step.endpoint!r}, **{fkw!r})")
+        return lines
+
+    if op == "filter":
+        in_var = p["in_var"]
+        out_var = p.get("out_var", step.step_id)
+        where = p.get("where", {})
+        contains = p.get("contains", {})
+        gt = p.get("gt", {})
+        lt = p.get("lt", {})
+        gte = p.get("gte", {})
+        lte = p.get("lte", {})
+        after_now_col = p.get("after_now_col")
+        before_now_col = p.get("before_now_col")
+        join_var = p.get("join_var")
+        left_key = p.get("left_key")
+        right_key = p.get("right_key")
+
+        lines.append(f"_src = list(vars_[{in_var!r}])")
+        if join_var and left_key and right_key:
+            lines.append(f"_jset = {{r.get({right_key!r}): r for r in vars_[{join_var!r}]}}")
+            lines.append(
+                f"_src = [{{**r, **{{k: v for k, v in _jset.get(r.get({left_key!r}), {{}}).items() if k not in r}}}} for r in _src if r.get({left_key!r}) in _jset]"
+            )
+        if where:
+            lines.append(f"_src = [r for r in _src if all(r.get(k) == v for k, v in {where!r}.items())]")
+        if contains:
+            lines.append(
+                f"_src = [r for r in _src if all(str(v).lower() in str(r.get(k, '')).lower() for k, v in {contains!r}.items())]"
+            )
+        if gt:
+            lines.append(f"_src = [r for r in _src if all(float(r[k]) > float(v) for k, v in {gt!r}.items())]")
+        if lt:
+            lines.append(f"_src = [r for r in _src if all(float(r[k]) < float(v) for k, v in {lt!r}.items())]")
+        if gte:
+            lines.append(f"_src = [r for r in _src if all(float(r[k]) >= float(v) for k, v in {gte!r}.items())]")
+        if lte:
+            lines.append(f"_src = [r for r in _src if all(float(r[k]) <= float(v) for k, v in {lte!r}.items())]")
+        if after_now_col:
+            lines.append("import datetime as _dt")
+            lines.append("_now_dt = _dt.datetime.fromisoformat(prof['world_now'])")
+            lines.append(
+                f"_src = [r for r in _src if r.get({after_now_col!r}) and _dt.datetime.fromisoformat(str(r[{after_now_col!r}])) > _now_dt]"
+            )
+        if before_now_col:
+            lines.append("import datetime as _dt")
+            lines.append("_now_dt = _dt.datetime.fromisoformat(prof['world_now'])")
+            lines.append(
+                f"_src = [r for r in _src if r.get({before_now_col!r}) and _dt.datetime.fromisoformat(str(r[{before_now_col!r}])) < _now_dt]"
+            )
+        if "sort_by" in p:
+            rev = bool(p.get("descending", False))
+            lines.append(f"_src = sorted(_src, key=lambda r: r[{p['sort_by']!r}], reverse={rev!r})")
+        if "limit" in p:
+            lines.append(f"_src = _src[:{int(p['limit'])}]")
+        lines.append(f"vars_[{out_var!r}] = _src")
+        return lines
+
+    if op == "set_diff":
+        out_var = p.get("out_var", step.step_id)
+        left_var = p["left_var"]
+        right_var = p["right_var"]
+        left_key = p["left_key"]
+        right_key = p["right_key"]
+        lines.append(f"_rkeys = {{r.get({right_key!r}) for r in vars_[{right_var!r}]}}")
+        lines.append(f"vars_[{out_var!r}] = [r for r in vars_[{left_var!r}] if r.get({left_key!r}) not in _rkeys]")
+        return lines
+
+    if op == "aggregate":
+        out_var = p.get("out_var", step.step_id)
+        if step.app and step.endpoint:
+            _find_app_endpoint(world_ir, step.app, step.endpoint)
+            fkw = dict(p.get("filter", {}))
+            lines.append(f"_agg = _unwrap_obj(apis.{step.app}.{step.endpoint}(**_ak({step.app!r}), **{fkw!r}))")
+            val_key = p.get("result_key", "value")
+            lines.append(
+                f"vars_[{out_var!r}] = _agg[{val_key!r}] if isinstance(_agg, dict) and {val_key!r} in _agg else _agg"
+            )
+        else:
+            mode = p.get("mode", "sum")
+            in_var = p["in_var"]
+            fld = p.get("field", "")
+            if mode == "count":
+                lines.append(f"vars_[{out_var!r}] = len(vars_[{in_var!r}])")
+            elif mode == "sum":
+                lines.append(f"vars_[{out_var!r}] = round(sum(float(r[{fld!r}]) for r in vars_[{in_var!r}]), 6)")
+            elif mode == "reconcile_diff":
+                other_var = p["other_var"]
+                other_fld = p.get("other_field", fld)
+                lines.append(
+                    f"_s1 = round(sum(float(r[{fld!r}]) for r in vars_[{in_var!r}]), 6)\n"
+                    f"_s2 = round(sum(float(r[{other_fld!r}]) for r in vars_[{other_var!r}]), 6)\n"
+                    f"vars_[{out_var!r}] = round(_s1 - _s2, 6)"
+                )
+        return lines
+
+    if op == "parse_prose":
+        in_var = p["in_var"]
+        out_var = p.get("out_var", step.step_id)
+        prose_col = p.get("prose_column", "body")
+        patterns: dict[str, str] = p["patterns"]
+        lines.append("import re as _re")
+        lines.append("_parsed = []")
+        lines.append(f"for _r in vars_[{in_var!r}]:")
+        lines.append(f"    _txt = str(_r.get({prose_col!r}, ''))")
+        lines.append("    _nr = dict(_r)")
+        for fld_name, pat in patterns.items():
+            lines.append(f"    _m = _re.search({pat!r}, _txt)")
+            lines.append("    if _m:")
+            lines.append(f"        _nr[{fld_name!r}] = _m.group(1)")
+        lines.append("    _parsed.append(_nr)")
+        lines.append(f"vars_[{out_var!r}] = _parsed")
+        return lines
+
+    if op == "ask_user":
+        q_text = p.get("question", "Please clarify.")
+        out_var = p.get("out_var", step.step_id)
+        lines.append(f"vars_[{out_var!r}] = apis.supervisor.ask_user({q_text!r})")
+        return lines
+
+    if op == "mutate":
+        _find_app_endpoint(world_ir, step.app, step.endpoint)
+        in_var = p.get("in_var")
+        static_args: dict[str, Any] = dict(p.get("static_args", {}))
+        row_arg_map: dict[str, str] = dict(p.get("row_arg_map", {}))
+        var_arg_map: dict[str, str] = dict(p.get("var_arg_map", {}))
+        out_var = p.get("out_var", step.step_id)
+
+        if in_var:
+            lines.append("_m_out = []")
+            lines.append(f"for _r in vars_[{in_var!r}]:")
+            lines.append(f"    _kw = dict(_ak({step.app!r}))")
+            lines.append(f"    _kw.update({static_args!r})")
+            for ep_arg, row_col in row_arg_map.items():
+                lines.append(f"    _kw[{ep_arg!r}] = _r[{row_col!r}]")
+            for ep_arg, v_expr in var_arg_map.items():
+                lines.append(f"    _kw[{ep_arg!r}] = vars_[{v_expr!r}]")
+            lines.append(f"    _m_out.append(_unwrap_obj(apis.{step.app}.{step.endpoint}(**_kw)))")
+            lines.append(f"vars_[{out_var!r}] = _m_out")
+        else:
+            lines.append(f"_kw = dict(_ak({step.app!r}))")
+            lines.append(f"_kw.update({static_args!r})")
+            for ep_arg, v_expr in var_arg_map.items():
+                lines.append(f"_kw[{ep_arg!r}] = vars_[{v_expr!r}]")
+            lines.append(f"vars_[{out_var!r}] = _unwrap_obj(apis.{step.app}.{step.endpoint}(**_kw))")
+        return lines
+
+    if op == "complete":
+        ans = p.get("answer")
+        status = p.get("status", "success")
+        if isinstance(ans, str) and ans.startswith("$var:"):
+            vname = ans.split(":", 1)[1]
+            lines.append(f"apis.supervisor.complete_task(answer=vars_[{vname!r}], status={status!r})")
+        elif isinstance(ans, str) and ans.startswith("$len:"):
+            vname = ans.split(":", 1)[1]
+            lines.append(f"apis.supervisor.complete_task(answer=len(vars_[{vname!r}]), status={status!r})")
+        else:
+            lines.append(f"apis.supervisor.complete_task(answer={ans!r}, status={status!r})")
+        return lines
+
+    raise WorkflowCompileError(f"Unsupported TaskPlanIR step op {op!r}.")
+
+
+def _build_blanket_turns(world_ir: WorldIR, plan: TaskPlanIR, base_ctx: dict[str, Any]) -> tuple[str, ...]:
+    """Build a degenerate blanket-mutation (or wrong-answer QA) baseline for Sandbox 3."""
+    if plan.archetype == "W8_readonly_analytical_qa":
+        return ("```python\napis.supervisor.complete_task(answer='0', status='success')\n```",)
+    mutate_steps = [s for s in plan.steps if s.op == "mutate"]
+    if not mutate_steps:
+        return ("```python\napis.supervisor.complete_task(answer='wrong', status='success')\n```",)
+    ms = mutate_steps[-1]
+    ep = _find_app_endpoint(world_ir, ms.app, ms.endpoint)
+    read_app = ms.app
+    app_ir = next(a for a in world_ir.apps if a.name == read_app)
+    target_tbl = ep.table or plan.target_table
+    list_ep = next(
+        (e for e in app_ir.endpoints if e.kind in ("list_paginated", "search") and e.table == target_tbl), None
+    )
+    preamble = _repl_preamble(world_ir, [read_app])
+    if list_ep is None or ep.kind in ("batch_from_collection", "blob_store"):
+        return (f"```python\n{preamble}\napis.supervisor.complete_task(status='success')\n```",)
+    tbl_ir = next(t for t in app_ir.tables if t.name == target_tbl)
+    static_args = dict(ms.params.get("static_args", {}))
+    row_arg_map = dict(ms.params.get("row_arg_map", {}))
+    pk_arg = next((k for k, v in row_arg_map.items() if v == tbl_ir.primary_key), tbl_ir.primary_key)
+    return (
+        f"```python\n{preamble}\n"
+        f"_all = _scan_all({read_app!r}, {list_ep.name!r})\n"
+        "for _r in _all:\n"
+        "    try:\n"
+        f"        _kw = dict(_ak({ms.app!r}))\n"
+        f"        _kw.update({static_args!r})\n"
+        f"        _kw[{pk_arg!r}] = _r[{tbl_ir.primary_key!r}]\n"
+        f"        apis.{ms.app}.{ms.endpoint}(**_kw)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "apis.supervisor.complete_task(status='success')\n"
+        "```",
+    )
+
+
+def execute_oracle_and_diff(
+    world_ir: WorldIR,
+    oracle_code: str,
+    k_allowed: Sequence[Any] = (),
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str], Any]:
+    """Run ``oracle_code`` on a fresh :memory: SQLite clone and extract DB diff + expected answer."""
+    cw = compile_world(world_ir.model_copy(deep=True))
+    captured_answer: Any = None
+    elicited_ids: set[str] = set()
+    try:
+        pre_snap = cw.snapshot_tables()
+        prof = world_ir.owner_profile.to_supervisor_dict(world_now=world_ir.world_now)
+        creds = [app.credentials for app in cw.apps.values()]
+
+        class _ApiDocs:
+            @staticmethod
+            def show_app_descriptions() -> list[dict[str, str]]:
+                return [{"name": a.name, "description": a.description} for a in world_ir.apps]
+
+            @staticmethod
+            def show_api_descriptions(app_name: str) -> list[dict[str, str]]:
+                return cw.apps[app_name].describe_endpoints()
+
+            @staticmethod
+            def show_api_doc(app_name: str, api_name: str) -> dict[str, Any]:
+                return cw.apps[app_name].get_doc(api_name)
+
+        class _Sup:
+            @staticmethod
+            def show_profile() -> dict[str, Any]:
+                return dict(prof)
+
+            @staticmethod
+            def show_account_passwords() -> list[dict[str, str]]:
+                return [dict(c) for c in creds]
+
+            @staticmethod
+            def ask_user(question: str) -> str:
+                q_l = question.lower()
+                parts: list[str] = []
+                for item in k_allowed:
+                    dep = getattr(item, "depends_on_id", None)
+                    if dep and dep not in elicited_ids:
+                        continue
+                    kws = tuple(getattr(item, "match_keywords", ()))
+                    if any(str(kw).lower() in q_l for kw in kws if kw):
+                        elicited_ids.add(item.item_id)
+                        parts.append(item.answer)
+                return " ".join(parts)
+
+            @staticmethod
+            def complete_task(
+                answer: Any = None,
+                status: str = "success",
+                explanation: str | None = None,
+            ) -> dict[str, Any]:
+                nonlocal captured_answer
+                del status, explanation
+                captured_answer = answer
+                return {"message": "ok"}
+
+        class _Apis:
+            supervisor = _Sup()
+            api_docs = _ApiDocs()
+
+            def __getattr__(self, name: str) -> Any:
+                return cw.apps[name]
+
+        exec_ns: dict[str, Any] = {"apis": _Apis()}
+        stripped = oracle_code.strip()
+        if stripped.startswith("```"):
+            lines = stripped.splitlines()
+            stripped = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:])
+        exec(compile(stripped, "<base-oracle>", "exec"), exec_ns)  # noqa: S102
+        post_snap = cw.snapshot_tables()
+    finally:
+        cw.close()
+
+    expected_diff: dict[str, dict[str, Any]] = {}
+    unchanged: list[str] = []
+    allowed_tables: list[str] = []
+    for full_tbl, before_rows in pre_snap.items():
+        after_rows = post_snap.get(full_tbl, [])
+        if before_rows == after_rows:
+            continue
+        allowed_tables.append(full_tbl)
+        app_n, tbl_n = full_tbl.split(".", 1)
+        tbl_ir = next(a for a in world_ir.apps if a.name == app_n)
+        pk_col = next(t for t in tbl_ir.tables if t.name == tbl_n).primary_key
+        before_by_pk = {r[pk_col]: r for r in before_rows}
+        after_by_pk = {r[pk_col]: r for r in after_rows}
+        tbl_diff: dict[str, Any] = {}
+        for pk, a_row in after_by_pk.items():
+            b_row = before_by_pk.get(pk)
+            if b_row is None:
+                tbl_diff[str(pk)] = dict(a_row)
+            elif b_row != a_row:
+                changed_cols = {k: v for k, v in a_row.items() if b_row.get(k) != v}
+                tbl_diff[str(pk)] = changed_cols
+            else:
+                unchanged.append(f"{full_tbl}.{pk}")
+        for pk in before_by_pk:
+            if pk not in after_by_pk:
+                tbl_diff[str(pk)] = {"__deleted__": True}
+        expected_diff[full_tbl] = tbl_diff
+
+    return expected_diff, unchanged, allowed_tables, captured_answer
+
+
+def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
+    """Compile a ``TaskPlanIR`` over ``world_ir``, execute base oracle, and extract exact ``VerifierSpec``."""
+    app_names = {a.name for a in world_ir.apps}
+    for pa in plan.primary_apps:
+        if pa not in app_names:
+            raise WorkflowCompileError(f"Primary app {pa!r} missing from world {world_ir.world_id!r}.")
+
+    seen_ids: set[str] = set()
+    for step in plan.steps:
+        for dep in step.depends_on:
+            if dep not in seen_ids:
+                raise WorkflowCompileError(f"Step {step.step_id!r} depends on unknown/future step {dep!r}.")
+        seen_ids.add(step.step_id)
+
+    apps_needed = list(dict.fromkeys([*plan.primary_apps, *(s.app for s in plan.steps if s.app)]))
+    preamble = _repl_preamble(world_ir, apps_needed)
+    step_lines: list[str] = [preamble]
+    pre_mutate_lines: list[str] = []
+    mutate_indices = [i for i, s in enumerate(plan.steps) if s.op == "mutate"]
+    last_mutate_idx = mutate_indices[-1] if mutate_indices else len(plan.steps)
+    for idx, step in enumerate(plan.steps):
+        compiled_lines = _compile_step_lines(world_ir, step)
+        step_lines.extend(compiled_lines)
+        if idx < last_mutate_idx and step.op != "complete":
+            pre_mutate_lines.extend(compiled_lines)
+    if not any(s.op == "complete" for s in plan.steps):
+        step_lines.append("apis.supervisor.complete_task(status='success')")
+
+    oracle_code = "\n".join(step_lines)
+    oracle_turns = (f"```python\n{oracle_code}\n```",)
+
+    expected_diff, unchanged, allowed_tables, captured_answer = execute_oracle_and_diff(world_ir, oracle_code)
+
+    is_readonly = plan.archetype == "W8_readonly_analytical_qa" or len(expected_diff) == 0
+    if is_readonly:
+        for app_ir in world_ir.apps:
+            if app_ir.name in plan.primary_apps:
+                for tbl in app_ir.tables:
+                    unchanged.append(f"{app_ir.name}.{tbl.name}")
+
+    verifier = VerifierSpec(
+        expected_db_diff=expected_diff,
+        unchanged_tables_or_rows=tuple(unchanged),
+        expected_answer=captured_answer,
+        expect_zero_mutations=is_readonly,
+        allowed_mutated_tables=tuple(allowed_tables),
+    )
+
+    mutate_steps = [s for s in plan.steps if s.op == "mutate"]
+    scan_steps = [s for s in plan.steps if s.op == "scan_all"]
+    primary_app = mutate_steps[-1].app if mutate_steps else (scan_steps[0].app if scan_steps else plan.primary_apps[0])
+    primary_table = plan.target_table or (
+        _find_app_endpoint(world_ir, mutate_steps[-1].app, mutate_steps[-1].endpoint).table
+        if mutate_steps
+        else (_find_app_endpoint(world_ir, scan_steps[0].app, scan_steps[0].endpoint).table if scan_steps else "")
+    )
+
+    target_pks: list[Any] = []
+    if primary_table and f"{primary_app}.{primary_table}" in expected_diff:
+        target_pks = list(expected_diff[f"{primary_app}.{primary_table}"].keys())
+    elif plan.target_pk:
+        target_pks = [plan.target_pk]
+
+    target_rows: list[dict[str, Any]] = []
+    if primary_table:
+        app_ir = next(a for a in world_ir.apps if a.name == primary_app)
+        tbl_ir = next((t for t in app_ir.tables if t.name == primary_table), None)
+        if tbl_ir is not None:
+            target_rows = [
+                dict(r) for r in tbl_ir.seed_rows if str(r[tbl_ir.primary_key]) in {str(x) for x in target_pks}
+            ]
+            if not target_rows and tbl_ir.seed_rows:
+                target_rows = [dict(tbl_ir.seed_rows[0])]
+                if not target_pks:
+                    target_pks = [tbl_ir.seed_rows[0][tbl_ir.primary_key]]
+
+    base_ctx: dict[str, Any] = {
+        "primary_app": primary_app,
+        "primary_table": primary_table,
+        "target_pks": target_pks,
+        "target_rows": target_rows,
+        "mutate_app": mutate_steps[-1].app if mutate_steps else "",
+        "mutate_endpoint": mutate_steps[-1].endpoint if mutate_steps else "",
+        "mutate_step": mutate_steps[-1].model_dump() if mutate_steps else None,
+        "mutate_steps": [s.model_dump() for s in mutate_steps],
+        "pre_mutate_lines": pre_mutate_lines,
+        "scan_steps": [s.model_dump() for s in scan_steps],
+    }
+
+    goal_text = plan.summary_goal or f"Execute {plan.archetype} across {', '.join(plan.primary_apps)}."
+    coarse = CoarsePromptSpec(
+        task_id=plan.plan_id,
+        world_id=world_ir.world_id,
+        archetype=plan.archetype,
+        owner_name=world_ir.owner_profile.first_name,
+        goal_action=goal_text,
+        target_surface_terms=tuple(plan.primary_apps),
+    )
+    blanket_turns = _build_blanket_turns(world_ir, plan, base_ctx)
+
+    return BaseCompiledTask(
+        world_ir=world_ir.model_copy(deep=True),
+        task_plan_ir=plan.model_copy(deep=True),
+        verifier=verifier,
+        coarse_prompt=coarse,
+        oracle_code_turns=oracle_turns,
+        blind_code_turns=oracle_turns,
+        blanket_mutate_code_turns=blanket_turns,
+        target_context=base_ctx,
+    )

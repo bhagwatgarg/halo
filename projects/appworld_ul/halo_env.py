@@ -5,6 +5,8 @@ import logging
 import threading
 from typing import Any
 
+from projects.appworld_ul.compiler.runtime import WorldRuntime
+from projects.appworld_ul.compiler.schema import CompiledTaskSpec
 from projects.appworld_ul.metrics.scoring import EpisodeScore, score_episode
 from projects.appworld_ul.scaffold.protocol import (
     SYSTEM_PROMPT_TEMPLATE,
@@ -14,7 +16,6 @@ from projects.appworld_ul.scaffold.protocol import (
 )
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend
 from projects.appworld_ul.synthetic.generator import SyntheticTaskSpec, build_synthetic_world
-from projects.appworld_ul.synthetic.world import SyntheticCodeWorld
 from projects.appworld_ul.user_sim.simulator import UserSimulatorBackend
 
 logger = logging.getLogger(__name__)
@@ -87,12 +88,14 @@ class _HostEnvStep:
         self.info = info
 
 
-def _parse_task_spec(raw: Any) -> SyntheticTaskSpec:
-    if isinstance(raw, SyntheticTaskSpec):
+def _parse_task_spec(raw: Any) -> SyntheticTaskSpec | CompiledTaskSpec:
+    if isinstance(raw, (SyntheticTaskSpec, CompiledTaskSpec)):
         return raw
     if isinstance(raw, str):
         raw = json.loads(raw)
     if isinstance(raw, dict):
+        if raw.get("spec_version") == "v2_compiled":
+            return CompiledTaskSpec.model_validate(raw)
         return SyntheticTaskSpec.from_dict(raw)
     raise TypeError(f"context['task_spec'] must be a dict, JSON string, or SyntheticTaskSpec; got {type(raw)}")
 
@@ -102,9 +105,28 @@ def _strip_context_grading_payload(info: dict[str, Any]) -> None:
     if isinstance(ctx, dict):
         ctx.pop("task_spec", None)
         ctx.pop("task_spec_json", None)
+        ctx.pop("spec_json", None)
 
 
-def _summarize_final_answer(trajectory: Any, world: SyntheticCodeWorld | None) -> str | None:
+def _spec_category(spec: SyntheticTaskSpec | CompiledTaskSpec) -> str:
+    if isinstance(spec, CompiledTaskSpec):
+        return spec.category
+    return spec.perturbed_spec.category
+
+
+def _spec_family(spec: SyntheticTaskSpec | CompiledTaskSpec) -> str:
+    if isinstance(spec, CompiledTaskSpec):
+        return spec.archetype
+    return spec.family
+
+
+def _spec_fallback_prompt(spec: SyntheticTaskSpec | CompiledTaskSpec) -> str:
+    if isinstance(spec, CompiledTaskSpec):
+        return spec.prompt
+    return spec.perturbed_spec.perturbed_instruction
+
+
+def _summarize_final_answer(trajectory: Any, world: CodeWorldBackend | None) -> str | None:
     comp = world.trace.completion if world is not None else None
     if comp is not None:
         parts = [f"status={comp.status}"]
@@ -140,19 +162,26 @@ class AppWorldULStepDriver:
         self.max_observation_chars = max_observation_chars
         self.user_sim_backend = user_sim_backend
         self._lock = threading.RLock()
-        self._worlds: dict[int, SyntheticCodeWorld] = {}
-        self._specs: dict[int, SyntheticTaskSpec] = {}
+        self._worlds: dict[int, CodeWorldBackend] = {}
+        self._specs: dict[int, SyntheticTaskSpec | CompiledTaskSpec] = {}
         self._next_id = 0
 
-    def open_episode(self, context: dict[str, Any]) -> tuple[int, SyntheticCodeWorld, SyntheticTaskSpec, str]:
-        if "task_spec" in context:
+    def open_episode(
+        self, context: dict[str, Any]
+    ) -> tuple[int, CodeWorldBackend, SyntheticTaskSpec | CompiledTaskSpec, str]:
+        if "spec_json" in context:
+            raw_spec = context["spec_json"]
+        elif "task_spec" in context:
             raw_spec = context["task_spec"]
         elif "task_spec_json" in context:
             raw_spec = context["task_spec_json"]
         else:
-            raise KeyError("Episode context must include 'task_spec' or 'task_spec_json'.")
+            raise KeyError("Episode context must include 'spec_json', 'task_spec', or 'task_spec_json'.")
         spec = _parse_task_spec(raw_spec)
-        world = build_synthetic_world(spec, user_sim_backend=self.user_sim_backend)
+        if isinstance(spec, CompiledTaskSpec):
+            world: CodeWorldBackend = WorldRuntime(spec, user_sim_backend=self.user_sim_backend)
+        else:
+            world = build_synthetic_world(spec, user_sim_backend=self.user_sim_backend)
         with self._lock:
             episode_id = self._next_id
             self._next_id += 1
@@ -161,7 +190,7 @@ class AppWorldULStepDriver:
         system_prompt = build_system_prompt(world.app_descriptions, world.supervisor_profile)
         return episode_id, world, spec, system_prompt
 
-    def get_world(self, episode_id: int) -> SyntheticCodeWorld:
+    def get_world(self, episode_id: int) -> CodeWorldBackend:
         with self._lock:
             return self._worlds[episode_id]
 
@@ -187,6 +216,10 @@ class AppWorldULStepDriver:
         with self._lock:
             world = self._worlds[episode_id]
             spec = self._specs[episode_id]
+        if isinstance(world, WorldRuntime):
+            compiled_grade = world.grade()
+            return compiled_grade.objective, compiled_grade.shaping, compiled_grade.episode_score
+        assert isinstance(spec, SyntheticTaskSpec)
         env_eval = world.evaluate_environment()
         ep_score = score_episode(spec.perturbed_spec, world.trace, env_eval)
 
@@ -327,7 +360,7 @@ if HALO_AVAILABLE:
             user_prompt: str | list[dict[str, str]]
             if isinstance(prompt, list):
                 non_sys = [m for m in prompt if m.get("role") != "system"]
-                user_prompt = non_sys if non_sys else spec.perturbed_spec.perturbed_instruction
+                user_prompt = non_sys if non_sys else _spec_fallback_prompt(spec)
             else:
                 user_prompt = prompt
 
@@ -337,7 +370,7 @@ if HALO_AVAILABLE:
                 system_prompt=sys_prompt,
                 extra_info={
                     "driver_ep_id": driver_ep_id,
-                    EPISODE_SLICES_KEY: {"category": spec.perturbed_spec.category, "family": spec.family},
+                    EPISODE_SLICES_KEY: {"category": _spec_category(spec), "family": _spec_family(spec)},
                 },
             )
             return traj
@@ -468,7 +501,7 @@ else:
                 traj.info = {
                     CONTEXT_KEY: dict(ctx),
                     COMPLETED_KEY: False,
-                    EPISODE_SLICES_KEY: {"category": spec.perturbed_spec.category, "family": spec.family},
+                    EPISODE_SLICES_KEY: {"category": _spec_category(spec), "family": _spec_family(spec)},
                 }
                 self._trajectories[ep_id] = traj
                 ids.append(ep_id)

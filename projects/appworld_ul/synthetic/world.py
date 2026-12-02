@@ -637,6 +637,8 @@ class _SyntheticSupervisorProxy:
             matched_rule_ids=sim_resp.matched_rule_ids,
             out_of_scope=sim_resp.out_of_scope,
             decision=sim_resp.decision,
+            matched_prohibited_ids=sim_resp.matched_prohibited_ids,
+            missing_evidence_tokens=sim_resp.missing_evidence_tokens,
         )
         st["user_sim"].tracker.record(event)
         st["turn_asks"].append(event)

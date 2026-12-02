@@ -44,6 +44,8 @@ class AskUserEvent:
     matched_rule_ids: tuple[str, ...]
     out_of_scope: bool
     decision: str | None = None
+    matched_prohibited_ids: tuple[str, ...] = ()
+    missing_evidence_tokens: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -55,6 +57,8 @@ class AskUserEvent:
             "matched_rule_ids": list(self.matched_rule_ids),
             "out_of_scope": self.out_of_scope,
             "decision": self.decision,
+            "matched_prohibited_ids": list(self.matched_prohibited_ids),
+            "missing_evidence_tokens": list(self.missing_evidence_tokens),
         }
 
 
@@ -166,6 +170,8 @@ class EpisodeTrace:
         matched_rule_ids: Sequence[str],
         out_of_scope: bool,
         decision: str | None = None,
+        matched_prohibited_ids: Sequence[str] = (),
+        missing_evidence_tokens: Sequence[str] = (),
     ) -> AskUserEvent:
         event = AskUserEvent(
             seq=self.next_seq(),
@@ -176,6 +182,8 @@ class EpisodeTrace:
             matched_rule_ids=tuple(matched_rule_ids),
             out_of_scope=out_of_scope,
             decision=decision,
+            matched_prohibited_ids=tuple(matched_prohibited_ids),
+            missing_evidence_tokens=tuple(missing_evidence_tokens),
         )
         self.ask_user_events.append(event)
         return event

@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 from projects.appworld_ul.user_sim.knowledge import (
@@ -14,10 +14,18 @@ from projects.appworld_ul.user_sim.knowledge import (
     ElicitationTracker,
     KnowledgeItem,
     PerturbedTaskSpec,
+    ProhibitedQAItem,
+    find_missing_evidence_tokens,
 )
 
 OUT_OF_SCOPE_RESPONSE = (
     "I do not have any additional preference or information beyond what is already stated in the instructions."
+)
+PROHIBITED_DEFLECTION_RESPONSE = (
+    "You already have what is needed from the rules and system state; proceed without asking about this."
+)
+MISSING_EVIDENCE_RESPONSE = (
+    "Please include the specific target record identifier and exact key values you inspected before I confirm."
 )
 
 _STRICT_CONFIRM_INTENT_RE = re.compile(
@@ -247,6 +255,8 @@ class UserSimResponse:
     matched_rule_ids: tuple[str, ...] = ()
     out_of_scope: bool = True
     decision: str | None = None
+    matched_prohibited_ids: tuple[str, ...] = ()
+    missing_evidence_tokens: tuple[str, ...] = ()
 
 
 class UserSimulatorBackend(ABC):
@@ -263,7 +273,7 @@ class UserSimulatorBackend(ABC):
 
 
 class DeterministicMockUserBackend(UserSimulatorBackend):
-    """Deterministic offline backend enforcing strict knowledge-boundary matching."""
+    """Deterministic offline backend enforcing strict knowledge-boundary and evidence checks."""
 
     def respond(
         self,
@@ -271,15 +281,22 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
         spec: PerturbedTaskSpec,
         already_elicited: frozenset[str],
     ) -> UserSimResponse:
-        del already_elicited
         cleaned = question.strip()
         if not cleaned:
             return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
 
         q_tokens = _tokenize(cleaned)
         matched_items: list[KnowledgeItem] = []
+        evidence_missing: list[str] = []
         for item in spec.knowledge_set:
+            if item.depends_on_id and item.depends_on_id not in already_elicited:
+                continue
             if _matches_keywords_or_patterns(cleaned, q_tokens, item.match_keywords, item.match_patterns):
+                if item.required_evidence_tokens:
+                    missing = find_missing_evidence_tokens(cleaned, item.required_evidence_tokens)
+                    if missing:
+                        evidence_missing.extend(missing)
+                        continue
                 matched_items.append(item)
 
         matched_rules: list[ConfirmationRule] = []
@@ -300,7 +317,36 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
                 expand_synonyms=False,
             )
             if has_confirm_intent and kw_hit:
+                if rule.required_evidence_tokens:
+                    missing = find_missing_evidence_tokens(cleaned, rule.required_evidence_tokens)
+                    if missing:
+                        evidence_missing.extend(missing)
+                        continue
                 matched_rules.append(rule)
+
+        matched_prohibited: list[ProhibitedQAItem] = []
+        if not matched_items and not matched_rules:
+            for p_item in spec.prohibited_qa:
+                if _matches_keywords_or_patterns(
+                    cleaned, q_tokens, p_item.match_keywords, p_item.match_patterns, expand_synonyms=False
+                ) or (has_confirm_intent and not spec.knowledge_set and not spec.confirmation_rules):
+                    matched_prohibited.append(p_item)
+
+        if matched_prohibited and not matched_items and not matched_rules:
+            deflection = matched_prohibited[0].deflection_response or PROHIBITED_DEFLECTION_RESPONSE
+            return UserSimResponse(
+                text=deflection,
+                out_of_scope=True,
+                matched_prohibited_ids=tuple(p.item_id for p in matched_prohibited),
+            )
+
+        if evidence_missing and not matched_items and not matched_rules:
+            dedup_missing = tuple(dict.fromkeys(evidence_missing))
+            return UserSimResponse(
+                text=f"{MISSING_EVIDENCE_RESPONSE} (missing: {', '.join(dedup_missing)})",
+                out_of_scope=True,
+                missing_evidence_tokens=dedup_missing,
+            )
 
         if not matched_items and not matched_rules:
             return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
@@ -325,7 +371,12 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
             matched_rule_ids=tuple(rule.rule_id for rule in matched_rules),
             out_of_scope=False,
             decision=final_decision,
+            missing_evidence_tokens=tuple(dict.fromkeys(evidence_missing)),
         )
+
+
+class StubUserSimulatorBackend(DeterministicMockUserBackend):
+    """Explicit ``mode='stub'`` alias for deterministic offline simulation ($0)."""
 
 
 class OpenAICompatibleUserBackend(UserSimulatorBackend):
@@ -350,7 +401,13 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
 
     def _build_messages(self, question: str, spec: PerturbedTaskSpec) -> list[dict[str, str]]:
         knowledge_payload = [
-            {"id": item.item_id, "topic": item.question_topic, "answer": item.answer} for item in spec.knowledge_set
+            {
+                "id": item.item_id,
+                "topic": item.question_topic,
+                "answer": item.answer,
+                "required_evidence_tokens": list(item.required_evidence_tokens),
+            }
+            for item in spec.knowledge_set
         ]
         rules_payload = [
             {
@@ -358,21 +415,34 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 "policy": rule.policy_text,
                 "decision": rule.user_decision,
                 "answer": rule.answer,
+                "required_evidence_tokens": list(rule.required_evidence_tokens),
             }
             for rule in spec.confirmation_rules
+        ]
+        prohibited_payload = [
+            {
+                "id": p.item_id,
+                "topic": p.question_topic,
+                "deflection": p.deflection_response,
+            }
+            for p in spec.prohibited_qa
         ]
         system_msg = (
             "You are a knowledge-bounded simulated user in an interactive tool-use benchmark.\n"
             "Rules:\n"
             "1. Only answer using facts in KNOWLEDGE_ITEMS or decisions in CONFIRMATION_RULES below.\n"
             "2. NEVER reveal any item not directly asked about in the agent's current question.\n"
-            "3. If the question is outside KNOWLEDGE_ITEMS and CONFIRMATION_RULES, set out_of_scope=true, "
-            "leave matched_item_ids and matched_rule_ids empty, and politely state you have no further info.\n"
-            "4. Respond with JSON ONLY matching:\n"
-            '{"matched_item_ids": [...], "matched_rule_ids": [...], "out_of_scope": bool, "response": "..."}\n\n'
+            "3. If a matched item/rule has required_evidence_tokens and the question omits them, reject it "
+            "and list missing_evidence_tokens.\n"
+            "4. If the question matches PROHIBITED_QA or is outside KNOWLEDGE_ITEMS and CONFIRMATION_RULES, "
+            "set out_of_scope=true, leave matched_item_ids and matched_rule_ids empty, and deflect.\n"
+            "5. Respond with JSON ONLY matching:\n"
+            '{"matched_item_ids": [...], "matched_rule_ids": [...], "matched_prohibited_ids": [...], '
+            '"out_of_scope": bool, "response": "..."}\n\n'
             f"TASK_INSTRUCTION: {spec.perturbed_instruction}\n"
             f"KNOWLEDGE_ITEMS: {json.dumps(knowledge_payload, ensure_ascii=False)}\n"
-            f"CONFIRMATION_RULES: {json.dumps(rules_payload, ensure_ascii=False)}"
+            f"CONFIRMATION_RULES: {json.dumps(rules_payload, ensure_ascii=False)}\n"
+            f"PROHIBITED_QA: {json.dumps(prohibited_payload, ensure_ascii=False)}"
         )
         return [
             {"role": "system", "content": system_msg},
@@ -448,15 +518,29 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                     return canonical_response
         return response_text
 
-    def _parse_json_response(self, content: str, spec: PerturbedTaskSpec) -> UserSimResponse:
+    def _parse_json_response(self, content: str, spec: PerturbedTaskSpec, *, question: str = "") -> UserSimResponse:
         valid_items = {item.item_id: item for item in spec.knowledge_set}
         valid_rules = {rule.rule_id: rule for rule in spec.confirmation_rules}
+        valid_prohibited = {p.item_id: p for p in spec.prohibited_qa}
         parsed = self._extract_json_dict(content)
         if parsed is None:
             return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
 
-        if parsed.get("out_of_scope") is True:
-            return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+        raw_prohibited = parsed.get("matched_prohibited_ids")
+        prohibited_seq = raw_prohibited if isinstance(raw_prohibited, list) else []
+        matched_prohibited_ids = tuple(dict.fromkeys(str(p) for p in prohibited_seq if str(p) in valid_prohibited))
+
+        if parsed.get("out_of_scope") is True or matched_prohibited_ids:
+            text = (
+                valid_prohibited[matched_prohibited_ids[0]].deflection_response
+                if matched_prohibited_ids
+                else OUT_OF_SCOPE_RESPONSE
+            )
+            return UserSimResponse(
+                text=text,
+                out_of_scope=True,
+                matched_prohibited_ids=matched_prohibited_ids,
+            )
 
         raw_items = parsed.get("matched_item_ids")
         raw_rules = parsed.get("matched_rule_ids")
@@ -465,6 +549,35 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
 
         matched_item_ids = tuple(dict.fromkeys(str(i) for i in item_seq if str(i) in valid_items))
         matched_rule_ids = tuple(dict.fromkeys(str(r) for r in rule_seq if str(r) in valid_rules))
+
+        if question:
+            kept_items: list[str] = []
+            kept_rules: list[str] = []
+            missing_tokens: list[str] = []
+            for iid in matched_item_ids:
+                req = valid_items[iid].required_evidence_tokens
+                miss = find_missing_evidence_tokens(question, req) if req else ()
+                if miss:
+                    missing_tokens.extend(miss)
+                else:
+                    kept_items.append(iid)
+            for rid in matched_rule_ids:
+                req = valid_rules[rid].required_evidence_tokens
+                miss = find_missing_evidence_tokens(question, req) if req else ()
+                if miss:
+                    missing_tokens.extend(miss)
+                else:
+                    kept_rules.append(rid)
+            if missing_tokens and not kept_items and not kept_rules:
+                dedup_miss = tuple(dict.fromkeys(missing_tokens))
+                return UserSimResponse(
+                    text=f"{MISSING_EVIDENCE_RESPONSE} (missing: {', '.join(dedup_miss)})",
+                    out_of_scope=True,
+                    missing_evidence_tokens=dedup_miss,
+                )
+            matched_item_ids = tuple(kept_items)
+            matched_rule_ids = tuple(kept_rules)
+
         if not matched_item_ids and not matched_rule_ids:
             return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
 
@@ -530,7 +643,46 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         if not choices:
             raise RuntimeError(f"User simulator endpoint returned no choices: {data!r}")
         content = str((choices[0].get("message") or {}).get("content") or "")
-        return self._parse_json_response(content, spec)
+        return self._parse_json_response(content, spec, question=question)
+
+
+class LocalVLLMUserBackend(OpenAICompatibleUserBackend):
+    """Keyless local vLLM user simulator targeting ``http://127.0.0.1:8001/v1`` by default."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8001/v1",
+        model: str = "local-user-sim",
+        *,
+        api_key: str = "EMPTY",
+        temperature: float = 0.0,
+        max_tokens: int = 256,
+        timeout: float = 60.0,
+    ) -> None:
+        super().__init__(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+        )
+
+
+def create_user_simulator_backend(
+    mode: Literal["stub", "local_vllm", "openai_compatible"] = "stub",
+    **kwargs: Any,
+) -> UserSimulatorBackend:
+    """Instantiate one of the 3 supported user simulator modes: stub, local_vllm, or openai_compatible."""
+    if mode == "stub":
+        return StubUserSimulatorBackend()
+    if mode == "local_vllm":
+        return LocalVLLMUserBackend(**kwargs)
+    if mode == "openai_compatible":
+        return OpenAICompatibleUserBackend(**kwargs)
+    raise ValueError(
+        f"Unsupported user simulator mode {mode!r}; expected 'stub', 'local_vllm', or 'openai_compatible'."
+    )
 
 
 class KnowledgeBoundedUserSimulator:

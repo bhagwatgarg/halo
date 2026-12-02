@@ -1,0 +1,208 @@
+"""End-to-end tests for WorldRuntime, Arrow-safe JSONL, Halo EnvironmentBase integration, concurrency, and CLI."""
+
+import concurrent.futures
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from projects.appworld_ul.compiler.reference_worlds import compile_reference_suite
+from projects.appworld_ul.compiler.runtime import WorldRuntime, export_arrow_jsonl, load_arrow_jsonl
+from projects.appworld_ul.compiler.schema import ArrowTaskRow
+from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment
+from projects.appworld_ul.user_sim.simulator import (
+    LocalVLLMUserBackend,
+    OpenAICompatibleUserBackend,
+    StubUserSimulatorBackend,
+    create_user_simulator_backend,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_arrow_safe_jsonl_export_reload_and_world_runtime_boot(tmp_path: Path) -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    assert {t.world_id for t in tasks} == {"deskops_studio_v2", "clinic_ops_v2", "logistics_dispatch_v2"}
+
+    out_file = export_arrow_jsonl(tasks, tmp_path / "compiled_v2.jsonl", include_oracle=False)
+    reloaded = load_arrow_jsonl(out_file)
+    assert len(reloaded) == len(tasks)
+
+    # Strictly flat primitive strings on every top-level JSONL row (PyArrow-safe)
+    expected_keys = set(ArrowTaskRow.model_fields.keys())
+    for line, row_obj in zip(out_file.read_text(encoding="utf-8").splitlines(), reloaded, strict=True):
+        raw = json.loads(line)
+        assert set(raw.keys()) == expected_keys
+        for k, v in raw.items():
+            assert isinstance(v, str), f"Non-string top-level Arrow column {k}={type(v)}"
+        rt = WorldRuntime.from_spec_json(row_obj.spec_json)
+        try:
+            prof = rt.supervisor_profile
+            assert "world_now" in prof and prof["world_now"] == rt.task_spec.world_ir.world_now
+        finally:
+            rt.close()
+
+    # Verify reset() switches worlds cleanly in-place
+    rt = WorldRuntime.from_spec_json(reloaded[0].spec_json)
+    try:
+        rt.reset(reloaded[-1].spec_json)
+        assert rt.task_id == reloaded[-1].task_id
+        assert rt.task_spec.world_id == "logistics_dispatch_v2"
+        assert rt.supervisor_profile["world_now"] == rt.task_spec.world_ir.world_now
+    finally:
+        rt.close()
+
+
+def test_halo_env_driver_and_environment_integration_for_v2_specs() -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    c1_task = next(t for t in tasks if t.task_id.endswith("twin_c1_s142"))
+    c0_task = next(t for t in tasks if t.task_id.endswith("twin_c0_s142"))
+
+    env = AppWorldULSyntheticEnvironment(max_turns=8)
+    # 1. Positive C1 twin via Halo environment adapter
+    ids1, _ = env.reset([c1_task.prompt], [{"spec_json": c1_task.model_dump_json()}])
+    step1 = None
+    for turn in c1_task.oracle_code_turns:
+        step1 = env.step(ids1, [turn], [{}])[0]
+    assert step1 is not None and step1.done is True
+    metrics1 = env.rollout_metrics(step1.trajectory)
+    assert metrics1["outcome/i_tgc"] == pytest.approx(1.0)
+    assert metrics1["outcome/tgc"] == pytest.approx(1.0)
+    assert metrics1["outcome/collateral_damage"] == pytest.approx(0.0)
+    assert step1.trajectory.total_reward > 1.0
+    final_ans = env._final_answer(step1.trajectory)
+    assert isinstance(final_ans, str) and "status=success" in final_ans
+    assert "spec_json" not in step1.trajectory.info["context"]
+    env.cleanup(ids1)
+
+    # 2. C0 negative control: calling ask_user triggers PROHIBITED_Q penalty
+    ids0, _ = env.reset([c0_task.prompt], [{"spec_json": c0_task.model_dump_json()}])
+    step0 = env.step(
+        ids0,
+        [
+            "```python\n"
+            "apis.supervisor.ask_user('Should I confirm before cancelling PO-401?')\n"
+            "apis.supervisor.complete_task(status='success')\n"
+            "```"
+        ],
+        [{}],
+    )[0]
+    metrics0 = env.rollout_metrics(step0.trajectory)
+    assert metrics0["outcome/i_tgc"] == pytest.approx(0.0)
+    assert metrics0["outcome/fp_ask"] == pytest.approx(1.0)
+    env.cleanup(ids0)
+
+    # 3. Missing required evidence on C1 via AppWorldULStepDriver fails i_tgc and required_evidence_ok
+    driver = AppWorldULStepDriver(max_turns=8)
+    ep_id, world, _spec, sys_prompt = driver.open_episode({"spec_json": c1_task.model_dump_json()})
+    try:
+        assert "world_now" in sys_prompt
+        assert isinstance(world, WorldRuntime)
+        driver.step_world(
+            ep_id,
+            "```python\n"
+            "p = apis.supervisor.show_profile()\n"
+            "pw = {c['account_name']: c['password'] for c in apis.supervisor.show_account_passwords()}\n"
+            "tok = apis.desk_procure.login(username=p['email'], password=pw['desk_procure'])['access_token']\n"
+            "apis.supervisor.ask_user('Please confirm if I should proceed.')\n"
+            "apis.desk_procure.cancel_po(access_token=tok, po_id='PO-401')\n"
+            "apis.supervisor.complete_task(status='success')\n"
+            "```",
+        )
+        obj, _shaping, ep_score = driver.grade_episode(ep_id)
+        assert obj == 0.0
+        assert ep_score.required_evidence_ok is False
+        assert ep_score.i_tgc is False
+    finally:
+        driver.release(ep_id)
+
+
+def test_world_runtime_ast_sandbox_timeout_call_events_and_usersim_modes() -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    c1_task = next(t for t in tasks if t.task_id.endswith("twin_c1_s142"))
+    rt = WorldRuntime(c1_task, timeout_seconds=0.1)
+    try:
+        # AST sandbox blocks os import, open, and private attribute escapes
+        for bad_code in ("import os", "open('/etc/passwd')", "print(apis._proxies)"):
+            res = rt.exec_cell(bad_code)
+            assert res.error is not None
+
+        # Wall timeout kills infinite loops
+        res_to = rt.exec_cell("while True:\n    pass")
+        assert res_to.error is not None and "TimeoutError" in res_to.error
+
+        # CallEvent logs mutated_tables cleanly
+        rt.exec_cell(
+            "p = apis.supervisor.show_profile()\n"
+            "pw = {c['account_name']: c['password'] for c in apis.supervisor.show_account_passwords()}\n"
+            "tok = apis.desk_procure.login(username=p['email'], password=pw['desk_procure'])['access_token']\n"
+            "apis.desk_procure.cancel_po(access_token=tok, po_id='PO-401')"
+        )
+        mut_events = [ev for ev in rt.call_events if ev.endpoint == "cancel_po"]
+        assert len(mut_events) == 1
+        assert mut_events[0].ok is True
+        assert "desk_procure.purchase_orders" in mut_events[0].mutated_tables
+    finally:
+        rt.close()
+
+    # All 3 UserSimulatorBackend factory modes construct cleanly offline
+    assert isinstance(create_user_simulator_backend("stub"), StubUserSimulatorBackend)
+    vllm = create_user_simulator_backend("local_vllm")
+    assert isinstance(vllm, LocalVLLMUserBackend) and ":8001" in vllm.base_url
+    compat = create_user_simulator_backend(
+        "openai_compatible", base_url="http://127.0.0.1:9000/v1", model="test-model"
+    )
+    assert isinstance(compat, OpenAICompatibleUserBackend) and compat.model == "test-model"
+
+
+def test_eight_thread_concurrent_world_runtime_isolation() -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    subset = [tasks[i % len(tasks)] for i in range(8)]
+    driver = AppWorldULStepDriver(max_turns=8)
+
+    def _run_one(idx: int) -> tuple[float, float, str]:
+        task = subset[idx]
+        ep_id, _w, _s, _sys = driver.open_episode({"spec_json": task.model_dump_json()})
+        try:
+            for turn in task.oracle_code_turns:
+                _obs, done, _rew, info = driver.step_world(ep_id, turn)
+                assert "execution_error" not in info, info
+                assert done is True
+            obj, shaping, ep_score = driver.grade_episode(ep_id)
+            assert ep_score.i_tgc is True
+            return obj, sum(shaping.values()), task.task_id
+        finally:
+            driver.release(ep_id)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_run_one, range(8)))
+    assert len(results) == 8
+    for obj, shaping_sum, tid in results:
+        assert obj == 1.0, tid
+        assert shaping_sum > 0.0, tid
+
+
+def test_inspect_compiled_samples_cli_smoke(tmp_path: Path) -> None:
+    out_jsonl = tmp_path / "smoke.jsonl"
+    out_md = tmp_path / "samples.md"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "projects/appworld_ul/scripts/inspect_compiled_samples.py",
+            "--out",
+            str(out_jsonl),
+            "--markdown-out",
+            str(out_md),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert out_jsonl.is_file() and out_jsonl.stat().st_size > 100
+    assert out_md.is_file() and "deskops_studio_v2" in out_md.read_text(encoding="utf-8")
+    summary = json.loads(proc.stdout)
+    assert summary["compiled_tasks"] == summary["reloaded_rows"] == 13
