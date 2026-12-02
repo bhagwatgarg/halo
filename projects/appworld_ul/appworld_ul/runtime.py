@@ -81,15 +81,27 @@ def _validate_appworld_repl_ast(code: str) -> None:
                 raise PermissionError(f"Sandbox forbids importing module {node.module!r}")
 
 
+def _has_appworld_data_dir(root: Path) -> bool:
+    return (root / "data").is_dir()
+
+
 def resolve_appworld_data_root(data_root: Path | str | None = None) -> Path:
     """Resolve the AppWorld data root directory without modifying repository tracking."""
     if data_root is not None:
         return Path(data_root).resolve()
-    for env_var in ("APPWORLD_DATA_ROOT", "APPWORLD_ROOT"):
-        env_root = os.environ.get(env_var)
-        if env_root:
-            return Path(env_root).resolve()
-    return DEFAULT_APPWORLD_DATA_ROOT
+    explicit_data_root = os.environ.get("APPWORLD_DATA_ROOT")
+    if explicit_data_root:
+        return Path(explicit_data_root).resolve()
+    env_appworld_root = os.environ.get("APPWORLD_ROOT")
+    if env_appworld_root:
+        candidate = Path(env_appworld_root).resolve()
+        # Importing `appworld` sets APPWORLD_ROOT=os.getcwd() when unset; do not let an empty cwd shadow .appworld_data.
+        if _has_appworld_data_dir(candidate):
+            return candidate
+        if _has_appworld_data_dir(DEFAULT_APPWORLD_DATA_ROOT):
+            return DEFAULT_APPWORLD_DATA_ROOT.resolve()
+        return candidate
+    return DEFAULT_APPWORLD_DATA_ROOT.resolve()
 
 
 def verify_appworld_pins() -> dict[str, str]:

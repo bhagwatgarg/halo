@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from projects.appworld_ul.compiler.emitter import compile_world, is_api_error_result
+from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
     EndpointIR,
@@ -186,7 +186,13 @@ def _compile_step_lines(world_ir: WorldIR, step: Any) -> list[str]:
                 f"_src = [{{**r, **{{k: v for k, v in _jset.get(r.get({left_key!r}), {{}}).items() if k not in r}}}} for r in _src if r.get({left_key!r}) in _jset]"
             )
         if where:
-            lines.append(f"_src = [r for r in _src if all(r.get(k) == v for k, v in {where!r}.items())]")
+            lines.append(
+                "_src = [r for r in _src if all("
+                "(r.get(k) == v) "
+                "or (not isinstance(r.get(k), bool) and isinstance(r.get(k), int) and isinstance(v, str) and str(r.get(k)) == v) "
+                "or (not isinstance(v, bool) and isinstance(v, int) and r.get(k) == str(v)) "
+                f"for k, v in {where!r}.items())]"
+            )
         if contains:
             lines.append(
                 f"_src = [r for r in _src if all(str(v).lower() in str(r.get(k, '')).lower() for k, v in {contains!r}.items())]"
@@ -525,9 +531,20 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     oracle_code = "\n".join(step_lines)
     oracle_turns = (f"```python\n{oracle_code}\n```",)
 
-    expected_diff, unchanged, allowed_tables, captured_answer = execute_oracle_and_diff(world_ir, oracle_code)
+    try:
+        expected_diff, unchanged, allowed_tables, captured_answer = execute_oracle_and_diff(world_ir, oracle_code)
+    except (CompiledApiError, KeyError, TypeError, StopIteration, ZeroDivisionError) as exc:
+        raise WorkflowCompileError(f"Oracle execution failed during plan verification: {exc}") from exc
 
-    is_readonly = plan.archetype == "W8_readonly_analytical_qa" or len(expected_diff) == 0
+    mutate_steps = [s for s in plan.steps if s.op == "mutate"]
+    if plan.archetype != "W8_readonly_analytical_qa" and mutate_steps and len(expected_diff) == 0:
+        raise WorkflowCompileError(
+            "Mutating plan produced zero DB diffs (check filter.where values/types against sample_rows and initial state)."
+        )
+    if plan.archetype == "W8_readonly_analytical_qa" and len(expected_diff) > 0:
+        raise WorkflowCompileError("Readonly W8_readonly_analytical_qa plan must not mutate DB tables.")
+
+    is_readonly = plan.archetype == "W8_readonly_analytical_qa" or (not mutate_steps and len(expected_diff) == 0)
     if is_readonly:
         for app_ir in world_ir.apps:
             if app_ir.name in plan.primary_apps:
@@ -542,7 +559,6 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         allowed_mutated_tables=tuple(allowed_tables),
     )
 
-    mutate_steps = [s for s in plan.steps if s.op == "mutate"]
     scan_steps = [s for s in plan.steps if s.op == "scan_all"]
     primary_app = mutate_steps[-1].app if mutate_steps else (scan_steps[0].app if scan_steps else plan.primary_apps[0])
     primary_table = plan.target_table or (
@@ -554,21 +570,25 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     target_pks: list[Any] = []
     if primary_table and f"{primary_app}.{primary_table}" in expected_diff:
         target_pks = list(expected_diff[f"{primary_app}.{primary_table}"].keys())
-    elif plan.target_pk:
-        target_pks = [plan.target_pk]
 
     target_rows: list[dict[str, Any]] = []
     if primary_table:
         app_ir = next(a for a in world_ir.apps if a.name == primary_app)
         tbl_ir = next((t for t in app_ir.tables if t.name == primary_table), None)
         if tbl_ir is not None:
+            if (
+                not target_pks
+                and plan.target_pk
+                and plan.target_pk != tbl_ir.primary_key
+                and any(str(r[tbl_ir.primary_key]) == str(plan.target_pk) for r in tbl_ir.seed_rows)
+            ):
+                target_pks = [plan.target_pk]
             target_rows = [
                 dict(r) for r in tbl_ir.seed_rows if str(r[tbl_ir.primary_key]) in {str(x) for x in target_pks}
             ]
             if not target_rows and tbl_ir.seed_rows:
                 target_rows = [dict(tbl_ir.seed_rows[0])]
-                if not target_pks:
-                    target_pks = [tbl_ir.seed_rows[0][tbl_ir.primary_key]]
+                target_pks = [tbl_ir.seed_rows[0][tbl_ir.primary_key]]
 
     base_ctx: dict[str, Any] = {
         "primary_app": primary_app,

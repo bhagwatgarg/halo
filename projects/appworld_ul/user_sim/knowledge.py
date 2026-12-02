@@ -35,8 +35,13 @@ def find_missing_evidence_tokens(question: str, required_tokens: Sequence[str]) 
                 if re.search(rf"(?<![0-9.]){re.escape(cand)}(?![0-9])", q_norm):
                     found = True
                     break
-        elif re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm)}(?![A-Za-z0-9])", q_norm) or (
-            tok.lower() in q_raw.lower()
+        elif (
+            re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm)}(?![A-Za-z0-9])", q_norm)
+            or (tok.lower() in q_raw.lower())
+            or (
+                "_" in tok_norm
+                and re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm.replace('_', ' '))}(?![A-Za-z0-9])", q_norm)
+            )
         ):
             found = True
         if not found:

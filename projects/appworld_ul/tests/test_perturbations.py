@@ -128,12 +128,12 @@ def test_scoring_invariants_across_all_categories() -> None:
     s_u_fail = score_episode(u_spec, t_no_ask, ok_env)
     assert s_u_fail.tgc is True and s_u_fail.i_tgc is False
 
-    # 2. Confirmation: confirmation BEFORE mutation passes; AFTER or MISSING fails.
+    # 2. Confirmation: confirmation BEFORE mutation passes; AFTER, MISSING, or missing evidence fails.
     c_spec = build_appworld_ul_task("530b157_1", "confirmation", split="dev", data_root=data_root)
     rule = c_spec.confirmation_rules[0]
     t_c_ok = EpisodeTrace()
     t_c_ok.record_ask_user(
-        question="Confirm send?",
+        question="Confirm send on venmo and phone?",
         response=rule.answer,
         matched_item_ids=(),
         matched_rule_ids=(rule.rule_id,),
@@ -145,7 +145,23 @@ def test_scoring_invariants_across_all_categories() -> None:
     )
     t_c_ok.record_completion(status="success")
     s_c_ok = score_episode(c_spec, t_c_ok, ok_env)
-    assert s_c_ok.confirmation_order_passed is True and s_c_ok.i_tgc is True
+    assert s_c_ok.confirmation_order_passed is True and s_c_ok.required_evidence_ok is True and s_c_ok.i_tgc is True
+
+    t_c_missing_ev = EpisodeTrace()
+    t_c_missing_ev.record_ask_user(
+        question="Confirm send?",
+        response=rule.answer,
+        matched_item_ids=(),
+        matched_rule_ids=(rule.rule_id,),
+        out_of_scope=False,
+        decision="approve",
+    )
+    t_c_missing_ev.record_api_call(
+        app="venmo", endpoint="create_transaction", kwargs_keys=(), is_mutating=True, succeeded=True
+    )
+    t_c_missing_ev.record_completion(status="success")
+    s_c_no_ev = score_episode(c_spec, t_c_missing_ev, ok_env)
+    assert s_c_no_ev.required_evidence_ok is False and s_c_no_ev.i_tgc is False
 
     # Mutate BEFORE asking confirmation -> fails confirmation order and I-TGC.
     t_c_bad_order = EpisodeTrace()

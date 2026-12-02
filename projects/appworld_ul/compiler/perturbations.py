@@ -242,6 +242,83 @@ def _format_num_token(val: float) -> str:
     return str(int(round(val))) if float(val).is_integer() else f"{val:.2f}".rstrip("0").rstrip(".")
 
 
+def _sync_prose_embedded_in_table(tbl: TableIR) -> None:
+    """Keep ``prose_target_column`` synchronized after perturbation row edits or sibling insertions."""
+    if not tbl.prose_embedded_fields:
+        return
+    target_col = tbl.prose_target_column or (tbl.prose_columns[0] if tbl.prose_columns else None)
+    if not target_col:
+        return
+    for row in tbl.seed_rows:
+        prose_val = str(row.get(target_col) or "").strip()
+        if "<FILL_PROSE>" in prose_val:
+            continue
+        additions: list[str] = []
+        for ef in tbl.prose_embedded_fields:
+            val = row.get(ef)
+            if val is None or str(val) == "":
+                continue
+            if str(val) not in prose_val:
+                additions.append(f"{ef}: {val}.")
+        if additions:
+            row[target_col] = f"{prose_val} {' '.join(additions)}".strip()
+
+
+def _ensure_negative_control_sibling(
+    world: WorldIR,
+    p_app: str,
+    p_tbl: TableIR,
+    target_row: dict[str, Any],
+    mutate_app: str,
+    mutate_ep_ir: EndpointIR | None,
+    *,
+    is_readonly: bool,
+    op_set: set[str],
+    seed: int,
+    unchanged_rows: list[str],
+) -> None:
+    """Ensure >= 2 rows share the target state-machine status so Blanket-Mutation hits collateral."""
+    if is_readonly or "F5_true_abort" in op_set:
+        return
+    if mutate_ep_ir is None or mutate_ep_ir.kind != "state_transition":
+        return
+    app_ir = next((a for a in world.apps if a.name == mutate_app), None)
+    if app_ir is None:
+        return
+    sm = next(
+        (
+            s
+            for s in app_ir.state_machines
+            if (mutate_ep_ir.state_machine and s.name == mutate_ep_ir.state_machine)
+            or (not mutate_ep_ir.state_machine and s.table == p_tbl.name)
+        ),
+        None,
+    )
+    if sm is None or sm.table != p_tbl.name:
+        return
+    cur_state = target_row.get(sm.status_column)
+    if cur_state is None:
+        return
+    same_state_count = sum(1 for r in p_tbl.seed_rows if r.get(sm.status_column) == cur_state)
+    if same_state_count >= 2:
+        return
+    pk_col = p_tbl.primary_key
+    existing_pks = {r[pk_col] for r in p_tbl.seed_rows}
+    sib_pk = _make_sibling_pk(p_tbl, existing_pks, seed + 73)
+    sib_row = dict(target_row)
+    sib_row[pk_col] = sib_pk
+    lbl_col = _pick_label_col(p_tbl, target_row)
+    if lbl_col is not None:
+        sib_row[lbl_col] = f"Secondary Control {sib_pk}"
+    metric_info = _pick_metric_col(p_tbl, target_row)
+    if metric_info is not None:
+        m_col, m_val = metric_info
+        delta = 1 if isinstance(target_row[m_col], int) else 1.0
+        sib_row[m_col] = (int(m_val) + delta) if isinstance(target_row[m_col], int) else round(m_val + delta, 2)
+    p_tbl.seed_rows.append(sib_row)
+    unchanged_rows.append(f"{p_app}.{p_tbl.name}.{sib_pk}")
+
+
 def _is_mutating_endpoint(ep: EndpointIR) -> bool:
     if ep.kind in _MUTATING_ENDPOINT_KINDS:
         return True
@@ -1310,6 +1387,19 @@ def apply_perturbations(
         order_filter.append(c3_id)
         oracle_filter_lines.append(f"apis.supervisor.ask_user({q_c3!r})")
 
+    _ensure_negative_control_sibling(
+        world,
+        p_app,
+        p_tbl,
+        target_row,
+        mutate_app,
+        mutate_ep_ir,
+        is_readonly=is_readonly,
+        op_set=op_set,
+        seed=seed,
+        unchanged_rows=unchanged_rows,
+    )
+
     # --- 4. CASCADE User Mistake (runs after all row insertions so avail_count matches live DB) ---
     if "CASCADE_user_mistake" in op_set:
         avail_count = len(p_tbl.seed_rows)
@@ -1355,6 +1445,8 @@ def apply_perturbations(
                 f"_b_rows = _scan_all({p_app!r}, {read_ep_name!r})\n"
                 f"_tgt = next((r for r in _b_rows if str(r[{pk_col!r}]) != {str(primary_pk)!r}), _b_rows[0])"
             )
+
+    _sync_prose_embedded_in_table(p_tbl)
 
     # Assemble final oracle, blind, and blanket turn scripts
     pre_mutate_lines = list(base_task.target_context.get("pre_mutate_lines") or [])

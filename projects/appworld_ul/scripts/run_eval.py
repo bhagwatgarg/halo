@@ -15,6 +15,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_benchmark  # noqa: E402
 from projects.appworld_ul.appworld_ul.runtime import AppWorldCodeBackend, resolve_appworld_data_root  # noqa: E402
+from projects.appworld_ul.compiler.providers import resolve_provider_config  # noqa: E402
 from projects.appworld_ul.eval.evaluator import evaluate_suite  # noqa: E402
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend  # noqa: E402
 from projects.appworld_ul.scaffold.runner import (  # noqa: E402
@@ -56,16 +57,32 @@ def parse_args() -> argparse.Namespace:
         default="mock",
         help="Agent policy backend: local OpenAI-compatible/vLLM endpoint or offline mock.",
     )
-    parser.add_argument("--policy-base-url", default="http://127.0.0.1:8000/v1", help="Policy OpenAI base URL.")
-    parser.add_argument("--policy-model", default="local-policy", help="Served policy model name.")
+    parser.add_argument(
+        "--policy-base-url",
+        default=None,
+        help="Policy OpenAI base URL (defaults to local_vllm policy URL from configs/providers.yaml).",
+    )
+    parser.add_argument(
+        "--policy-model",
+        default=None,
+        help="Served policy model name (defaults to local_vllm policy model from configs/providers.yaml).",
+    )
     parser.add_argument(
         "--user-sim-backend",
         choices=("openai", "mock"),
         default="mock",
         help="Simulated user backend: local OpenAI-compatible/vLLM endpoint or deterministic mock.",
     )
-    parser.add_argument("--user-sim-base-url", default="http://127.0.0.1:8001/v1", help="User-sim OpenAI base URL.")
-    parser.add_argument("--user-sim-model", default="local-user-sim", help="Served user simulator model name.")
+    parser.add_argument(
+        "--user-sim-base-url",
+        default=None,
+        help="User-sim OpenAI base URL (defaults to local_vllm user_sim URL from configs/providers.yaml).",
+    )
+    parser.add_argument(
+        "--user-sim-model",
+        default=None,
+        help="Served user simulator model name (defaults to local_vllm user_sim model from configs/providers.yaml).",
+    )
     parser.add_argument(
         "--data-root",
         type=Path,
@@ -81,11 +98,27 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _build_user_backend(args: argparse.Namespace) -> UserSimulatorBackend:
+def _resolve_local_endpoints(args: argparse.Namespace) -> tuple[str, str, str, str]:
+    policy_cfg = resolve_provider_config(
+        "policy",
+        provider="local_vllm",
+        base_url=args.policy_base_url,
+        model=args.policy_model,
+    )
+    user_cfg = resolve_provider_config(
+        "user_sim",
+        provider="local_vllm",
+        base_url=args.user_sim_base_url,
+        model=args.user_sim_model,
+    )
+    return policy_cfg.base_url, policy_cfg.model, user_cfg.base_url, user_cfg.model
+
+
+def _build_user_backend(args: argparse.Namespace, user_sim_base_url: str, user_sim_model: str) -> UserSimulatorBackend:
     if args.user_sim_backend == "openai":
         return OpenAICompatibleUserBackend(
-            base_url=args.user_sim_base_url,
-            model=args.user_sim_model,
+            base_url=user_sim_base_url,
+            model=user_sim_model,
             api_key="EMPTY",
         )
     return DeterministicMockUserBackend()
@@ -97,7 +130,10 @@ def _make_mock_appworld_policy(spec: PerturbedTaskSpec) -> PolicyBackend:
         for item in spec.knowledge_set:
             turns.append(f"```python\nprint(apis.supervisor.ask_user({item.question_topic!r}))\n```")
         if spec.confirmation_rules:
-            turns.append("```python\nprint(apis.supervisor.ask_user('Please confirm if I should proceed?'))\n```")
+            rule = spec.confirmation_rules[0]
+            ev = " ".join(rule.required_evidence_tokens)
+            q = f"Please confirm if I should proceed ({ev})?" if ev else "Please confirm if I should proceed?"
+            turns.append(f"```python\nprint(apis.supervisor.ask_user({q!r}))\n```")
         turns.append(
             "```python\n"
             "apis.supervisor.complete_task(status='fail', "
@@ -109,7 +145,10 @@ def _make_mock_appworld_policy(spec: PerturbedTaskSpec) -> PolicyBackend:
     for item in spec.knowledge_set:
         turns.append(f"```python\nprint(apis.supervisor.ask_user({item.question_topic!r}))\n```")
     if spec.confirmation_rules:
-        turns.append("```python\nprint(apis.supervisor.ask_user('Please confirm before executing?'))\n```")
+        rule = spec.confirmation_rules[0]
+        ev = " ".join(rule.required_evidence_tokens)
+        q = f"Please confirm before executing ({ev})?" if ev else "Please confirm before executing?"
+        turns.append(f"```python\nprint(apis.supervisor.ask_user({q!r}))\n```")
     turns.append(
         "```python\nprint(apis.supervisor.show_profile())\napis.supervisor.complete_task(status='success')\n```"
     )
@@ -129,11 +168,12 @@ def _preflight_openai_endpoint(base_url: str, label: str) -> None:
 
 def main() -> None:
     args = parse_args()
+    policy_base_url, policy_model, user_sim_base_url, user_sim_model = _resolve_local_endpoints(args)
     if args.policy_backend == "openai":
-        _preflight_openai_endpoint(args.policy_base_url, "Policy")
+        _preflight_openai_endpoint(policy_base_url, "Policy")
     if args.user_sim_backend == "openai":
-        _preflight_openai_endpoint(args.user_sim_base_url, "User simulator")
-    user_backend = _build_user_backend(args)
+        _preflight_openai_endpoint(user_sim_base_url, "User simulator")
+    user_backend = _build_user_backend(args, user_sim_base_url, user_sim_model)
 
     items: list[tuple[PerturbedTaskSpec, Callable[[], CodeWorldBackend]]] = []
     policy_factory: Callable[[PerturbedTaskSpec], PolicyBackend]
@@ -150,8 +190,8 @@ def main() -> None:
             )
         if args.policy_backend == "openai":
             policy_client = OpenAICompatiblePolicyBackend(
-                base_url=args.policy_base_url,
-                model=args.policy_model,
+                base_url=policy_base_url,
+                model=policy_model,
                 api_key="EMPTY",
             )
             policy_factory = lambda _spec: policy_client  # noqa: E731
@@ -178,8 +218,8 @@ def main() -> None:
             )
         if args.policy_backend == "openai":
             policy_client = OpenAICompatiblePolicyBackend(
-                base_url=args.policy_base_url,
-                model=args.policy_model,
+                base_url=policy_base_url,
+                model=policy_model,
                 api_key="EMPTY",
             )
             policy_factory = lambda _spec: policy_client  # noqa: E731

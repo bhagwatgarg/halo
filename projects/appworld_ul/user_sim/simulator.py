@@ -2,12 +2,16 @@
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
+from projects.appworld_ul.compiler.providers import CallBudgetTracker, resolve_provider_config
+from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 from projects.appworld_ul.user_sim.knowledge import (
     ConfirmationRule,
@@ -400,24 +404,59 @@ class StubUserSimulatorBackend(DeterministicMockUserBackend):
 
 
 class OpenAICompatibleUserBackend(UserSimulatorBackend):
-    """Local OpenAI-compatible/vLLM simulated user bounded strictly to ``spec``'s knowledge set."""
+    """Config-driven OpenAI-compatible/vLLM simulated user bounded strictly to ``spec``'s knowledge set."""
 
     def __init__(
         self,
-        base_url: str,
-        model: str,
+        base_url: str | None = None,
+        model: str | None = None,
         *,
-        api_key: str = "EMPTY",
-        temperature: float = 0.0,
-        max_tokens: int = 256,
-        timeout: float = 60.0,
+        api_key: str | None = None,
+        provider: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+        config_path: Path | str | None = None,
+        secrets_dir: Path | str | None = None,
+        budget: CallBudgetTracker | None = None,
+        stage_name: str = "user_sim",
+        require_api_key: bool = False,
+        trace_path: Path | str | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.api_key = api_key or "EMPTY"
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
+        resolved = resolve_provider_config(
+            "user_sim",
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            config_path=config_path,
+            secrets_dir=secrets_dir,
+            require_api_key=require_api_key,
+        )
+        self.provider = resolved.provider
+        self.base_url = resolved.base_url.rstrip("/")
+        self.model = resolved.model
+        self.api_key_env = resolved.api_key_env
+        if api_key is not None:
+            self.api_key = api_key.strip() or ("EMPTY" if resolved.keyless or base_url is not None else "")
+        elif resolved.api_key:
+            self.api_key = resolved.api_key
+        elif resolved.keyless or base_url is not None:
+            self.api_key = "EMPTY"
+        else:
+            self.api_key = ""
+        self.temperature = resolved.temperature if temperature is None else float(temperature)
+        self.max_tokens = resolved.max_tokens if max_tokens is None else int(max_tokens)
+        self.timeout = resolved.timeout_s if timeout is None else float(timeout)
+        self.max_retries = resolved.max_retries if max_retries is None else int(max_retries)
+        self.pricing = resolved.pricing
+        self.request_extra = dict(resolved.request_extra)
+        self.budget = budget
+        self.stage_name = stage_name
+        self._keyless = resolved.keyless or (base_url is not None and api_key is None)
+        self.trace_path = Path(trace_path) if trace_path is not None else None
+        self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
     def _build_messages(
         self,
@@ -458,8 +497,9 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             "Rules:\n"
             "1. Only answer using facts in KNOWLEDGE_ITEMS or decisions in CONFIRMATION_RULES below.\n"
             "2. NEVER reveal any item not directly asked about in the agent's current question.\n"
-            "3. If a matched item/rule has required_evidence_tokens and the question omits them, reject it "
-            "and list missing_evidence_tokens.\n"
+            "3. ALWAYS list any topic-matched item ID in matched_item_ids and any confirmation-asking rule ID "
+            "in matched_rule_ids EVEN IF required_evidence_tokens are missing from the question (Python will verify "
+            "missing_evidence_tokens deterministically).\n"
             "4. If the question matches PROHIBITED_QA or is outside KNOWLEDGE_ITEMS and CONFIRMATION_RULES, "
             "set out_of_scope=true, leave matched_item_ids and matched_rule_ids empty, and deflect.\n"
             "5. Respond with JSON ONLY matching:\n"
@@ -572,9 +612,64 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 matched_prohibited_ids=tuple(p.item_id for p in hits),
             )
 
+        def _fallback_missing_evidence() -> UserSimResponse | None:
+            if not cleaned:
+                return None
+            fb_missing: list[str] = []
+            fb_by_id: dict[str, tuple[str, ...]] = {}
+            for item in spec.knowledge_set:
+                if item.depends_on_id and item.depends_on_id not in already_elicited:
+                    continue
+                if not item.required_evidence_tokens:
+                    continue
+                if _matches_keywords_or_patterns(cleaned, q_tokens, item.match_keywords, item.match_patterns):
+                    miss = find_missing_evidence_tokens(cleaned, item.required_evidence_tokens)
+                    if miss:
+                        fb_missing.extend(miss)
+                        fb_by_id[item.item_id] = tuple(miss)
+            if has_confirm_intent and spec.confirmation_rules:
+                kw_rules: list[ConfirmationRule] = []
+                for rule in spec.confirmation_rules:
+                    app_tokens: set[str] = set()
+                    for app_part in rule.app.split(","):
+                        app_clean = app_part.strip().lower()
+                        if app_clean and app_clean != "*":
+                            app_tokens.update(app_clean.split("_"))
+                            app_tokens.add(app_clean)
+                    rule_keywords = tuple(rule.confirmation_keywords) + tuple(sorted(app_tokens))
+                    if _matches_keywords_or_patterns(
+                        cleaned,
+                        q_tokens,
+                        rule_keywords,
+                        rule.match_patterns,
+                        expand_synonyms=False,
+                    ):
+                        kw_rules.append(rule)
+                candidate_rules = kw_rules or (list(spec.confirmation_rules) if not fb_missing else [])
+                for rule in candidate_rules:
+                    if not rule.required_evidence_tokens:
+                        continue
+                    miss = find_missing_evidence_tokens(cleaned, rule.required_evidence_tokens)
+                    if miss:
+                        fb_missing.extend(miss)
+                        fb_by_id[rule.rule_id] = tuple(miss)
+            if not fb_missing:
+                return None
+            dedup_miss = tuple(dict.fromkeys(fb_missing))
+            return UserSimResponse(
+                text=f"{MISSING_EVIDENCE_RESPONSE} (missing: {', '.join(dedup_miss)})",
+                out_of_scope=True,
+                missing_evidence_tokens=dedup_miss,
+                missing_evidence_by_id=fb_by_id,
+            )
+
         parsed = self._extract_json_dict(content)
         if parsed is None:
-            return _fallback_prohibited() or UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+            return (
+                _fallback_prohibited()
+                or _fallback_missing_evidence()
+                or UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+            )
 
         raw_prohibited = parsed.get("matched_prohibited_ids")
         prohibited_seq = raw_prohibited if isinstance(raw_prohibited, list) else []
@@ -582,7 +677,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
 
         if parsed.get("out_of_scope") is True or matched_prohibited_ids:
             if not matched_prohibited_ids:
-                fb = _fallback_prohibited()
+                fb = _fallback_prohibited() or _fallback_missing_evidence()
                 if fb is not None:
                     return fb
             text = (
@@ -644,7 +739,11 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             matched_rule_ids = tuple(kept_rules)
 
         if not matched_item_ids and not matched_rule_ids:
-            return _fallback_prohibited() or UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+            return (
+                _fallback_prohibited()
+                or _fallback_missing_evidence()
+                or UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+            )
 
         decisions = [valid_rules[r].user_decision for r in matched_rule_ids]
         decision: str | None = None
@@ -684,59 +783,173 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         spec: PerturbedTaskSpec,
         already_elicited: frozenset[str],
     ) -> UserSimResponse:
+        if not self._keyless and not self.api_key:
+            env_hint = self.api_key_env or "provider API key"
+            raise SecretNotFoundError(
+                f"Missing credential for user simulator provider {self.provider!r} ({env_hint})."
+            )
+        if self.budget is not None:
+            self.budget.check_before_call(stage=self.stage_name, model=self.model)
+
         endpoint = (
             self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
         )
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": self._build_messages(question, spec, already_elicited=already_elicited),
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
+            "response_format": {"type": "json_object"},
         }
-        body = json.dumps(payload).encode("utf-8")
+        for k, v in self.request_extra.items():
+            payload.setdefault(k, v)
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {self.api_key or 'EMPTY'}",
         }
-        request = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"User simulator HTTP {exc.code}: {detail}") from exc
+        data: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 2):
+            request = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                raw_detail = exc.read().decode("utf-8", errors="replace")
+                safe_detail = redact_secrets(raw_detail, [self.api_key])
+                stripped_any = False
+                if exc.code in (400, 422):
+                    new_payload = dict(payload)
+                    for extra_k in list(self.request_extra.keys()):
+                        if extra_k in new_payload:
+                            new_payload.pop(extra_k, None)
+                            stripped_any = True
+                    if "response_format" in new_payload and not stripped_any:
+                        new_payload.pop("response_format", None)
+                        stripped_any = True
+                    if stripped_any:
+                        payload = new_payload
+                        last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
+                        continue
+                if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
+                    time.sleep(min(2.0 * (attempt + 1), 5.0))
+                    continue
+                if self.budget is not None:
+                    self.budget.record_usage(
+                        stage=self.stage_name,
+                        model=self.model,
+                        pricing=self.pricing,
+                        succeeded=False,
+                    )
+                raise RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}") from exc
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                safe_err = redact_secrets(str(exc), [self.api_key])
+                last_exc = RuntimeError(f"User simulator request failed: {safe_err}")
+                if attempt < self.max_retries:
+                    time.sleep(min(1.5 * (attempt + 1), 4.0))
+                    continue
+                if self.budget is not None:
+                    self.budget.record_usage(
+                        stage=self.stage_name,
+                        model=self.model,
+                        pricing=self.pricing,
+                        succeeded=False,
+                    )
+                raise last_exc from exc
+
+        if data is None:
+            raise last_exc or RuntimeError("User simulator failed without response.")
+
+        usage = data.get("usage") or {}
+        p_toks = int(usage.get("prompt_tokens") or 0)
+        c_toks = int(usage.get("completion_tokens") or 0)
+        self.last_usage = {
+            "prompt_tokens": p_toks,
+            "completion_tokens": c_toks,
+            "total_tokens": p_toks + c_toks,
+        }
+        if self.budget is not None:
+            self.budget.record_usage(
+                stage=self.stage_name,
+                model=self.model,
+                prompt_tokens=p_toks,
+                completion_tokens=c_toks,
+                pricing=self.pricing,
+                succeeded=True,
+            )
+
         choices = data.get("choices") or []
         if not choices:
-            raise RuntimeError(f"User simulator endpoint returned no choices: {data!r}")
-        content = str((choices[0].get("message") or {}).get("content") or "")
-        return self._parse_json_response(
+            raise RuntimeError(
+                f"User simulator endpoint returned no choices: {redact_secrets(repr(data), [self.api_key])}"
+            )
+        msg = choices[0].get("message") or {}
+        content = str(msg.get("content") or "")
+        if not content.strip():
+            fallback_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if fallback_reasoning:
+                content = str(fallback_reasoning)
+        parsed_resp = self._parse_json_response(
             content,
             spec,
             question=question,
             already_elicited=already_elicited,
         )
+        if self.trace_path is not None:
+            self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.trace_path.open("a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "stage": self.stage_name,
+                            "model": self.model,
+                            "task_id": spec.task_id,
+                            "question": question,
+                            "usage": dict(self.last_usage),
+                            "raw_response": redact_secrets(content, [self.api_key]),
+                            "parsed_out_of_scope": parsed_resp.out_of_scope,
+                            "matched_item_ids": list(parsed_resp.matched_item_ids),
+                            "matched_rule_ids": list(parsed_resp.matched_rule_ids),
+                            "matched_prohibited_ids": list(parsed_resp.matched_prohibited_ids),
+                            "missing_evidence_tokens": list(parsed_resp.missing_evidence_tokens),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        return parsed_resp
 
 
 class LocalVLLMUserBackend(OpenAICompatibleUserBackend):
-    """Keyless local vLLM user simulator targeting ``http://127.0.0.1:8001/v1`` by default."""
+    """Keyless local vLLM user simulator configured via ``configs/providers.yaml``."""
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8001/v1",
-        model: str = "local-user-sim",
+        base_url: str | None = None,
+        model: str | None = None,
         *,
-        api_key: str = "EMPTY",
-        temperature: float = 0.0,
-        max_tokens: int = 256,
-        timeout: float = 60.0,
+        api_key: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        config_path: Path | str | None = None,
     ) -> None:
         super().__init__(
             base_url=base_url,
             model=model,
             api_key=api_key,
+            provider="local_vllm",
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
+            config_path=config_path,
         )
 
 

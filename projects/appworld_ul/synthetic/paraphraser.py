@@ -1,19 +1,18 @@
-"""Optional Nebius Token Factory LLM paraphraser for synthetic prompt diversity (strictly off by default)."""
+"""Optional config-driven LLM paraphraser for synthetic prompt diversity (strictly off by default)."""
 
 import json
-import os
 import random
 import re
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
+from projects.appworld_ul.compiler.providers import resolve_provider_config
+from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 from projects.appworld_ul.synthetic.apps import APPWORLD_RESERVED_APPS
 from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
-
-NEBIUS_DEFAULT_BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
-NEBIUS_DEFAULT_MODEL = "Qwen/Qwen2.5-72B-Instruct"
 
 _FORBIDDEN_CUES = ("(ask me", "policy:", "complete_task(status='fail'", 'complete_task(status="fail"')
 _RESERVED_TEXT_TOKENS = APPWORLD_RESERVED_APPS | frozenset({"simple note", "file system"})
@@ -60,28 +59,44 @@ def validate_paraphrase_hygiene(
 
 
 class NebiusParaphraser:
-    """OpenAI-compatible client targeting Nebius Token Factory for optional prompt paraphrasing.
+    """OpenAI-compatible paraphraser configured via ``configs/providers.yaml`` (strictly opt-in).
 
     Never invoked automatically; callers must pass ``use_nebius_paraphrase=True`` (or instantiate explicitly)
-    with ``NEBIUS_API_KEY`` configured.
+    with provider credentials configured.
     """
 
     def __init__(
         self,
         *,
+        provider: str | None = None,
         api_key: str | None = None,
-        base_url: str = NEBIUS_DEFAULT_BASE_URL,
-        model: str = NEBIUS_DEFAULT_MODEL,
-        temperature: float = 0.4,
-        max_tokens: int = 384,
-        timeout: float = 30.0,
+        base_url: str | None = None,
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        config_path: Path | str | None = None,
+        secrets_dir: Path | str | None = None,
     ) -> None:
-        self.api_key = (api_key if api_key is not None else os.environ.get("NEBIUS_API_KEY", "")).strip()
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
+        resolved = resolve_provider_config(
+            "paraphraser",
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            config_path=config_path,
+            secrets_dir=secrets_dir,
+            require_api_key=False,
+        )
+        self.provider = resolved.provider
+        self.api_key_env = resolved.api_key_env
+        self.api_key = api_key.strip() if api_key is not None else resolved.api_key
+        self.base_url = resolved.base_url.rstrip("/")
+        self.model = resolved.model
+        self.temperature = resolved.temperature if temperature is None else float(temperature)
+        self.max_tokens = resolved.max_tokens if max_tokens is None else int(max_tokens)
+        self.timeout = resolved.timeout_s if timeout is None else float(timeout)
+        self._keyless = resolved.keyless
 
     def paraphrase(
         self,
@@ -92,8 +107,11 @@ class NebiusParaphraser:
     ) -> str:
         """Return a safe paraphrased version of ``prompt``, falling back cleanly on error or leak."""
         del rng
-        if not self.api_key:
-            raise RuntimeError("NEBIUS_API_KEY is not set; Nebius Token Factory paraphrasing requires NEBIUS_API_KEY.")
+        if not self._keyless and not self.api_key:
+            env_hint = self.api_key_env or "provider API key"
+            raise SecretNotFoundError(
+                f"{env_hint} is not set; paraphrasing with provider {self.provider!r} requires configured credentials."
+            )
 
         endpoint = (
             self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
@@ -120,14 +138,15 @@ class NebiusParaphraser:
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
+                "Authorization": f"Bearer {self.api_key or 'EMPTY'}",
             },
             method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError):
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
+            _ = redact_secrets(str(exc), [self.api_key])
             return prompt
 
         choices = data.get("choices") or []

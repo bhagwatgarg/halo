@@ -2,12 +2,16 @@
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, Protocol
 
+from projects.appworld_ul.compiler.providers import CallBudgetTracker, resolve_provider_config
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, KnowledgePairSpec, WorldIR
+from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 
 
@@ -23,18 +27,28 @@ def extract_json_dict(content: str) -> dict[str, Any]:
         candidates.append(text)
     decoder = json.JSONDecoder()
     for candidate in candidates:
+        stripped = candidate.lstrip()
         try:
-            parsed = json.loads(candidate)
+            parsed = json.loads(stripped)
             if isinstance(parsed, dict):
                 return parsed
             continue
         except json.JSONDecodeError:
             pass
-        for idx, ch in enumerate(candidate):
+        # If the candidate starts with '{', it is the root JSON object; never descend into inner child dicts if truncated.
+        if stripped.startswith("{"):
+            try:
+                parsed, _end = decoder.raw_decode(stripped, 0)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+            continue
+        for idx, ch in enumerate(stripped):
             if ch != "{":
                 continue
             try:
-                parsed, _end = decoder.raw_decode(candidate, idx)
+                parsed, _end = decoder.raw_decode(stripped, idx)
             except json.JSONDecodeError:
                 continue
             if isinstance(parsed, dict):
@@ -125,29 +139,108 @@ class OfflineTemplateLLM:
 
 
 class OpenAICompatibleLLM:
-    """OpenAI-compatible / vLLM HTTP adapter implementing ``LLMClient`` (not invoked in offline tests)."""
+    """Config-driven OpenAI-compatible HTTP adapter implementing ``LLMClient`` with budget & usage telemetry."""
 
     def __init__(
         self,
-        base_url: str,
-        model: str,
+        base_url: str | None = None,
+        model: str | None = None,
         *,
-        api_key: str = "EMPTY",
-        temperature: float = 0.0,
-        max_tokens: int = 512,
-        timeout: float = 60.0,
+        api_key: str | None = None,
+        role: str = "prose_gen",
+        provider: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+        config_path: Path | str | None = None,
+        secrets_dir: Path | str | None = None,
+        budget: CallBudgetTracker | None = None,
+        stage_name: str | None = None,
+        require_api_key: bool = False,
+        trace_path: Path | str | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.api_key = api_key or "EMPTY"
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
+        resolved = resolve_provider_config(
+            role,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            config_path=config_path,
+            secrets_dir=secrets_dir,
+            require_api_key=require_api_key,
+        )
+        self.provider = resolved.provider
+        self.role = role
+        self.base_url = resolved.base_url.rstrip("/")
+        self.model = resolved.model
+        self.api_key_env = resolved.api_key_env
+        if api_key is not None:
+            self.api_key = api_key.strip()
+        elif resolved.api_key:
+            self.api_key = resolved.api_key
+        elif resolved.keyless or base_url is not None:
+            self.api_key = "EMPTY"
+        else:
+            self.api_key = ""
+        self.temperature = resolved.temperature if temperature is None else float(temperature)
+        self.max_tokens = resolved.max_tokens if max_tokens is None else int(max_tokens)
+        self.timeout = resolved.timeout_s if timeout is None else float(timeout)
+        self.max_retries = resolved.max_retries if max_retries is None else int(max_retries)
+        self.pricing = resolved.pricing
+        self.request_extra = dict(resolved.request_extra)
+        self.budget = budget
+        self._explicit_stage_name = stage_name
+        self.stage_name = stage_name or role
+        self._keyless = resolved.keyless or (base_url is not None and api_key is None)
+        self.trace_path = Path(trace_path) if trace_path is not None else None
+        self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self.call_history: list[dict[str, Any]] = []
 
-    def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+    def _append_trace(self, entry: dict[str, Any]) -> None:
+        if self.trace_path is None:
+            return
+        self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.trace_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _infer_stage(self, user: str) -> str:
+        if self._explicit_stage_name:
+            return self._explicit_stage_name
+        try:
+            parsed = json.loads(user)
+            if isinstance(parsed, dict) and parsed.get("stage"):
+                return str(parsed["stage"])
+        except Exception:
+            pass
+        return self.stage_name
+
+    def _post_chat_completions(self, payload: dict[str, Any]) -> dict[str, Any]:
         endpoint = (
             self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
         )
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key or 'EMPTY'}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+        if not self._keyless and not self.api_key:
+            env_hint = self.api_key_env or "provider API key"
+            raise SecretNotFoundError(
+                f"Missing credential for provider {self.provider!r} ({env_hint}); pass --secrets-dir or set env."
+            )
+        stage = self._infer_stage(user)
+        if self.budget is not None:
+            self.budget.check_before_call(stage=stage, model=self.model)
+
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
@@ -159,25 +252,114 @@ class OpenAICompatibleLLM:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {detail}") from exc
+        for k, v in self.request_extra.items():
+            payload.setdefault(k, v)
+
+        data: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 2):
+            try:
+                data = self._post_chat_completions(payload)
+                break
+            except urllib.error.HTTPError as exc:
+                raw_detail = exc.read().decode("utf-8", errors="replace")
+                safe_detail = redact_secrets(raw_detail, [self.api_key])
+                # Some OpenAI-compatible servers reject response_format or provider request_extra keys; strip and retry.
+                stripped_any = False
+                if exc.code in (400, 422):
+                    new_payload = dict(payload)
+                    for extra_k in list(self.request_extra.keys()):
+                        if extra_k in new_payload:
+                            new_payload.pop(extra_k, None)
+                            stripped_any = True
+                    if "response_format" in new_payload and not stripped_any:
+                        new_payload.pop("response_format", None)
+                        stripped_any = True
+                    if stripped_any:
+                        payload = new_payload
+                        last_exc = RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}")
+                        continue
+                if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    last_exc = RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}")
+                    time.sleep(min(2.0 * (attempt + 1), 5.0))
+                    continue
+                if self.budget is not None:
+                    self.budget.record_usage(
+                        stage=stage,
+                        model=self.model,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        pricing=self.pricing,
+                        succeeded=False,
+                    )
+                raise RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}") from exc
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                safe_err = redact_secrets(str(exc), [self.api_key])
+                last_exc = RuntimeError(f"OpenAICompatibleLLM request failed: {safe_err}")
+                if attempt < self.max_retries:
+                    time.sleep(min(1.5 * (attempt + 1), 4.0))
+                    continue
+                if self.budget is not None:
+                    self.budget.record_usage(
+                        stage=stage,
+                        model=self.model,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        pricing=self.pricing,
+                        succeeded=False,
+                    )
+                raise last_exc from exc
+
+        if data is None:
+            raise last_exc or RuntimeError("OpenAICompatibleLLM failed without response.")
+
+        usage = data.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        self.last_usage = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+        if self.budget is not None:
+            rec = self.budget.record_usage(
+                stage=stage,
+                model=self.model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                pricing=self.pricing,
+                succeeded=True,
+            )
+            self.call_history.append(rec)
+
         choices = data.get("choices") or []
         if not choices:
-            raise RuntimeError(f"OpenAICompatibleLLM returned no choices: {data!r}")
-        return str((choices[0].get("message") or {}).get("content") or "")
+            raise RuntimeError(
+                f"OpenAICompatibleLLM returned no choices: {redact_secrets(repr(data), [self.api_key])}"
+            )
+        msg = choices[0].get("message") or {}
+        finish_reason = choices[0].get("finish_reason")
+        content = str(msg.get("content") or "")
+        if not content.strip():
+            fallback_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if fallback_reasoning:
+                content = str(fallback_reasoning)
+        self._append_trace(
+            {
+                "stage": stage,
+                "model": self.model,
+                "finish_reason": finish_reason,
+                "usage": dict(self.last_usage),
+                "user_preview": redact_secrets(user[:600], [self.api_key]),
+                "response_text": redact_secrets(content, [self.api_key]),
+            }
+        )
+        if finish_reason == "length":
+            raise ValueError(
+                f"LLM output truncated (finish_reason='length', max_tokens={self.max_tokens}) "
+                f"in {stage}; emit compact single-line JSON."
+            )
+        return content
 
 
 def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
@@ -187,7 +369,8 @@ def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
     hydrated = world_ir.model_copy(deep=True)
     sys_msg = (
         "You are Call 6B, a task-blind DB prose writer. Write concise realistic prose for the record's "
-        "prose column, embedding all key=value facts verbatim without altering any structured fields."
+        "prose column, embedding all embedded_pairs values verbatim without altering any structured fields. "
+        'Output one JSON object ONLY: {"prose": "<text>"}.'
     )
     for app in hydrated.apps:
         for tbl in app.tables:
@@ -232,8 +415,10 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     if type(coarse_prompt) is not CoarsePromptSpec:
         raise TypeError("write_prompt_6a accepts strictly a CoarsePromptSpec instance (no K or Verifier access).")
     sys_msg = (
-        "You are Call 6A, a blind task prompt writer. Turn the coarse goal and verbatim clauses into a natural "
-        "user instruction. NEVER drop any verbatim token or threshold, and NEVER invent distinguishing hints."
+        "You are Call 6A, a blind task prompt writer. Turn goal_action and required_verbatim_clauses into a natural "
+        "user instruction. NEVER drop any required_verbatim_tokens, comparators (<=, >=, <, >), or numbers, and "
+        "NEVER invent distinguishing hints or mention internal schema names. "
+        'Output one JSON object ONLY: {"prompt": "<instruction text>"}.'
     )
     payload = {
         "stage": "6A_PROMPT_WRITER",
@@ -263,12 +448,15 @@ def phrase_knowledge_6c(
     knowledge_specs: Sequence[KnowledgePairSpec],
     llm: LLMClient,
 ) -> list[KnowledgePairSpec]:
-    """Call 6C (K Phraser): runs strictly AFTER 6A/6B freeze to format ALLOWED & PROHIBITED Q/A."""
+    """Call 6C (K Phraser): runs strictly AFTER 6A/6B freeze to format allowed & prohibited Q/A."""
     if not knowledge_specs:
         return []
     sys_msg = (
-        "You are Call 6C, the post-freeze K phraser. Given the frozen user prompt, verifier summary, and "
-        "knowledge pairs, produce clear grounded ALLOWED_Q/A and PROHIBITED_Q/A phrasings."
+        "You are Call 6C, the post-freeze user-knowledge phraser. Given the frozen user prompt, verifier summary, "
+        "and knowledge_items, lightly polish each item's question and answer for natural clarity while preserving "
+        "every item_id, exact record ID, and exact numeric value verbatim. NEVER include internal compiler words "
+        "(such as ALLOWED_Q, PROHIBITED_Q, WorldIR, TaskPlanIR, or VerifierSpec). "
+        'Output one JSON object ONLY: {"items": [{"item_id": "...", "question": "...", "answer": "..."}]}.'
     )
     payload = {
         "stage": "6C_KNOWLEDGE_PHRASER",

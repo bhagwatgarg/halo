@@ -1,0 +1,2798 @@
+{
+  "schema_version": 1,
+  "blueprint_count": 22,
+  "failures": [],
+  "credit_telemetry": {
+    "remaining_before": 11015,
+    "remaining_after": 11003,
+    "credits_billed_reported": 12,
+    "credits_delta": 12,
+    "cache_hits": 10,
+    "max_credits_cap": 150,
+    "max_urls_cap": 25
+  },
+  "blueprints": [
+    {
+      "blueprint_id": "billing_invoices",
+      "domain_archetype": "enterprise_billing_and_invoicing",
+      "source_url": "https://docs.stripe.com/api/invoices",
+      "source_title": "Invoices",
+      "summary": "Enterprise enterprise billing and invoicing domain spanning ledger_bill, cust_accounts, payout_ops with 4 core entities (invoice, line_item, customer_account, credit_note) and cursor_has_more pagination.",
+      "suggested_apps": [
+        "ledger_bill",
+        "cust_accounts",
+        "payout_ops"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "invoice",
+          "primary_key": "invoice_id",
+          "common_fields": [
+            "invoice_id",
+            "status",
+            "amount",
+            "description",
+            "limit",
+            "metadata",
+            "subtotal"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "line_item",
+          "primary_key": "line_item_id",
+          "common_fields": [
+            "line_item_id",
+            "status",
+            "amount",
+            "description",
+            "limit",
+            "metadata",
+            "subtotal"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "customer_account",
+          "primary_key": "customer_account_id",
+          "common_fields": [
+            "customer_account_id",
+            "status",
+            "amount",
+            "description",
+            "limit",
+            "metadata",
+            "subtotal"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "credit_note",
+          "primary_key": "credit_note_id",
+          "common_fields": [
+            "credit_note_id",
+            "status",
+            "amount",
+            "description",
+            "limit",
+            "metadata",
+            "subtotal"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "open",
+            "in_progress",
+            "closed"
+          ],
+          "initial_state": "open",
+          "terminal_states": [
+            "closed"
+          ],
+          "transitions": [
+            {
+              "from": "open",
+              "to": "in_progress",
+              "action": "start_work"
+            },
+            {
+              "from": "in_progress",
+              "to": "closed",
+              "action": "close_item"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "cursor_has_more",
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "http_status_dict"
+        ],
+        "http_methods_observed": [
+          "DELETE",
+          "GET",
+          "POST"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce invoice finalization validation and approval gating prior to state mutation.",
+        "Enforce void threshold validation and approval gating prior to state mutation.",
+        "Enforce credit memo cap validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 76822,
+        "detected_http_ops": 12,
+        "detected_schema_fields": 7,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "issue_tracking",
+      "domain_archetype": "engineering_issue_tracking",
+      "source_url": "https://docs.github.com/en/rest/issues/issues",
+      "source_title": "REST API endpoints for issues",
+      "summary": "Enterprise engineering issue tracking domain spanning issue_hub, repo_guard, team_roster with 4 core entities (issue, milestone, label, assignee_comment) and limit_offset pagination.",
+      "suggested_apps": [
+        "issue_hub",
+        "repo_guard",
+        "team_roster"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "issue",
+          "primary_key": "issue_id",
+          "common_fields": [
+            "issue_id",
+            "page",
+            "per_page",
+            "priority",
+            "severity",
+            "state",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "milestone",
+          "primary_key": "milestone_id",
+          "common_fields": [
+            "milestone_id",
+            "page",
+            "per_page",
+            "priority",
+            "severity",
+            "state",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "label",
+          "primary_key": "label_id",
+          "common_fields": [
+            "label_id",
+            "page",
+            "per_page",
+            "priority",
+            "severity",
+            "state",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "assignee_comment",
+          "primary_key": "assignee_comment_id",
+          "common_fields": [
+            "assignee_comment_id",
+            "page",
+            "per_page",
+            "priority",
+            "severity",
+            "state",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "initial_state": "pending",
+          "terminal_states": [
+            "rejected"
+          ],
+          "transitions": [
+            {
+              "from": "pending",
+              "to": "approved",
+              "action": "approve"
+            },
+            {
+              "from": "pending",
+              "to": "rejected",
+              "action": "reject"
+            }
+          ]
+        },
+        {
+          "states": [
+            "open",
+            "in_progress",
+            "closed"
+          ],
+          "initial_state": "open",
+          "terminal_states": [
+            "closed"
+          ],
+          "transitions": [
+            {
+              "from": "open",
+              "to": "in_progress",
+              "action": "start_work"
+            },
+            {
+              "from": "in_progress",
+              "to": "closed",
+              "action": "close_item"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce duplicate triage validation and approval gating prior to state mutation.",
+        "Enforce close authorization validation and approval gating prior to state mutation.",
+        "Enforce release lock validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 157248,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 6,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "support_tickets",
+      "domain_archetype": "customer_support_ticketing",
+      "source_url": "https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/",
+      "source_title": "Tickets",
+      "summary": "Enterprise customer support ticketing domain spanning helpdesk_core, sla_monitor, agent_dir with 4 core entities (ticket, macro_reply, sla_policy, escalation) and cursor_has_more pagination.",
+      "suggested_apps": [
+        "helpdesk_core",
+        "sla_monitor",
+        "agent_dir"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "ticket",
+          "primary_key": "ticket_id",
+          "common_fields": [
+            "ticket_id",
+            "description",
+            "has_more",
+            "metadata",
+            "status",
+            "updated_at"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "macro_reply",
+          "primary_key": "macro_reply_id",
+          "common_fields": [
+            "macro_reply_id",
+            "description",
+            "has_more",
+            "metadata",
+            "status",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "sla_policy",
+          "primary_key": "sla_policy_id",
+          "common_fields": [
+            "sla_policy_id",
+            "description",
+            "has_more",
+            "metadata",
+            "status",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "escalation",
+          "primary_key": "escalation_id",
+          "common_fields": [
+            "escalation_id",
+            "description",
+            "has_more",
+            "metadata",
+            "status",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "open",
+            "in_progress",
+            "closed"
+          ],
+          "initial_state": "open",
+          "terminal_states": [
+            "closed"
+          ],
+          "transitions": [
+            {
+              "from": "open",
+              "to": "in_progress",
+              "action": "start_work"
+            },
+            {
+              "from": "in_progress",
+              "to": "closed",
+              "action": "close_item"
+            }
+          ]
+        },
+        {
+          "states": [
+            "queued",
+            "running",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "queued",
+          "terminal_states": [
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "queued",
+              "to": "running",
+              "action": "dispatch"
+            },
+            {
+              "from": "running",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "queued",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "cursor_has_more",
+          "page_token",
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "idempotency_conflict_409"
+        ],
+        "http_methods_observed": [
+          "DELETE",
+          "GET",
+          "POST",
+          "PUT"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce pii disclosure validation and approval gating prior to state mutation.",
+        "Enforce tier escalation validation and approval gating prior to state mutation.",
+        "Enforce bulk close confirmation validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 230219,
+        "detected_http_ops": 53,
+        "detected_schema_fields": 5,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "incident_response",
+      "domain_archetype": "oncall_incident_operations",
+      "source_url": "https://developer.pagerduty.com/api-reference/368ae3d938c9e-list-incidents",
+      "source_title": "List incidents",
+      "summary": "Enterprise oncall incident operations domain spanning alert_pager, service_catalog, runbook_wiki with 4 core entities (incident, oncall_shift, responder_note, postmortem) and limit_offset pagination.",
+      "suggested_apps": [
+        "alert_pager",
+        "service_catalog",
+        "runbook_wiki"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "incident",
+          "primary_key": "incident_id",
+          "common_fields": [
+            "incident_id",
+            "status",
+            "total"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "oncall_shift",
+          "primary_key": "oncall_shift_id",
+          "common_fields": [
+            "oncall_shift_id",
+            "status",
+            "total"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "responder_note",
+          "primary_key": "responder_note_id",
+          "common_fields": [
+            "responder_note_id",
+            "status",
+            "total"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "postmortem",
+          "primary_key": "postmortem_id",
+          "common_fields": [
+            "postmortem_id",
+            "status",
+            "total"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "triggered",
+            "acknowledged",
+            "resolved"
+          ],
+          "initial_state": "triggered",
+          "terminal_states": [
+            "resolved"
+          ],
+          "transitions": [
+            {
+              "from": "triggered",
+              "to": "acknowledged",
+              "action": "acknowledge"
+            },
+            {
+              "from": "acknowledged",
+              "to": "resolved",
+              "action": "resolve"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce sev1 acknowledgement validation and approval gating prior to state mutation.",
+        "Enforce maintenance freeze validation and approval gating prior to state mutation.",
+        "Enforce page override validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 4654,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 2,
+        "has_webhook_or_async": false
+      }
+    },
+    {
+      "blueprint_id": "hr_payroll",
+      "domain_archetype": "hr_people_and_timeoff",
+      "source_url": "https://documentation.bamboohr.com/reference/get-employee",
+      "source_title": "Get Employee",
+      "summary": "Enterprise hr people and timeoff domain spanning people_hr, leave_tracker, dept_budget with 4 core entities (employee, timeoff_request, compensation_band, approval_log) and page_index_limit pagination.",
+      "suggested_apps": [
+        "people_hr",
+        "leave_tracker",
+        "dept_budget"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "employee",
+          "primary_key": "employee_id",
+          "common_fields": [
+            "employee_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "timeoff_request",
+          "primary_key": "timeoff_request_id",
+          "common_fields": [
+            "timeoff_request_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "compensation_band",
+          "primary_key": "compensation_band_id",
+          "common_fields": [
+            "compensation_band_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "approval_log",
+          "primary_key": "approval_log_id",
+          "common_fields": [
+            "approval_log_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "page_index_limit"
+        ],
+        "error_idioms": [
+          "http_status_dict"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce pto balance check validation and approval gating prior to state mutation.",
+        "Enforce salary privacy validation and approval gating prior to state mutation.",
+        "Enforce manager signoff validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 3798,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": false
+      }
+    },
+    {
+      "blueprint_id": "inventory_fulfillment",
+      "domain_archetype": "warehouse_inventory_fulfillment",
+      "source_url": "https://shopify.dev/docs/api/admin-rest/latest/resources/inventorylevel",
+      "source_title": "InventoryLevel",
+      "summary": "Enterprise warehouse inventory fulfillment domain spanning stock_ledger, bin_allocator, supplier_po with 4 core entities (inventory_item, warehouse_bin, stock_adjustment, transfer_order) and limit_offset pagination.",
+      "suggested_apps": [
+        "stock_ledger",
+        "bin_allocator",
+        "supplier_po"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "inventory_item",
+          "primary_key": "inventory_item_id",
+          "common_fields": [
+            "inventory_item_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "warehouse_bin",
+          "primary_key": "warehouse_bin_id",
+          "common_fields": [
+            "warehouse_bin_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "stock_adjustment",
+          "primary_key": "stock_adjustment_id",
+          "common_fields": [
+            "stock_adjustment_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "transfer_order",
+          "primary_key": "transfer_order_id",
+          "common_fields": [
+            "transfer_order_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce stock sufficiency validation and approval gating prior to state mutation.",
+        "Enforce quarantine hold validation and approval gating prior to state mutation.",
+        "Enforce transfer signoff validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 52702,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": false
+      }
+    },
+    {
+      "blueprint_id": "shipping_logistics",
+      "domain_archetype": "parcel_shipping_and_customs",
+      "source_url": "https://docs.easypost.com/docs/shipments",
+      "source_title": "Shipment",
+      "summary": "Enterprise parcel shipping and customs domain spanning parcel_ship, carrier_rates, dock_manifest with 4 core entities (shipment, rate_quote, customs_form, tracking_event) and cursor_has_more pagination.",
+      "suggested_apps": [
+        "parcel_ship",
+        "carrier_rates",
+        "dock_manifest"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "shipment",
+          "primary_key": "shipment_id",
+          "common_fields": [
+            "shipment_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "rate_quote",
+          "primary_key": "rate_quote_id",
+          "common_fields": [
+            "rate_quote_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "customs_form",
+          "primary_key": "customs_form_id",
+          "common_fields": [
+            "customs_form_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "tracking_event",
+          "primary_key": "tracking_event_id",
+          "common_fields": [
+            "tracking_event_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "cursor_has_more",
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "idempotency_conflict_409",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce label void window validation and approval gating prior to state mutation.",
+        "Enforce hazmat hold validation and approval gating prior to state mutation.",
+        "Enforce express surcharge approval validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 90191,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": false
+      }
+    },
+    {
+      "blueprint_id": "crm_pipeline",
+      "domain_archetype": "enterprise_crm_deal_pipeline",
+      "source_url": "https://developers.hubspot.com/docs/api/crm/deals",
+      "source_title": "CRM API",
+      "summary": "Enterprise enterprise crm deal pipeline domain spanning deal_crm, quote_desk, legal_review with 4 core entities (deal, account_contact, discount_quote, stage_audit) and page_index_limit pagination.",
+      "suggested_apps": [
+        "deal_crm",
+        "quote_desk",
+        "legal_review"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "deal",
+          "primary_key": "deal_id",
+          "common_fields": [
+            "deal_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "account_contact",
+          "primary_key": "account_contact_id",
+          "common_fields": [
+            "account_contact_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "discount_quote",
+          "primary_key": "discount_quote_id",
+          "common_fields": [
+            "discount_quote_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "stage_audit",
+          "primary_key": "stage_audit_id",
+          "common_fields": [
+            "stage_audit_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "page_index_limit"
+        ],
+        "error_idioms": [
+          "http_status_dict"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce discount floor validation and approval gating prior to state mutation.",
+        "Enforce closed-won lock validation and approval gating prior to state mutation.",
+        "Enforce executive approval validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 13088,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": false
+      }
+    },
+    {
+      "blueprint_id": "treasury_banking",
+      "domain_archetype": "corporate_treasury_accounts",
+      "source_url": "https://plaid.com/docs/api/accounts/",
+      "source_title": "API",
+      "summary": "Enterprise corporate treasury accounts domain spanning treasury_vault, wire_ledger, vendor_kyb with 4 core entities (bank_account, wire_transfer, reconciliation_entry, signoff_rule) and limit_offset pagination.",
+      "suggested_apps": [
+        "treasury_vault",
+        "wire_ledger",
+        "vendor_kyb"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "bank_account",
+          "primary_key": "bank_account_id",
+          "common_fields": [
+            "bank_account_id",
+            "status",
+            "account_id",
+            "balance",
+            "limit"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "wire_transfer",
+          "primary_key": "wire_transfer_id",
+          "common_fields": [
+            "wire_transfer_id",
+            "status",
+            "account_id",
+            "balance",
+            "limit"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "reconciliation_entry",
+          "primary_key": "reconciliation_entry_id",
+          "common_fields": [
+            "reconciliation_entry_id",
+            "status",
+            "account_id",
+            "balance",
+            "limit"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "signoff_rule",
+          "primary_key": "signoff_rule_id",
+          "common_fields": [
+            "signoff_rule_id",
+            "status",
+            "account_id",
+            "balance",
+            "limit"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "initial_state": "pending",
+          "terminal_states": [
+            "rejected"
+          ],
+          "transitions": [
+            {
+              "from": "pending",
+              "to": "approved",
+              "action": "approve"
+            },
+            {
+              "from": "pending",
+              "to": "rejected",
+              "action": "reject"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "idempotency_conflict_409",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": true
+      },
+      "enterprise_policy_constraints": [
+        "Enforce dual control wire validation and approval gating prior to state mutation.",
+        "Enforce daily liquidity cap validation and approval gating prior to state mutation.",
+        "Enforce beneficiary check validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 44480,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 4,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "scheduling_bookings",
+      "domain_archetype": "enterprise_resource_scheduling",
+      "source_url": "https://cal.com/docs/api-reference/v2/bookings/create-a-booking",
+      "source_title": "Create a booking",
+      "summary": "Enterprise enterprise resource scheduling domain spanning slot_cal, room_assets, roster_sync with 4 core entities (booking, event_type, availability_slot, reschedule_log) and cursor_has_more pagination.",
+      "suggested_apps": [
+        "slot_cal",
+        "room_assets",
+        "roster_sync"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "booking",
+          "primary_key": "booking_id",
+          "common_fields": [
+            "booking_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "event_type",
+          "primary_key": "event_type_id",
+          "common_fields": [
+            "event_type_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "availability_slot",
+          "primary_key": "availability_slot_id",
+          "common_fields": [
+            "availability_slot_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "reschedule_log",
+          "primary_key": "reschedule_log_id",
+          "common_fields": [
+            "reschedule_log_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "initial_state": "pending",
+          "terminal_states": [
+            "rejected"
+          ],
+          "transitions": [
+            {
+              "from": "pending",
+              "to": "approved",
+              "action": "approve"
+            },
+            {
+              "from": "pending",
+              "to": "rejected",
+              "action": "reject"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "cursor_has_more",
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "idempotency_conflict_409",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "DELETE",
+          "GET",
+          "PATCH",
+          "POST",
+          "PUT"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce future timestamp rule validation and approval gating prior to state mutation.",
+        "Enforce cancellation notice validation and approval gating prior to state mutation.",
+        "Enforce conflict check validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": true,
+        "status_code": 200,
+        "markdown_chars": 309466,
+        "detected_http_ops": 472,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "observability_alerts",
+      "domain_archetype": "telemetry_error_observability",
+      "source_url": "https://docs.sentry.io/api/events/list-a-projects-issues/",
+      "source_title": "List a Project's Issues",
+      "summary": "Enterprise telemetry error observability domain spanning trace_watch, release_gate, ops_alerts with 4 core entities (error_issue, release_build, alert_rule, mute_window) and cursor_has_more pagination.",
+      "suggested_apps": [
+        "trace_watch",
+        "release_gate",
+        "ops_alerts"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "error_issue",
+          "primary_key": "error_issue_id",
+          "common_fields": [
+            "error_issue_id",
+            "status",
+            "cursor",
+            "limit"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "release_build",
+          "primary_key": "release_build_id",
+          "common_fields": [
+            "release_build_id",
+            "status",
+            "cursor",
+            "limit"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "alert_rule",
+          "primary_key": "alert_rule_id",
+          "common_fields": [
+            "alert_rule_id",
+            "status",
+            "cursor",
+            "limit"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "mute_window",
+          "primary_key": "mute_window_id",
+          "common_fields": [
+            "mute_window_id",
+            "status",
+            "cursor",
+            "limit"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "cursor_has_more",
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "http_status_dict"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce regression threshold validation and approval gating prior to state mutation.",
+        "Enforce silence expiration validation and approval gating prior to state mutation.",
+        "Enforce deploy freeze validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 5641,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 3,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "esign_contracts",
+      "domain_archetype": "contract_esign_workflow",
+      "source_url": "https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/",
+      "source_title": "Envelopes Resource",
+      "summary": "Enterprise contract esign workflow domain spanning sign_vault, clause_lib, counterparty_dir with 4 core entities (envelope, signer_routing, amendment_doc, audit_trail) and limit_offset pagination.",
+      "suggested_apps": [
+        "sign_vault",
+        "clause_lib",
+        "counterparty_dir"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "envelope",
+          "primary_key": "envelope_id",
+          "common_fields": [
+            "envelope_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "signer_routing",
+          "primary_key": "signer_routing_id",
+          "common_fields": [
+            "signer_routing_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "amendment_doc",
+          "primary_key": "amendment_doc_id",
+          "common_fields": [
+            "amendment_doc_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "audit_trail",
+          "primary_key": "audit_trail_id",
+          "common_fields": [
+            "audit_trail_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "queued",
+            "running",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "queued",
+          "terminal_states": [
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "queued",
+              "to": "running",
+              "action": "dispatch"
+            },
+            {
+              "from": "running",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "queued",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "http_status_dict"
+        ],
+        "http_methods_observed": [
+          "GET"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce void signed guard validation and approval gating prior to state mutation.",
+        "Enforce signer verification validation and approval gating prior to state mutation.",
+        "Enforce redline approval validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 23489,
+        "detected_http_ops": 1,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "accounting_ledger",
+      "domain_archetype": "general_ledger_and_ap",
+      "source_url": "https://developer.xero.com/documentation/api/accounting/invoices",
+      "source_title": "Accounting API Invoices — Xero Developer",
+      "summary": "Enterprise general ledger and ap domain spanning gl_books, ap_bills, cost_centers with 4 core entities (ledger_entry, vendor_bill, credit_allocation, period_close) and limit_offset pagination.",
+      "suggested_apps": [
+        "gl_books",
+        "ap_bills",
+        "cost_centers"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "ledger_entry",
+          "primary_key": "ledger_entry_id",
+          "common_fields": [
+            "ledger_entry_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "vendor_bill",
+          "primary_key": "vendor_bill_id",
+          "common_fields": [
+            "vendor_bill_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "credit_allocation",
+          "primary_key": "credit_allocation_id",
+          "common_fields": [
+            "credit_allocation_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "period_close",
+          "primary_key": "period_close_id",
+          "common_fields": [
+            "period_close_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "initial_state": "pending",
+          "terminal_states": [
+            "rejected"
+          ],
+          "transitions": [
+            {
+              "from": "pending",
+              "to": "approved",
+              "action": "approve"
+            },
+            {
+              "from": "pending",
+              "to": "rejected",
+              "action": "reject"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "POST"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce closed period lock validation and approval gating prior to state mutation.",
+        "Enforce variance threshold validation and approval gating prior to state mutation.",
+        "Enforce tax code check validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 58659,
+        "detected_http_ops": 1,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "recruiting_ats",
+      "domain_archetype": "applicant_tracking_and_offers",
+      "source_url": "https://developers.greenhouse.io/harvest.html",
+      "source_title": "Introduction – Harvest API",
+      "summary": "Enterprise applicant tracking and offers domain spanning talent_ats, panel_sched, offer_comp with 4 core entities (candidate, requisition, interview_panel, offer_packet) and cursor_has_more pagination.",
+      "suggested_apps": [
+        "talent_ats",
+        "panel_sched",
+        "offer_comp"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "candidate",
+          "primary_key": "candidate_id",
+          "common_fields": [
+            "candidate_id",
+            "status",
+            "created_at",
+            "external_id",
+            "per_page",
+            "priority",
+            "updated_at"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "requisition",
+          "primary_key": "requisition_id",
+          "common_fields": [
+            "requisition_id",
+            "status",
+            "created_at",
+            "external_id",
+            "per_page",
+            "priority",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "interview_panel",
+          "primary_key": "interview_panel_id",
+          "common_fields": [
+            "interview_panel_id",
+            "status",
+            "created_at",
+            "external_id",
+            "per_page",
+            "priority",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "offer_packet",
+          "primary_key": "offer_packet_id",
+          "common_fields": [
+            "offer_packet_id",
+            "status",
+            "created_at",
+            "external_id",
+            "per_page",
+            "priority",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "initial_state": "pending",
+          "terminal_states": [
+            "rejected"
+          ],
+          "transitions": [
+            {
+              "from": "pending",
+              "to": "approved",
+              "action": "approve"
+            },
+            {
+              "from": "pending",
+              "to": "rejected",
+              "action": "reject"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "cursor_has_more",
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "idempotency_conflict_409",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce headcount freeze validation and approval gating prior to state mutation.",
+        "Enforce offer band approval validation and approval gating prior to state mutation.",
+        "Enforce candidate confidentiality validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 505088,
+        "detected_http_ops": 1,
+        "detected_schema_fields": 6,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "it_change_mgmt",
+      "domain_archetype": "it_service_and_change_control",
+      "source_url": "https://developer.atlassian.com/cloud/jira/service-desk/rest/api-group-request/",
+      "source_title": "The Jira Service Management Cloud REST API",
+      "summary": "Enterprise it service and change control domain spanning change_board, cmdb_assets, cab_approvals with 4 core entities (change_request, ci_asset, maintenance_window, cab_vote) and limit_offset pagination.",
+      "suggested_apps": [
+        "change_board",
+        "cmdb_assets",
+        "cab_approvals"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "change_request",
+          "primary_key": "change_request_id",
+          "common_fields": [
+            "change_request_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "ci_asset",
+          "primary_key": "ci_asset_id",
+          "common_fields": [
+            "ci_asset_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "maintenance_window",
+          "primary_key": "maintenance_window_id",
+          "common_fields": [
+            "maintenance_window_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "cab_vote",
+          "primary_key": "cab_vote_id",
+          "common_fields": [
+            "cab_vote_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "idempotency_conflict_409",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce change freeze window validation and approval gating prior to state mutation.",
+        "Enforce cab quorum validation and approval gating prior to state mutation.",
+        "Enforce rollback plan check validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 142256,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": false
+      }
+    },
+    {
+      "blueprint_id": "dns_edge_ops",
+      "domain_archetype": "dns_routing_and_edge_security",
+      "source_url": "https://developers.cloudflare.com/api/resources/dns/subresources/records/",
+      "source_title": "Records",
+      "summary": "Enterprise dns routing and edge security domain spanning edge_dns, cert_vault, traffic_waf with 4 core entities (dns_record, zone_policy, ttl_rule, change_ticket) and cursor_has_more pagination.",
+      "suggested_apps": [
+        "edge_dns",
+        "cert_vault",
+        "traffic_waf"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "dns_record",
+          "primary_key": "dns_record_id",
+          "common_fields": [
+            "dns_record_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "zone_policy",
+          "primary_key": "zone_policy_id",
+          "common_fields": [
+            "zone_policy_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "ttl_rule",
+          "primary_key": "ttl_rule_id",
+          "common_fields": [
+            "ttl_rule_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "change_ticket",
+          "primary_key": "change_ticket_id",
+          "common_fields": [
+            "change_ticket_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "cursor_has_more"
+        ],
+        "error_idioms": [
+          "http_status_dict"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce apex record guard validation and approval gating prior to state mutation.",
+        "Enforce ttl minimum validation and approval gating prior to state mutation.",
+        "Enforce production cutover confirm validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 899925,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": false
+      }
+    },
+    {
+      "blueprint_id": "transactional_comms",
+      "domain_archetype": "transactional_email_dispatch",
+      "source_url": "https://postmarkapp.com/developer/api/email-api",
+      "source_title": "Email API",
+      "summary": "Enterprise transactional email dispatch domain spanning dispatch_smtp, suppression_list, template_hub with 4 core entities (outbound_batch, bounce_event, suppression_entry, sender_domain) and page_index_limit pagination.",
+      "suggested_apps": [
+        "dispatch_smtp",
+        "suppression_list",
+        "template_hub"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "outbound_batch",
+          "primary_key": "outbound_batch_id",
+          "common_fields": [
+            "outbound_batch_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "bounce_event",
+          "primary_key": "bounce_event_id",
+          "common_fields": [
+            "bounce_event_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "suppression_entry",
+          "primary_key": "suppression_entry_id",
+          "common_fields": [
+            "suppression_entry_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "sender_domain",
+          "primary_key": "sender_domain_id",
+          "common_fields": [
+            "sender_domain_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "page_index_limit"
+        ],
+        "error_idioms": [
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce suppression override ban validation and approval gating prior to state mutation.",
+        "Enforce dkim check validation and approval gating prior to state mutation.",
+        "Enforce bulk send cap validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 19058,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "workspace_records",
+      "domain_archetype": "collaborative_ops_tables",
+      "source_url": "https://airtable.com/developers/web/api/list-records",
+      "source_title": "List records",
+      "summary": "Enterprise collaborative ops tables domain spanning grid_base, schema_sync, audit_feed with 4 core entities (base_record, view_filter, automation_run, field_lock) and limit_offset pagination.",
+      "suggested_apps": [
+        "grid_base",
+        "schema_sync",
+        "audit_feed"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "base_record",
+          "primary_key": "base_record_id",
+          "common_fields": [
+            "base_record_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "view_filter",
+          "primary_key": "view_filter_id",
+          "common_fields": [
+            "view_filter_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "automation_run",
+          "primary_key": "automation_run_id",
+          "common_fields": [
+            "automation_run_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "field_lock",
+          "primary_key": "field_lock_id",
+          "common_fields": [
+            "field_lock_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce batch size limit validation and approval gating prior to state mutation.",
+        "Enforce locked field guard validation and approval gating prior to state mutation.",
+        "Enforce archive confirmation validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 11902,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": false
+      }
+    },
+    {
+      "blueprint_id": "expense_approvals",
+      "domain_archetype": "corporate_card_expense_audit",
+      "source_url": "https://docs.ramp.com/developer-api/v1/api/reimbursements",
+      "source_title": "Ramp API docs",
+      "summary": "Enterprise corporate card expense audit domain spanning spend_guard, receipt_box, policy_ledger with 4 core entities (reimbursement, card_charge, receipt_blob, policy_exception) and limit_offset pagination.",
+      "suggested_apps": [
+        "spend_guard",
+        "receipt_box",
+        "policy_ledger"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "reimbursement",
+          "primary_key": "reimbursement_id",
+          "common_fields": [
+            "reimbursement_id",
+            "status",
+            "created_at",
+            "idempotency_key",
+            "page",
+            "state",
+            "updated_at"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "card_charge",
+          "primary_key": "card_charge_id",
+          "common_fields": [
+            "card_charge_id",
+            "status",
+            "created_at",
+            "idempotency_key",
+            "page",
+            "state",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "receipt_blob",
+          "primary_key": "receipt_blob_id",
+          "common_fields": [
+            "receipt_blob_id",
+            "status",
+            "created_at",
+            "idempotency_key",
+            "page",
+            "state",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "policy_exception",
+          "primary_key": "policy_exception_id",
+          "common_fields": [
+            "policy_exception_id",
+            "status",
+            "created_at",
+            "idempotency_key",
+            "page",
+            "state",
+            "updated_at"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "initial_state": "pending",
+          "terminal_states": [
+            "rejected"
+          ],
+          "transitions": [
+            {
+              "from": "pending",
+              "to": "approved",
+              "action": "approve"
+            },
+            {
+              "from": "pending",
+              "to": "rejected",
+              "action": "reject"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "idempotency_conflict_409"
+        ],
+        "http_methods_observed": [
+          "POST"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": true
+      },
+      "enterprise_policy_constraints": [
+        "Enforce receipt requirement validation and approval gating prior to state mutation.",
+        "Enforce per diem cap validation and approval gating prior to state mutation.",
+        "Enforce finance signoff validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 27905,
+        "detected_http_ops": 2,
+        "detected_schema_fields": 6,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "twilio_alerts",
+      "domain_archetype": "sms_and_voice_dispatch",
+      "source_url": "https://www.twilio.com/docs/messaging/api/message-resource",
+      "source_title": "Messages resource",
+      "summary": "Enterprise sms and voice dispatch domain spanning sms_gateway, optout_reg, campaign_ops with 4 core entities (dispatch_msg, sender_pool, optout_record, delivery_receipt) and cursor_has_more pagination.",
+      "suggested_apps": [
+        "sms_gateway",
+        "optout_reg",
+        "campaign_ops"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "dispatch_msg",
+          "primary_key": "dispatch_msg_id",
+          "common_fields": [
+            "dispatch_msg_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "sender_pool",
+          "primary_key": "sender_pool_id",
+          "common_fields": [
+            "sender_pool_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "optout_record",
+          "primary_key": "optout_record_id",
+          "common_fields": [
+            "optout_record_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "delivery_receipt",
+          "primary_key": "delivery_receipt_id",
+          "common_fields": [
+            "delivery_receipt_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "cursor_has_more",
+          "page_token",
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce optout compliance validation and approval gating prior to state mutation.",
+        "Enforce quiet hours rule validation and approval gating prior to state mutation.",
+        "Enforce high-volume approval validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 92886,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "feature_flags",
+      "domain_archetype": "feature_rollout_governance",
+      "source_url": "https://apidocs.launchdarkly.com/tag/Feature-flags",
+      "source_title": "REST API overview",
+      "summary": "Enterprise feature rollout governance domain spanning flag_ctrl, env_targets, rollout_audit with 4 core entities (feature_flag, targeting_rule, kill_switch, approval_req) and limit_offset pagination.",
+      "suggested_apps": [
+        "flag_ctrl",
+        "env_targets",
+        "rollout_audit"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "feature_flag",
+          "primary_key": "feature_flag_id",
+          "common_fields": [
+            "feature_flag_id",
+            "limit",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "targeting_rule",
+          "primary_key": "targeting_rule_id",
+          "common_fields": [
+            "targeting_rule_id",
+            "limit",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "kill_switch",
+          "primary_key": "kill_switch_id",
+          "common_fields": [
+            "kill_switch_id",
+            "limit",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "approval_req",
+          "primary_key": "approval_req_id",
+          "common_fields": [
+            "approval_req_id",
+            "limit",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "idempotency_conflict_409",
+          "structured_validation_error"
+        ],
+        "http_methods_observed": [
+          "DELETE",
+          "GET",
+          "PATCH",
+          "POST",
+          "PUT"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce prod rollout guard validation and approval gating prior to state mutation.",
+        "Enforce kill switch confirm validation and approval gating prior to state mutation.",
+        "Enforce percentage cap validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 239150,
+        "detected_http_ops": 417,
+        "detected_schema_fields": 2,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "ci_deployments",
+      "domain_archetype": "build_and_deployment_pipelines",
+      "source_url": "https://circleci.com/docs/api/v2/index.html",
+      "source_title": "CircleCI API v2 Documentation",
+      "summary": "Enterprise build and deployment pipelines domain spanning pipe_runner, artifact_reg, deploy_gate with 4 core entities (pipeline_run, deploy_job, env_secret_ref, release_lock) and page_token pagination.",
+      "suggested_apps": [
+        "pipe_runner",
+        "artifact_reg",
+        "deploy_gate"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "pipeline_run",
+          "primary_key": "pipeline_run_id",
+          "common_fields": [
+            "pipeline_run_id",
+            "status",
+            "tag"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "deploy_job",
+          "primary_key": "deploy_job_id",
+          "common_fields": [
+            "deploy_job_id",
+            "status",
+            "tag"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "env_secret_ref",
+          "primary_key": "env_secret_ref_id",
+          "common_fields": [
+            "env_secret_ref_id",
+            "status",
+            "tag"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "release_lock",
+          "primary_key": "release_lock_id",
+          "common_fields": [
+            "release_lock_id",
+            "status",
+            "tag"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "initial_state": "pending",
+          "terminal_states": [
+            "rejected"
+          ],
+          "transitions": [
+            {
+              "from": "pending",
+              "to": "approved",
+              "action": "approve"
+            },
+            {
+              "from": "pending",
+              "to": "rejected",
+              "action": "reject"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "page_token",
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry",
+          "idempotency_conflict_409"
+        ],
+        "http_methods_observed": [
+          "GET"
+        ],
+        "auth_style": "oauth_or_bearer_token",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce prod deploy freeze validation and approval gating prior to state mutation.",
+        "Enforce canary check validation and approval gating prior to state mutation.",
+        "Enforce artifact checksum validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 226572,
+        "detected_http_ops": 1,
+        "detected_schema_fields": 2,
+        "has_webhook_or_async": true
+      }
+    }
+  ]
+}

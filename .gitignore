@@ -115,9 +115,10 @@ keys/
 # Halo Competition: raw agent sessions stay out of git; the manifest says where the redacted archive goes
 /trajectories/
 
-# AppWorld-UL project local venv, downloaded AppWorld data/bundles, and eval outputs
+# AppWorld-UL project local venv, downloaded AppWorld data/bundles, caches, and eval outputs
 projects/appworld_ul/.venv/
 projects/appworld_ul/.appworld_data/
+projects/appworld_ul/.cache/
 projects/appworld_ul/experiments/
 projects/appworld_ul/outputs/
 projects/appworld_ul/**/*.bundle

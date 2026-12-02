@@ -1,9 +1,19 @@
 """Clean-room deterministic AppWorld-UL v2 World & Task Compiler Engine."""
 
-from projects.appworld_ul.compiler.llm_codegen import (
-    compile_world_and_tasks_pipeline,
-    generate_task_plan_ir,
-    generate_world_ir,
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from projects.appworld_ul.compiler.llm_codegen import (
+        compile_world_and_tasks_pipeline,
+        generate_task_plan_ir,
+        generate_world_ir,
+    )
+
+from projects.appworld_ul.compiler.providers import (
+    BudgetExceededError,
+    CallBudgetTracker,
+    load_provider_registry,
+    resolve_provider_config,
 )
 from projects.appworld_ul.compiler.schema import (
     AggregateSpec,
@@ -45,6 +55,24 @@ from projects.appworld_ul.compiler.schema import (
     WorkflowArchetype,
     WorldIR,
 )
+from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets, resolve_secret
+
+_LAZY_LLM_CODEGEN_EXPORTS = frozenset(
+    {
+        "compile_world_and_tasks_pipeline",
+        "generate_task_plan_ir",
+        "generate_world_ir",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_LLM_CODEGEN_EXPORTS:
+        from projects.appworld_ul.compiler import llm_codegen  # noqa: PLC0415
+
+        return getattr(llm_codegen, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AggregateSpec",
@@ -56,6 +84,8 @@ __all__ = [
     "BlobStoreSpec",
     "CoarsePromptSpec",
     "CollectionMembershipSpec",
+    "BudgetExceededError",
+    "CallBudgetTracker",
     "ColumnIR",
     "ColumnType",
     "CompiledTaskSpec",
@@ -74,6 +104,7 @@ __all__ = [
     "PerturbationSpec",
     "PlanStepIR",
     "ResponseDialect",
+    "SecretNotFoundError",
     "StateMachineIR",
     "StepOp",
     "TableIR",
@@ -88,4 +119,8 @@ __all__ = [
     "compile_world_and_tasks_pipeline",
     "generate_task_plan_ir",
     "generate_world_ir",
+    "load_provider_registry",
+    "redact_secrets",
+    "resolve_provider_config",
+    "resolve_secret",
 ]

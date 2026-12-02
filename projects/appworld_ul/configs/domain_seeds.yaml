@@ -1,0 +1,157 @@
+schema_version: 1
+max_urls_default: 25
+max_credits_default: 150
+seeds:
+  - seed_id: billing_invoices
+    domain_archetype: enterprise_billing_and_invoicing
+    url: "https://docs.stripe.com/api/invoices"
+    suggested_apps: ["ledger_bill", "cust_accounts", "payout_ops"]
+    core_entities: ["invoice", "line_item", "customer_account", "credit_note"]
+    policy_themes: ["invoice finalization", "void threshold", "credit memo cap"]
+
+  - seed_id: issue_tracking
+    domain_archetype: engineering_issue_tracking
+    url: "https://docs.github.com/en/rest/issues/issues"
+    suggested_apps: ["issue_hub", "repo_guard", "team_roster"]
+    core_entities: ["issue", "milestone", "label", "assignee_comment"]
+    policy_themes: ["duplicate triage", "close authorization", "release lock"]
+
+  - seed_id: support_tickets
+    domain_archetype: customer_support_ticketing
+    url: "https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/"
+    suggested_apps: ["helpdesk_core", "sla_monitor", "agent_dir"]
+    core_entities: ["ticket", "macro_reply", "sla_policy", "escalation"]
+    policy_themes: ["pii disclosure", "tier escalation", "bulk close confirmation"]
+
+  - seed_id: incident_response
+    domain_archetype: oncall_incident_operations
+    url: "https://developer.pagerduty.com/api-reference/368ae3d938c9e-list-incidents"
+    suggested_apps: ["alert_pager", "service_catalog", "runbook_wiki"]
+    core_entities: ["incident", "oncall_shift", "responder_note", "postmortem"]
+    policy_themes: ["sev1 acknowledgement", "maintenance freeze", "page override"]
+
+  - seed_id: hr_payroll
+    domain_archetype: hr_people_and_timeoff
+    url: "https://documentation.bamboohr.com/reference/get-employee"
+    suggested_apps: ["people_hr", "leave_tracker", "dept_budget"]
+    core_entities: ["employee", "timeoff_request", "compensation_band", "approval_log"]
+    policy_themes: ["pto balance check", "salary privacy", "manager signoff"]
+
+  - seed_id: inventory_fulfillment
+    domain_archetype: warehouse_inventory_fulfillment
+    url: "https://shopify.dev/docs/api/admin-rest/latest/resources/inventorylevel"
+    suggested_apps: ["stock_ledger", "bin_allocator", "supplier_po"]
+    core_entities: ["inventory_item", "warehouse_bin", "stock_adjustment", "transfer_order"]
+    policy_themes: ["stock sufficiency", "quarantine hold", "transfer signoff"]
+
+  - seed_id: shipping_logistics
+    domain_archetype: parcel_shipping_and_customs
+    url: "https://docs.easypost.com/docs/shipments"
+    suggested_apps: ["parcel_ship", "carrier_rates", "dock_manifest"]
+    core_entities: ["shipment", "rate_quote", "customs_form", "tracking_event"]
+    policy_themes: ["label void window", "hazmat hold", "express surcharge approval"]
+
+  - seed_id: crm_pipeline
+    domain_archetype: enterprise_crm_deal_pipeline
+    url: "https://developers.hubspot.com/docs/api/crm/deals"
+    suggested_apps: ["deal_crm", "quote_desk", "legal_review"]
+    core_entities: ["deal", "account_contact", "discount_quote", "stage_audit"]
+    policy_themes: ["discount floor", "closed-won lock", "executive approval"]
+
+  - seed_id: treasury_banking
+    domain_archetype: corporate_treasury_accounts
+    url: "https://plaid.com/docs/api/accounts/"
+    suggested_apps: ["treasury_vault", "wire_ledger", "vendor_kyb"]
+    core_entities: ["bank_account", "wire_transfer", "reconciliation_entry", "signoff_rule"]
+    policy_themes: ["dual control wire", "daily liquidity cap", "beneficiary check"]
+
+  - seed_id: scheduling_bookings
+    domain_archetype: enterprise_resource_scheduling
+    url: "https://cal.com/docs/api-reference/v2/bookings/create-a-booking"
+    suggested_apps: ["slot_cal", "room_assets", "roster_sync"]
+    core_entities: ["booking", "event_type", "availability_slot", "reschedule_log"]
+    policy_themes: ["future timestamp rule", "cancellation notice", "conflict check"]
+
+  - seed_id: observability_alerts
+    domain_archetype: telemetry_error_observability
+    url: "https://docs.sentry.io/api/events/list-a-projects-issues/"
+    suggested_apps: ["trace_watch", "release_gate", "ops_alerts"]
+    core_entities: ["error_issue", "release_build", "alert_rule", "mute_window"]
+    policy_themes: ["regression threshold", "silence expiration", "deploy freeze"]
+
+  - seed_id: esign_contracts
+    domain_archetype: contract_esign_workflow
+    url: "https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/"
+    suggested_apps: ["sign_vault", "clause_lib", "counterparty_dir"]
+    core_entities: ["envelope", "signer_routing", "amendment_doc", "audit_trail"]
+    policy_themes: ["void signed guard", "signer verification", "redline approval"]
+
+  - seed_id: accounting_ledger
+    domain_archetype: general_ledger_and_ap
+    url: "https://developer.xero.com/documentation/api/accounting/invoices"
+    suggested_apps: ["gl_books", "ap_bills", "cost_centers"]
+    core_entities: ["ledger_entry", "vendor_bill", "credit_allocation", "period_close"]
+    policy_themes: ["closed period lock", "variance threshold", "tax code check"]
+
+  - seed_id: recruiting_ats
+    domain_archetype: applicant_tracking_and_offers
+    url: "https://developers.greenhouse.io/harvest.html"
+    suggested_apps: ["talent_ats", "panel_sched", "offer_comp"]
+    core_entities: ["candidate", "requisition", "interview_panel", "offer_packet"]
+    policy_themes: ["headcount freeze", "offer band approval", "candidate confidentiality"]
+
+  - seed_id: it_change_mgmt
+    domain_archetype: it_service_and_change_control
+    url: "https://developer.atlassian.com/cloud/jira/service-desk/rest/api-group-request/"
+    suggested_apps: ["change_board", "cmdb_assets", "cab_approvals"]
+    core_entities: ["change_request", "ci_asset", "maintenance_window", "cab_vote"]
+    policy_themes: ["change freeze window", "cab quorum", "rollback plan check"]
+
+  - seed_id: dns_edge_ops
+    domain_archetype: dns_routing_and_edge_security
+    url: "https://developers.cloudflare.com/api/resources/dns/subresources/records/"
+    suggested_apps: ["edge_dns", "cert_vault", "traffic_waf"]
+    core_entities: ["dns_record", "zone_policy", "ttl_rule", "change_ticket"]
+    policy_themes: ["apex record guard", "ttl minimum", "production cutover confirm"]
+
+  - seed_id: transactional_comms
+    domain_archetype: transactional_email_dispatch
+    url: "https://postmarkapp.com/developer/api/email-api"
+    suggested_apps: ["dispatch_smtp", "suppression_list", "template_hub"]
+    core_entities: ["outbound_batch", "bounce_event", "suppression_entry", "sender_domain"]
+    policy_themes: ["suppression override ban", "dkim check", "bulk send cap"]
+
+  - seed_id: workspace_records
+    domain_archetype: collaborative_ops_tables
+    url: "https://airtable.com/developers/web/api/list-records"
+    suggested_apps: ["grid_base", "schema_sync", "audit_feed"]
+    core_entities: ["base_record", "view_filter", "automation_run", "field_lock"]
+    policy_themes: ["batch size limit", "locked field guard", "archive confirmation"]
+
+  - seed_id: expense_approvals
+    domain_archetype: corporate_card_expense_audit
+    url: "https://docs.ramp.com/developer-api/v1/api/reimbursements"
+    suggested_apps: ["spend_guard", "receipt_box", "policy_ledger"]
+    core_entities: ["reimbursement", "card_charge", "receipt_blob", "policy_exception"]
+    policy_themes: ["receipt requirement", "per diem cap", "finance signoff"]
+
+  - seed_id: twilio_alerts
+    domain_archetype: sms_and_voice_dispatch
+    url: "https://www.twilio.com/docs/messaging/api/message-resource"
+    suggested_apps: ["sms_gateway", "optout_reg", "campaign_ops"]
+    core_entities: ["dispatch_msg", "sender_pool", "optout_record", "delivery_receipt"]
+    policy_themes: ["optout compliance", "quiet hours rule", "high-volume approval"]
+
+  - seed_id: feature_flags
+    domain_archetype: feature_rollout_governance
+    url: "https://apidocs.launchdarkly.com/tag/Feature-flags"
+    suggested_apps: ["flag_ctrl", "env_targets", "rollout_audit"]
+    core_entities: ["feature_flag", "targeting_rule", "kill_switch", "approval_req"]
+    policy_themes: ["prod rollout guard", "kill switch confirm", "percentage cap"]
+
+  - seed_id: ci_deployments
+    domain_archetype: build_and_deployment_pipelines
+    url: "https://circleci.com/docs/api/v2/index.html"
+    suggested_apps: ["pipe_runner", "artifact_reg", "deploy_gate"]
+    core_entities: ["pipeline_run", "deploy_job", "env_secret_ref", "release_lock"]
+    policy_themes: ["prod deploy freeze", "canary check", "artifact checksum"]
