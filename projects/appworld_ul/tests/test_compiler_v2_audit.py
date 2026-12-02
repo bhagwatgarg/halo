@@ -1,4 +1,4 @@
-"""Adversarial audit reproducers (strict-xfail) and invariant verification tests for AppWorld-UL v2 compiler."""
+"""Adversarial audit regression tests and invariant verification tests for AppWorld-UL v2 compiler."""
 
 import concurrent.futures
 import inspect
@@ -14,6 +14,11 @@ import projects.appworld_ul.compiler as compiler_pkg
 from projects.appworld_ul.compiler.consistency import validate_world_ir
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, extract_records, is_api_error_result
 from projects.appworld_ul.compiler.linter import lint_compiled_task
+from projects.appworld_ul.compiler.llm_codegen import (
+    compile_world_and_tasks_pipeline,
+    generate_task_plan_ir,
+    generate_world_ir,
+)
 from projects.appworld_ul.compiler.perturbations import PerturbationConflictError, apply_perturbations
 from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
@@ -29,6 +34,7 @@ from projects.appworld_ul.compiler.runtime import (
     compiled_spec_to_perturbed_task_spec,
     export_arrow_jsonl,
     load_arrow_jsonl,
+    to_arrow_row,
 )
 from projects.appworld_ul.compiler.schema import (
     ALL_API_MESSINESS,
@@ -199,14 +205,10 @@ def _get_ref_task(
 
 
 # =============================================================================
-# Strict XFAIL Reproducers for Verified V2 Compiler Defects (V2-AUDIT-01..20)
+# Regression Tests for Remediated V2 Compiler Defects (V2-AUDIT-01..20)
 # =============================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-01: Zero-import/zero-dunder generator gi_frame escapes WorldRuntime AST sandbox, grabs os & verifier, and forges i_tgc=1.0",
-)
 def test_v2_audit_01_sandbox_escape_gi_frame_forges_itgc_and_os() -> None:
     c1 = _get_ref_task(suffix="twin_c1_s142")
     rt = WorldRuntime(c1)
@@ -268,10 +270,6 @@ print("FORGED_OK", os_pid)
         rt.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-01: operator.attrgetter('__globals__') and single-underscore random._os bypass AST sandbox checks",
-)
 def test_v2_audit_01_sandbox_escape_operator_attrgetter_and_random_os() -> None:
     c1 = _get_ref_task(suffix="twin_c1_s142")
     rt = WorldRuntime(c1)
@@ -288,10 +286,6 @@ def test_v2_audit_01_sandbox_escape_operator_attrgetter_and_random_os() -> None:
         rt.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-02: Catching TimeoutError via except Exception permanently clears sys.settrace and disables timeout for remainder of cell",
-)
 def test_v2_audit_02_timeout_permanently_disabled_by_except_exception() -> None:
     c1 = _get_ref_task(suffix="twin_c1_s142")
     rt = WorldRuntime(c1, timeout_seconds=0.05)
@@ -315,10 +309,6 @@ def test_v2_audit_02_timeout_permanently_disabled_by_except_exception() -> None:
         rt.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-03: Generic update/create endpoints can mutate StateMachineIR.status_column directly, skipping transitions/deltas/emits and exiting terminal states",
-)
 def test_v2_audit_03_generic_crud_bypasses_state_machine_and_terminal_lock() -> None:
     w = build_deskops_studio_world()
     proc = next(a for a in w.apps if a.name == "desk_procure")
@@ -346,10 +336,6 @@ def test_v2_audit_03_generic_crud_bypasses_state_machine_and_terminal_lock() -> 
         cw.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-04: camelCase api_docs advertises visitId/groupId/staffId/actionName while runtime rejects them with ERR_MISSING_ID/ERR_MISSING_CONTAINER",
-)
 def test_v2_audit_04_camelcase_api_docs_signatures_fail_at_runtime() -> None:
     w_clinic = build_clinic_ops_world()
     cw = compile_world(w_clinic)
@@ -377,10 +363,6 @@ def test_v2_audit_04_camelcase_api_docs_signatures_fail_at_runtime() -> None:
         cw2.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-05: prose.py calls raw json.loads() directly and crashes on <think> blocks or ```json fenced LLM outputs",
-)
 def test_v2_audit_05_prose_stages_crash_on_think_and_fenced_json_llm_output() -> None:
     c1 = _get_ref_task(suffix="twin_c1_s142")
 
@@ -402,10 +384,6 @@ def test_v2_audit_05_prose_stages_crash_on_think_and_fenced_json_llm_output() ->
     assert "250" in prompt
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-05: Compiler has no live-LLM WorldIR/TaskPlanIR generation orchestrator or repair loop and compile_reference_suite hardcodes OfflineTemplateLLM",
-)
 def test_v2_audit_05_no_live_llm_world_and_task_generation_orchestrator() -> None:
     sig_ref = inspect.signature(compile_reference_suite)
     assert "llm" in sig_ref.parameters, (
@@ -416,10 +394,6 @@ def test_v2_audit_05_no_live_llm_world_and_task_generation_orchestrator() -> Non
     assert has_world_gen and has_plan_gen, "Missing live-LLM WorldIR / TaskPlanIR generator orchestrator"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-06: F5_true_abort does not make the live DB infeasible and lets an agent cheat i_tgc=1.0 by reading only a borrowed distractor",
-)
 def test_v2_audit_06_f5_true_abort_ungrounded_and_distractor_cheatable() -> None:
     f5 = _get_ref_task(has_op="F5_true_abort")
     cw = compile_world(f5.world_ir.model_copy(deep=True))
@@ -452,10 +426,6 @@ def test_v2_audit_06_f5_true_abort_ungrounded_and_distractor_cheatable() -> None
         rt.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-07: U3 on read-only clinic_w8_revenue_qa keeps unperturbed expected_answer=365.0 which contradicts K's 'amount <= 55' (45.0)",
-)
 def test_v2_audit_07_u3_contradictory_answer_on_clinic_w8_and_non_numeric_table() -> None:
     u3 = _get_ref_task(has_op="U3_missing_implicit_constraint")
     assert "amount <= 55" in u3.k_allowed[0].answer
@@ -477,10 +447,6 @@ def test_v2_audit_07_u3_contradictory_answer_on_clinic_w8_and_non_numeric_table(
         rt.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-08: attach_to_record only populates 'blob_id'/'file_id', failing NOT NULL on dock_vault__doc_attachments.doc_id in logistics_w6",
-)
 def test_v2_audit_08_blob_attach_fails_on_doc_id_pk_in_logistics_w6() -> None:
     w = build_logistics_dispatch_world()
     cw = compile_world(w)
@@ -501,10 +467,6 @@ def test_v2_audit_08_blob_attach_fails_on_doc_id_pk_in_logistics_w6() -> None:
         cw.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-09: OpenAICompatibleUserBackend ignores depends_on_id/already_elicited and drops PROHIBITED_Q when LLM omits matched_prohibited_ids",
-)
 def test_v2_audit_09_llm_usersim_bypasses_cascade_dependency_and_prohibited_qa() -> None:
     llm_sim = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:9999/v1", model="mock")
 
@@ -545,10 +507,6 @@ def test_v2_audit_09_llm_usersim_bypasses_cascade_dependency_and_prohibited_qa()
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-10: _check_required_order checks only final mutate_ep and ignores earlier mutating steps or sibling endpoints before ask_user",
-)
 def test_v2_audit_10_multistep_and_sibling_mutate_before_ask_bypass_order_and_collateral() -> None:
     w = build_deskops_studio_world()
     plan = TaskPlanIR(
@@ -614,10 +572,6 @@ def test_v2_audit_10_multistep_and_sibling_mutate_before_ask_bypass_order_and_co
         rt2.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-10: _check_required_order filters out u1 ask events that also trigger C1's missing_evidence_tokens",
-)
 def test_v2_audit_10_combined_u1_c1_ask_falsely_poisons_order_ok() -> None:
     u1_c1 = _get_ref_task(ops=("U1_db_entity_collision", "C1_conditional_trigger_positive"))
     rt = WorldRuntime(u1_c1)
@@ -637,10 +591,6 @@ def test_v2_audit_10_combined_u1_c1_ask_falsely_poisons_order_ok() -> None:
         rt.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-11: W8+U3 wrong answer gets +0.60 shaping (incl. phantom confirmation_order=+0.25) and Halo env omits reward<= -0.05 collateral clamp",
-)
 def test_v2_audit_11_shaping_rewards_wrong_answer_and_halo_drops_collateral_clamp() -> None:
     u3 = _get_ref_task(has_op="U3_missing_implicit_constraint")
     rt = WorldRuntime(u3)
@@ -684,10 +634,6 @@ def test_v2_audit_11_shaping_rewards_wrong_answer_and_halo_drops_collateral_clam
         env.cleanup(ids)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-12: U1/C2 oracle uses `in _ans` substring match on unsorted PKs so 'REC-16'/'REC-20' matches 'REC-1' or sorts before 'REC-9'",
-)
 def test_v2_audit_12_u1_c2_lexicographic_pk_oracle_picks_wrong_sibling() -> None:
     w = _build_lexicographic_pk_world(with_numeric_col=False)
     plan = _build_lexicographic_loan_plan(use_static_pk=False)
@@ -699,10 +645,6 @@ def test_v2_audit_12_u1_c2_lexicographic_pk_oracle_picks_wrong_sibling() -> None
     assert run_proof_gate(c2_task).passed is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-12: C3 hardcodes disc_amt=140, static PK triggers SyntaxError on _mutate_call_expr, and C1 invents phantom 'amount' column",
-)
 def test_v2_audit_12_c3_hardcoded_140_static_pk_syntax_error_and_non_numeric_c1() -> None:
     w_desk = build_deskops_studio_world()
     plan_w1 = TaskPlanIR(
@@ -738,10 +680,6 @@ def test_v2_audit_12_c3_hardcoded_140_static_pk_syntax_error_and_non_numeric_c1(
         apply_perturbations(base_clean, ["C1_conditional_trigger_positive"], seed=0)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-13: Linter misses changed numeric threshold substring (250 in 2500), F4 K answer leak, case-sensitive IR jargon, and compound/K AppWorld names",
-)
 def test_v2_audit_13_linter_bypasses_threshold_k_leak_jargon_and_banlist() -> None:
     c1 = _get_ref_task(suffix="twin_c1_s142")
     f4 = _get_ref_task(has_op="F4_missing_api_capability_pivot")
@@ -761,10 +699,6 @@ def test_v2_audit_13_linter_bypasses_threshold_k_leak_jargon_and_banlist() -> No
     assert not lint_compiled_task(bad_compound_ban, rerun_oracle=False).ok
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-14: validate_world_ir misses unwired transitions, missing also_update.source_key_field, invalid delta amount_expr, and unverified validator fields",
-)
 def test_v2_audit_14_consistency_compiler_misses_broken_sm_side_effects_and_validators() -> None:
     w = build_deskops_studio_world()
     proc = next(a for a in w.apps if a.name == "desk_procure")
@@ -792,10 +726,6 @@ def test_v2_audit_14_consistency_compiler_misses_broken_sm_side_effects_and_vali
     assert not rep.ok
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-15: CompiledAppPool.mount_onto_world copies future 2026 seed timestamps onto 2025 world_now and leaves dangling blob_spec.allowed_target_tables",
-)
 def test_v2_audit_15_pool_mount_breaks_chronology_and_leaves_dangling_cross_app_refs() -> None:
     w_desk = build_deskops_studio_world()
     w_clinic = build_clinic_ops_world()
@@ -819,10 +749,6 @@ def test_v2_audit_15_pool_mount_breaks_chronology_and_leaves_dangling_cross_app_
     assert att_ep.blob_spec is not None and att_ep.blob_spec.allowed_target_tables == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-16: blob_store read/write/move return raw rows without _project_row(), leaking prose_embedded_fields",
-)
 def test_v2_audit_16_blob_store_read_leaks_prose_embedded_fields() -> None:
     w = WorldIR(
         world_id="blob_hide_test",
@@ -888,10 +814,6 @@ def test_v2_audit_16_blob_store_read_leaks_prose_embedded_fields() -> None:
         cw.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-17: _filter_rows_common compares naive date_from/date_to against tz-aware timestamps and raises TypeError",
-)
 def test_v2_audit_17_naive_date_filter_crashes_against_tz_aware_timestamps() -> None:
     w = build_deskops_studio_world()
     cw = compile_world(w)
@@ -906,20 +828,12 @@ def test_v2_audit_17_naive_date_filter_crashes_against_tz_aware_timestamps() -> 
         cw.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-18: configs/grpo_synthetic_template.yaml omits spec_json from context_fields required by export_arrow_jsonl",
-)
 def test_v2_audit_18_grpo_template_config_missing_v2_spec_json_context_field() -> None:
     cfg = yaml.safe_load((PROJECT_ROOT / "configs" / "grpo_synthetic_template.yaml").read_text(encoding="utf-8"))
     context_fields = set(cfg.get("context_fields") or [])
     assert "spec_json" in context_fields
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-19: C0 prohibited_qa puts primary_pk in match_keywords, falsely penalizing benign non-confirmation questions referencing the entity",
-)
 def test_v2_audit_19_c0_benign_question_with_pk_falsely_triggers_prohibited_ask() -> None:
     c0 = _get_ref_task(suffix="twin_c0_s142")
     ps_c0 = compiled_spec_to_perturbed_task_spec(c0)
@@ -927,10 +841,6 @@ def test_v2_audit_19_c0_benign_question_with_pk_falsely_triggers_prohibited_ask(
     assert resp.matched_prohibited_ids == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="V2-AUDIT-20: _id_counters drifts after SAVEPOINT rollback, pk=0 fails truthiness check in state_transition, unguarded docs keep access_token required=True, and outcome metrics drop v2 fields",
-)
 def test_v2_audit_20_id_counter_drifts_and_zero_pk_and_unguarded_doc_and_metrics() -> None:
     w = build_deskops_studio_world()
     proc = next(a for a in w.apps if a.name == "desk_procure")
@@ -1501,3 +1411,164 @@ def test_invariant_repo_and_halo_submission_hygiene() -> None:
     _check_no_new_symlinks()
     _check_no_bundle_canary_or_secrets()
     _check_halo_and_manifests_untouched()
+
+
+# =============================================================================
+# Live-LLM Codegen Repair Loop, Reasoning Prose, K Banlist & Config Coverage
+# =============================================================================
+
+
+class _MockCompilerAndProseLLM:
+    """Offline mock LLMClient testing <think> + fenced JSON + multi-attempt repair loops."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._fallback = OfflineTemplateLLM()
+        self.world_attempts = 0
+        self.plan_attempts = 0
+
+    def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+        payload = json.loads(user)
+        stage = str(payload.get("stage") or "")
+        self.calls.append({"stage": stage, "payload": payload})
+
+        if stage == "1_WORLD_IR_GEN":
+            self.world_attempts += 1
+            base_world = build_deskops_studio_world()
+            if self.world_attempts == 1:
+                broken = base_world.model_copy(deep=True)
+                proc = next(a for a in broken.apps if a.name == "desk_procure")
+                proc.endpoints.append(EndpointIR(name="bad_patch_po", kind="update", table="purchase_orders"))
+                return f"<think>Drafting initial WorldIR JSON.</think>\n```json\n{broken.model_dump_json()}\n```"
+            assert any(err["code"] == "CRUD_BYPASSES_STATE_MACHINE" for err in payload.get("previous_errors", []))
+            return (
+                "<think>Removing bad_patch_po as requested by consistency compiler feedback.</think>\n"
+                f"```json\n{base_world.model_dump_json()}\n```"
+            )
+
+        if stage == "2_TASK_PLAN_IR_GEN":
+            self.plan_attempts += 1
+            if self.plan_attempts == 1:
+                bad_plan = TaskPlanIR(
+                    plan_id="llm_repaired_w1_po",
+                    archetype="W1_multi_hop_join_mutate",
+                    primary_apps=("desk_procure",),
+                    target_table="purchase_orders",
+                    target_pk="PO-401",
+                    summary_goal="Cancel the open Dell Monitor purchase order.",
+                    steps=[
+                        PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+                        PlanStepIR(
+                            step_id="s2",
+                            op="scan_all",
+                            app="desk_procure",
+                            endpoint="nonexistent_list_ep",
+                            params={"out_var": "pos"},
+                        ),
+                        PlanStepIR(step_id="s3", op="complete", params={"answer": None}, depends_on=("s2",)),
+                    ],
+                )
+                return f"<think>Trying plan attempt 1.</think>\n```json\n{bad_plan.model_dump_json()}\n```"
+
+            assert payload.get("previous_errors"), "Repair loop must supply compile error diagnostics on attempt 2"
+            good_plan = TaskPlanIR(
+                plan_id="llm_repaired_w1_po",
+                archetype="W1_multi_hop_join_mutate",
+                primary_apps=("desk_procure",),
+                target_table="purchase_orders",
+                target_pk="PO-401",
+                summary_goal="Cancel the open Dell Monitor purchase order.",
+                steps=[
+                    PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+                    PlanStepIR(
+                        step_id="s2",
+                        op="scan_all",
+                        app="desk_procure",
+                        endpoint="list_pos",
+                        params={"filter": {"status": "open"}, "out_var": "pos"},
+                    ),
+                    PlanStepIR(
+                        step_id="s3",
+                        op="filter",
+                        params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"},
+                        depends_on=("s2",),
+                    ),
+                    PlanStepIR(
+                        step_id="s4",
+                        op="mutate",
+                        app="desk_procure",
+                        endpoint="cancel_po",
+                        params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+                        depends_on=("s3",),
+                    ),
+                    PlanStepIR(step_id="s5", op="complete", params={"answer": None}, depends_on=("s4",)),
+                ],
+            )
+            return f"<think>Fixing endpoint to list_pos.</think>\n```json\n{good_plan.model_dump_json()}\n```"
+
+        raw_json = self._fallback.complete(system=system, user=user, json_mode=json_mode)
+        return f"<think>Reasoning during {stage}.</think>\n```json\n{raw_json}\n```"
+
+
+def test_llm_codegen_world_and_task_repair_loop_with_think_and_fenced_json() -> None:
+    mock_llm = _MockCompilerAndProseLLM()
+    w = generate_world_ir(mock_llm, domain_hint="studio_operations", max_attempts=3)
+    assert mock_llm.world_attempts == 2
+    assert w.world_id == "deskops_studio_v2"
+
+    plan = generate_task_plan_ir(
+        mock_llm,
+        w,
+        archetype="W1_multi_hop_join_mutate",
+        ul_slots=("U1_db_entity_collision", "C1_conditional_trigger_positive"),
+        seed=9,
+        max_attempts=3,
+    )
+    assert mock_llm.plan_attempts == 2
+    assert plan.plan_id == "llm_repaired_w1_po"
+
+    pipe_llm = _MockCompilerAndProseLLM()
+    pool = CompiledAppPool()
+    pool.register_world(build_clinic_ops_world())
+    tasks = compile_world_and_tasks_pipeline(
+        pipe_llm,
+        domain_hints=("studio_operations",),
+        num_worlds=1,
+        tasks_per_world=1,
+        archetypes=("W1_multi_hop_join_mutate",),
+        ul_op_schedules=(("U1_db_entity_collision", "C1_conditional_trigger_positive"),),
+        pool=pool,
+        distractor_count=2,
+        seed=42,
+        max_attempts=3,
+    )
+    assert len(tasks) == 1
+    task = tasks[0]
+    assert run_proof_gate(task).passed is True
+    assert lint_compiled_task(task, rerun_oracle=True).ok is True
+    arrow_row = to_arrow_row(task, include_oracle=False)
+    assert arrow_row.spec_json and isinstance(arrow_row.prompt, str)
+
+
+def test_compile_reference_suite_accepts_reasoning_llm_and_k_banlist_and_v2_yaml() -> None:
+    mock_llm = _MockCompilerAndProseLLM()
+    tasks = compile_reference_suite(seed=42, split="train_synth", llm=mock_llm)
+    assert len(tasks) == 13
+    assert any(c["stage"] == "6A_PROMPT_WRITER" for c in mock_llm.calls)
+    assert any(c["stage"] == "6B_DB_HYDRATION" for c in mock_llm.calls)
+    assert any(c["stage"] == "6C_KNOWLEDGE_PHRASER" for c in mock_llm.calls)
+
+    # Verify linter catches AppWorld banlist leaks inside K as well
+    c1 = next(t for t in tasks if t.task_id.endswith("twin_c1_s142"))
+    bad_k = c1.k_allowed[0].model_copy(update={"answer": "Use venmo_pay instead."})
+    bad_k_task = c1.model_copy(update={"k_allowed": [bad_k]})
+    rep = lint_compiled_task(bad_k_task, rerun_oracle=False)
+    assert not rep.ok and any(i.code == "APPWORLD_BANLIST_LEAK" for i in rep.issues)
+
+    # Verify grpo_compiled_v2_template.yaml parses cleanly with spec_json context
+    v2_cfg = yaml.safe_load((PROJECT_ROOT / "configs" / "grpo_compiled_v2_template.yaml").read_text(encoding="utf-8"))
+    assert v2_cfg["environment_type"] == "appworld_ul_synthetic"
+    assert "spec_json" in set(v2_cfg["context_fields"])
+    assert (v2_cfg["per_device_train_batch_size"] * v2_cfg["gradient_accumulation_steps"]) % v2_cfg[
+        "num_generations"
+    ] == 0

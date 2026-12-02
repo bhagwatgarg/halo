@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -43,6 +44,24 @@ _MUTATING_ENDPOINT_KINDS = frozenset(
         "batch_from_collection",
     }
 )
+
+_UNGUARDED_READ_KINDS = frozenset(
+    {
+        "list_paginated",
+        "search",
+        "get_by_id",
+        "aggregate_compute",
+    }
+)
+
+
+def _extract_pk_arg(args: dict[str, Any], primary_key: str) -> Any:
+    """Return the primary key value without treating integer ``0`` as missing."""
+    for key in (primary_key, "record_id", "id"):
+        val = args.get(key)
+        if val is not None and val != "":
+            return val
+    return None
 
 
 class CompiledApiError(ValueError):
@@ -246,6 +265,7 @@ class CompiledApp:
         self._credentials = credentials
         self._tokens: set[str] = set()
         self._endpoints: dict[str, tuple[dict[str, Any], Callable[..., Any], bool]] = {}
+        self._endpoint_aliases: dict[str, dict[str, str]] = {}
 
     @property
     def credentials(self) -> dict[str, str]:
@@ -274,8 +294,15 @@ class CompiledApp:
         fn: Callable[..., Any],
         *,
         is_mutating: bool,
+        aliases: dict[str, str] | None = None,
     ) -> None:
         self._endpoints[name] = (doc, fn, is_mutating)
+        self._endpoint_aliases[name] = dict(aliases or {})
+
+    def get_param_aliases(self, endpoint_name: str) -> dict[str, str]:
+        if endpoint_name not in self._endpoints:
+            raise ValueError(f"App {self.app_name!r} has no endpoint {endpoint_name!r}")
+        return dict(self._endpoint_aliases.get(endpoint_name, {}))
 
     def call(self, endpoint_name: str, **kwargs: Any) -> Any:
         if endpoint_name not in self._endpoints:
@@ -311,6 +338,21 @@ class CompiledWorld:
     def _next_savepoint(self) -> str:
         self._savepoint_seq += 1
         return f"sp_{self._savepoint_seq}"
+
+    @contextmanager
+    def _savepoint(self) -> Iterator[None]:
+        sp = self._next_savepoint()
+        counters_snapshot = dict(self._id_counters)
+        self.conn.execute(f"SAVEPOINT {sp}")
+        try:
+            yield
+        except Exception:
+            self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            self._id_counters = counters_snapshot
+            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
+            raise
+        else:
+            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
 
     def _phys(self, app_name: str, table_name: str) -> str:
         key = (app_name, table_name)
@@ -630,7 +672,7 @@ class CompiledWorld:
                 for k, v in er.row_template.items()
             }
             t_ir = self._table_ir(t_app, t_tbl)
-            if t_ir.primary_key not in new_row or not new_row[t_ir.primary_key]:
+            if t_ir.primary_key not in new_row or new_row[t_ir.primary_key] is None or new_row[t_ir.primary_key] == "":
                 new_row[t_ir.primary_key] = self._generate_id(t_app, t_tbl)
             self._insert_row(t_app, t_tbl, new_row)
 
@@ -690,12 +732,7 @@ class CompiledWorld:
     def _require_auth(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> None:
         if not ep.requires_auth or not app_obj.app_ir.requires_login:
             return
-        if self.world_ir.api_messiness == "unguarded" and ep.kind in (
-            "list_paginated",
-            "search",
-            "get_by_id",
-            "aggregate_compute",
-        ):
+        if self.world_ir.api_messiness == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS:
             return
         token_key = _style_name("access_token", self.world_ir.naming_style)
         tok = args.get("access_token") or args.get(token_key)
@@ -718,8 +755,13 @@ class CompiledWorld:
                     self._compile_endpoint(app_obj, alias_ep)
             self.apps[app_ir.name] = app_obj
 
-    def _build_endpoint_aliases(self, ep: EndpointIR) -> dict[str, str]:
-        aliases = dict(ep.legacy_param_aliases)
+    def _build_endpoint_aliases(self, app_obj: CompiledApp, ep: EndpointIR) -> dict[str, str]:
+        aliases: dict[str, str] = {}
+
+        def _register_pair(raw_name: str) -> None:
+            aliases[raw_name] = raw_name
+            aliases[_to_camel(raw_name)] = raw_name
+
         standard_params = (
             "access_token",
             "page_index",
@@ -733,14 +775,56 @@ class CompiledWorld:
             "src_path",
             "dst_path",
             "action_name",
+            "query",
+            "tag",
+            "prefix",
+            "path",
+            "content",
+            "username",
+            "password",
+            "email",
         )
         for p in standard_params:
-            aliases[_to_camel(p)] = p
-            aliases[p] = p
+            _register_pair(p)
+
+        if ep.table and (app_obj.app_name, ep.table) in self.table_map:
+            tbl = self._table_ir(app_obj.app_name, ep.table)
+            _register_pair(tbl.primary_key)
+            for c in tbl.columns:
+                _register_pair(c.name)
+
         for col in (
             ep.filterable_columns + ep.required_fields + ep.optional_fields + ep.writable_fields + ep.search_columns
         ):
-            aliases[_to_camel(col)] = col
+            _register_pair(col)
+
+        if ep.aggregate_spec is not None:
+            for col in ep.aggregate_spec.filter_columns:
+                _register_pair(col)
+            if ep.aggregate_spec.group_by:
+                _register_pair(ep.aggregate_spec.group_by)
+
+        if ep.batch_spec is not None:
+            _register_pair(ep.batch_spec.collection_owner_column)
+            for mapping in (ep.batch_spec.parent_field_mapping, ep.batch_spec.child_field_mapping):
+                for val in mapping.values():
+                    if isinstance(val, str) and val.startswith("$arg."):
+                        _register_pair(val.split(".", 1)[1])
+
+        if ep.membership_spec is not None:
+            _register_pair(ep.membership_spec.container_fk)
+            _register_pair(ep.membership_spec.member_fk)
+            for ef in ep.membership_spec.extra_fields:
+                _register_pair(ef)
+
+        if ep.blob_spec is not None:
+            _register_pair(ep.blob_spec.path_column)
+            _register_pair(ep.blob_spec.content_column)
+
+        for alias, target in ep.legacy_param_aliases.items():
+            aliases[alias] = target
+            aliases.setdefault(_to_camel(alias), target)
+
         if self.world_ir.api_messiness == "legacy_quirky":
             if ep.kind in ("list_paginated", "search"):
                 aliases.setdefault("page", "page_index")
@@ -771,8 +855,14 @@ class CompiledWorld:
 
         params: list[dict[str, Any]] = []
         if ep.kind != "login" and ep.requires_auth and app_obj.app_ir.requires_login:
+            tok_required = not (self.world_ir.api_messiness == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS)
             params.append(
-                p_dict("access_token", "string", required=True, desc=f"Session token from {app_obj.app_name}.login().")
+                p_dict(
+                    "access_token",
+                    "string",
+                    required=tok_required,
+                    desc=f"Session token from {app_obj.app_name}.login().",
+                )
             )
 
         if ep.kind == "login":
@@ -834,11 +924,17 @@ class CompiledWorld:
             tbl = self._table_ir(app_obj.app_name, ep.table)
             if ep.kind in ("update", "delete"):
                 params.append(p_dict(tbl.primary_key, "string", required=True, desc=f"Target {tbl.primary_key}."))
+            seen_f = set(ep.required_fields) | ({tbl.primary_key} if ep.kind in ("update", "delete") else set())
             for f in ep.required_fields:
                 params.append(p_dict(f, "any", required=True, desc=f"Required field {f}."))
             for f in ep.writable_fields:
-                if f not in ep.required_fields and f != tbl.primary_key:
+                if f not in seen_f:
                     params.append(p_dict(f, "any", required=False, desc=f"Optional field {f}."))
+                    seen_f.add(f)
+            for f in ep.optional_fields:
+                if f not in seen_f:
+                    params.append(p_dict(f, "any", required=False, desc=f"Optional field {f}."))
+                    seen_f.add(f)
             method = "DELETE" if ep.kind == "delete" else ("POST" if ep.kind == "create" else "PATCH")
         elif ep.kind == "state_transition":
             tbl = self._table_ir(app_obj.app_name, ep.table)
@@ -925,7 +1021,7 @@ class CompiledWorld:
         }
 
     def _compile_endpoint(self, app_obj: CompiledApp, ep: EndpointIR) -> None:
-        aliases = self._build_endpoint_aliases(ep)
+        aliases = self._build_endpoint_aliases(app_obj, ep)
         is_mutating = ep.kind in _MUTATING_ENDPOINT_KINDS
         if ep.kind == "collection_membership" and ep.membership_spec is not None:
             is_mutating = ep.membership_spec.action != "list"
@@ -962,7 +1058,7 @@ class CompiledWorld:
                 is_nf = exc.status_code == 404 and ep.kind in ("get_by_id", "list_paginated", "search")
                 return self._raise_or_format_error(exc, is_not_found=is_nf)
 
-        app_obj.register(ep.name, doc, endpoint_fn, is_mutating=is_mutating)
+        app_obj.register(ep.name, doc, endpoint_fn, is_mutating=is_mutating, aliases=aliases)
 
     def _exec_login(self, app_obj: CompiledApp, args: dict[str, Any]) -> Any:
         creds = app_obj.credentials
@@ -994,14 +1090,25 @@ class CompiledWorld:
         where = {col: args[col] for col in ep.filterable_columns if col in args and args[col] is not None}
         rows = self._fetch_rows(app_obj.app_name, ep.table, where=where)
         if ep.date_column:
+            world_tz = _parse_iso_dt(self.world_ir.world_now).tzinfo
+
+            def _normalize_dt(raw: Any, *, end_of_day_if_date_only: bool = False) -> datetime:
+                s = str(raw).strip()
+                dt = _parse_iso_dt(s)
+                if end_of_day_if_date_only and len(s) == 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+                    dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+                if dt.tzinfo is None and world_tz is not None:
+                    dt = dt.replace(tzinfo=world_tz)
+                return dt
+
             date_from = args.get("date_from")
             date_to = args.get("date_to")
             if date_from is not None:
-                df = _parse_iso_dt(str(date_from))
-                rows = [r for r in rows if r.get(ep.date_column) and _parse_iso_dt(str(r[ep.date_column])) >= df]
+                df = _normalize_dt(date_from)
+                rows = [r for r in rows if r.get(ep.date_column) and _normalize_dt(r[ep.date_column]) >= df]
             if date_to is not None:
-                dt_end = _parse_iso_dt(str(date_to))
-                rows = [r for r in rows if r.get(ep.date_column) and _parse_iso_dt(str(r[ep.date_column])) <= dt_end]
+                dt_end = _normalize_dt(date_to, end_of_day_if_date_only=True)
+                rows = [r for r in rows if r.get(ep.date_column) and _normalize_dt(r[ep.date_column]) <= dt_end]
         return tbl, rows
 
     def _paginate_and_format(
@@ -1048,9 +1155,7 @@ class CompiledWorld:
 
     def _exec_get_by_id(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         tbl = self._table_ir(app_obj.app_name, ep.table)
-        pk_val = args.get(tbl.primary_key)
-        if pk_val is None:
-            pk_val = args.get("record_id") or args.get("id")
+        pk_val = _extract_pk_arg(args, tbl.primary_key)
         if pk_val is None:
             raise CompiledApiError("ERR_MISSING_ID", 400, f"Missing primary key argument {tbl.primary_key!r}.")
         hits = self._fetch_rows(app_obj.app_name, ep.table, where={tbl.primary_key: pk_val})
@@ -1110,9 +1215,9 @@ class CompiledWorld:
 
     def _exec_crud(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         tbl = self._table_ir(app_obj.app_name, ep.table)
-        sp = self._next_savepoint()
-        self.conn.execute(f"SAVEPOINT {sp}")
-        try:
+        table_sms = [sm for sm in app_obj.app_ir.state_machines if sm.table == ep.table]
+        sm_status_cols = {sm.status_column for sm in table_sms}
+        with self._savepoint():
             if ep.kind == "create":
                 if self.world_ir.api_messiness != "unguarded":
                     missing = [f for f in ep.required_fields if f not in args or args[f] is None]
@@ -1134,8 +1239,19 @@ class CompiledWorld:
                         row_data[col.name] = self.world_ir.owner_profile.email
                     else:
                         row_data[col.name] = col.default
-                if tbl.columns[0].col_type == "int" and tbl.primary_key == tbl.columns[0].name:
+                pk_col_ir = next(c for c in tbl.columns if c.name == tbl.primary_key)
+                if pk_col_ir.col_type == "int":
                     row_data[tbl.primary_key] = int(row_data[tbl.primary_key])
+                for sm in table_sms:
+                    raw_st = row_data.get(sm.status_column)
+                    if raw_st is None:
+                        row_data[sm.status_column] = sm.initial_states[0]
+                    elif str(raw_st) not in sm.initial_states:
+                        raise CompiledApiError(
+                            "ERR_STATE_MACHINE_BYPASS",
+                            409,
+                            f"Cannot create {ep.table} in state {raw_st!r}; allowed initial states: {sm.initial_states}.",
+                        )
                 for col in tbl.columns:
                     if (
                         col.col_type == "enum"
@@ -1164,9 +1280,7 @@ class CompiledWorld:
                 )
                 result_payload: Any = self._project_row(tbl, created, hide_prose_embedded=ep.hide_prose_embedded)
             else:
-                pk_val = args.get(tbl.primary_key)
-                if pk_val is None:
-                    pk_val = args.get("record_id") or args.get("id")
+                pk_val = _extract_pk_arg(args, tbl.primary_key)
                 if pk_val is None:
                     raise CompiledApiError("ERR_MISSING_ID", 400, f"Missing primary key {tbl.primary_key!r}.")
                 hits = self._fetch_rows(app_obj.app_name, ep.table, where={tbl.primary_key: pk_val})
@@ -1178,8 +1292,17 @@ class CompiledWorld:
                     )
                 existing = hits[0]
                 if ep.kind == "update":
-                    allowed_w = set(
-                        ep.writable_fields or tuple(c.name for c in tbl.columns if c.name != tbl.primary_key)
+                    for status_col in sm_status_cols:
+                        if status_col in args and args[status_col] is not None:
+                            raise CompiledApiError(
+                                "ERR_STATE_MACHINE_BYPASS",
+                                409,
+                                f"Generic update endpoint {ep.name!r} cannot mutate StateMachineIR column "
+                                f"{ep.table}.{status_col}.",
+                            )
+                    allowed_w = (
+                        set(ep.writable_fields or tuple(c.name for c in tbl.columns if c.name != tbl.primary_key))
+                        - sm_status_cols
                     )
                     updates = {k: v for k, v in args.items() if k in allowed_w}
                     merged = {**existing, **updates}
@@ -1218,11 +1341,6 @@ class CompiledWorld:
                     )
                     self._delete_row(app_obj.app_name, ep.table, existing[tbl.primary_key])
                     result_payload = {"deleted": True, tbl.primary_key: existing[tbl.primary_key]}
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-        except Exception:
-            self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-            raise
         return self._format_success(result_payload)
 
     def _find_state_machine(self, app_ir: AppIR, ep: EndpointIR) -> StateMachineIR:
@@ -1236,16 +1354,14 @@ class CompiledWorld:
     def _exec_state_transition(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         sm = self._find_state_machine(app_obj.app_ir, ep)
         tbl = self._table_ir(app_obj.app_name, sm.table)
-        pk_val = args.get(tbl.primary_key) or args.get("record_id") or args.get("id")
+        pk_val = _extract_pk_arg(args, tbl.primary_key)
         if pk_val is None:
             raise CompiledApiError("ERR_MISSING_ID", 400, f"Missing {tbl.primary_key!r}.")
         action = str(ep.action_name or args.get("action_name") or args.get("action") or "").strip()
         if not action:
             raise CompiledApiError("ERR_MISSING_ACTION", 400, "Missing state transition action_name.")
 
-        sp = self._next_savepoint()
-        self.conn.execute(f"SAVEPOINT {sp}")
-        try:
+        with self._savepoint():
             hits = self._fetch_rows(app_obj.app_name, sm.table, where={tbl.primary_key: pk_val})
             if not hits:
                 raise CompiledApiError("ERR_NOT_FOUND", 404, f"Record {pk_val!r} not found in {sm.table}.")
@@ -1265,7 +1381,6 @@ class CompiledWorld:
                     None,
                 )
                 if idemp_target is not None:
-                    self.conn.execute(f"RELEASE SAVEPOINT {sp}")
                     return self._format_success(
                         self._project_row(tbl, existing, hide_prose_embedded=ep.hide_prose_embedded)
                     )
@@ -1304,25 +1419,19 @@ class CompiledWorld:
                 row_ctx=updated,
                 args_ctx=args,
             )
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-        except Exception:
-            self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-            raise
         return self._format_success(self._project_row(tbl, updated, hide_prose_embedded=ep.hide_prose_embedded))
 
     def _exec_batch(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         spec = ep.batch_spec
         if spec is None:
             raise CompiledApiError("ERR_BAD_CONFIG", 500, f"batch_from_collection {ep.name} missing batch_spec.")
-        owner_val = args.get(spec.collection_owner_column) or self.world_ir.owner_profile.email
+        raw_owner = args.get(spec.collection_owner_column)
+        owner_val = self.world_ir.owner_profile.email if (raw_owner is None or raw_owner == "") else raw_owner
         col_tbl = self._table_ir(app_obj.app_name, spec.collection_table)
         parent_tbl = self._table_ir(app_obj.app_name, spec.parent_table)
         child_tbl = self._table_ir(app_obj.app_name, spec.child_table)
 
-        sp = self._next_savepoint()
-        self.conn.execute(f"SAVEPOINT {sp}")
-        try:
+        with self._savepoint():
             items = self._fetch_rows(
                 app_obj.app_name,
                 spec.collection_table,
@@ -1416,13 +1525,10 @@ class CompiledWorld:
             if spec.clear_collection:
                 for item in items:
                     self._delete_row(app_obj.app_name, spec.collection_table, item[col_tbl.primary_key])
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-        except Exception:
-            self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-            raise
-        out = dict(inserted_parent)
-        out["items"] = inserted_children
+        out = self._project_row(parent_tbl, inserted_parent, hide_prose_embedded=ep.hide_prose_embedded)
+        out["items"] = [
+            self._project_row(child_tbl, ch, hide_prose_embedded=ep.hide_prose_embedded) for ch in inserted_children
+        ]
         return self._format_success(out)
 
     def _check_membership_fks(self, app_obj: CompiledApp, spec: Any, container_id: Any, member_id: Any) -> None:
@@ -1461,7 +1567,7 @@ class CompiledWorld:
             raise CompiledApiError("ERR_BAD_CONFIG", 500, f"collection_membership {ep.name} missing membership_spec.")
         tbl = self._table_ir(app_obj.app_name, spec.table)
         container_id = args.get(spec.container_fk)
-        if container_id is None:
+        if container_id is None or container_id == "":
             raise CompiledApiError("ERR_MISSING_CONTAINER", 400, f"Missing {spec.container_fk!r}.")
 
         if spec.action == "list":
@@ -1470,12 +1576,10 @@ class CompiledWorld:
             return self._paginate_and_format(tbl, ep, rows, args)
 
         member_id = args.get(spec.member_fk)
-        if member_id is None:
+        if member_id is None or member_id == "":
             raise CompiledApiError("ERR_MISSING_MEMBER", 400, f"Missing {spec.member_fk!r}.")
 
-        sp = self._next_savepoint()
-        self.conn.execute(f"SAVEPOINT {sp}")
-        try:
+        with self._savepoint():
             self._check_membership_fks(app_obj, spec, container_id, member_id)
             existing = self._fetch_rows(
                 app_obj.app_name,
@@ -1504,8 +1608,9 @@ class CompiledWorld:
                     else:
                         row_data[col.name] = col.default
                 inserted = self._insert_row(app_obj.app_name, spec.table, row_data)
-                self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-                return self._format_success(inserted)
+                return self._format_success(
+                    self._project_row(tbl, inserted, hide_prose_embedded=ep.hide_prose_embedded)
+                )
 
             if not existing:
                 raise CompiledApiError(
@@ -1514,12 +1619,7 @@ class CompiledWorld:
                     f"Membership ({container_id}, {member_id}) not found in {spec.table}.",
                 )
             self._delete_row(app_obj.app_name, spec.table, existing[0][tbl.primary_key])
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
             return self._format_success({"removed": True, spec.container_fk: container_id, spec.member_fk: member_id})
-        except Exception:
-            self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-            raise
 
     def _exec_blob(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         spec = ep.blob_spec
@@ -1538,11 +1638,9 @@ class CompiledWorld:
             hits = self._fetch_rows(app_obj.app_name, spec.table, where={spec.path_column: path})
             if not hits:
                 raise CompiledApiError("ERR_BLOB_NOT_FOUND", 404, f"Blob {path!r} not found.")
-            return self._format_success(hits[0])
+            return self._format_success(self._project_row(tbl, hits[0], hide_prose_embedded=ep.hide_prose_embedded))
 
-        sp = self._next_savepoint()
-        self.conn.execute(f"SAVEPOINT {sp}")
-        try:
+        with self._savepoint():
             if spec.action == "write":
                 path = _check_safe_blob_path(str(args.get("path") or ""))
                 content = str(args.get("content") or "")
@@ -1568,8 +1666,9 @@ class CompiledWorld:
                         else:
                             row_data[col.name] = col.default
                     res_row = self._insert_row(app_obj.app_name, spec.table, row_data)
-                self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-                return self._format_success(res_row)
+                return self._format_success(
+                    self._project_row(tbl, res_row, hide_prose_embedded=ep.hide_prose_embedded)
+                )
 
             if spec.action == "move":
                 src = _check_safe_blob_path(str(args.get("src_path") or ""))
@@ -1583,8 +1682,7 @@ class CompiledWorld:
                 if any(c.name == "updated_at" for c in tbl.columns):
                     updates["updated_at"] = self.world_ir.world_now
                 moved = self._update_row(app_obj.app_name, spec.table, hits[0][tbl.primary_key], updates)
-                self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-                return self._format_success(moved)
+                return self._format_success(self._project_row(tbl, moved, hide_prose_embedded=ep.hide_prose_embedded))
 
             if spec.action == "delete":
                 path = _check_safe_blob_path(str(args.get("path") or ""))
@@ -1592,7 +1690,6 @@ class CompiledWorld:
                 if not hits:
                     raise CompiledApiError("ERR_BLOB_NOT_FOUND", 404, f"Blob {path!r} not found.")
                 self._delete_row(app_obj.app_name, spec.table, hits[0][tbl.primary_key])
-                self.conn.execute(f"RELEASE SAVEPOINT {sp}")
                 return self._format_success({"deleted": True, "path": path})
 
             if spec.action == "attach_to_record":
@@ -1626,7 +1723,15 @@ class CompiledWorld:
                     for col in a_ir.columns:
                         if col.name in att_row:
                             continue
-                        if col.name in ("blob_id", "file_id"):
+                        targets_blob_table = False
+                        if col.foreign_key:
+                            fk_app, fk_tbl = resolve_table_ref(
+                                self.world_ir,
+                                col.foreign_key.rsplit(".", 1)[0],
+                                a_app,
+                            )
+                            targets_blob_table = (fk_app, fk_tbl) == (app_obj.app_name, spec.table)
+                        if col.name in ("blob_id", "file_id", tbl.primary_key) or targets_blob_table:
                             att_row[col.name] = hits[0][tbl.primary_key]
                         elif col.name == spec.path_column:
                             att_row[col.name] = path
@@ -1639,8 +1744,9 @@ class CompiledWorld:
                         else:
                             att_row[col.name] = col.default
                     res_att = self._insert_row(a_app, a_tbl, att_row)
-                    self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-                    return self._format_success(res_att)
+                    return self._format_success(
+                        self._project_row(a_ir, res_att, hide_prose_embedded=ep.hide_prose_embedded)
+                    )
                 updates = {}
                 if any(c.name == "attached_table" for c in tbl.columns):
                     updates["attached_table"] = target_table
@@ -1650,14 +1756,11 @@ class CompiledWorld:
                     res_blob = self._update_row(app_obj.app_name, spec.table, hits[0][tbl.primary_key], updates)
                 else:
                     res_blob = hits[0]
-                self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-                return self._format_success(res_blob)
+                return self._format_success(
+                    self._project_row(tbl, res_blob, hide_prose_embedded=ep.hide_prose_embedded)
+                )
 
             raise CompiledApiError("ERR_UNSUPPORTED_BLOB_ACTION", 400, f"Unknown blob action {spec.action!r}.")
-        except Exception:
-            self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-            self.conn.execute(f"RELEASE SAVEPOINT {sp}")
-            raise
 
     def snapshot_tables(self) -> dict[str, list[dict[str, Any]]]:
         """Return deterministic snapshot of all physical tables sorted by primary key."""

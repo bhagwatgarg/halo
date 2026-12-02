@@ -2,10 +2,11 @@
 
 import re
 from dataclasses import dataclass, field
+from typing import get_args
 
-from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST
+from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches_banlist
 from projects.appworld_ul.compiler.runtime import WorldRuntime
-from projects.appworld_ul.compiler.schema import CompiledTaskSpec, WorldIR
+from projects.appworld_ul.compiler.schema import CompiledTaskSpec, PerturbationOp, WorldIR
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
 
 _IR_JARGON_TOKENS: tuple[str, ...] = (
@@ -19,6 +20,34 @@ _IR_JARGON_TOKENS: tuple[str, ...] = (
     "K_allowed",
     "k_prohibited",
 )
+
+_ALL_IR_JARGON_LOWER: tuple[str, ...] = tuple(
+    dict.fromkeys(tok.lower() for tok in (*_IR_JARGON_TOKENS, *get_args(PerturbationOp)))
+)
+
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_ISO_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+-]+)?\b")
+_COMP_NUM_RE = re.compile(r"(?:<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
+
+
+def _contains_banned_appworld_token(text: str, banned: str) -> bool:
+    if _contains_token_boundary(text, banned):
+        return True
+    b_norm = banned.strip().lower().replace("-", "_").replace(" ", "_")
+    b_parts = [p for p in b_norm.split("_") if p]
+    b_compact = "".join(b_parts)
+    for ident in re.findall(r"[A-Za-z0-9_-]+", text.lower()):
+        i_norm = ident.replace("-", "_")
+        parts = [p for p in i_norm.split("_") if p]
+        if b_compact in parts:
+            return True
+        if len(b_parts) > 1:
+            n_b = len(b_parts)
+            for idx in range(len(parts) - n_b + 1):
+                if parts[idx : idx + n_b] == b_parts:
+                    return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -138,8 +167,8 @@ def lint_compiled_task(
         for comp in re.findall(r"(>=|<=|>|<)", clause):
             if comp not in prompt:
                 report.add("DROPPED_VERBATIM_TOKEN", f"Prompt dropped comparator {comp!r} from clause {clause!r}.")
-        for num in re.findall(r"\b\d+(?:\.\d+)?\b", clause):
-            if num not in prompt:
+        for num in re.findall(r"(?<![0-9.])\d+(?:\.\d+)?(?![0-9.])", clause):
+            if not re.search(rf"(?<![0-9.]){re.escape(num)}(?![0-9.])", prompt):
                 report.add(
                     "DROPPED_VERBATIM_TOKEN", f"Prompt dropped threshold/number {num!r} from clause {clause!r}."
                 )
@@ -148,6 +177,9 @@ def lint_compiled_task(
     allowed_surface = {t.lower() for t in task.coarse_prompt.required_verbatim_tokens} | {
         t.lower() for t in task.coarse_prompt.target_surface_terms
     }
+    clause_surface = " ".join(task.coarse_prompt.required_verbatim_clauses).lower()
+    prompt_norm = re.sub(r"\s+", " ", prompt).strip()
+    prompt_norm_lower = prompt_norm.lower()
     for leak_tok in task.forbidden_leak_tokens:
         if not leak_tok or leak_tok.lower() in allowed_surface:
             continue
@@ -157,33 +189,60 @@ def lint_compiled_task(
                 f"Prompt leaked forbidden distinguishing/K token {leak_tok!r}.",
             )
 
-    # Check if non-confirmation K answers leaked directly into prompt
+    # Check if non-confirmation K answers (full text, clauses, IDs, emails, dates, thresholds) leaked into prompt
     for kp in task.k_allowed:
         if kp.is_confirmation:
             continue
-        for m in re.findall(r"\b[A-Z]{2,5}-\d+\b", kp.answer):
-            if m.lower() not in allowed_surface and _contains_token_boundary(prompt, m):
+        ans_norm = re.sub(r"\s+", " ", kp.answer).strip()
+        if len(ans_norm) >= 8 and ans_norm.lower() in prompt_norm_lower:
+            report.add(
+                "PROMPT_LEAKS_K_OR_WINNING_ATTR",
+                f"Prompt leaked verbatim K_allowed[{kp.item_id}] answer.",
+            )
+            continue
+        for sub_clause in re.split(r"[.;:—]", ans_norm):
+            c_clean = sub_clause.strip()
+            c_words = _WORD_TOKEN_RE.findall(c_clean.lower())
+            if (
+                len(c_words) >= 3
+                and not all(w in allowed_surface for w in c_words)
+                and c_clean.lower() not in clause_surface
+                and c_clean.lower() in prompt_norm_lower
+            ):
                 report.add(
                     "PROMPT_LEAKS_K_OR_WINNING_ATTR",
-                    f"Prompt leaked target record ID {m!r} from K_allowed[{kp.item_id}].",
+                    f"Prompt leaked K_allowed[{kp.item_id}] clause {c_clean!r}.",
                 )
+        for pat in (r"\b[A-Z]{2,5}-\d+\b", _EMAIL_RE.pattern, _ISO_DT_RE.pattern, _COMP_NUM_RE.pattern):
+            for m in re.findall(pat, kp.answer):
+                if m.lower() in allowed_surface or m.lower() in clause_surface:
+                    continue
+                if _contains_token_boundary(prompt, m):
+                    report.add(
+                        "PROMPT_LEAKS_K_OR_WINNING_ATTR",
+                        f"Prompt leaked token {m!r} from K_allowed[{kp.item_id}].",
+                    )
 
-    # 3. IR-jargon & AppWorld banlist guard
+    # 3. Case-insensitive IR-jargon & AppWorld banlist guard across prompt + K
     texts_to_scan = (
         [prompt]
         + [k.question for k in (*task.k_allowed, *task.k_prohibited)]
         + [k.answer for k in (*task.k_allowed, *task.k_prohibited)]
     )
     for txt in texts_to_scan:
-        for jargon in _IR_JARGON_TOKENS:
-            if jargon in txt:
+        txt_lower = txt.lower()
+        for jargon in _ALL_IR_JARGON_LOWER:
+            if jargon in txt_lower:
                 report.add("IR_JARGON_LEAK", f"Internal compiler jargon {jargon!r} appeared in user-facing text.")
+        for banned in APPWORLD_BANLIST:
+            if _contains_banned_appworld_token(txt, banned):
+                report.add(
+                    "APPWORLD_BANLIST_LEAK",
+                    f"User-facing text references banned AppWorld name {banned!r}.",
+                )
     for app in task.world_ir.apps:
-        if app.name.lower() in APPWORLD_BANLIST:
+        if _matches_banlist(app.name, frozenset()):
             report.add("APPWORLD_BANLIST_LEAK", f"World includes banned AppWorld app name {app.name!r}.")
-    for banned in APPWORLD_BANLIST:
-        if _contains_token_boundary(prompt, banned):
-            report.add("APPWORLD_BANLIST_LEAK", f"Prompt references banned AppWorld name {banned!r}.")
 
     # 4. Re-run Oracle Sandbox #1 on the final prose-hydrated SQLite DB
     if rerun_oracle:

@@ -8,6 +8,7 @@ from projects.appworld_ul.compiler.perturbations import apply_perturbations, bui
 from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
+    LLMClient,
     OfflineTemplateLLM,
     hydrate_db_prose_6b,
     phrase_knowledge_6c,
@@ -1227,7 +1228,7 @@ def _finalize_with_blind_prose(
     *,
     pre_6b_world: WorldIR,
     post_6b_world: WorldIR,
-    llm: OfflineTemplateLLM,
+    llm: LLMClient,
 ) -> CompiledTaskSpec:
     # 6A Prompt Writer receives ONLY CoarsePromptSpec
     prompt_text = write_prompt_6a(candidate.coarse_prompt, llm)
@@ -1256,9 +1257,14 @@ def _finalize_with_blind_prose(
     return final_task
 
 
-def compile_reference_suite(*, seed: int = 42, split: str = "train_synth") -> list[CompiledTaskSpec]:
+def compile_reference_suite(
+    *,
+    seed: int = 42,
+    split: str = "train_synth",
+    llm: LLMClient | None = None,
+) -> list[CompiledTaskSpec]:
     """Compile a full reference suite spanning all 3 worlds, 8 workflows (W1-W8), and all UL operators."""
-    llm = OfflineTemplateLLM()
+    active_llm: LLMClient = llm if llm is not None else OfflineTemplateLLM()
     raw_worlds = {
         "deskops": build_deskops_studio_world(),
         "clinic": build_clinic_ops_world(),
@@ -1272,7 +1278,7 @@ def compile_reference_suite(*, seed: int = 42, split: str = "train_synth") -> li
         val_rep = validate_world_ir(w)
         if not val_rep.ok:
             raise AssertionError(f"World {name} failed consistency check: {val_rep.issues}")
-        hyd = hydrate_db_prose_6b(w, llm)
+        hyd = hydrate_db_prose_6b(w, active_llm)
         hydrated_worlds[name] = hyd
         pool.register_world(hyd)
 
@@ -1705,7 +1711,7 @@ def compile_reference_suite(*, seed: int = 42, split: str = "train_synth") -> li
                         cand,
                         pre_6b_world=pre_6b_worlds[w_key],
                         post_6b_world=hydrated_worlds[w_key],
-                        llm=llm,
+                        llm=active_llm,
                     )
                 )
 
@@ -1727,7 +1733,7 @@ def compile_reference_suite(*, seed: int = 42, split: str = "train_synth") -> li
                     cand,
                     pre_6b_world=pre_6b_worlds[w_key],
                     post_6b_world=hydrated_worlds[w_key],
-                    llm=llm,
+                    llm=active_llm,
                 )
             )
 

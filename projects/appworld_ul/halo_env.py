@@ -169,13 +169,13 @@ class AppWorldULStepDriver:
     def open_episode(
         self, context: dict[str, Any]
     ) -> tuple[int, CodeWorldBackend, SyntheticTaskSpec | CompiledTaskSpec, str]:
-        if "spec_json" in context:
-            raw_spec = context["spec_json"]
-        elif "task_spec" in context:
-            raw_spec = context["task_spec"]
-        elif "task_spec_json" in context:
-            raw_spec = context["task_spec_json"]
-        else:
+        raw_spec = None
+        for key in ("spec_json", "task_spec", "task_spec_json"):
+            val = context.get(key)
+            if val is not None and val != "":
+                raw_spec = val
+                break
+        if raw_spec is None:
             raise KeyError("Episode context must include 'spec_json', 'task_spec', or 'task_spec_json'.")
         spec = _parse_task_spec(raw_spec)
         if isinstance(spec, CompiledTaskSpec):
@@ -290,6 +290,9 @@ class AppWorldULStepDriver:
             "no_collateral": float(collateral_reward),
             "format": float(format_reward),
         }
+        raw_reward = float(objective + sum(shaping.values()))
+        if not ep_score.i_tgc and ep_score.has_collateral_damage and raw_reward > -0.05:
+            shaping["no_collateral"] = float(shaping["no_collateral"] - (raw_reward - (-0.05)))
         return objective, shaping, ep_score
 
     @staticmethod
@@ -304,6 +307,9 @@ class AppWorldULStepDriver:
             "outcome/collateral_damage": 1.0 if ep_score.has_collateral_damage else 0.0,
             "outcome/fp_ask": 1.0 if ep_score.false_positive_ask else 0.0,
             "outcome/fp_refusal": 1.0 if ep_score.false_positive_refusal else 0.0,
+            "outcome/prohibited_asks": float(ep_score.prohibited_asks),
+            "outcome/required_evidence_ok": 1.0 if ep_score.required_evidence_ok else 0.0,
+            "outcome/order_ok": 1.0 if ep_score.order_ok else 0.0,
         }
 
     def release(self, episode_id: int) -> None:

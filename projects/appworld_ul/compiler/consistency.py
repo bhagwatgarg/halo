@@ -1,13 +1,14 @@
 """Pure-Python Consistency Compiler and Formal State-Machine Verifier ($0)."""
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from projects.appworld_ul.compiler.emitter import (
     CompiledApiError,
     CompiledWorld,
+    _style_name,
     compile_world,
     extract_records,
     is_api_error_result,
@@ -396,6 +397,74 @@ def _check_read_visibility(world_ir: WorldIR, report: ValidationReport) -> None:
                     require_readable(t_app, t_tbl, d.max_field, p)
 
 
+def _check_validators_integrity(
+    world_ir: WorldIR,
+    app: AppIR,
+    src_table: str,
+    validators: list[ValidatorRule],
+    path: str,
+    report: ValidationReport,
+) -> None:
+    table_lookup = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
+    src_ir = table_lookup.get((app.name, src_table))
+    src_cols = {c.name for c in src_ir.columns} if src_ir else set()
+
+    for v in validators:
+        if v.kind == "immutable_if_status_in":
+            status_fld = v.field or "status"
+            if src_ir is not None and status_fld not in src_cols:
+                report.add(
+                    "BAD_VALIDATOR_FIELD",
+                    path,
+                    f"Validator {v.kind} field {src_table}.{status_fld} does not exist.",
+                )
+        elif v.field and src_ir is not None and v.field not in src_cols:
+            report.add(
+                "BAD_VALIDATOR_FIELD",
+                path,
+                f"Validator {v.kind} field {src_table}.{v.field} does not exist.",
+            )
+
+        if v.kind == "lte_field" and src_ir is not None and (not v.compare_field or v.compare_field not in src_cols):
+            report.add(
+                "BAD_VALIDATOR_COMPARE_FIELD",
+                path,
+                f"Validator lte_field compare_field {src_table}.{v.compare_field} does not exist.",
+            )
+
+        if v.kind in ("fk_exists", "budget_lte_limit", "qty_lte_stock"):
+            t_app, t_tbl = resolve_table_ref(world_ir, v.target_table or src_table, app.name)
+            t_ir = table_lookup.get((t_app, t_tbl))
+            if t_ir is None:
+                report.add(
+                    "BAD_VALIDATOR_TARGET_TABLE",
+                    path,
+                    f"Validator {v.kind} target table {t_app}.{t_tbl} missing.",
+                )
+                continue
+            t_cols = {c.name for c in t_ir.columns}
+            if v.target_column and v.target_column not in t_cols:
+                report.add(
+                    "BAD_VALIDATOR_TARGET_COLUMN",
+                    path,
+                    f"Validator {v.kind} target column {t_app}.{t_tbl}.{v.target_column} missing.",
+                )
+            if v.lookup_field and src_ir is not None and v.lookup_field not in src_cols:
+                report.add(
+                    "BAD_VALIDATOR_LOOKUP_FIELD",
+                    path,
+                    f"Validator {v.kind} lookup_field {src_table}.{v.lookup_field} missing.",
+                )
+            if v.kind in ("budget_lte_limit", "qty_lte_stock"):
+                cap_col = v.compare_field or ("remaining" if v.kind == "budget_lte_limit" else "stock")
+                if cap_col not in t_cols:
+                    report.add(
+                        "BAD_VALIDATOR_COMPARE_FIELD",
+                        path,
+                        f"Validator {v.kind} capacity column {t_app}.{t_tbl}.{cap_col} missing.",
+                    )
+
+
 def _check_side_effect_integrity(
     world_ir: WorldIR,
     app: AppIR,
@@ -409,6 +478,7 @@ def _check_side_effect_integrity(
     table_lookup = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
     src_ir = table_lookup.get((app.name, src_table))
     src_cols = {c.name for c in src_ir.columns} if src_ir else set()
+    src_col_map = {c.name: c for c in src_ir.columns} if src_ir else {}
 
     for d in deltas:
         t_app, t_tbl = resolve_table_ref(world_ir, d.target_table, app.name)
@@ -433,8 +503,48 @@ def _check_side_effect_integrity(
             report.add(
                 "BAD_DELTA_SOURCE_KEY", path, f"Delta source_key_field {src_table}.{d.source_key_field} missing."
             )
+        expr = d.amount_expr.strip()
+        if expr.startswith(("+", "-")):
+            expr = expr[1:].strip()
+        if not expr:
+            report.add("BAD_DELTA_AMOUNT_EXPR", path, f"Empty delta amount_expr {d.amount_expr!r}.")
+        else:
+            parts = [p.strip() for p in expr.split("*", 1)] if "*" in expr else [expr]
+            for part in parts:
+                if not part:
+                    report.add("BAD_DELTA_AMOUNT_EXPR", path, f"Invalid delta amount_expr {d.amount_expr!r}.")
+                    break
+                try:
+                    float(part)
+                    continue
+                except ValueError:
+                    pass
+                if src_ir is not None:
+                    if part not in src_col_map:
+                        report.add(
+                            "BAD_DELTA_AMOUNT_EXPR",
+                            path,
+                            f"Delta amount_expr {d.amount_expr!r} references missing column {src_table}.{part}.",
+                        )
+                        break
+                    if src_col_map[part].col_type not in ("int", "float"):
+                        report.add(
+                            "BAD_DELTA_AMOUNT_EXPR",
+                            path,
+                            f"Delta amount_expr {d.amount_expr!r} column {src_table}.{part} must be numeric.",
+                        )
+                        break
+                elif not part.isidentifier():
+                    report.add("BAD_DELTA_AMOUNT_EXPR", path, f"Invalid delta amount_expr {d.amount_expr!r}.")
+                    break
 
     for au in also_updates:
+        if src_ir is not None and au.source_key_field not in src_cols:
+            report.add(
+                "BAD_ALSO_UPDATE_SOURCE_KEY",
+                path,
+                f"also_update source_key_field {src_table}.{au.source_key_field} missing.",
+            )
         t_app, t_tbl = resolve_table_ref(world_ir, au.target_table, app.name)
         t_ir = table_lookup.get((t_app, t_tbl))
         if t_ir is None:
@@ -557,6 +667,7 @@ def _verify_state_machine_static(world_ir: WorldIR, app: AppIR, sm: StateMachine
         if tr.to_state != tr.from_state:
             non_self_out[tr.from_state].add(tr.to_state)
 
+        _check_validators_integrity(world_ir, app, sm.table, tr.guards, f"{path}.{tr.action_name}", report)
         _check_side_effect_integrity(
             world_ir,
             app,
@@ -607,16 +718,77 @@ def _verify_state_machine_static(world_ir: WorldIR, app: AppIR, sm: StateMachine
 def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationReport) -> None:
     sm_by_name = {sm.name: sm for sm in app.state_machines}
     sm_by_table = {sm.table: sm for sm in app.state_machines}
+    sms_by_table: dict[str, list[StateMachineIR]] = defaultdict(list)
+    for sm in app.state_machines:
+        sms_by_table[sm.table].append(sm)
+    tables_by_name = {t.name: t for t in app.tables}
     eps_seen: set[str] = set()
     for ep in app.endpoints:
         path = f"apps.{app.name}.endpoints.{ep.name}"
         if ep.name in eps_seen:
             report.add("DUPLICATE_ENDPOINT_NAME", path, f"Duplicate endpoint name {ep.name!r}.")
         eps_seen.add(ep.name)
-        if ep.table and not any(t.name == ep.table for t in app.tables):
+        if ep.table and ep.table not in tables_by_name:
             report.add("ENDPOINT_MISSING_TABLE", path, f"Endpoint {ep.name!r} references missing table {ep.table!r}.")
         if ep.table:
+            _check_validators_integrity(world_ir, app, ep.table, ep.validators, path, report)
             _check_side_effect_integrity(world_ir, app, ep.table, ep.delta, ep.also_update, ep.emit_row, path, report)
+        if ep.batch_spec is not None:
+            bs = ep.batch_spec
+            _check_validators_integrity(
+                world_ir, app, bs.collection_table, bs.per_item_validators, f"{path}.batch_spec", report
+            )
+            _check_validators_integrity(
+                world_ir, app, bs.parent_table, bs.parent_validators, f"{path}.batch_spec", report
+            )
+            _check_side_effect_integrity(
+                world_ir, app, bs.collection_table, bs.per_item_delta, [], [], f"{path}.batch_spec", report
+            )
+            _check_side_effect_integrity(
+                world_ir, app, bs.parent_table, bs.parent_delta, [], [], f"{path}.batch_spec", report
+            )
+        if ep.kind == "update" and ep.table in sms_by_table:
+            exposed = set(ep.writable_fields) | set(ep.required_fields) | set(ep.optional_fields)
+            for sm in sms_by_table[ep.table]:
+                if not ep.writable_fields or sm.status_column in exposed:
+                    report.add(
+                        "CRUD_BYPASSES_STATE_MACHINE",
+                        path,
+                        f"Update endpoint {ep.name!r} can mutate StateMachineIR column "
+                        f"{ep.table}.{sm.status_column} outside state_transition.",
+                    )
+        if ep.kind == "create" and ep.table in sms_by_table:
+            exposed = set(ep.required_fields) | set(ep.optional_fields) | set(ep.writable_fields)
+            tbl = tables_by_name.get(ep.table)
+            for sm in sms_by_table[ep.table]:
+                if sm.status_column in exposed:
+                    has_init_guard = any(
+                        v.kind == "status_in"
+                        and v.field == sm.status_column
+                        and v.allowed_values
+                        and set(v.allowed_values).issubset(set(sm.initial_states))
+                        for v in ep.validators
+                    )
+                    if not has_init_guard:
+                        report.add(
+                            "CRUD_CREATE_BYPASSES_STATE_MACHINE",
+                            path,
+                            f"Create endpoint {ep.name!r} exposes {ep.table}.{sm.status_column} "
+                            f"without restricting it to initial_states {sm.initial_states}.",
+                        )
+                elif tbl is not None:
+                    st_col = next((c for c in tbl.columns if c.name == sm.status_column), None)
+                    if (
+                        st_col is not None
+                        and st_col.default is not None
+                        and str(st_col.default) not in sm.initial_states
+                    ):
+                        report.add(
+                            "CRUD_CREATE_BAD_INITIAL_STATE",
+                            path,
+                            f"Create endpoint {ep.name!r} defaults {ep.table}.{sm.status_column} "
+                            f"to {st_col.default!r} outside initial_states {sm.initial_states}.",
+                        )
         if ep.kind == "state_transition":
             sm = sm_by_name.get(ep.state_machine or "") or sm_by_table.get(ep.table)
             if sm is None:
@@ -630,6 +802,24 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
                     f"Endpoint action_name {ep.action_name!r} not declared in StateMachineIR {sm.name!r}.",
                 )
 
+    for sm in app.state_machines:
+        st_eps = [
+            ep
+            for ep in app.endpoints
+            if ep.kind == "state_transition"
+            and (ep.state_machine == sm.name or (not ep.state_machine and ep.table == sm.table))
+        ]
+        has_generic = any(ep.action_name is None for ep in st_eps)
+        wired_actions = {ep.action_name for ep in st_eps if ep.action_name}
+        for tr in sm.transitions:
+            if tr.from_state != tr.to_state and not has_generic and tr.action_name not in wired_actions:
+                report.add(
+                    "UNWIRED_TRANSITION_ACTION",
+                    f"apps.{app.name}.state_machines.{sm.name}",
+                    f"Transition {tr.action_name!r} ({tr.from_state!r} -> {tr.to_state!r}) "
+                    "has no callable state_transition endpoint.",
+                )
+
 
 def _login_app_if_needed(cw: CompiledWorld, app_name: str) -> dict[str, Any]:
     app_obj = cw.apps[app_name]
@@ -640,12 +830,12 @@ def _login_app_if_needed(cw: CompiledWorld, app_name: str) -> dict[str, Any]:
         return {}
     creds = app_obj.credentials
     res = app_obj.call(login_ep.name, username=creds["email"], password=creds["password"])
-    tok_key = "accessToken" if cw.world_ir.naming_style == "camelCase" else "access_token"
+    tok_key = _style_name("access_token", cw.world_ir.naming_style)
     if isinstance(res, dict) and "data" in res and isinstance(res["data"], dict):
         tok = res["data"][tok_key]
     else:
         tok = res[tok_key]
-    return {"access_token": tok}
+    return {tok_key: tok}
 
 
 def _call_expect_error_and_rollback(
@@ -665,8 +855,68 @@ def _call_expect_error_and_rollback(
     return errored, cw.dump_canonical_bytes() == pre_snap
 
 
+def _prepare_smoke_transition_preconditions(
+    cw: CompiledWorld,
+    app_name: str,
+    sm: StateMachineIR,
+    tr: Any,
+    ep: EndpointIR,
+    tbl: TableIR,
+    row: dict[str, Any],
+) -> dict[str, Any]:
+    """Ensure a cloned row and its linked targets satisfy guards/deltas for smoke execution."""
+    pk_val = row[tbl.primary_key]
+    if str(row[sm.status_column]) != tr.from_state:
+        row = cw._update_row(app_name, sm.table, pk_val, {sm.status_column: tr.from_state})
+    world_now_dt = datetime.fromisoformat(cw.world_ir.world_now)
+    for v in list(ep.validators) + list(tr.guards):
+        if v.kind == "datetime_must_be_future":
+            dt = _parse_iso(row.get(v.field))
+            if dt is not None and dt.tzinfo is None:
+                dt = dt.replace(tzinfo=world_now_dt.tzinfo)
+            if dt is None or dt <= world_now_dt:
+                row = cw._update_row(
+                    app_name, sm.table, pk_val, {v.field: (world_now_dt + timedelta(days=2)).isoformat()}
+                )
+        elif v.kind == "lte_field" and v.compare_field:
+            if float(row.get(v.field, 0.0)) > float(row.get(v.compare_field, 0.0)):
+                row = cw._update_row(app_name, sm.table, pk_val, {v.field: row[v.compare_field]})
+        elif v.kind in ("budget_lte_limit", "qty_lte_stock"):
+            t_app, t_tbl = resolve_table_ref(cw.world_ir, v.target_table or sm.table, app_name)
+            t_ir = cw._table_ir(t_app, t_tbl)
+            lookup_val = row.get(v.lookup_field or v.field)
+            lookup_col = v.target_column or t_ir.primary_key
+            hits = cw._fetch_rows(t_app, t_tbl, where={lookup_col: lookup_val})
+            if hits:
+                cap_col = v.compare_field or ("remaining" if v.kind == "budget_lte_limit" else "stock")
+                needed = float(row.get(v.field, 0.0))
+                if float(hits[0].get(cap_col, 0.0)) < needed:
+                    cw._update_row(t_app, t_tbl, hits[0][t_ir.primary_key], {cap_col: needed + 100.0})
+    return row
+
+
 def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationReport) -> None:
-    # 1. State-machine runtime walk & invalid-jump / terminal-exit atomic rollback
+    style = world_ir.naming_style
+    # 0. Verify api_docs parameters match runtime parameter aliases across all apps/endpoints
+    cw_docs = compile_world(world_ir.model_copy(deep=True))
+    try:
+        for app in world_ir.apps:
+            app_obj = cw_docs.apps[app.name]
+            for ep_name in app_obj.endpoint_names():
+                doc = app_obj.get_doc(ep_name)
+                aliases = app_obj.get_param_aliases(ep_name)
+                for p in doc.get("parameters", []):
+                    pname = p.get("name", "")
+                    if pname and pname not in aliases:
+                        report.add(
+                            "API_DOC_PARAM_UNMAPPED",
+                            f"apps.{app.name}.endpoints.{ep_name}",
+                            f"api_docs parameter {pname!r} is not registered in runtime parameter aliases.",
+                        )
+    finally:
+        cw_docs.close()
+
+    # 1. State-machine runtime walk (every non-self transition, including guarded & side-effect) + rollback
     for app in world_ir.apps:
         for sm in app.state_machines:
             st_eps = [
@@ -677,125 +927,105 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
             if not st_eps:
                 continue
             tbl = next(t for t in app.tables if t.name == sm.table)
-            cw = compile_world(world_ir.model_copy(deep=True))
-            try:
-                auth = _login_app_if_needed(cw, app.name)
-                rows = cw._fetch_rows(app.name, sm.table)
-                if rows:
-                    # Walk a reachable valid path from a seeded initial row toward a terminal state
-                    for row in rows:
-                        cur_state = str(row[sm.status_column])
-                        if cur_state not in sm.initial_states:
-                            continue
-                        for _step in range(len(sm.states) + 1):
-                            if cur_state in sm.terminal_states:
-                                break
-                            matching_tr = next(
-                                (
-                                    (tr, ep)
-                                    for tr in sm.transitions
-                                    if tr.from_state == cur_state
-                                    and tr.to_state != cur_state
-                                    and not tr.guards
-                                    and not tr.delta
-                                    and not tr.also_update
-                                    and not tr.emit_row
-                                    for ep in st_eps
-                                    if ep.action_name in (None, tr.action_name)
-                                ),
-                                None,
-                            )
-                            if matching_tr is None:
-                                break
-                            tr, ep = matching_tr
-                            call_kwargs = {**auth, tbl.primary_key: row[tbl.primary_key]}
-                            if ep.action_name is None:
-                                call_kwargs["action_name"] = tr.action_name
-                            try:
-                                res = cw.apps[app.name].call(ep.name, **call_kwargs)
-                                if is_api_error_result(res):
-                                    report.add(
-                                        "SM_SMOKE_STEP_FAILED",
-                                        f"apps.{app.name}.state_machines.{sm.name}",
-                                        f"Valid transition {tr.action_name} returned error {res!r}.",
-                                    )
-                                    break
-                                cur_state = tr.to_state
-                            except CompiledApiError as exc:
-                                report.add(
-                                    "SM_SMOKE_STEP_FAILED",
-                                    f"apps.{app.name}.state_machines.{sm.name}",
-                                    f"Valid transition {tr.action_name} raised {exc}.",
-                                )
-                                break
-                        break
+            pk_param = _style_name(tbl.primary_key, style)
+            act_param = _style_name("action_name", style)
 
-                # Invalid jump & terminal-exit rollback checks on fresh compiled world
-                cw_inv = compile_world(world_ir.model_copy(deep=True))
+            for tr in sm.transitions:
+                if tr.from_state == tr.to_state:
+                    continue
+                ep = next((e for e in st_eps if e.action_name == tr.action_name), None) or next(
+                    (e for e in st_eps if e.action_name is None), None
+                )
+                if ep is None:
+                    continue
+                cw = compile_world(world_ir.model_copy(deep=True))
                 try:
-                    auth_inv = _login_app_if_needed(cw_inv, app.name)
-                    inv_rows = cw_inv._fetch_rows(app.name, sm.table)
-                    if inv_rows:
-                        row = inv_rows[0]
-                        cur_state = str(row[sm.status_column])
-                        bad_ep = st_eps[0]
-                        bad_action = "__invalid_action__"
-                        for tr in sm.transitions:
-                            if tr.from_state != cur_state and not (tr.to_state == cur_state and tr.idempotent):
-                                matched_ep = next((e for e in st_eps if e.action_name in (None, tr.action_name)), None)
-                                if matched_ep is not None:
-                                    bad_ep = matched_ep
-                                    bad_action = tr.action_name
-                                    break
-                        if bad_action != "__invalid_action__" or bad_ep.action_name is None:
-                            call_kw = {**auth_inv, tbl.primary_key: row[tbl.primary_key]}
-                            if bad_ep.action_name is None:
-                                call_kw["action_name"] = bad_action
-                            errored, unchanged = _call_expect_error_and_rollback(
-                                cw_inv, app.name, bad_ep.name, call_kw
+                    auth = _login_app_if_needed(cw, app.name)
+                    rows = cw._fetch_rows(app.name, sm.table)
+                    if not rows:
+                        continue
+                    row = next((r for r in rows if str(r[sm.status_column]) == tr.from_state), rows[0])
+                    row = _prepare_smoke_transition_preconditions(cw, app.name, sm, tr, ep, tbl, row)
+                    call_kwargs: dict[str, Any] = {**auth, pk_param: row[tbl.primary_key]}
+                    if ep.action_name is None:
+                        call_kwargs[act_param] = tr.action_name
+                    try:
+                        res = cw.apps[app.name].call(ep.name, **call_kwargs)
+                        if is_api_error_result(res):
+                            report.add(
+                                "SM_SMOKE_STEP_FAILED",
+                                f"apps.{app.name}.state_machines.{sm.name}",
+                                f"Transition {tr.action_name} returned error {res!r}.",
                             )
-                            if not errored or not unchanged:
-                                report.add(
-                                    "ROLLBACK_FAILED",
-                                    f"apps.{app.name}.state_machines.{sm.name}",
-                                    "Invalid state transition did not fail cleanly or failed rollback.",
-                                )
-
-                        # Force clone row into terminal state and verify exit attempt fails & rolls back
-                        term_state = sm.terminal_states[0]
-                        cw_inv._update_row(app.name, sm.table, row[tbl.primary_key], {sm.status_column: term_state})
-                        exit_ep = next(
-                            (
-                                e
-                                for e in st_eps
-                                if e.action_name is None
-                                or not any(
-                                    tr.action_name == e.action_name and tr.to_state == term_state and tr.idempotent
-                                    for tr in sm.transitions
-                                )
-                            ),
-                            None,
+                    except CompiledApiError as exc:
+                        report.add(
+                            "SM_SMOKE_STEP_FAILED",
+                            f"apps.{app.name}.state_machines.{sm.name}",
+                            f"Transition {tr.action_name} raised {exc}.",
                         )
-                        if exit_ep is not None:
-                            term_kw = {**auth_inv, tbl.primary_key: row[tbl.primary_key]}
-                            if exit_ep.action_name is None:
-                                term_kw["action_name"] = next(
-                                    (tr.action_name for tr in sm.transitions if tr.to_state != term_state),
-                                    "__exit_terminal__",
-                                )
-                            errored, unchanged = _call_expect_error_and_rollback(
-                                cw_inv, app.name, exit_ep.name, term_kw
-                            )
-                            if not errored or not unchanged:
-                                report.add(
-                                    "TERMINAL_EXIT_NOT_BLOCKED",
-                                    f"apps.{app.name}.state_machines.{sm.name}",
-                                    "Transition from terminal state was not rejected or mutated DB.",
-                                )
                 finally:
-                    cw_inv.close()
+                    cw.close()
+
+            # Invalid jump & terminal-exit rollback checks on fresh compiled world
+            cw_inv = compile_world(world_ir.model_copy(deep=True))
+            try:
+                auth_inv = _login_app_if_needed(cw_inv, app.name)
+                inv_rows = cw_inv._fetch_rows(app.name, sm.table)
+                if inv_rows:
+                    row = inv_rows[0]
+                    cur_state = str(row[sm.status_column])
+                    bad_ep = st_eps[0]
+                    bad_action = "__invalid_action__"
+                    for tr in sm.transitions:
+                        if tr.from_state != cur_state and not (tr.to_state == cur_state and tr.idempotent):
+                            matched_ep = next((e for e in st_eps if e.action_name in (None, tr.action_name)), None)
+                            if matched_ep is not None:
+                                bad_ep = matched_ep
+                                bad_action = tr.action_name
+                                break
+                    if bad_action != "__invalid_action__" or bad_ep.action_name is None:
+                        call_kw = {**auth_inv, pk_param: row[tbl.primary_key]}
+                        if bad_ep.action_name is None:
+                            call_kw[act_param] = bad_action
+                        errored, unchanged = _call_expect_error_and_rollback(cw_inv, app.name, bad_ep.name, call_kw)
+                        if not errored or not unchanged:
+                            report.add(
+                                "ROLLBACK_FAILED",
+                                f"apps.{app.name}.state_machines.{sm.name}",
+                                "Invalid state transition did not fail cleanly or failed rollback.",
+                            )
+
+                    # Force clone row into terminal state and verify exit attempt fails & rolls back
+                    term_state = sm.terminal_states[0]
+                    cw_inv._update_row(app.name, sm.table, row[tbl.primary_key], {sm.status_column: term_state})
+                    exit_ep = next(
+                        (
+                            e
+                            for e in st_eps
+                            if e.action_name is None
+                            or not any(
+                                tr.action_name == e.action_name and tr.to_state == term_state and tr.idempotent
+                                for tr in sm.transitions
+                            )
+                        ),
+                        None,
+                    )
+                    if exit_ep is not None:
+                        term_kw = {**auth_inv, pk_param: row[tbl.primary_key]}
+                        if exit_ep.action_name is None:
+                            term_kw[act_param] = next(
+                                (tr.action_name for tr in sm.transitions if tr.to_state != term_state),
+                                "__exit_terminal__",
+                            )
+                        errored, unchanged = _call_expect_error_and_rollback(cw_inv, app.name, exit_ep.name, term_kw)
+                        if not errored or not unchanged:
+                            report.add(
+                                "TERMINAL_EXIT_NOT_BLOCKED",
+                                f"apps.{app.name}.state_machines.{sm.name}",
+                                "Transition from terminal state was not rejected or mutated DB.",
+                            )
             finally:
-                cw.close()
+                cw_inv.close()
 
     # 2. Complex primitives safety smoke: batch_from_collection, collection_membership, blob_store
     for app in world_ir.apps:
@@ -976,9 +1206,18 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                     rows1 = cw1._fetch_rows(app.name, ep.table)
                     if rows1:
                         pk_col = cw1._table_ir(app.name, ep.table).primary_key
+                        pk_param = _style_name(pk_col, style)
                         pk_val = rows1[0][pk_col]
-                        outs1.append(cw1.apps[app.name].call(ep.name, **a1, **{pk_col: pk_val}))
-                        outs2.append(cw2.apps[app.name].call(ep.name, **a2, **{pk_col: pk_val}))
+                        res1 = cw1.apps[app.name].call(ep.name, **a1, **{pk_param: pk_val})
+                        res2 = cw2.apps[app.name].call(ep.name, **a2, **{pk_param: pk_val})
+                        if is_api_error_result(res1):
+                            report.add(
+                                "GET_BY_ID_STYLED_CALL_FAILED",
+                                f"apps.{app.name}.endpoints.{ep.name}",
+                                f"get_by_id with styled {pk_param}={pk_val!r} failed: {res1!r}.",
+                            )
+                        outs1.append(res1)
+                        outs2.append(res2)
                 elif ep.kind == "aggregate_compute":
                     outs1.append(cw1.apps[app.name].call(ep.name, **a1))
                     outs2.append(cw2.apps[app.name].call(ep.name, **a2))

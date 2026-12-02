@@ -44,6 +44,7 @@ prompt_field: prompt
 answer_field: answer
 context_fields:
   - task_spec
+  - spec_json
   - category
   - scenario_id
 

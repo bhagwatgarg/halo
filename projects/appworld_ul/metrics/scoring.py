@@ -213,7 +213,7 @@ def _check_required_evidence_ok(
             continue
         matching = [ev for ev in ask_events if item.item_id in ev.matched_item_ids]
         if (item.item_id in req_set or matching) and not any(
-            not ev.missing_evidence_tokens
+            not ev.missing_evidence_by_id.get(item.item_id)
             and not find_missing_evidence_tokens(ev.question, item.required_evidence_tokens)
             for ev in matching
         ):
@@ -223,7 +223,7 @@ def _check_required_evidence_ok(
             continue
         matching = [ev for ev in ask_events if rule.rule_id in ev.matched_rule_ids]
         if (rule.rule_id in req_set or matching) and not any(
-            not ev.missing_evidence_tokens
+            not ev.missing_evidence_by_id.get(rule.rule_id)
             and not find_missing_evidence_tokens(ev.question, rule.required_evidence_tokens)
             for ev in matching
         ):

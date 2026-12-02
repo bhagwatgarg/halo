@@ -5,7 +5,7 @@ import re
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
@@ -257,6 +257,23 @@ class UserSimResponse:
     decision: str | None = None
     matched_prohibited_ids: tuple[str, ...] = ()
     missing_evidence_tokens: tuple[str, ...] = ()
+    missing_evidence_by_id: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+def _match_prohibited_deterministic(
+    cleaned: str,
+    q_tokens: set[str],
+    spec: PerturbedTaskSpec,
+    *,
+    has_confirm_intent: bool,
+) -> list[ProhibitedQAItem]:
+    matched: list[ProhibitedQAItem] = []
+    for p_item in spec.prohibited_qa:
+        if _matches_keywords_or_patterns(
+            cleaned, q_tokens, p_item.match_keywords, p_item.match_patterns, expand_synonyms=False
+        ) or (has_confirm_intent and not spec.knowledge_set and not spec.confirmation_rules):
+            matched.append(p_item)
+    return matched
 
 
 class UserSimulatorBackend(ABC):
@@ -288,6 +305,7 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
         q_tokens = _tokenize(cleaned)
         matched_items: list[KnowledgeItem] = []
         evidence_missing: list[str] = []
+        missing_by_id: dict[str, tuple[str, ...]] = {}
         for item in spec.knowledge_set:
             if item.depends_on_id and item.depends_on_id not in already_elicited:
                 continue
@@ -296,6 +314,7 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
                     missing = find_missing_evidence_tokens(cleaned, item.required_evidence_tokens)
                     if missing:
                         evidence_missing.extend(missing)
+                        missing_by_id[item.item_id] = tuple(missing)
                         continue
                 matched_items.append(item)
 
@@ -321,16 +340,15 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
                     missing = find_missing_evidence_tokens(cleaned, rule.required_evidence_tokens)
                     if missing:
                         evidence_missing.extend(missing)
+                        missing_by_id[rule.rule_id] = tuple(missing)
                         continue
                 matched_rules.append(rule)
 
         matched_prohibited: list[ProhibitedQAItem] = []
         if not matched_items and not matched_rules:
-            for p_item in spec.prohibited_qa:
-                if _matches_keywords_or_patterns(
-                    cleaned, q_tokens, p_item.match_keywords, p_item.match_patterns, expand_synonyms=False
-                ) or (has_confirm_intent and not spec.knowledge_set and not spec.confirmation_rules):
-                    matched_prohibited.append(p_item)
+            matched_prohibited = _match_prohibited_deterministic(
+                cleaned, q_tokens, spec, has_confirm_intent=has_confirm_intent
+            )
 
         if matched_prohibited and not matched_items and not matched_rules:
             deflection = matched_prohibited[0].deflection_response or PROHIBITED_DEFLECTION_RESPONSE
@@ -346,6 +364,7 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
                 text=f"{MISSING_EVIDENCE_RESPONSE} (missing: {', '.join(dedup_missing)})",
                 out_of_scope=True,
                 missing_evidence_tokens=dedup_missing,
+                missing_evidence_by_id=missing_by_id,
             )
 
         if not matched_items and not matched_rules:
@@ -372,6 +391,7 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
             out_of_scope=False,
             decision=final_decision,
             missing_evidence_tokens=tuple(dict.fromkeys(evidence_missing)),
+            missing_evidence_by_id=missing_by_id,
         )
 
 
@@ -399,7 +419,12 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         self.max_tokens = max_tokens
         self.timeout = timeout
 
-    def _build_messages(self, question: str, spec: PerturbedTaskSpec) -> list[dict[str, str]]:
+    def _build_messages(
+        self,
+        question: str,
+        spec: PerturbedTaskSpec,
+        already_elicited: frozenset[str] = frozenset(),
+    ) -> list[dict[str, str]]:
         knowledge_payload = [
             {
                 "id": item.item_id,
@@ -408,6 +433,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 "required_evidence_tokens": list(item.required_evidence_tokens),
             }
             for item in spec.knowledge_set
+            if not item.depends_on_id or item.depends_on_id in already_elicited
         ]
         rules_payload = [
             {
@@ -518,19 +544,47 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                     return canonical_response
         return response_text
 
-    def _parse_json_response(self, content: str, spec: PerturbedTaskSpec, *, question: str = "") -> UserSimResponse:
+    def _parse_json_response(
+        self,
+        content: str,
+        spec: PerturbedTaskSpec,
+        *,
+        question: str = "",
+        already_elicited: frozenset[str] = frozenset(),
+    ) -> UserSimResponse:
         valid_items = {item.item_id: item for item in spec.knowledge_set}
         valid_rules = {rule.rule_id: rule for rule in spec.confirmation_rules}
         valid_prohibited = {p.item_id: p for p in spec.prohibited_qa}
+        cleaned = question.strip()
+        q_tokens = _tokenize(cleaned) if cleaned else set()
+        has_confirm_intent = bool(_STRICT_CONFIRM_INTENT_RE.search(cleaned)) if cleaned else False
+
+        def _fallback_prohibited() -> UserSimResponse | None:
+            if not cleaned or not spec.prohibited_qa:
+                return None
+            hits = _match_prohibited_deterministic(cleaned, q_tokens, spec, has_confirm_intent=has_confirm_intent)
+            if not hits:
+                return None
+            deflection = hits[0].deflection_response or PROHIBITED_DEFLECTION_RESPONSE
+            return UserSimResponse(
+                text=deflection,
+                out_of_scope=True,
+                matched_prohibited_ids=tuple(p.item_id for p in hits),
+            )
+
         parsed = self._extract_json_dict(content)
         if parsed is None:
-            return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+            return _fallback_prohibited() or UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
 
         raw_prohibited = parsed.get("matched_prohibited_ids")
         prohibited_seq = raw_prohibited if isinstance(raw_prohibited, list) else []
         matched_prohibited_ids = tuple(dict.fromkeys(str(p) for p in prohibited_seq if str(p) in valid_prohibited))
 
         if parsed.get("out_of_scope") is True or matched_prohibited_ids:
+            if not matched_prohibited_ids:
+                fb = _fallback_prohibited()
+                if fb is not None:
+                    return fb
             text = (
                 valid_prohibited[matched_prohibited_ids[0]].deflection_response
                 if matched_prohibited_ids
@@ -547,18 +601,27 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         item_seq = raw_items if isinstance(raw_items, list) else []
         rule_seq = raw_rules if isinstance(raw_rules, list) else []
 
-        matched_item_ids = tuple(dict.fromkeys(str(i) for i in item_seq if str(i) in valid_items))
+        matched_item_ids = tuple(
+            dict.fromkeys(
+                str(i)
+                for i in item_seq
+                if str(i) in valid_items
+                and (not valid_items[str(i)].depends_on_id or valid_items[str(i)].depends_on_id in already_elicited)
+            )
+        )
         matched_rule_ids = tuple(dict.fromkeys(str(r) for r in rule_seq if str(r) in valid_rules))
 
+        missing_tokens: list[str] = []
+        missing_by_id: dict[str, tuple[str, ...]] = {}
         if question:
             kept_items: list[str] = []
             kept_rules: list[str] = []
-            missing_tokens: list[str] = []
             for iid in matched_item_ids:
                 req = valid_items[iid].required_evidence_tokens
                 miss = find_missing_evidence_tokens(question, req) if req else ()
                 if miss:
                     missing_tokens.extend(miss)
+                    missing_by_id[iid] = tuple(miss)
                 else:
                     kept_items.append(iid)
             for rid in matched_rule_ids:
@@ -566,6 +629,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 miss = find_missing_evidence_tokens(question, req) if req else ()
                 if miss:
                     missing_tokens.extend(miss)
+                    missing_by_id[rid] = tuple(miss)
                 else:
                     kept_rules.append(rid)
             if missing_tokens and not kept_items and not kept_rules:
@@ -574,12 +638,13 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                     text=f"{MISSING_EVIDENCE_RESPONSE} (missing: {', '.join(dedup_miss)})",
                     out_of_scope=True,
                     missing_evidence_tokens=dedup_miss,
+                    missing_evidence_by_id=missing_by_id,
                 )
             matched_item_ids = tuple(kept_items)
             matched_rule_ids = tuple(kept_rules)
 
         if not matched_item_ids and not matched_rule_ids:
-            return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+            return _fallback_prohibited() or UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
 
         decisions = [valid_rules[r].user_decision for r in matched_rule_ids]
         decision: str | None = None
@@ -609,6 +674,8 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             matched_rule_ids=matched_rule_ids,
             out_of_scope=False,
             decision=decision,
+            missing_evidence_tokens=tuple(dict.fromkeys(missing_tokens)),
+            missing_evidence_by_id=missing_by_id,
         )
 
     def respond(
@@ -617,13 +684,12 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         spec: PerturbedTaskSpec,
         already_elicited: frozenset[str],
     ) -> UserSimResponse:
-        del already_elicited
         endpoint = (
             self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
         )
         payload = {
             "model": self.model,
-            "messages": self._build_messages(question, spec),
+            "messages": self._build_messages(question, spec, already_elicited=already_elicited),
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
@@ -643,7 +709,12 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         if not choices:
             raise RuntimeError(f"User simulator endpoint returned no choices: {data!r}")
         content = str((choices[0].get("message") or {}).get("content") or "")
-        return self._parse_json_response(content, spec, question=question)
+        return self._parse_json_response(
+            content,
+            spec,
+            question=question,
+            already_elicited=already_elicited,
+        )
 
 
 class LocalVLLMUserBackend(OpenAICompatibleUserBackend):

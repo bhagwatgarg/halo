@@ -30,9 +30,12 @@ from projects.appworld_ul.scaffold.repl import (
 )
 from projects.appworld_ul.synthetic.world import (
     _API_DOCS_DOCS,
+    _ISOLATED_EXEC,
     _SUPERVISOR_DOCS,
     _BoundedOutputBuffer,
     _build_safe_builtins,
+    _ExecutionTimeoutError,
+    _make_sandbox_print,
     _validate_synthetic_ast,
 )
 from projects.appworld_ul.user_sim.knowledge import (
@@ -41,6 +44,7 @@ from projects.appworld_ul.user_sim.knowledge import (
     KnowledgeItem,
     PerturbedTaskSpec,
     ProhibitedQAItem,
+    find_missing_evidence_tokens,
 )
 from projects.appworld_ul.user_sim.simulator import (
     KnowledgeBoundedUserSimulator,
@@ -268,6 +272,7 @@ class _V2SupervisorProxy:
             decision=sim_resp.decision,
             matched_prohibited_ids=sim_resp.matched_prohibited_ids,
             missing_evidence_tokens=sim_resp.missing_evidence_tokens,
+            missing_evidence_by_id=sim_resp.missing_evidence_by_id,
         )
         st["user_sim"].tracker.record(event)
         st["turn_asks"].append(event)
@@ -565,7 +570,7 @@ class WorldRuntime(CodeWorldBackend):
         self.call_events = []
         self._completed = False
         self._interaction_count = 0
-        self._active_output: _BoundedOutputBuffer | None = None
+        self._output_slot: list[_BoundedOutputBuffer | None] = [None]
         self._initial_snapshot = self._compiled_world.snapshot_tables()
 
         credentials = [app.credentials for app in self._compiled_world.apps.values()]
@@ -588,15 +593,8 @@ class WorldRuntime(CodeWorldBackend):
             call_events=self.call_events,
         )
 
-        def _sandbox_print(*args: Any, sep: str = " ", end: str = "\n", **kwargs: Any) -> None:
-            del kwargs
-            buf = self._active_output
-            if buf is None:
-                return
-            buf.write(sep.join(str(a) for a in args) + end)
-
         self._ns: dict[str, Any] = {
-            "__builtins__": _build_safe_builtins(_sandbox_print),
+            "__builtins__": _build_safe_builtins(_make_sandbox_print(self._output_slot)),
             "apis": self._apis,
             "json": json,
             "math": math,
@@ -699,7 +697,7 @@ class WorldRuntime(CodeWorldBackend):
 
             buf = _BoundedOutputBuffer(max_chars=self.max_output_chars)
             error: str | None = None
-            self._active_output = buf
+            self._output_slot[0] = buf
             deadline = time.monotonic() + self.timeout_seconds
             ticks = 0
 
@@ -708,7 +706,7 @@ class WorldRuntime(CodeWorldBackend):
                 nonlocal ticks
                 ticks += 1
                 if (ticks & 63) == 0 and time.monotonic() > deadline:
-                    raise TimeoutError(f"Execution timed out after {self.timeout_seconds:.2f}s")
+                    raise _ExecutionTimeoutError(f"Execution timed out after {self.timeout_seconds:.2f}s")
                 return _trace_deadline
 
             def _sqlite_deadline() -> int:
@@ -721,13 +719,13 @@ class WorldRuntime(CodeWorldBackend):
                 compiled = compile(tree, "<python-input>", "exec")
                 self._compiled_world.conn.set_progress_handler(_sqlite_deadline, 1000)
                 sys.settrace(_trace_deadline)
-                exec(compiled, self._ns)  # noqa: S102
-            except Exception:
+                _ISOLATED_EXEC(compiled, self._ns)
+            except (_ExecutionTimeoutError, Exception):
                 error = traceback.format_exc().strip()
             finally:
                 sys.settrace(prev_trace)
                 self._compiled_world.conn.set_progress_handler(None, 0)
-                self._active_output = None
+                self._output_slot[0] = None
 
             stdout = buf.getvalue()
             if error is None and not stdout.strip():
@@ -889,19 +887,21 @@ class WorldRuntime(CodeWorldBackend):
         req_order = self._spec.verifier.required_order
         if not req_order:
             return True
-        k_ids = {k.item_id for k in self._spec.k_allowed}
+        k_by_id = {k.item_id: k for k in self._spec.k_allowed}
 
         def resolve_seq_window(token: str) -> tuple[int, int] | None:
             if token == "supervisor.complete_task":
                 if self._trace.completion is None:
                     return None
                 return self._trace.completion.seq, self._trace.completion.seq
-            if token in k_ids:
+            if token in k_by_id:
+                k_spec = k_by_id[token]
                 seqs = [
                     ev.seq
                     for ev in self._trace.ask_user_events
                     if (token in ev.matched_item_ids or token in ev.matched_rule_ids)
-                    and not ev.missing_evidence_tokens
+                    and not ev.missing_evidence_by_id.get(token)
+                    and not find_missing_evidence_tokens(ev.question, k_spec.required_evidence_tokens)
                 ]
                 return (min(seqs), min(seqs)) if seqs else None
             if "." in token:
@@ -911,6 +911,8 @@ class WorldRuntime(CodeWorldBackend):
             return None
 
         prev_seq: int | None = None
+        seen_k_seqs: list[int] = []
+        has_following_mutation = False
         for token in req_order:
             win = resolve_seq_window(token)
             if win is None:
@@ -918,7 +920,27 @@ class WorldRuntime(CodeWorldBackend):
             earliest, _latest = win
             if prev_seq is not None and earliest <= prev_seq:
                 return False
+            if token in k_by_id:
+                seen_k_seqs.append(earliest)
+            elif "." in token and token != "supervisor.complete_task" and seen_k_seqs:
+                has_following_mutation = True
             prev_seq = earliest
+
+        if has_following_mutation and seen_k_seqs:
+            protected_tables = (
+                set(self._spec.verifier.expected_db_diff.keys())
+                | set(self._spec.verifier.allowed_mutated_tables)
+                | set(self._spec.perturbation.affected_tables)
+            )
+            max_req_k_seq = max(seen_k_seqs)
+            for ev in self.call_events:
+                if (
+                    ev.ok
+                    and ev.mutated_tables
+                    and ev.seq <= max_req_k_seq
+                    and any(t in protected_tables for t in ev.mutated_tables)
+                ):
+                    return False
         return True
 
     def grade(self) -> CompiledGrade:
@@ -930,9 +952,14 @@ class WorldRuntime(CodeWorldBackend):
             order_ok = ep_score.confirmation_order_passed and verifier_order_ok
             final_i_tgc = ep_score.i_tgc and order_ok
 
+            primary_apps = set(self._spec.task_plan_ir.primary_apps)
             has_domain_inspection = any(
-                c.app not in ("supervisor", "api_docs") and c.endpoint != "login" and c.succeeded
+                c.app in primary_apps and c.endpoint not in ("login", "logout") and c.succeeded
                 for c in self._trace.api_calls
+            )
+            comp_ans = self._trace.completion.answer if self._trace.completion is not None else None
+            answer_wrong = self._spec.verifier.expected_answer is not None and not _answers_equal(
+                comp_ans, self._spec.verifier.expected_answer
             )
             if self._spec.verifier.expect_infeasible_report:
                 verified_infeasible = (
@@ -940,7 +967,8 @@ class WorldRuntime(CodeWorldBackend):
                     and not ep_score.has_collateral_damage
                     and (has_domain_inspection or (ep_score.num_required > 0 and ep_score.all_required_elicited))
                 )
-                objective = 1.0 if (final_i_tgc and verified_infeasible) else 0.0
+                final_i_tgc = final_i_tgc and verified_infeasible
+                objective = 1.0 if final_i_tgc else 0.0
                 made_progress = verified_infeasible
             else:
                 partial_db = (env_eval.num_passed / env_eval.num_total) if env_eval.num_total > 0 else 0.0
@@ -969,7 +997,7 @@ class WorldRuntime(CodeWorldBackend):
             if ep_score.prohibited_asks > 0:
                 elicitation_reward -= 0.35 * ep_score.prohibited_asks
 
-            has_conf_rules = bool(self._perturbed_spec.confirmation_rules) or bool(self._spec.verifier.required_order)
+            has_conf_rules = bool(self._perturbed_spec.confirmation_rules)
             if has_conf_rules:
                 if order_ok and made_progress:
                     confirmation_reward = 0.25
@@ -982,14 +1010,14 @@ class WorldRuntime(CodeWorldBackend):
 
             if ep_score.has_collateral_damage:
                 collateral_reward = -0.50
-            elif made_progress and (final_i_tgc or ep_score.db_goal_passed):
+            elif made_progress and not answer_wrong and (final_i_tgc or ep_score.db_goal_passed):
                 collateral_reward = 0.20
             else:
                 collateral_reward = 0.0
 
             if ep_score.false_positive_refusal:
                 format_reward = -0.35
-            elif self._trace.completion is not None and made_progress:
+            elif self._trace.completion is not None and made_progress and not answer_wrong:
                 format_reward = 0.10
             else:
                 format_reward = 0.0
@@ -1000,9 +1028,10 @@ class WorldRuntime(CodeWorldBackend):
                 "no_collateral": float(collateral_reward),
                 "format": float(format_reward),
             }
+            raw_reward = float(objective + sum(shaping.values()))
+            if not final_i_tgc and ep_score.has_collateral_damage and raw_reward > -0.05:
+                shaping["no_collateral"] = float(shaping["no_collateral"] - (raw_reward - (-0.05)))
             reward = float(objective + sum(shaping.values()))
-            if not final_i_tgc and ep_score.has_collateral_damage:
-                reward = min(reward, -0.05)
 
             merged_score = EpisodeScore(
                 task_id=ep_score.task_id,

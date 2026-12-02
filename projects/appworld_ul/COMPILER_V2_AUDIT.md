@@ -230,3 +230,50 @@ However, adversarial testing across all 6 audit vectors exposed **9 P0 Critical 
 4. **P0 Live-LLM Compiler Pipeline (`V2-AUDIT-05`, `V2-AUDIT-12`)**: Harden `prose.py` JSON extraction for `<think>`/fenced JSON, add `llm_codegen.py` (`LLM -> WorldIR/TaskPlanIR + repair loop`), and generalize `perturbations.py` (exact PK regex, non-numeric `C1`/`U3` rejection, `static_args` dedup, dynamic `C3`).
 5. **P1 Scoring, Linter, Consistency & Halo Alignment (`V2-AUDIT-10`..`V2-AUDIT-18`)**: Fix multi-step/combined `order_ok`, shaping & Halo collateral parity, linter holes, `consistency.py` SM side-effect checks, `Pool` timestamp rebasing/pruning, `blob_store` projection, naive `date_from`, and `grpo_synthetic_template.yaml` `spec_json`.
 6. **P2 Operational Polish (`V2-AUDIT-19`, `V2-AUDIT-20`)**: Clean `C0` `match_keywords`, rollback `_id_counters`, handle `pk=0`, update `unguarded` docs, and emit full v2 `outcome/*` metrics.
+
+---
+
+## 8. Remediation Summary & Verification (`bhagwatgarg/compiler-v2-fixes`)
+
+All **20 verified findings** (`9 P0`, `9 P1`, `2 P2`) have been fixed on `bhagwatgarg/compiler-v2-fixes` (branched off `475d52c2`), all **24** `@pytest.mark.xfail` markers were removed from `projects/appworld_ul/tests/test_compiler_v2_audit.py` with zero weakened assertions, and **2** new offline tests were added covering `compiler/llm_codegen.py` and the live-LLM compiler pipeline.
+
+### Before vs. After Verification
+
+| Check | Before (`475d52c2` Audit Baseline) | After (`bhagwatgarg/compiler-v2-fixes`) |
+|---|---|---|
+| Full `projects/appworld_ul/tests` suite | `125 passed, 24 xfailed` | `151 passed, 0 failed, 0 xfailed, 0 skipped` |
+| `projects/appworld_ul/tests/test_compiler_v2_audit.py` | `9 passed, 24 xfailed` (33 collected) | `35 passed, 0 xfailed` (all 24 reproducers + 9 invariants + 2 offline `llm_codegen` tests) |
+| `ruff check projects/appworld_ul` | Clean | `All checks passed!` (exit 0) |
+| `ruff format --check projects/appworld_ul` | Clean | `54 files already formatted` (exit 0) |
+| `scripts/inspect_compiled_samples.py` (`seed=42`, offline) | `logistics_w6` failed `attach_doc`, `F5`/`U3` ungrounded | `compiled_tasks=13`, `reloaded_rows=13`, `13/13` `proof=True` / `lint=True` |
+
+### Finding Resolution Matrix (`V2-AUDIT-01`..`20`)
+
+| ID | Severity | Status | Primary Fix & Affected Files |
+|---|---|---|---|
+| `V2-AUDIT-01` | P0 | **RESOLVED** | Blocked frame/code/closure/traceback attributes, all single-`_` attributes, `operator` import, and `from ... import _...`; isolated `WorldRuntime.execute` & print slot in `synthetic/world.py`, `compiler/runtime.py` |
+| `V2-AUDIT-02` | P0 | **RESOLVED** | Switched deadline timeout to custom `_ExecutionTimeoutError(BaseException)`, blocked bare `except:` / `except BaseException`, and restored `sys.settrace` cleanly in `finally` (`synthetic/world.py`, `compiler/runtime.py`) |
+| `V2-AUDIT-03` | P0 | **RESOLVED** | Rejected `update`/`create` writes to `StateMachineIR.status_column` both statically in `compiler/consistency.py` and at runtime in `compiler/emitter.py` |
+| `V2-AUDIT-04` | P0 | **RESOLVED** | Registered PK, table columns, batch/membership/aggregate/blob params, and `legacy_param_aliases` in `_build_endpoint_aliases`, aligned `_build_api_doc` naming/parity, and checked runtime signature parity in `compiler/consistency.py` (`compiler/emitter.py`, `compiler/consistency.py`) |
+| `V2-AUDIT-05` | P0 | **RESOLVED** | Added `extract_json_dict` (`<think>` + fenced JSON handling) in `compiler/prose.py`, created `compiler/llm_codegen.py` (`generate_world_ir`, `generate_task_plan_ir`, `compile_world_and_tasks_pipeline`), exported via `compiler/__init__.py`, and threaded `llm` into `compile_reference_suite` (`compiler/reference_worlds.py`) |
+| `V2-AUDIT-06` | P0 | **RESOLVED** | Made `F5_true_abort` mutate DB state so the target operation raises a live error in `compiler/perturbations.py`, and restricted `has_domain_inspection` to `primary_apps` + gated `final_i_tgc` on `verified_infeasible` in `compiler/runtime.py` |
+| `V2-AUDIT-07` | P0 | **RESOLVED** | Rejected non-numeric `U3` targets and recomputed `expected_answer` dynamically against `K`'s cap even when `is_readonly` is true (`compiler/perturbations.py`) |
+| `V2-AUDIT-08` | P0 | **RESOLVED** | Populated `tbl.primary_key` and foreign-key columns targeting `spec.table` in `attach_to_record` (`compiler/emitter.py`), and failed `execute_oracle_and_diff` whenever any `apis.*` call returns an error (`compiler/workflows.py`) |
+| `V2-AUDIT-09` | P0 | **RESOLVED** | Enforced `CASCADE` `depends_on_id` against `already_elicited` and deterministic `prohibited_qa` fallback in `OpenAICompatibleUserBackend` (`user_sim/simulator.py`) |
+| `V2-AUDIT-10` | P1 | **RESOLVED** | Added per-item/per-rule `missing_evidence_by_id` across `scaffold/repl.py`, `metrics/scoring.py`, `user_sim/simulator.py`, `appworld_ul/runtime.py`, `synthetic/world.py`, and `compiler/runtime.py`; protected pre-ask mutating steps and sibling protected-table endpoints in `compiler/workflows.py`, `compiler/perturbations.py`, and `compiler/runtime.py` |
+| `V2-AUDIT-11` | P1 | **RESOLVED** | Gated `confirmation_order` shaping on non-empty `confirmation_rules`, blocked positive `no_collateral`/`format` shaping on wrong answers, and pushed collateral clamp into shaping components for v1 & v2 parity (`compiler/runtime.py`, `halo_env.py`) |
+| `V2-AUDIT-12` | P1 | **RESOLVED** | Used exact token-boundary PK matching in oracle preambles (`compiler/workflows.py`), deduplicated `pk_arg_name` vs `static_args`, rejected non-numeric `C1`, and computed dynamic `C3` discrepancy (`compiler/perturbations.py`) |
+| `V2-AUDIT-13` | P1 | **RESOLVED** | Added numeric boundary regex, case-insensitive IR/`PerturbationOp` jargon detection, `K` leakage detection, and `_`-compound AppWorld banlist matching across `prompt + K` (`compiler/linter.py`) |
+| `V2-AUDIT-14` | P1 | **RESOLVED** | Validated `EndpointIR.validators`, transition `guards`, `DeltaRule.amount_expr`, `AlsoUpdateRule.source_key_field`, and non-self transition reachability statically, and exercised guarded/side-effect transitions in smoke walks (`compiler/consistency.py`) |
+| `V2-AUDIT-15` | P1 | **RESOLVED** | Rebased borrowed timestamps from `source_world_now` onto `target_world.world_now` and pruned dangling cross-app specs (`blob_spec`, `batch_spec`, `membership_spec`, `aggregate_spec`, `validators`, SM side effects) in `compiler/pool.py` |
+| `V2-AUDIT-16` | P1 | **RESOLVED** | Applied `self._project_row(..., hide_prose_embedded=ep.hide_prose_embedded)` to `blob_store` `read`/`write`/`move`/`attach_to_record` and `batch`/`membership` outputs (`compiler/emitter.py`) |
+| `V2-AUDIT-17` | P1 | **RESOLVED** | Normalized naive `date_from`/`date_to` and column timestamps to `world_now` `tzinfo` in `_filter_rows_common` (`compiler/emitter.py`) |
+| `V2-AUDIT-18` | P1 | **RESOLVED** | Added `spec_json` to `configs/grpo_synthetic_template.yaml`, created `configs/grpo_compiled_v2_template.yaml`, and cleanly extracted `spec_json`/`task_spec`/`task_spec_json` in `halo_env.py` |
+| `V2-AUDIT-19` | P2 | **RESOLVED** | Removed bare `primary_pk` from `C0_negative_control` `prohibited_qa.match_keywords` (`compiler/perturbations.py`) |
+| `V2-AUDIT-20` | P2 | **RESOLVED** | Snapshotted/restored `_id_counters` inside `_savepoint`, replaced falsy PK checks with explicit `None`/`""` checks (`pk=0`), updated `unguarded` read `access_token` docs to `required=False` (`compiler/emitter.py`), and emitted `outcome/prohibited_asks`, `outcome/required_evidence_ok`, and `outcome/order_ok` in `halo_env.py` |
+
+### Files Changed on `bhagwatgarg/compiler-v2-fixes`
+- **Modified (19)**: `projects/appworld_ul/COMPILER_V2_AUDIT.md`, `projects/appworld_ul/appworld_ul/runtime.py`, `projects/appworld_ul/compiler/__init__.py`, `projects/appworld_ul/compiler/consistency.py`, `projects/appworld_ul/compiler/emitter.py`, `projects/appworld_ul/compiler/linter.py`, `projects/appworld_ul/compiler/perturbations.py`, `projects/appworld_ul/compiler/pool.py`, `projects/appworld_ul/compiler/prose.py`, `projects/appworld_ul/compiler/reference_worlds.py`, `projects/appworld_ul/compiler/runtime.py`, `projects/appworld_ul/compiler/workflows.py`, `projects/appworld_ul/configs/grpo_synthetic_template.yaml`, `projects/appworld_ul/halo_env.py`, `projects/appworld_ul/metrics/scoring.py`, `projects/appworld_ul/scaffold/repl.py`, `projects/appworld_ul/synthetic/world.py`, `projects/appworld_ul/tests/test_compiler_v2_audit.py`, `projects/appworld_ul/user_sim/simulator.py`.
+- **Added (2)**: `projects/appworld_ul/compiler/llm_codegen.py`, `projects/appworld_ul/configs/grpo_compiled_v2_template.yaml`.
+- **Untouched Protected Paths**: `halo/`, `pyproject.toml`, `uv.lock`, `competition/submission.yaml`, `competition/SUBMISSION.md`.
+

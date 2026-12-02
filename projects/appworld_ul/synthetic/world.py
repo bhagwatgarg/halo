@@ -138,6 +138,11 @@ def evaluate_db_assertions(
 
 _SYN_PROXY_STATE: weakref.WeakKeyDictionary[object, dict[str, Any]] = weakref.WeakKeyDictionary()
 
+
+class _ExecutionTimeoutError(BaseException):
+    """Non-Exception wall-clock timeout signal that cannot be swallowed by ``except Exception``."""
+
+
 _SAFE_STDLIB_MODULES = frozenset(
     {
         "bisect",
@@ -152,7 +157,6 @@ _SAFE_STDLIB_MODULES = frozenset(
         "itertools",
         "json",
         "math",
-        "operator",
         "random",
         "re",
         "statistics",
@@ -162,11 +166,15 @@ _SAFE_STDLIB_MODULES = frozenset(
 
 _FORBIDDEN_SYN_NAMES = frozenset(
     {
+        "BaseException",
+        "BaseExceptionGroup",
+        "_ExecutionTimeoutError",
         "__builtins__",
         "__import__",
         "__loader__",
         "__spec__",
         "_SYN_PROXY_STATE",
+        "_V2_PROXY_STATE",
         "_getframe",
         "breakpoint",
         "compile",
@@ -182,6 +190,59 @@ _FORBIDDEN_SYN_NAMES = frozenset(
         "vars",
     }
 )
+
+_FORBIDDEN_SYN_ATTRS = frozenset(
+    {
+        "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
+        "cr_frame",
+        "cr_code",
+        "cr_origin",
+        "ag_frame",
+        "ag_code",
+        "ag_await",
+        "f_back",
+        "f_locals",
+        "f_globals",
+        "f_builtins",
+        "f_code",
+        "tb_frame",
+        "tb_next",
+        "func_globals",
+        "func_code",
+        "func_closure",
+        "co_consts",
+        "co_names",
+        "co_code",
+        "mro",
+    }
+)
+
+_FORBIDDEN_EXCEPTION_NAMES = frozenset({"BaseException", "BaseExceptionGroup", "_ExecutionTimeoutError"})
+
+
+def _make_isolated_exec() -> Any:
+    """Create a minimal ``exec`` trampoline whose globals contain no host references."""
+    scope: dict[str, Any] = {"__builtins__": {"exec": exec}}
+    exec("def _run_cell(_code, _ns):\n    exec(_code, _ns)\n", scope)
+    return scope["_run_cell"]
+
+
+_ISOLATED_EXEC = _make_isolated_exec()
+
+
+def _make_sandbox_print(output_slot: list["_BoundedOutputBuffer | None"]) -> Any:
+    """Create a sandbox ``print`` helper capturing only ``output_slot`` (never ``self``)."""
+
+    def _sandbox_print(*args: Any, sep: str = " ", end: str = "\n", **kwargs: Any) -> None:
+        del kwargs
+        buf = output_slot[0]
+        if buf is None:
+            return
+        buf.write(sep.join(str(a) for a in args) + end)
+
+    return _sandbox_print
 
 
 class _BoundedOutputBuffer:
@@ -223,7 +284,7 @@ class _BoundedOutputBuffer:
 def _validate_synthetic_ast(tree: ast.AST) -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") or node.attr in _FORBIDDEN_SYN_NAMES:
+            if node.attr.startswith("_") or node.attr in _FORBIDDEN_SYN_NAMES or node.attr in _FORBIDDEN_SYN_ATTRS:
                 raise PermissionError(f"Sandbox forbids accessing attribute {node.attr!r}")
         elif isinstance(node, ast.Name):
             if node.id in _FORBIDDEN_SYN_NAMES:
@@ -239,10 +300,25 @@ def _validate_synthetic_ast(tree: ast.AST) -> None:
             top = node.module.split(".", 1)[0]
             if top not in _SAFE_STDLIB_MODULES:
                 raise PermissionError(f"Sandbox forbids importing module {node.module!r}")
+            for alias in node.names:
+                if (
+                    alias.name.startswith("_")
+                    or alias.name in _FORBIDDEN_SYN_NAMES
+                    or alias.name in _FORBIDDEN_SYN_ATTRS
+                ):
+                    raise PermissionError(f"Sandbox forbids importing private symbol {alias.name!r}")
+        elif isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                raise PermissionError("Sandbox forbids bare 'except:' handlers; catch an Exception subclass.")
+            for sub in ast.walk(node.type):
+                if isinstance(sub, ast.Name) and sub.id in _FORBIDDEN_EXCEPTION_NAMES:
+                    raise PermissionError(f"Sandbox forbids catching {sub.id!r}.")
+                if isinstance(sub, ast.Attribute) and sub.attr in _FORBIDDEN_EXCEPTION_NAMES:
+                    raise PermissionError(f"Sandbox forbids catching {sub.attr!r}.")
 
 
 def _safe_getattr(obj: Any, name: str, *default: Any) -> Any:
-    if name.startswith("_"):
+    if name.startswith("_") or name in _FORBIDDEN_SYN_ATTRS or name in _FORBIDDEN_SYN_NAMES:
         if default:
             return default[0]
         raise AttributeError(f"Access to private attribute {name!r} is forbidden in the REPL sandbox.")
@@ -250,7 +326,7 @@ def _safe_getattr(obj: Any, name: str, *default: Any) -> Any:
 
 
 def _safe_hasattr(obj: Any, name: str) -> bool:
-    if name.startswith("_"):
+    if name.startswith("_") or name in _FORBIDDEN_SYN_ATTRS or name in _FORBIDDEN_SYN_NAMES:
         return False
     return hasattr(obj, name)
 
@@ -258,7 +334,11 @@ def _safe_hasattr(obj: Any, name: str) -> bool:
 def _safe_dir(obj: Any = None) -> list[str]:
     if obj is None:
         return []
-    return [name for name in dir(obj) if not name.startswith("_")]
+    return [
+        name
+        for name in dir(obj)
+        if not name.startswith("_") and name not in _FORBIDDEN_SYN_ATTRS and name not in _FORBIDDEN_SYN_NAMES
+    ]
 
 
 def _safe_type(*args: Any) -> Any:
@@ -279,6 +359,10 @@ def _safe_import(
     top = name.split(".", 1)[0]
     if top not in _SAFE_STDLIB_MODULES:
         raise ImportError(f"Importing module {name!r} is forbidden in the REPL sandbox.")
+    for item in fromlist or ():
+        s_item = str(item)
+        if s_item.startswith("_") or s_item in _FORBIDDEN_SYN_NAMES or s_item in _FORBIDDEN_SYN_ATTRS:
+            raise ImportError(f"Importing private symbol {s_item!r} is forbidden in the REPL sandbox.")
     return __import__(name, globals_, locals_, fromlist, level)
 
 
@@ -639,6 +723,7 @@ class _SyntheticSupervisorProxy:
             decision=sim_resp.decision,
             matched_prohibited_ids=sim_resp.matched_prohibited_ids,
             missing_evidence_tokens=sim_resp.missing_evidence_tokens,
+            missing_evidence_by_id=sim_resp.missing_evidence_by_id,
         )
         st["user_sim"].tracker.record(event)
         st["turn_asks"].append(event)
@@ -797,7 +882,7 @@ class SyntheticCodeWorld(CodeWorldBackend):
         self.raise_on_unsafe_syntax = True
         self.raise_on_unsafe_execution = True
         self._interaction_count = 0
-        self._active_output: _BoundedOutputBuffer | None = None
+        self._output_slot: list[_BoundedOutputBuffer | None] = [None]
 
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         rng = random.Random(world_seed)
@@ -830,15 +915,8 @@ class SyntheticCodeWorld(CodeWorldBackend):
         )
         self._initial_snapshot = snapshot_sqlite_db(self._conn)
 
-        def _sandbox_print(*args: Any, sep: str = " ", end: str = "\n", **kwargs: Any) -> None:
-            del kwargs
-            buf = self._active_output
-            if buf is None:
-                return
-            buf.write(sep.join(str(a) for a in args) + end)
-
         self._ns: dict[str, Any] = {
-            "__builtins__": _build_safe_builtins(_sandbox_print),
+            "__builtins__": _build_safe_builtins(_make_sandbox_print(self._output_slot)),
             "apis": self._apis,
             "json": json,
             "math": math,
@@ -894,7 +972,7 @@ class SyntheticCodeWorld(CodeWorldBackend):
                 )
             buf = _BoundedOutputBuffer(max_chars=self.max_output_chars)
             error: str | None = None
-            self._active_output = buf
+            self._output_slot[0] = buf
             deadline = time.monotonic() + self.timeout_seconds
             ticks = 0
 
@@ -903,7 +981,7 @@ class SyntheticCodeWorld(CodeWorldBackend):
                 nonlocal ticks
                 ticks += 1
                 if (ticks & 63) == 0 and time.monotonic() > deadline:
-                    raise TimeoutError(f"Execution timed out after {self.timeout_seconds:.2f}s")
+                    raise _ExecutionTimeoutError(f"Execution timed out after {self.timeout_seconds:.2f}s")
                 return _trace_deadline
 
             def _sqlite_deadline() -> int:
@@ -916,13 +994,13 @@ class SyntheticCodeWorld(CodeWorldBackend):
                 compiled = compile(tree, "<python-input>", "exec")
                 self._conn.set_progress_handler(_sqlite_deadline, 1000)
                 sys.settrace(_trace_deadline)
-                exec(compiled, self._ns)  # noqa: S102
-            except Exception:
+                _ISOLATED_EXEC(compiled, self._ns)
+            except (_ExecutionTimeoutError, Exception):
                 error = traceback.format_exc().strip()
             finally:
                 sys.settrace(prev_trace)
                 self._conn.set_progress_handler(None, 0)
-                self._active_output = None
+                self._output_slot[0] = None
 
             stdout = buf.getvalue()
             if error is None and not stdout.strip():

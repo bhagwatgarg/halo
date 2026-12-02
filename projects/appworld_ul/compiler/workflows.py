@@ -1,10 +1,13 @@
 """Deterministic TaskPlanIR workflow compiler covering all 8 orthogonal cross-app archetypes (W1-W8)."""
 
+import json
+import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from projects.appworld_ul.compiler.emitter import compile_world
+from projects.appworld_ul.compiler.emitter import compile_world, is_api_error_result
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
     EndpointIR,
@@ -89,6 +92,33 @@ def _repl_preamble(world_ir: WorldIR, apps_to_login: list[str]) -> str:
             "            break",
             "        pg += 1",
             "    return out",
+            "import re as _re",
+            "def _pick_row_from_cols(rows, cols, ans_text):",
+            "    _txt = str(ans_text or '')",
+            (
+                "    _pos = _re.split(r'(?:;\\s*leave\\b|,\\s*not\\b|\\bnot\\b|\\brather\\s+than\\b|\\binstead\\s+of\\b)',"
+                " _txt, maxsplit=1, flags=_re.IGNORECASE)[0]"
+            ),
+            "    for _seg in (_pos, _txt):",
+            "        _best = None",
+            "        for _r in rows:",
+            "            for _col in cols:",
+            "                _val_s = str(_r.get(_col, '') or '')",
+            "                if not _val_s:",
+            "                    continue",
+            (
+                "                _m = _re.search(r'(?<![A-Za-z0-9_])' + _re.escape(_val_s) +"
+                " r'(?![A-Za-z0-9_]|(?:\\.[A-Za-z0-9_]))', _seg)"
+            ),
+            "                if _m is not None:",
+            "                    _score = (_m.start(), -len(_val_s))",
+            "                    if _best is None or _score < _best[0]:",
+            "                        _best = (_score, _r)",
+            "        if _best is not None:",
+            "            return _best[1]",
+            "    raise StopIteration('No matching record in answer: ' + _txt)",
+            "def _pick_row_from_answer(rows, pk_col, ans_text):",
+            "    return _pick_row_from_cols(rows, (pk_col,), ans_text)",
             "vars_ = {}",
         ]
     )
@@ -393,14 +423,31 @@ def execute_oracle_and_diff(
                 captured_answer = answer
                 return {"message": "ok"}
 
+        class _CheckedAppProxy:
+            def __init__(self, target_app: Any) -> None:
+                self._target = target_app
+
+            def __getattr__(self, ep_name: str) -> Any:
+                fn = getattr(self._target, ep_name)
+
+                def _checked_call(**kwargs: Any) -> Any:
+                    res = fn(**kwargs)
+                    if is_api_error_result(res):
+                        raise WorkflowCompileError(
+                            f"Oracle call {self._target.app_name}.{ep_name} returned error payload: {res!r}"
+                        )
+                    return res
+
+                return _checked_call
+
         class _Apis:
             supervisor = _Sup()
             api_docs = _ApiDocs()
 
             def __getattr__(self, name: str) -> Any:
-                return cw.apps[name]
+                return _CheckedAppProxy(cw.apps[name])
 
-        exec_ns: dict[str, Any] = {"apis": _Apis()}
+        exec_ns: dict[str, Any] = {"apis": _Apis(), "json": json, "math": math, "re": re}
         stripped = oracle_code.strip()
         if stripped.startswith("```"):
             lines = stripped.splitlines()
@@ -459,13 +506,19 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     preamble = _repl_preamble(world_ir, apps_needed)
     step_lines: list[str] = [preamble]
     pre_mutate_lines: list[str] = []
+    earlier_mutate_lines: list[str] = []
     mutate_indices = [i for i, s in enumerate(plan.steps) if s.op == "mutate"]
+    first_mutate_idx = mutate_indices[0] if mutate_indices else len(plan.steps)
     last_mutate_idx = mutate_indices[-1] if mutate_indices else len(plan.steps)
     for idx, step in enumerate(plan.steps):
         compiled_lines = _compile_step_lines(world_ir, step)
         step_lines.extend(compiled_lines)
-        if idx < last_mutate_idx and step.op != "complete":
+        if step.op == "complete":
+            continue
+        if idx < first_mutate_idx:
             pre_mutate_lines.extend(compiled_lines)
+        elif idx < last_mutate_idx:
+            earlier_mutate_lines.extend(compiled_lines)
     if not any(s.op == "complete" for s in plan.steps):
         step_lines.append("apis.supervisor.complete_task(status='success')")
 
@@ -527,6 +580,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         "mutate_step": mutate_steps[-1].model_dump() if mutate_steps else None,
         "mutate_steps": [s.model_dump() for s in mutate_steps],
         "pre_mutate_lines": pre_mutate_lines,
+        "earlier_mutate_lines": earlier_mutate_lines,
         "scan_steps": [s.model_dump() for s in scan_steps],
     }
 

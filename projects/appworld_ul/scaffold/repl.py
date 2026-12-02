@@ -1,7 +1,7 @@
 """Data structures and backend interface for the shared Python REPL Code Agent."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,6 +46,7 @@ class AskUserEvent:
     decision: str | None = None
     matched_prohibited_ids: tuple[str, ...] = ()
     missing_evidence_tokens: tuple[str, ...] = ()
+    missing_evidence_by_id: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +60,7 @@ class AskUserEvent:
             "decision": self.decision,
             "matched_prohibited_ids": list(self.matched_prohibited_ids),
             "missing_evidence_tokens": list(self.missing_evidence_tokens),
+            "missing_evidence_by_id": {k: list(v) for k, v in self.missing_evidence_by_id.items()},
         }
 
 
@@ -172,6 +174,7 @@ class EpisodeTrace:
         decision: str | None = None,
         matched_prohibited_ids: Sequence[str] = (),
         missing_evidence_tokens: Sequence[str] = (),
+        missing_evidence_by_id: Mapping[str, Sequence[str]] | None = None,
     ) -> AskUserEvent:
         event = AskUserEvent(
             seq=self.next_seq(),
@@ -184,6 +187,7 @@ class EpisodeTrace:
             decision=decision,
             matched_prohibited_ids=tuple(matched_prohibited_ids),
             missing_evidence_tokens=tuple(missing_evidence_tokens),
+            missing_evidence_by_id={str(k): tuple(v) for k, v in (missing_evidence_by_id or {}).items()},
         )
         self.ask_user_events.append(event)
         return event

@@ -1,5 +1,10 @@
 """Clean-room deterministic AppWorld-UL v2 World & Task Compiler Engine."""
 
+from projects.appworld_ul.compiler.llm_codegen import (
+    compile_world_and_tasks_pipeline,
+    generate_task_plan_ir,
+    generate_world_ir,
+)
 from projects.appworld_ul.compiler.schema import (
     AggregateSpec,
     AlsoUpdateRule,
@@ -80,4 +85,7 @@ __all__ = [
     "VerifierSpec",
     "WorkflowArchetype",
     "WorldIR",
+    "compile_world_and_tasks_pipeline",
+    "generate_task_plan_ir",
+    "generate_world_ir",
 ]

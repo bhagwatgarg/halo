@@ -1,12 +1,63 @@
 """3-Way Blind Prose Isolation (Calls 6A, 6B, 6C) with deterministic OfflineTemplateLLM and OpenAI adapter."""
 
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from typing import Any, Protocol
 
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, KnowledgePairSpec, WorldIR
+from projects.appworld_ul.scaffold.protocol import strip_think_blocks
+
+
+def extract_json_dict(content: str) -> dict[str, Any]:
+    """Extract a JSON object dict from raw, ``<think>``-wrapped, or markdown-fenced LLM output."""
+    text = strip_think_blocks(content or "")
+    candidates: list[str] = []
+    for match in re.finditer(r"```(?:json)?\s*\n?(.*?)```", text, re.DOTALL | re.IGNORECASE):
+        inner = match.group(1).strip()
+        if inner:
+            candidates.append(inner)
+    if text:
+        candidates.append(text)
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+            continue
+        except json.JSONDecodeError:
+            pass
+        for idx, ch in enumerate(candidate):
+            if ch != "{":
+                continue
+            try:
+                parsed, _end = decoder.raw_decode(candidate, idx)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+    preview = repr((content or "")[:200])
+    raise ValueError(f"Failed to parse valid JSON object from LLM output: {preview}")
+
+
+def _complete_json_dict(llm: "LLMClient", *, system: str, user: str, stage: str) -> dict[str, Any]:
+    """Invoke ``llm.complete`` and parse JSON cleanly, retrying once on malformed JSON."""
+    resp_text = llm.complete(system=system, user=user, json_mode=True)
+    try:
+        return extract_json_dict(resp_text)
+    except ValueError as first_exc:
+        repair_sys = (
+            f"{system}\nYour previous response could not be parsed as a JSON object ({first_exc}). "
+            "Respond with ONE valid JSON object only."
+        )
+        retry_text = llm.complete(system=repair_sys, user=user, json_mode=True)
+        try:
+            return extract_json_dict(retry_text)
+        except ValueError as second_exc:
+            raise ValueError(f"{stage} failed to return valid JSON after retry: {second_exc}") from second_exc
 
 
 class LLMClient(Protocol):
@@ -161,12 +212,12 @@ def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
                     "existing_prose": raw_prose.replace("<FILL_PROSE>", "").strip(),
                     "embedded_pairs": embedded_pairs,
                 }
-                resp_text = llm.complete(
+                parsed = _complete_json_dict(
+                    llm,
                     system=sys_msg,
                     user=json.dumps(req_payload, ensure_ascii=False, sort_keys=True),
-                    json_mode=True,
+                    stage="6B_DB_HYDRATION",
                 )
-                parsed = json.loads(resp_text)
                 new_prose = str(parsed.get("prose", "")).strip()
                 # Guarantee verbatim presence of every prose_embedded_fields value
                 for ef, ev in embedded_pairs.items():
@@ -194,12 +245,12 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         "style_clarity": coarse_prompt.style_clarity,
         "style_noise": coarse_prompt.style_noise,
     }
-    resp_text = llm.complete(
+    parsed = _complete_json_dict(
+        llm,
         system=sys_msg,
         user=json.dumps(payload, ensure_ascii=False, sort_keys=True),
-        json_mode=True,
+        stage="6A_PROMPT_WRITER",
     )
-    parsed = json.loads(resp_text)
     prompt = str(parsed.get("prompt", "")).strip()
     if not prompt:
         raise ValueError("Call 6A produced an empty prompt.")
@@ -225,12 +276,12 @@ def phrase_knowledge_6c(
         "verifier_summary": verifier_summary,
         "knowledge_items": [k.model_dump() for k in knowledge_specs],
     }
-    resp_text = llm.complete(
+    parsed = _complete_json_dict(
+        llm,
         system=sys_msg,
         user=json.dumps(payload, ensure_ascii=False, sort_keys=True),
-        json_mode=True,
+        stage="6C_KNOWLEDGE_PHRASER",
     )
-    parsed = json.loads(resp_text)
     by_id = {str(entry["item_id"]): entry for entry in parsed.get("items", []) if "item_id" in entry}
     out: list[KnowledgePairSpec] = []
     for orig in knowledge_specs:
