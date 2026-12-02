@@ -11,11 +11,11 @@ from sqlmodel import Field, Session, SQLModel, create_engine, select
 
 from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_task
 from projects.appworld_ul.appworld_ul.runtime import (
-    DEFAULT_APPWORLD_DATA_ROOT,
     AppWorldCodeBackend,
     load_held_out_task_ids,
     verify_appworld_pins,
 )
+from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
 from projects.appworld_ul.user_sim.simulator import KnowledgeBoundedUserSimulator
 
 
@@ -59,7 +59,7 @@ def test_bug_236_pydantic_schema_under_freezegun() -> None:
 
 
 def test_appworld_dev_load_execute_and_evaluate(tmp_path) -> None:
-    data_root = DEFAULT_APPWORLD_DATA_ROOT
+    data_root = make_isolated_appworld_root(tmp_path)
     dev_ids = load_held_out_task_ids("dev", data_root=data_root)
     assert len(dev_ids) == 57
 
@@ -76,12 +76,13 @@ def test_appworld_dev_load_execute_and_evaluate(tmp_path) -> None:
 
 
 def test_appworld_code_backend_repl_and_db_snapshot(tmp_path) -> None:
-    spec = build_appworld_ul_task("6c2c621_1", "infeasible", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    data_root = make_isolated_appworld_root(tmp_path)
+    spec = build_appworld_ul_task("6c2c621_1", "infeasible", split="dev", data_root=data_root)
     sim = KnowledgeBoundedUserSimulator(spec)
     backend = AppWorldCodeBackend(
         spec,
         sim,
-        data_root=DEFAULT_APPWORLD_DATA_ROOT,
+        data_root=data_root,
         experiment_name=f"pytest_backend_{tmp_path.name}",
     )
     try:

@@ -229,3 +229,72 @@ Per `SynthAPI` (`arXiv:2610.37648`) and `arXiv:2607.20536`, zero-shot transfer r
    - Strip `<think>` blocks before `extract_code_block` and `_parse_json_response`, harden JSON/boundary checks in `OpenAICompatibleUserBackend` and `DeterministicMockUserBackend`, and deduplicate asks + check completion `status` + `succeeded` flags in `metrics/scoring.py`.
 5. **Phase 5 — Operational & Competition Readiness (`AUDIT-BUG-20, 21`)**:
    - Build self-contained `eval_command` script bootstrapping `$TMPDIR` via `setup_appworld.sh`, relocate/align markdown docs per `CLAUDE.md`, and complete `competition/submission.yaml` / `competition/SUBMISSION.md` after GPU training & held-out evaluation.
+
+---
+
+## 8. Remediation Verification & Before/After Distribution
+
+All **12 P0**, **7 P1**, and **3 P2** audit items (`AUDIT-BUG-01..22`) were remediated at root cause on branch `bhagwatgarg/appworld-ul-fixes`. All **25** audit `@pytest.mark.xfail` markers were removed without weakening assertions, **8** additional adversarial/contract invariant tests were added, and pre-audit tests covering superseded buggy behavior were updated and documented below.
+
+### 8.1 Remediation Summary (`AUDIT-BUG-01..22`)
+
+| Bug ID | Severity | Resolution Summary | Modified / Added Files |
+|---|---|---|---|
+| `AUDIT-BUG-01` | P0 | `sqlite3.connect(":memory:", check_same_thread=False)` protected by per-world `threading.RLock`, per-driver `RLock`, and `_driver_id_lock` in `AppWorldULSyntheticEnvironment`. | `synthetic/world.py`, `halo_env.py` |
+| `AUDIT-BUG-02` | P0 | Replaced process-global `contextlib.redirect_stdout`/`redirect_stderr` with isolated `_BoundedOutputBuffer` + per-world safe `print` binding; zero `sys.stdout` mutation. | `synthetic/world.py` |
+| `AUDIT-BUG-03` | P0 | Normalized `export_halo_grpo_jsonl` for homogeneous Arrow/HF JSONL schemas (`answer` as `str`, uniform struct keys in `assertions`, non-null Arrow `infeasibility` sentinel restored on `from_dict`, `where`/`setup_params`/`expected_mutated_rows` JSON strings). Recursive key/type equality (including `NoneType`) verified across exported rows. *(Note: `pyarrow`/`datasets` are not installed in the host `.venv` and sibling `.venv` was kept read-only.)* | `synthetic/world.py`, `synthetic/generator.py`, `user_sim/knowledge.py`, `halo_env.py` |
+| `AUDIT-BUG-04` | P0 | Inserted `_REPO_ROOT` onto `sys.path` before importing `projects.appworld_ul.*` in `train_grpo_wrapper.py`, `generate_synthetic_dataset.py`, and `run_eval.py`. | `scripts/train_grpo_wrapper.py`, `scripts/generate_synthetic_dataset.py`, `scripts/run_eval.py` |
+| `AUDIT-BUG-05` | P0 | Restricted `__builtins__`, blocked private/dunder AST attribute & frame/module escape (`_validate_synthetic_ast`, `_validate_appworld_repl_ast`), and moved proxy internals into module-private `weakref.WeakKeyDictionary` stores (`_SYN_PROXY_STATE`, `_PROXY_STATE`) with `__slots__ = ("__weakref__",)`. | `synthetic/world.py`, `appworld_ul/runtime.py` |
+| `AUDIT-BUG-06` | P0 | Intercepted `apis.supervisor.show_active_task()` in `_SupervisorProxy` to return `spec.perturbed_instruction` instead of `original_instruction`. | `appworld_ul/runtime.py` |
+| `AUDIT-BUG-07` | P0 | Removed all hidden `K` values from `notice_board` and every synthetic DB table on `underspecified`/`compositional` (`0/210` DB leaks) and widened `fleet_maintenance` mileage thresholds (`[8000, 9000, 10000, 11000]`) so every `K` produces distinct assertions. | `synthetic/generator.py` |
+| `AUDIT-BUG-08` | P0 | Added `expected_mutated_rows` negative invariants failing blanket mutations inside `allowed_mutated_tables`, enforced `chemical_name` checks on `lab_reagent_cycle`, and added `answer_equals` assertions across `147/210` synthetic tasks (`0.0%` blanket-mutation bypass). | `synthetic/world.py`, `synthetic/generator.py` |
+| `AUDIT-BUG-09` | P0 | Fixed `_analyze_instruction_apps()` (`0/57` mutated-app mismatches across all 57 AppWorld `dev` tasks), emitted rules across all mutated apps on multi-app tasks (`530b157_*`), and added `scope="disclosure"` confirmation gating for the `18/57` read-only `dev` tasks in `scoring.py`. | `appworld_ul/perturbations.py`, `user_sim/knowledge.py`, `metrics/scoring.py` |
+| `AUDIT-BUG-10` | P0 | Expanded task/scenario slot extraction so `underspecified` has `0/57` empty fallbacks across all 57 `dev` tasks and added genuine read-only privacy-embargo `infeasible` constraints for all `18/57` read-only `dev` tasks. | `appworld_ul/perturbations.py` |
+| `AUDIT-BUG-11` | P0 | Gated all positive shaping in `halo_env.py` behind genuine domain progress / verified infeasibility discovery, penalized FP asks (`-0.15 * n`) and FP refusals (`-0.35`), and ensured 1-turn do-nothing and blind 1-turn `infeasible` refusals score `<= 0.0`. | `halo_env.py` |
+| `AUDIT-BUG-12` | P0 | Implemented `_final_answer(trajectory)`, set class-level `system_prompt = SYSTEM_PROMPT_TEMPLATE`, stripped grading `task_spec`/`task_spec_json` from `trajectory.info["context"]` via `_drop_grading_payload()` + `_strip_context_grading_payload()`, and documented `whitecircle` `view: full` / `view: final` in YAML. | `halo_env.py`, `configs/grpo_synthetic_template.yaml` |
+| `AUDIT-BUG-13` | P1 | Expanded synthetic catalog to **12 clean-room apps / 125 endpoints**, **14 task families** (`4` read-only QA = `28.6%`), `3–5` active apps (`3: 70, 4: 78, 5: 62`), `|K| in {0,1,2,3}`, `100.0%` unique prompts (`210/210` & `420/420`), `20.0%` 3-cue accuracy, removed `compositional` `complete_task(status='fail')` deny leak (`0/57`), and added optional `NebiusParaphraser` (off by default). | `synthetic/apps.py`, `synthetic/generator.py`, `synthetic/paraphraser.py`, `appworld_ul/perturbations.py` |
+| `AUDIT-BUG-14` | P1 | Aligned all synthetic apps to `login(username=..., password=...)`, bare-expression `"Execution successful."` stdout, `api_docs` schemas (`supervisor.ask_user`, `complete_task` `['success', 'fail', 'infeasible']` + `explanation`), and positional+keyword `api_docs` calls. | `synthetic/apps.py`, `synthetic/world.py`, `appworld_ul/runtime.py` |
+| `AUDIT-BUG-15` | P1 | Replaced substring matching and catch-all approval fallback in `DeterministicMockUserBackend` with word-boundary matching + curated `_SEMANTIC_SYNONYM_GROUPS`. | `user_sim/simulator.py` |
+| `AUDIT-BUG-16` | P1 | Hardened `OpenAICompatibleUserBackend._parse_json_response` with `<think>` stripping, `raw_decode` preamble scanning, `list`/`null` guards, `out_of_scope: true` enforcement, ID deduplication, and unmatched-`K` secret sanitization. | `user_sim/simulator.py` |
+| `AUDIT-BUG-17` | P1 | Deduplicated asks per item/rule in `ElicitationTracker`, rejected `status="infeasible"`/`"fail"` across all feasible categories, ignored `succeeded=False` failed API calls for collateral damage, and aligned empty `aggregate_scores([])` defaults (`0.0`). | `user_sim/knowledge.py`, `metrics/scoring.py` |
+| `AUDIT-BUG-18` | P1 | Added `strip_think_blocks()` (closed and unclosed `<think>`) and applied it in `extract_code_block()`. | `scaffold/protocol.py` |
+| `AUDIT-BUG-19` | P1 | Honored `APPWORLD_DATA_ROOT` alongside `APPWORLD_ROOT` in `resolve_appworld_data_root()` and made `--check-appworld-dev-overlap` fail loud (`SystemExit(2)`) when AppWorld data is absent. | `appworld_ul/runtime.py`, `scripts/generate_synthetic_dataset.py` |
+| `AUDIT-BUG-20` | P2 | Added `_preflight_openai_endpoint()` server check and repo-root path resolution in `run_eval.py`. *(Offline mock AppWorld smoke eval exercises mock completion by design without solving AppWorld DB goals.)* | `scripts/run_eval.py` |
+| `AUDIT-BUG-21` | P2 | Documented `$HALO_DATA_ROOT` / `$HALO_SCRATCH` guidance alongside `/tmp` smoke defaults in `grpo_synthetic_template.yaml`; left existing `AUDIT_REPORT.md`/`DESIGN_REVIEW.md` paths intact with `scripts/docs/check_links.sh` passing. | `configs/grpo_synthetic_template.yaml` |
+| `AUDIT-BUG-22` | P2 | Enforced per-cell wall-clock `timeout_seconds` (`sys.settrace` + SQLite `set_progress_handler`), `max_interactions`, and bounded `_BoundedOutputBuffer` truncation without unbounded buffering. | `synthetic/world.py` |
+
+### 8.2 Before-vs-After Data Distribution (`N=210` Synthetic & `57` AppWorld `dev` Base -> `285` UL)
+
+| Metric | Synthetic Before (`N=210`) | Synthetic After (`N=210`, `seed=42`) | AppWorld `dev` Before (`285` UL) | AppWorld `dev` After (`285` UL) |
+|---|---|---|---|---|
+| **Category Balance** | 42 × 5 (`20.0%` each) | **42 × 5 (`20.0%` each)** | 57 × 5 (`20.0%` each) | **57 × 5 (`20.0%` each)** |
+| **Scenarios / Families** | 7 families × 30 tasks | **14 families × 15 tasks** | 19 scenarios × 3 base tasks | **19 scenarios × 3 base tasks** |
+| **Distinct Original Prompts** | `18 / 210` (`8.6%`) | **`210 / 210` (`100.0%`)** | `49 / 57` (`86.0%`) | `49 / 57` (`86.0%`) |
+| **Distinct Perturbed Prompts** | `63 / 210` (`30.0%`; `<=70` at `N=420`) | **`210 / 210` (`100.0%`)**; **`420 / 420` (`100.0%`)** across seeds 42+101 | `234 / 285` (`82.1%`) | **`244 / 285` (`85.6%`)** |
+| **Perturbed Prompt Length (chars)** | min `129`, med `241`, p95 `370`, max `390` | min `140`, med `261`, p95 `443`, max `525` | min `56`, med `268`, p95 `557`, max `648` | min `56`, med `197`, p95 `392`, max `530` |
+| **Perturbed Prompt Length (words)** | min `18`, med `35`, p95 `51`, max `51` | min `20`, med `37`, p95 `61`, max `70` | min `11`, med `40`, p95 `77`, max `94` | min `10`, med `31`, p95 `63`, max `84` |
+| **Top Leading 5-Gram Share** | `30 / 210` (`14.3%`) | **`1 / 210` (`0.5%`)** | `3 / 57` (`5.3%`) | `15 / 285` (`5.3%` across 5 cats) |
+| **3-Cue Lexical Accuracy** | `210 / 210` (`100.0%`) | **`42 / 210` (`20.0%`, random baseline)** | `29/29` vs `0/28` deny leak on `comp` | **`0/57` fail-cue leak on `comp`** |
+| **Oracle Complexity** | `2–3` turns (mean `2.60`), `3–10` calls (mean `7.06`) | `2–3` turns (mean `2.60`), **`4–14` calls (mean `7.64`)** | GT `16–63` LOC (mean `37.2`) | Unchanged base GT |
+| **Active / Touched Apps** | Active `{3: 180, 4: 30}` (`0%` 5-app); touched `{0: 63, 2: 126, 3: 21}` | Active **`{3: 70, 4: 78, 5: 62}`**; touched **`{1: 96, 2: 93, 3: 21}`** | Required `{1: 36, 2: 21}` | `0/57` confirmation app mismatches (`39` mutation / `18` disclosure) |
+| **API / Table Catalog** | `55` endpoints / `7` apps (`6–9`/app) | **`125` endpoints / `12` apps (`9–11`/app, `2–3` tables/app)** | `463` endpoints / `9` apps | `463` endpoints / `9` apps (`supervisor.ask_user` exposed) |
+| **Read-Only QA & `answer_equals`** | `0 / 210` (`0.0%`); `0` `answer_equals` | **`60 / 210` (`28.6%`)** read-only; **`147` `answer_equals` across `147` tasks** | `18 / 57` (`31.6%`) read-only | `18 / 57` read-only (valid `disclosure` confirmation & privacy `infeasible`) |
+| **Knowledge Set Size `\|K\|`** | mean `0.46`, `{0: 126, 1: 72, 2: 12}` | mean **`0.80`**, **`{0: 126, 1: 18, 2: 48, 3: 18}`** | mean `0.48`, `{0: 171, 1: 90, 2: 24}`; `15/57` fallbacks | mean **`0.63`**, **`{0: 171, 1: 48, 2: 66}`**; **`0/57` fallbacks** |
+| **Hidden `K` Leaks in DB / REPL** | `84 / 84` in `notice_board` | **`0 / 84` in `notice_board` (`0 / 210` across all DB tables)** | `show_active_task()` leaked | **`0 / 57` (`show_active_task()` scrubbed; AST + proxy locked)** |
+
+### 8.3 Documented Test Updates
+
+- **AppWorld Auth Parity (`AUDIT-BUG-14`)**: Updated 4 setup snippets from `login(email=...)` to `login(username=...)` (`test_audit_halo_contract.py::test_bug01_sqlite_cross_thread_step_and_release_crash`, `test_audit_adversarial.py::test_bug07_synthetic_notice_board_leaks_hidden_k`, and twice in `test_bug08_synthetic_blanket_mutation_passes_verifier`).
+- **AppWorld `6c2c621_1` Confirmation App (`AUDIT-BUG-09`)**: Updated `test_perturbations.py::test_real_appworld_backend_confirmation_order_and_normal_fp` to assert `file_system` (replacing the pre-audit `simple_note` mis-detection; `6c2c621_1` reads notes from `simple_note` and writes files in `file_system`).
+- **Sibling Worktree Isolation & `APPWORLD_DATA_ROOT` (`AUDIT-BUG-19`)**: Added `make_isolated_appworld_root(tmp_path)` in `tests/conftest.py` and updated `test_appworld_smoke.py`, `test_perturbations.py`, `test_e2e_rollout_and_eval.py`, and `test_synthetic_worlds.py` to honor `resolve_appworld_data_root()` and isolate AppWorld write directories to `tmp_path` (leaving `appworld-ul-v1/.appworld_data` read-only).
+- **`test_bug04` Import Coverage (`AUDIT-BUG-04`)**: Updated `test_audit_halo_contract.py::test_bug04_train_grpo_wrapper_import_without_pythonpath` to execute `import train_grpo_wrapper;` from `cwd=tmp_path` before importing `projects.appworld_ul.halo_env`.
+- **Distribution Snapshot Tests (`test_audit_distribution.py`)**: Updated the 3 pre-fix snapshot tests (`test_synthetic_corpus_210_category_and_family_balance`, `test_appworld_dev_all_57_tasks_perturbation_coverage`, `test_synthetic_cross_seed_prompt_ceiling_quantified`) from recording pre-fix defects (`55` endpoints, `{3,4}` apps, `<=70` prompt ceiling) to asserting the upgraded targets (`>=100` endpoints, `{3,4,5}` active apps, `25–35%` read-only QA, `{0,1,2,3}` `|K|`, `>=85%` cross-seed uniqueness), and strengthened assertions in `test_bug07`, `test_bug08`, `test_bug11`, `test_bug13`, and `test_exported_jsonl_recursive_arrow_schema_and_roundtrip`.
+
+### 8.4 Final Verification Outputs
+
+- **`pytest projects/appworld_ul/tests -v`** (with `APPWORLD_DATA_ROOT=/home/bhagwat/orca/workspaces/halo-private/appworld-ul-v1/projects/appworld_ul/.appworld_data`): **64 passed, 0 failed, 0 xfailed, 0 skipped**.
+- **Lint & Format**: `ruff check projects/appworld_ul` -> `All checks passed!`; `ruff format --check projects/appworld_ul` -> `34 files already formatted`.
+- **Docs Link Check**: `bash scripts/docs/check_links.sh` -> `OK: every relative link, anchor and code reference resolves`.
+- **Overlap Check CLI**: Missing `APPWORLD_DATA_ROOT` exited with code `2`; `APPWORLD_DATA_ROOT=... --num-tasks 210 --seed 42 --check-appworld-dev-overlap` exited `0` with `dev_tasks_checked: 57`, `ngram8_overlap_count: 0`, `clean: true`.
+- **Offline Mock CLI Evals (`run_eval.py`)**: `--suite synthetic --max-tasks 14` achieved `i_tgc=1.0, tgc=1.0, collateral_damage_rate=0.0, confirmation_order_rate=1.0`; `--suite appworld_ul --split dev --max-tasks 2` completed `10` episodes cleanly (`interaction_recall=1.0, interaction_precision=1.0, collateral_damage_rate=0.0`, exit `0`).
+

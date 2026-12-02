@@ -4,17 +4,27 @@
 import argparse
 import json
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_benchmark
-from projects.appworld_ul.appworld_ul.runtime import AppWorldCodeBackend, resolve_appworld_data_root
-from projects.appworld_ul.eval.evaluator import evaluate_suite
-from projects.appworld_ul.scaffold.repl import CodeWorldBackend
-from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, PolicyBackend, ScriptedPolicyBackend
-from projects.appworld_ul.synthetic.generator import build_synthetic_world, generate_synthetic_dataset
-from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
-from projects.appworld_ul.user_sim.simulator import (
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_benchmark  # noqa: E402
+from projects.appworld_ul.appworld_ul.runtime import AppWorldCodeBackend, resolve_appworld_data_root  # noqa: E402
+from projects.appworld_ul.eval.evaluator import evaluate_suite  # noqa: E402
+from projects.appworld_ul.scaffold.repl import CodeWorldBackend  # noqa: E402
+from projects.appworld_ul.scaffold.runner import (  # noqa: E402
+    OpenAICompatiblePolicyBackend,
+    PolicyBackend,
+    ScriptedPolicyBackend,
+)
+from projects.appworld_ul.synthetic.generator import build_synthetic_world, generate_synthetic_dataset  # noqa: E402
+from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec  # noqa: E402
+from projects.appworld_ul.user_sim.simulator import (  # noqa: E402
     DeterministicMockUserBackend,
     KnowledgeBoundedUserSimulator,
     OpenAICompatibleUserBackend,
@@ -106,8 +116,23 @@ def _make_mock_appworld_policy(spec: PerturbedTaskSpec) -> PolicyBackend:
     return ScriptedPolicyBackend(turns)
 
 
+def _preflight_openai_endpoint(base_url: str, label: str) -> None:
+    models_url = f"{base_url.rstrip('/')}/models"
+    req = urllib.request.Request(models_url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"{label} server at {models_url} returned HTTP {resp.status}")
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as exc:
+        raise RuntimeError(f"{label} OpenAI-compatible server is not reachable at {models_url}: {exc}") from exc
+
+
 def main() -> None:
     args = parse_args()
+    if args.policy_backend == "openai":
+        _preflight_openai_endpoint(args.policy_base_url, "Policy")
+    if args.user_sim_backend == "openai":
+        _preflight_openai_endpoint(args.user_sim_base_url, "User simulator")
     user_backend = _build_user_backend(args)
 
     items: list[tuple[PerturbedTaskSpec, Callable[[], CodeWorldBackend]]] = []

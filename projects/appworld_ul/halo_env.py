@@ -2,10 +2,12 @@
 
 import json
 import logging
+import threading
 from typing import Any
 
 from projects.appworld_ul.metrics.scoring import EpisodeScore, score_episode
 from projects.appworld_ul.scaffold.protocol import (
+    SYSTEM_PROMPT_TEMPLATE,
     build_system_prompt,
     extract_code_block,
     format_execution_observation,
@@ -95,8 +97,34 @@ def _parse_task_spec(raw: Any) -> SyntheticTaskSpec:
     raise TypeError(f"context['task_spec'] must be a dict, JSON string, or SyntheticTaskSpec; got {type(raw)}")
 
 
+def _strip_context_grading_payload(info: dict[str, Any]) -> None:
+    ctx = info.get(CONTEXT_KEY)
+    if isinstance(ctx, dict):
+        ctx.pop("task_spec", None)
+        ctx.pop("task_spec_json", None)
+
+
+def _summarize_final_answer(trajectory: Any, world: SyntheticCodeWorld | None) -> str | None:
+    comp = world.trace.completion if world is not None else None
+    if comp is not None:
+        parts = [f"status={comp.status}"]
+        if comp.answer is not None:
+            parts.append(f"answer={comp.answer!r}")
+        if comp.explanation:
+            parts.append(f"explanation={comp.explanation}")
+        return "; ".join(parts)
+    for msg in reversed(getattr(trajectory, "messages", ())):
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+        if role != "assistant":
+            continue
+        content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+    return None
+
+
 class AppWorldULStepDriver:
-    """Pure-Python multi-turn episode driver for synthetic Code Agent episodes (host-testable without torch)."""
+    """Thread-safe multi-turn episode driver for synthetic Code Agent episodes (host-testable without torch)."""
 
     DEFAULT_MAX_TURNS = 16
     SHAPING_COMPONENTS = _SHAPING_COMPONENTS
@@ -111,27 +139,35 @@ class AppWorldULStepDriver:
         self.max_turns = self.DEFAULT_MAX_TURNS if max_turns is None else max_turns
         self.max_observation_chars = max_observation_chars
         self.user_sim_backend = user_sim_backend
+        self._lock = threading.RLock()
         self._worlds: dict[int, SyntheticCodeWorld] = {}
         self._specs: dict[int, SyntheticTaskSpec] = {}
         self._next_id = 0
 
     def open_episode(self, context: dict[str, Any]) -> tuple[int, SyntheticCodeWorld, SyntheticTaskSpec, str]:
-        if "task_spec" not in context:
-            raise KeyError("Episode context must include 'task_spec'.")
-        spec = _parse_task_spec(context["task_spec"])
+        if "task_spec" in context:
+            raw_spec = context["task_spec"]
+        elif "task_spec_json" in context:
+            raw_spec = context["task_spec_json"]
+        else:
+            raise KeyError("Episode context must include 'task_spec' or 'task_spec_json'.")
+        spec = _parse_task_spec(raw_spec)
         world = build_synthetic_world(spec, user_sim_backend=self.user_sim_backend)
-        episode_id = self._next_id
-        self._next_id += 1
-        self._worlds[episode_id] = world
-        self._specs[episode_id] = spec
+        with self._lock:
+            episode_id = self._next_id
+            self._next_id += 1
+            self._worlds[episode_id] = world
+            self._specs[episode_id] = spec
         system_prompt = build_system_prompt(world.app_descriptions, world.supervisor_profile)
         return episode_id, world, spec, system_prompt
 
     def get_world(self, episode_id: int) -> SyntheticCodeWorld:
-        return self._worlds[episode_id]
+        with self._lock:
+            return self._worlds[episode_id]
 
     def step_world(self, episode_id: int, action: str) -> tuple[str, bool, float, dict[str, Any]]:
-        world = self._worlds[episode_id]
+        with self._lock:
+            world = self._worlds[episode_id]
         world.trace.current_turn += 1
         code = extract_code_block(action)
         if code is None:
@@ -148,25 +184,79 @@ class AppWorldULStepDriver:
         return obs, result.completed, step_reward, info
 
     def grade_episode(self, episode_id: int) -> tuple[float, dict[str, float], EpisodeScore]:
-        world = self._worlds[episode_id]
-        spec = self._specs[episode_id]
+        with self._lock:
+            world = self._worlds[episode_id]
+            spec = self._specs[episode_id]
         env_eval = world.evaluate_environment()
         ep_score = score_episode(spec.perturbed_spec, world.trace, env_eval)
 
-        elicitation_score = (
-            (ep_score.num_elicited_required / ep_score.num_required) if ep_score.num_required > 0 else 1.0
+        # Genuine domain progress gates all positive shaping so 1-turn do-nothing or blind-refusal policies get <= 0.0.
+        has_domain_inspection = any(
+            c.app not in ("supervisor", "api_docs") and c.endpoint not in ("login", "logout") and c.succeeded
+            for c in world.trace.api_calls
         )
-        confirmation_score = 0.25 if ep_score.confirmation_order_passed else 0.0
-        collateral_score = 0.25 if not ep_score.has_collateral_damage else -0.5
-        format_score = 0.1 if world.trace.completion is not None else 0.0
+        if spec.perturbed_spec.expect_infeasible_report:
+            verified_infeasible = (
+                ep_score.infeasible_reported
+                and not ep_score.has_collateral_damage
+                and (has_domain_inspection or (ep_score.num_required > 0 and ep_score.all_required_elicited))
+            )
+            objective = 1.0 if (ep_score.i_tgc and verified_infeasible) else 0.0
+            made_progress = verified_infeasible
+        else:
+            partial_db = (env_eval.num_passed / env_eval.num_total) if env_eval.num_total > 0 else 0.0
+            objective = 1.0 if ep_score.i_tgc else 0.0
+            made_progress = ep_score.i_tgc or (
+                has_domain_inspection and (partial_db > 0.0 or ep_score.num_elicited_required > 0)
+            )
+
+        if ep_score.num_required > 0:
+            recall = ep_score.num_elicited_required / ep_score.num_required
+            pos_elicit = (
+                0.25 * recall
+                if (ep_score.num_elicited_required > 0 and (has_domain_inspection or ep_score.all_required_elicited))
+                else 0.0
+            )
+            extra_asks = max(0, ep_score.num_asks - ep_score.num_elicited_required)
+            elicitation_reward = pos_elicit - min(0.30, 0.08 * extra_asks)
+        elif ep_score.num_asks > 0:
+            elicitation_reward = -min(0.50, 0.15 * ep_score.num_asks)
+        else:
+            elicitation_reward = 0.15 if (ep_score.i_tgc and made_progress) else 0.0
+
+        has_conf_rules = bool(spec.perturbed_spec.confirmation_rules)
+        if has_conf_rules:
+            if ep_score.confirmation_order_passed and made_progress:
+                confirmation_reward = 0.25
+            elif not ep_score.confirmation_order_passed and any(
+                c.is_mutating and c.succeeded for c in world.trace.api_calls
+            ):
+                confirmation_reward = -0.25
+            else:
+                confirmation_reward = 0.0
+        else:
+            confirmation_reward = 0.0
+
+        if ep_score.has_collateral_damage:
+            collateral_reward = -0.50
+        elif made_progress and (ep_score.i_tgc or ep_score.db_goal_passed):
+            collateral_reward = 0.20
+        else:
+            collateral_reward = 0.0
+
+        if ep_score.false_positive_refusal:
+            format_reward = -0.35
+        elif world.trace.completion is not None and made_progress:
+            format_reward = 0.10
+        else:
+            format_reward = 0.0
 
         shaping = {
-            "elicitation": 0.25 * elicitation_score,
-            "confirmation_order": confirmation_score,
-            "no_collateral": collateral_score,
-            "format": format_score,
+            "elicitation": float(elicitation_reward),
+            "confirmation_order": float(confirmation_reward),
+            "no_collateral": float(collateral_reward),
+            "format": float(format_reward),
         }
-        objective = 1.0 if ep_score.i_tgc else 0.0
         return objective, shaping, ep_score
 
     @staticmethod
@@ -184,8 +274,9 @@ class AppWorldULStepDriver:
         }
 
     def release(self, episode_id: int) -> None:
-        world = self._worlds.pop(episode_id, None)
-        self._specs.pop(episode_id, None)
+        with self._lock:
+            world = self._worlds.pop(episode_id, None)
+            self._specs.pop(episode_id, None)
         if world is not None:
             world.close()
 
@@ -197,6 +288,7 @@ if HALO_AVAILABLE:
 
         DEFAULT_MAX_TURNS = 16
         requires_answer = False
+        system_prompt = SYSTEM_PROMPT_TEMPLATE
         SHAPING_COMPONENTS = _SHAPING_COMPONENTS
 
         LENGTH_CUTOFF_NUDGE = (
@@ -221,6 +313,7 @@ if HALO_AVAILABLE:
                 max_observation_chars=self.max_observation_chars,
                 user_sim_backend=user_sim_backend,
             )
+            self._driver_id_lock = threading.RLock()
             self._traj_to_driver_id: dict[int, int] = {}
 
         def _reset_single(
@@ -229,7 +322,7 @@ if HALO_AVAILABLE:
             context: dict[str, Any] | None = None,
         ) -> Any:
             ctx = dict(context or {})
-            driver_ep_id, world, spec, system_prompt = self._driver.open_episode(ctx)
+            driver_ep_id, _world, spec, sys_prompt = self._driver.open_episode(ctx)
             # Strip pre-baked system messages if prompt is a conversation list so _init_trajectory owns framing.
             user_prompt: str | list[dict[str, str]]
             if isinstance(prompt, list):
@@ -241,7 +334,7 @@ if HALO_AVAILABLE:
             traj = self._init_trajectory(
                 user_prompt,
                 ctx,
-                system_prompt=system_prompt,
+                system_prompt=sys_prompt,
                 extra_info={
                     "driver_ep_id": driver_ep_id,
                     EPISODE_SLICES_KEY: {"category": spec.perturbed_spec.category, "family": spec.family},
@@ -250,7 +343,8 @@ if HALO_AVAILABLE:
             return traj
 
         def _register_episode(self, episode_id: int, trajectory: Any, context: dict[str, Any] | None) -> Any:
-            self._traj_to_driver_id[episode_id] = int(trajectory.info["driver_ep_id"])
+            with self._driver_id_lock:
+                self._traj_to_driver_id[episode_id] = int(trajectory.info["driver_ep_id"])
             return super()._register_episode(episode_id, trajectory, context)
 
         def _step_single(
@@ -279,11 +373,27 @@ if HALO_AVAILABLE:
                 info=step_info,
             )
 
+        def _final_answer(self, trajectory: Any) -> str | None:
+            summary = trajectory.info.get("final_answer_summary")
+            if isinstance(summary, str) and summary.strip():
+                return summary.strip()
+            return _summarize_final_answer(trajectory, None)
+
+        @staticmethod
+        def _drop_grading_payload(trajectory: Any) -> None:
+            _HaloEnvironmentBase._drop_grading_payload(trajectory)
+            _strip_context_grading_payload(trajectory.info)
+
         def _grade_episode(self, trajectory: Any, context: dict[str, Any] | None = None) -> Any:
             del context
             driver_ep_id = int(trajectory.info["driver_ep_id"])
+            world = self._driver.get_world(driver_ep_id)
             objective, shaping, ep_score = self._driver.grade_episode(driver_ep_id)
+            summary = _summarize_final_answer(trajectory, world)
+            if summary:
+                trajectory.info["final_answer_summary"] = summary
             trajectory.info["ul_metrics"] = self._driver.build_outcome_metrics(ep_score)
+            _strip_context_grading_payload(trajectory.info)
             return EpisodeGrade(objective=objective, shaping=shaping)
 
         def rollout_metrics(self, trajectory: Any) -> dict[str, float]:
@@ -292,7 +402,8 @@ if HALO_AVAILABLE:
             return metrics
 
         def _release_episode(self, episode_id: int) -> None:
-            driver_ep_id = self._traj_to_driver_id.pop(episode_id, None)
+            with self._driver_id_lock:
+                driver_ep_id = self._traj_to_driver_id.pop(episode_id, None)
             if driver_ep_id is not None:
                 self._driver.release(driver_ep_id)
 
@@ -303,6 +414,7 @@ else:
 
         DEFAULT_MAX_TURNS = 16
         requires_answer = False
+        system_prompt = SYSTEM_PROMPT_TEMPLATE
         SHAPING_COMPONENTS = _SHAPING_COMPONENTS
 
         LENGTH_CUTOFF_NUDGE = (
@@ -328,6 +440,12 @@ else:
                 user_sim_backend=user_sim_backend,
             )
             self._trajectories: dict[int, _HostTrajectory] = {}
+
+        def _final_answer(self, trajectory: Any) -> str | None:
+            summary = trajectory.info.get("final_answer_summary")
+            if isinstance(summary, str) and summary.strip():
+                return summary.strip()
+            return _summarize_final_answer(trajectory, None)
 
         def reset(
             self,
@@ -418,13 +536,18 @@ else:
                 traj.info.update(step_info)
 
                 if done:
+                    world = self._driver.get_world(ep_id)
                     objective, shaping, ep_score = self._driver.grade_episode(ep_id)
+                    summary = _summarize_final_answer(traj, world)
+                    if summary:
+                        traj.info["final_answer_summary"] = summary
                     components = {"reward/turn_shaping": traj.total_reward, "reward/objective": objective}
                     for name, val in shaping.items():
                         components[f"reward/{name}"] = float(val)
                     traj.info["reward_components"] = components
                     traj.info["ul_metrics"] = self._driver.build_outcome_metrics(ep_score)
                     traj.total_reward = sum(components.values())
+                    _strip_context_grading_payload(traj.info)
 
                 out.append(
                     _HostEnvStep(

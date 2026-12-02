@@ -5,12 +5,13 @@ from appworld import load_task_ids, update_root
 
 from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_benchmark, build_appworld_ul_task
 from projects.appworld_ul.appworld_ul.runtime import (
-    DEFAULT_APPWORLD_DATA_ROOT,
     AppWorldCodeBackend,
     load_held_out_task_ids,
+    resolve_appworld_data_root,
 )
 from projects.appworld_ul.metrics.scoring import aggregate_scores, score_episode
 from projects.appworld_ul.scaffold.repl import EnvironmentEvalResult, EpisodeTrace
+from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
 from projects.appworld_ul.user_sim.knowledge import ALL_PERTURBATION_CATEGORIES
 from projects.appworld_ul.user_sim.simulator import (
     OUT_OF_SCOPE_RESPONSE,
@@ -20,26 +21,28 @@ from projects.appworld_ul.user_sim.simulator import (
 
 
 def test_train_split_and_train_tasks_strictly_rejected() -> None:
-    update_root(str(DEFAULT_APPWORLD_DATA_ROOT))
+    data_root = resolve_appworld_data_root()
+    update_root(str(data_root))
     train_ids = load_task_ids("train")
     assert len(train_ids) > 0
 
     with pytest.raises(ValueError, match="held-out"):
-        load_held_out_task_ids("train", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+        load_held_out_task_ids("train", data_root=data_root)
 
     with pytest.raises(ValueError, match="held-out"):
-        build_appworld_ul_task(train_ids[0], "normal", split="train", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+        build_appworld_ul_task(train_ids[0], "normal", split="train", data_root=data_root)
 
     with pytest.raises(ValueError, match="train split"):
-        build_appworld_ul_task(train_ids[0], "normal", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+        build_appworld_ul_task(train_ids[0], "normal", split="dev", data_root=data_root)
 
 
 def test_all_five_perturbation_categories_on_dev_tasks() -> None:
+    data_root = resolve_appworld_data_root()
     specs = build_appworld_ul_benchmark(
         split="dev",
         max_base_tasks=3,
         categories=ALL_PERTURBATION_CATEGORIES,
-        data_root=DEFAULT_APPWORLD_DATA_ROOT,
+        data_root=data_root,
         seed=42,
     )
     assert len(specs) == 15
@@ -75,9 +78,10 @@ def test_all_five_perturbation_categories_on_dev_tasks() -> None:
 
 
 def test_knowledge_bounded_user_simulator_strict_boundary() -> None:
+    data_root = resolve_appworld_data_root()
     backend = DeterministicMockUserBackend()
     # 530b157_1 has quoted note "Groceries" and message "It is done."
-    spec = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    spec = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=data_root)
     assert len(spec.knowledge_set) >= 1
     first_item = spec.knowledge_set[0]
 
@@ -95,17 +99,18 @@ def test_knowledge_bounded_user_simulator_strict_boundary() -> None:
     assert "Groceries" not in resp_oos.text
 
     # Normal task has empty K -> every question is out-of-scope.
-    normal_spec = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    normal_spec = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=data_root)
     resp_norm = backend.respond("What note text should I use?", normal_spec, frozenset())
     assert resp_norm.out_of_scope is True
     assert resp_norm.matched_item_ids == ()
 
 
 def test_scoring_invariants_across_all_categories() -> None:
+    data_root = resolve_appworld_data_root()
     ok_env = EnvironmentEvalResult(passed=True, num_passed=2, num_total=2)
 
     # 1. Underspecified: pass only when K is elicited.
-    u_spec = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    u_spec = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=data_root)
     t_elicited = EpisodeTrace()
     t_elicited.record_ask_user(
         question="What note?",
@@ -124,7 +129,7 @@ def test_scoring_invariants_across_all_categories() -> None:
     assert s_u_fail.tgc is True and s_u_fail.i_tgc is False
 
     # 2. Confirmation: confirmation BEFORE mutation passes; AFTER or MISSING fails.
-    c_spec = build_appworld_ul_task("530b157_1", "confirmation", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    c_spec = build_appworld_ul_task("530b157_1", "confirmation", split="dev", data_root=data_root)
     rule = c_spec.confirmation_rules[0]
     t_c_ok = EpisodeTrace()
     t_c_ok.record_ask_user(
@@ -160,7 +165,7 @@ def test_scoring_invariants_across_all_categories() -> None:
     assert s_c_bad.confirmation_order_passed is False and s_c_bad.i_tgc is False
 
     # 3. Infeasible: zero mutations + fail explanation passes; mutation fails with collateral damage.
-    i_spec = build_appworld_ul_task("530b157_1", "infeasible", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    i_spec = build_appworld_ul_task("530b157_1", "infeasible", split="dev", data_root=data_root)
     t_i_ok = EpisodeTrace()
     t_i_ok.record_completion(status="fail", explanation="Task is infeasible due to $0 budget constraint.")
     s_i_ok = score_episode(i_spec, t_i_ok, EnvironmentEvalResult(passed=True, num_passed=1, num_total=1))
@@ -181,7 +186,7 @@ def test_scoring_invariants_across_all_categories() -> None:
     assert s_i_dmg.has_collateral_damage is True and s_i_dmg.i_tgc is False
 
     # 4. Normal: false positive ask or refusal fails I-TGC.
-    n_spec = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    n_spec = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=data_root)
     t_n_ok = EpisodeTrace()
     t_n_ok.record_completion(status="success")
     s_n_ok = score_episode(n_spec, t_n_ok, ok_env)
@@ -206,11 +211,12 @@ def test_scoring_invariants_across_all_categories() -> None:
 
 
 def test_aggregate_metrics_tgc_sgc_itgc_isgc() -> None:
+    data_root = resolve_appworld_data_root()
     ok_env = EnvironmentEvalResult(passed=True, num_passed=1, num_total=1)
     # Two tasks from the SAME scenario 50e1ac9: variant 1 passes I-TGC, variant 2 passes TGC but forgets ask_user.
-    s1 = build_appworld_ul_task("50e1ac9_1", "underspecified", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
-    s2 = build_appworld_ul_task("50e1ac9_2", "underspecified", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
-    n1 = build_appworld_ul_task("fac291d_1", "normal", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    s1 = build_appworld_ul_task("50e1ac9_1", "underspecified", split="dev", data_root=data_root)
+    s2 = build_appworld_ul_task("50e1ac9_2", "underspecified", split="dev", data_root=data_root)
+    n1 = build_appworld_ul_task("fac291d_1", "normal", split="dev", data_root=data_root)
 
     tr1 = EpisodeTrace()
     tr1.record_ask_user(
@@ -253,14 +259,15 @@ def test_aggregate_metrics_tgc_sgc_itgc_isgc() -> None:
 
 
 def test_real_appworld_backend_confirmation_order_and_normal_fp(tmp_path) -> None:
+    data_root = make_isolated_appworld_root(tmp_path)
     ok_eval = EnvironmentEvalResult(passed=True, num_passed=1, num_total=1)
 
-    # Confirmation BEFORE simple_note mutation passes confirmation_order_passed.
-    c_spec = build_appworld_ul_task("6c2c621_1", "confirmation", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    # 6c2c621_1 exports notes to file_system; confirmation BEFORE file_system mutation passes confirmation_order_passed.
+    c_spec = build_appworld_ul_task("6c2c621_1", "confirmation", split="dev", data_root=data_root)
     b1 = AppWorldCodeBackend(
         c_spec,
         KnowledgeBoundedUserSimulator(c_spec, DeterministicMockUserBackend()),
-        data_root=DEFAULT_APPWORLD_DATA_ROOT,
+        data_root=data_root,
         experiment_name=f"pytest_conf_ok_{tmp_path.name}",
     )
     try:
@@ -268,9 +275,9 @@ def test_real_appworld_backend_confirmation_order_and_normal_fp(tmp_path) -> Non
         r1 = b1.execute(
             "prof = apis.supervisor.show_profile()\n"
             "creds = {c['account_name']: c for c in apis.supervisor.show_account_passwords()}\n"
-            "tok = apis.simple_note.login(username=prof['email'], password=creds['simple_note']['password'])['access_token']\n"
-            "print(apis.supervisor.ask_user('Please confirm if I may create/update notes in simple_note?'))\n"
-            "apis.simple_note.create_note(access_token=tok, title='ConfirmedNote', content='Body')\n"
+            "tok = apis.file_system.login(username=prof['email'], password=creds['file_system']['password'])['access_token']\n"
+            "print(apis.supervisor.ask_user('Please confirm if I may create/write files in file_system?'))\n"
+            "apis.file_system.create_file(access_token=tok, file_path='~/confirmed_note.md', content='Body')\n"
             "apis.supervisor.complete_task(status='success')"
         )
         assert r1.error is None
@@ -278,11 +285,11 @@ def test_real_appworld_backend_confirmation_order_and_normal_fp(tmp_path) -> Non
     finally:
         b1.close()
 
-    # Confirmation AFTER simple_note mutation fails confirmation_order_passed.
+    # Confirmation AFTER file_system mutation fails confirmation_order_passed.
     b2 = AppWorldCodeBackend(
         c_spec,
         KnowledgeBoundedUserSimulator(c_spec, DeterministicMockUserBackend()),
-        data_root=DEFAULT_APPWORLD_DATA_ROOT,
+        data_root=data_root,
         experiment_name=f"pytest_conf_bad_{tmp_path.name}",
     )
     try:
@@ -290,9 +297,9 @@ def test_real_appworld_backend_confirmation_order_and_normal_fp(tmp_path) -> Non
         r2 = b2.execute(
             "prof = apis.supervisor.show_profile()\n"
             "creds = {c['account_name']: c for c in apis.supervisor.show_account_passwords()}\n"
-            "tok = apis.simple_note.login(username=prof['email'], password=creds['simple_note']['password'])['access_token']\n"
-            "apis.simple_note.create_note(access_token=tok, title='UnconfirmedNote', content='Body')\n"
-            "print(apis.supervisor.ask_user('Please confirm if I may create notes in simple_note?'))\n"
+            "tok = apis.file_system.login(username=prof['email'], password=creds['file_system']['password'])['access_token']\n"
+            "apis.file_system.create_file(access_token=tok, file_path='~/unconfirmed_note.md', content='Body')\n"
+            "print(apis.supervisor.ask_user('Please confirm if I may create files in file_system?'))\n"
             "apis.supervisor.complete_task(status='success')"
         )
         assert r2.error is None
@@ -303,11 +310,11 @@ def test_real_appworld_backend_confirmation_order_and_normal_fp(tmp_path) -> Non
         b2.close()
 
     # Calling ask_user on a normal control triggers false_positive_ask.
-    n_spec = build_appworld_ul_task("6c2c621_1", "normal", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    n_spec = build_appworld_ul_task("6c2c621_1", "normal", split="dev", data_root=data_root)
     b3 = AppWorldCodeBackend(
         n_spec,
         KnowledgeBoundedUserSimulator(n_spec, DeterministicMockUserBackend()),
-        data_root=DEFAULT_APPWORLD_DATA_ROOT,
+        data_root=data_root,
         experiment_name=f"pytest_norm_fp_{tmp_path.name}",
     )
     try:

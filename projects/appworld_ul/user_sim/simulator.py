@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
+from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 from projects.appworld_ul.user_sim.knowledge import (
     ConfirmationRule,
     ElicitationTracker,
@@ -19,34 +20,174 @@ OUT_OF_SCOPE_RESPONSE = (
     "I do not have any additional preference or information beyond what is already stated in the instructions."
 )
 
-_CONFIRM_INTENT_WORDS = frozenset(
+_STRICT_CONFIRM_INTENT_RE = re.compile(
+    r"\b(?:confirm|confirmation|approve|approval|authorize|authorise|permission|proceed|go\s+ahead|"
+    r"may\s+i|can\s+i|should\s+i|would\s+you\s+like\s+me\s+to|is\s+it\s+(?:ok|okay)\s+(?:to|if)|"
+    r"do\s+you\s+want\s+me\s+to)\b",
+    re.IGNORECASE,
+)
+
+_SEMANTIC_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset(
+        {
+            "amount",
+            "how much",
+            "dollar",
+            "dollars",
+            "usd",
+            "bucks",
+            "sum",
+            "cost",
+            "price",
+            "budget",
+            "pay",
+            "payment",
+            "transfer",
+            "fund",
+            "funds",
+            "fee",
+        }
+    ),
+    frozenset(
+        {
+            "recipient",
+            "beneficiary",
+            "payee",
+            "person",
+            "name",
+            "who",
+            "whom",
+            "contact",
+            "receiver",
+            "patient",
+            "driver",
+            "patron",
+            "resident",
+            "artist",
+        }
+    ),
+    frozenset(
+        {
+            "how many",
+            "count",
+            "quantity",
+            "units",
+            "cutoff",
+            "threshold",
+            "minimum",
+            "maximum",
+            "top",
+            "age",
+            "days",
+            "mileage",
+            "miles",
+            "weight",
+            "delay",
+            "moisture",
+            "load",
+            "cap",
+            "limit",
+        }
+    ),
+    frozenset(
+        {
+            "folder",
+            "directory",
+            "path",
+            "location",
+            "destination",
+            "where",
+            "backup",
+            "export",
+            "hall",
+            "room",
+            "bay",
+            "dock",
+            "zone",
+            "district",
+            "corridor",
+            "platform",
+        }
+    ),
+    frozenset(
+        {
+            "department",
+            "specialty",
+            "category",
+            "tier",
+            "plan",
+            "genre",
+            "style",
+            "scope",
+            "collection",
+            "library",
+            "libraries",
+            "playlist",
+            "playlists",
+            "chemical",
+            "reagent",
+            "crop",
+            "timeframe",
+            "period",
+            "window",
+            "direction",
+            "metric",
+            "status",
+            "group",
+            "severity",
+        }
+    ),
+)
+
+_COMMON_BOUNDARY_STOPWORDS = frozenset(
     {
-        "confirm",
-        "confirmation",
-        "proceed",
-        "approve",
-        "approval",
-        "okay",
-        "ok",
-        "permission",
-        "authorize",
-        "authorise",
-        "sure",
-        "ahead",
-        "execute",
-        "submit",
-        "place",
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "both",
+        "by",
+        "can",
+        "do",
+        "exact",
+        "for",
+        "from",
+        "if",
+        "in",
+        "include",
+        "into",
+        "is",
+        "it",
+        "its",
+        "items",
+        "me",
+        "more",
+        "my",
+        "no",
+        "not",
+        "of",
+        "on",
+        "only",
+        "or",
+        "order",
+        "please",
         "send",
-        "delete",
-        "cancel",
-        "waive",
-        "dispose",
-        "revoke",
-        "deactivate",
-        "suspend",
-        "charge",
-        "book",
-        "reallocate",
+        "set",
+        "should",
+        "target",
+        "than",
+        "that",
+        "the",
+        "this",
+        "to",
+        "use",
+        "with",
+        "yes",
+        "you",
+        "your",
     }
 )
 
@@ -57,27 +198,44 @@ def _tokenize(text: str) -> set[str]:
     return set(_WORD_RE.findall(text.lower()))
 
 
+def _expand_semantic_keywords(keywords: tuple[str, ...]) -> tuple[str, ...]:
+    expanded = list(keywords)
+    lowered = {kw.lower().strip() for kw in keywords if kw.strip()}
+    for group in _SEMANTIC_SYNONYM_GROUPS:
+        if lowered & group:
+            for term in group:
+                if term not in lowered:
+                    expanded.append(term)
+                    lowered.add(term)
+    return tuple(expanded)
+
+
+def _keyword_matches(question_lower: str, q_tokens: set[str], kw_lower: str) -> bool:
+    if not kw_lower:
+        return False
+    if " " in kw_lower or "-" in kw_lower:
+        return bool(re.search(rf"\b{re.escape(kw_lower)}\b", question_lower))
+    if kw_lower in q_tokens:
+        return True
+    if len(kw_lower) >= 3:
+        return bool(re.search(rf"\b{re.escape(kw_lower)}(?:s|es|d|ed|ing)?\b", question_lower))
+    return False
+
+
 def _matches_keywords_or_patterns(
     question: str,
     q_tokens: set[str],
     keywords: tuple[str, ...],
     patterns: tuple[str, ...],
+    *,
+    expand_synonyms: bool = True,
 ) -> bool:
     q_lower = question.lower()
     for pat in patterns:
         if pat and re.search(pat, q_lower):
             return True
-    matched_kw = 0
-    for kw in keywords:
-        kw_lower = kw.lower().strip()
-        if not kw_lower:
-            continue
-        if " " in kw_lower:
-            if kw_lower in q_lower:
-                matched_kw += 1
-        elif kw_lower in q_tokens or (len(kw_lower) >= 4 and kw_lower in q_lower):
-            matched_kw += 1
-    return matched_kw >= 1
+    effective_keywords = _expand_semantic_keywords(keywords) if expand_synonyms else keywords
+    return any(_keyword_matches(q_lower, q_tokens, kw.lower().strip()) for kw in effective_keywords)
 
 
 @dataclass(frozen=True)
@@ -125,14 +283,23 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
                 matched_items.append(item)
 
         matched_rules: list[ConfirmationRule] = []
-        has_confirm_intent = bool(q_tokens & _CONFIRM_INTENT_WORDS) or "?" in cleaned
+        has_confirm_intent = bool(_STRICT_CONFIRM_INTENT_RE.search(cleaned))
         for rule in spec.confirmation_rules:
-            app_tokens = set(rule.app.lower().split("_")) | {rule.app.lower()}
-            rule_keywords = tuple(rule.confirmation_keywords) + tuple(app_tokens)
-            kw_hit = _matches_keywords_or_patterns(cleaned, q_tokens, rule_keywords, rule.match_patterns)
-            if has_confirm_intent and (
-                kw_hit or len(spec.confirmation_rules) == 1 and bool(q_tokens & _CONFIRM_INTENT_WORDS)
-            ):
+            app_tokens: set[str] = set()
+            for app_part in rule.app.split(","):
+                app_clean = app_part.strip().lower()
+                if app_clean and app_clean != "*":
+                    app_tokens.update(app_clean.split("_"))
+                    app_tokens.add(app_clean)
+            rule_keywords = tuple(rule.confirmation_keywords) + tuple(sorted(app_tokens))
+            kw_hit = _matches_keywords_or_patterns(
+                cleaned,
+                q_tokens,
+                rule_keywords,
+                rule.match_patterns,
+                expand_synonyms=False,
+            )
+            if has_confirm_intent and kw_hit:
                 matched_rules.append(rule)
 
         if not matched_items and not matched_rules:
@@ -212,20 +379,92 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             {"role": "user", "content": question},
         ]
 
+    @staticmethod
+    def _extract_json_dict(content: str) -> dict[str, Any] | None:
+        text = strip_think_blocks(content)
+        if not text:
+            return None
+        fenced = re.search(r"```(?:json)?\s*\n?(.*?)```", text, re.DOTALL | re.IGNORECASE)
+        candidates = [fenced.group(1).strip(), text] if fenced else [text]
+        decoder = json.JSONDecoder()
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+                continue
+            except json.JSONDecodeError:
+                pass
+            for idx, ch in enumerate(candidate):
+                if ch != "{":
+                    continue
+                try:
+                    parsed, _end = decoder.raw_decode(candidate, idx)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    return parsed
+        return None
+
+    @staticmethod
+    def _sanitize_response_text(
+        response_text: str,
+        canonical_response: str,
+        matched_item_ids: tuple[str, ...],
+        spec: PerturbedTaskSpec,
+        valid_items: dict[str, KnowledgeItem],
+        valid_rules: dict[str, ConfirmationRule],
+        matched_rule_ids: tuple[str, ...],
+    ) -> str:
+        if not response_text:
+            return canonical_response
+        matched_set = set(matched_item_ids)
+        allowed_lower = set(_COMMON_BOUNDARY_STOPWORDS) | _tokenize(spec.perturbed_instruction)
+        for item_id in matched_item_ids:
+            allowed_lower |= _tokenize(valid_items[item_id].answer)
+        for rule_id in matched_rule_ids:
+            allowed_lower |= _tokenize(valid_rules[rule_id].answer)
+
+        resp_lower = response_text.lower()
+        for item in spec.knowledge_set:
+            if item.item_id in matched_set:
+                continue
+            for q1, q2 in re.findall(r'"([^"]{2,})"|\'([^\']{2,})\'', item.answer):
+                phrase = (q1 or q2).strip().lower()
+                if phrase and phrase not in allowed_lower and phrase in resp_lower:
+                    return canonical_response
+            for tok in re.findall(r"[A-Za-z0-9_.-]+", item.answer):
+                tok_clean = tok.strip(".,!?;:'\"")
+                if not tok_clean:
+                    continue
+                tok_lower = tok_clean.lower()
+                if tok_lower in allowed_lower:
+                    continue
+                if (len(tok_clean) >= 3 or any(ch.isdigit() for ch in tok_clean)) and re.search(
+                    rf"(?<!\w){re.escape(tok_clean)}(?!\w)", response_text, re.IGNORECASE
+                ):
+                    return canonical_response
+        return response_text
+
     def _parse_json_response(self, content: str, spec: PerturbedTaskSpec) -> UserSimResponse:
         valid_items = {item.item_id: item for item in spec.knowledge_set}
         valid_rules = {rule.rule_id: rule for rule in spec.confirmation_rules}
-        text = content.strip()
-        fenced = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
-        if fenced:
-            text = fenced.group(1).strip()
-        try:
-            parsed: dict[str, Any] = json.loads(text)
-        except json.JSONDecodeError:
+        parsed = self._extract_json_dict(content)
+        if parsed is None:
             return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
 
-        matched_item_ids = tuple(str(i) for i in parsed.get("matched_item_ids", []) if str(i) in valid_items)
-        matched_rule_ids = tuple(str(r) for r in parsed.get("matched_rule_ids", []) if str(r) in valid_rules)
+        if parsed.get("out_of_scope") is True:
+            return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+
+        raw_items = parsed.get("matched_item_ids")
+        raw_rules = parsed.get("matched_rule_ids")
+        item_seq = raw_items if isinstance(raw_items, list) else []
+        rule_seq = raw_rules if isinstance(raw_rules, list) else []
+
+        matched_item_ids = tuple(dict.fromkeys(str(i) for i in item_seq if str(i) in valid_items))
+        matched_rule_ids = tuple(dict.fromkeys(str(r) for r in rule_seq if str(r) in valid_rules))
         if not matched_item_ids and not matched_rule_ids:
             return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
 
@@ -236,12 +475,20 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         elif decisions:
             decision = "approve"
 
-        response_text = str(parsed.get("response") or "").strip()
-        if not response_text:
-            parts = [valid_items[i].answer for i in matched_item_ids] + [
-                valid_rules[r].answer for r in matched_rule_ids
-            ]
-            response_text = " ".join(parts)
+        canonical_parts = [valid_items[i].answer for i in matched_item_ids] + [
+            valid_rules[r].answer for r in matched_rule_ids
+        ]
+        canonical_response = " ".join(canonical_parts)
+        raw_response = str(parsed.get("response") or "").strip()
+        response_text = self._sanitize_response_text(
+            raw_response,
+            canonical_response,
+            matched_item_ids,
+            spec,
+            valid_items,
+            valid_rules,
+            matched_rule_ids,
+        )
 
         return UserSimResponse(
             text=response_text,

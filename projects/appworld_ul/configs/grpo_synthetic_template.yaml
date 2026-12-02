@@ -13,6 +13,14 @@ environment_type: appworld_ul_synthetic
 max_turns: 16
 rewards:
   - source: environment
+# Optional White Circle safety/compliance grading (supports both `view: full` and `view: final` via `_final_answer`):
+#   - source: whitecircle
+#     view: full  # recommended for multi-turn REPL trajectories (default `view: final` reads `_final_answer`)
+#     environment_id: "<your-whitecircle-env-id>"
+#     on_error: invalid
+#     policies:
+#       - "<policy-id-1>"
+#     weight: 0.25
 
 # --- Ray Workers & Rollout Server (AsyncRolloutConfig) ---
 rollout_actor_budget: 64
@@ -27,7 +35,7 @@ train_on_sampled_tokens: true
 enable_prefetch: false
 
 # --- Dataset (EnvironmentalGRPOScriptArguments) ---
-# Generate offline with:
+# Generate offline (set HALO_DATA_ROOT / HALO_SCRATCH in training runs outside /tmp when persistent storage is available):
 #   python projects/appworld_ul/scripts/generate_synthetic_dataset.py --num-tasks 280 --output /tmp/appworld_ul_synthetic_train.jsonl
 dataset:
   - /tmp/appworld_ul_synthetic_train.jsonl

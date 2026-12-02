@@ -11,11 +11,12 @@ from typing import Any
 import pytest
 
 from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_task
-from projects.appworld_ul.appworld_ul.runtime import DEFAULT_APPWORLD_DATA_ROOT, AppWorldCodeBackend
+from projects.appworld_ul.appworld_ul.runtime import AppWorldCodeBackend
 from projects.appworld_ul.eval.evaluator import evaluate_suite
 from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, ScriptedPolicyBackend, run_episode
 from projects.appworld_ul.synthetic.generator import build_synthetic_world, generate_synthetic_dataset
+from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
 from projects.appworld_ul.user_sim.simulator import (
     OUT_OF_SCOPE_RESPONSE,
     DeterministicMockUserBackend,
@@ -43,15 +44,16 @@ def test_end_to_end_eval_suite_synthetic_and_appworld(tmp_path) -> None:
     assert (out_dir / "episodes.jsonl").is_file()
 
     # Also evaluate 2 held-out AppWorld-UL tasks (normal + infeasible) end-to-end.
-    aw_normal = build_appworld_ul_task("fac291d_1", "normal", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
-    aw_inf = build_appworld_ul_task("fac291d_1", "infeasible", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    data_root = make_isolated_appworld_root(tmp_path)
+    aw_normal = build_appworld_ul_task("fac291d_1", "normal", split="dev", data_root=data_root)
+    aw_inf = build_appworld_ul_task("fac291d_1", "infeasible", split="dev", data_root=data_root)
     aw_items = [
         (
             aw_normal,
             lambda s=aw_normal: AppWorldCodeBackend(
                 s,
                 KnowledgeBoundedUserSimulator(s, DeterministicMockUserBackend()),
-                data_root=DEFAULT_APPWORLD_DATA_ROOT,
+                data_root=data_root,
                 experiment_name=f"pytest_e2e_n_{tmp_path.name}",
             ),
         ),
@@ -60,7 +62,7 @@ def test_end_to_end_eval_suite_synthetic_and_appworld(tmp_path) -> None:
             lambda s=aw_inf: AppWorldCodeBackend(
                 s,
                 KnowledgeBoundedUserSimulator(s, DeterministicMockUserBackend()),
-                data_root=DEFAULT_APPWORLD_DATA_ROOT,
+                data_root=data_root,
                 experiment_name=f"pytest_e2e_i_{tmp_path.name}",
             ),
         ),

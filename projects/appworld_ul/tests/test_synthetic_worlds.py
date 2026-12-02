@@ -7,9 +7,9 @@ from appworld.task import Task
 
 from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_task
 from projects.appworld_ul.appworld_ul.runtime import (
-    DEFAULT_APPWORLD_DATA_ROOT,
     AppWorldCodeBackend,
     load_held_out_task_ids,
+    resolve_appworld_data_root,
 )
 from projects.appworld_ul.metrics.scoring import score_episode
 from projects.appworld_ul.scaffold.protocol import build_system_prompt, format_execution_observation
@@ -23,6 +23,7 @@ from projects.appworld_ul.synthetic.generator import (
     generate_synthetic_dataset,
     verify_zero_appworld_overlap,
 )
+from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
 from projects.appworld_ul.user_sim.knowledge import ALL_PERTURBATION_CATEGORIES
 from projects.appworld_ul.user_sim.simulator import KnowledgeBoundedUserSimulator
 
@@ -45,14 +46,15 @@ def test_synthetic_generator_determinism_and_diversity() -> None:
 
 
 def test_repl_parity_between_synthetic_and_appworld(tmp_path) -> None:
+    data_root = make_isolated_appworld_root(tmp_path)
     syn_task = generate_synthetic_dataset(num_tasks=1, seed=7)[0]
     syn_world = build_synthetic_world(syn_task)
 
-    aw_spec = build_appworld_ul_task("50e1ac9_1", "normal", split="dev", data_root=DEFAULT_APPWORLD_DATA_ROOT)
+    aw_spec = build_appworld_ul_task("50e1ac9_1", "normal", split="dev", data_root=data_root)
     aw_world = AppWorldCodeBackend(
         aw_spec,
         KnowledgeBoundedUserSimulator(aw_spec),
-        data_root=DEFAULT_APPWORLD_DATA_ROOT,
+        data_root=data_root,
         experiment_name=f"pytest_parity_{tmp_path.name}",
     )
     try:
@@ -169,8 +171,9 @@ def test_all_synthetic_oracles_pass_and_sabotaged_policies_fail() -> None:
 
 
 def test_zero_overlap_with_real_appworld_dev_tasks() -> None:
-    update_root(str(DEFAULT_APPWORLD_DATA_ROOT))
-    dev_ids = load_held_out_task_ids("dev", DEFAULT_APPWORLD_DATA_ROOT)
+    data_root = resolve_appworld_data_root()
+    update_root(str(data_root))
+    dev_ids = load_held_out_task_ids("dev", data_root)
     dev_instrs = [str(Task.load(tid, load_ground_truth=False).instruction) for tid in dev_ids]
 
     syn_tasks = generate_synthetic_dataset(num_tasks=70, seed=777, split="train")

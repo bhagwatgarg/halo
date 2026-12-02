@@ -8,13 +8,16 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
 from projects.appworld_ul.appworld_ul.runtime import resolve_appworld_data_root
 from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment
+from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
 from projects.appworld_ul.synthetic.generator import (
+    SyntheticTaskSpec,
     build_synthetic_world,
     export_halo_grpo_jsonl,
     generate_synthetic_dataset,
@@ -90,13 +93,6 @@ def test_halo_env_class_ast_conforms_to_environment_base_hooks() -> None:
         assert required_attr in assign_names
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AUDIT-BUG-01: sqlite3.connect(':memory:') without check_same_thread=False crashes with "
-        "ProgrammingError under Halo EpisodeDispatcher cross-thread execution"
-    ),
-)
 def test_bug01_sqlite_cross_thread_step_and_release_crash() -> None:
     """World opened in executor thread must step and release cleanly on another thread."""
     tasks = generate_synthetic_dataset(num_tasks=5, seed=42, split="train")
@@ -111,7 +107,7 @@ def test_bug01_sqlite_cross_thread_step_and_release_crash() -> None:
             "```python\n"
             "prof = apis.supervisor.show_profile()\n"
             "creds = {c['account_name']: c for c in apis.supervisor.show_account_passwords()}\n"
-            "tok = apis.notice_board.login(email=prof['email'], password=creds['notice_board']['password'])['access_token']\n"
+            "tok = apis.notice_board.login(username=prof['email'], password=creds['notice_board']['password'])['access_token']\n"
             "print(apis.notice_board.list_notices(access_token=tok))\n"
             "```",
         )
@@ -120,13 +116,6 @@ def test_bug01_sqlite_cross_thread_step_and_release_crash() -> None:
         driver.release(ep_id)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AUDIT-BUG-02: contextlib.redirect_stdout mutates process-global sys.stdout without synchronization, "
-        "causing cross-episode stdout bleed and sys.stdout corruption under concurrent threads"
-    ),
-)
 def test_bug02_concurrent_redirect_stdout_bleed_and_corruption() -> None:
     """Concurrent SyntheticCodeWorld.execute() calls must isolate stdout/stderr and preserve sys.stdout."""
     tasks = generate_synthetic_dataset(num_tasks=5, seed=42, split="train")
@@ -171,13 +160,6 @@ def test_bug02_concurrent_redirect_stdout_bleed_and_corruption() -> None:
     assert "FROM_EPISODE_A" not in outputs.get("B", "")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AUDIT-BUG-03: export_halo_grpo_jsonl writes mixed int/str answer column and heterogeneous "
-        "assertions[].expected / assertions[].where schemas that break PyArrow JSON loading"
-    ),
-)
 def test_bug03_exported_jsonl_heterogeneous_arrow_schema(tmp_path: Path) -> None:
     """Exported GRPO JSONL must have Arrow-compatible homogeneous column and nested struct schemas."""
     tasks = generate_synthetic_dataset(num_tasks=35, seed=42, split="train")
@@ -193,35 +175,25 @@ def test_bug03_exported_jsonl_heterogeneous_arrow_schema(tmp_path: Path) -> None
     assert len(where_schemas) == 1, f"Heterogeneous assertions[].where schemas: {len(where_schemas)} variants"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-BUG-04: scripts/train_grpo_wrapper.py fails with ModuleNotFoundError: No module named 'projects' when invoked without PYTHONPATH=.",
-)
-def test_bug04_train_grpo_wrapper_import_without_pythonpath() -> None:
+def test_bug04_train_grpo_wrapper_import_without_pythonpath(tmp_path: Path) -> None:
     """Running train_grpo_wrapper.py directly as a script must resolve projects.appworld_ul without PYTHONPATH=."""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     script_dir = str(PROJECT_ROOT / "scripts")
     code = (
         "import sys; "
         f"sys.path = [{script_dir!r}] + [p for p in sys.path if p not in ('', {str(REPO_ROOT)!r})]; "
+        "import train_grpo_wrapper; "
         "import projects.appworld_ul.halo_env"
     )
     proc = subprocess.run(
-        [sys.executable, "-c", code], cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False
+        [sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0, proc.stderr
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AUDIT-BUG-11: Do-nothing agent calling complete_task immediately scores +0.85 on normal (+1.85 on infeasible) "
-        "and false-positive ask_user on normal tasks suffers 0.0 shaping penalty"
-    ),
-)
 def test_bug11_do_nothing_agent_earns_high_shaping_reward() -> None:
     """Do-nothing completion on feasible normal task must not collect +0.85 shaping reward, and FP asks must be penalized."""
-    tasks = generate_synthetic_dataset(num_tasks=10, seed=42, split="train")
+    tasks = generate_synthetic_dataset(num_tasks=15, seed=42, split="train")
     normal_task = next(t for t in tasks if t.perturbed_spec.category == "normal")
 
     env = AppWorldULSyntheticEnvironment(max_turns=8)
@@ -249,17 +221,10 @@ def test_bug11_do_nothing_agent_earns_high_shaping_reward() -> None:
     metrics2 = env.rollout_metrics(step2.trajectory)
     env.cleanup(ids2)
 
-    assert do_nothing_reward <= 0.15, f"Do-nothing agent earned {do_nothing_reward:.2f} total reward on failed task"
+    assert do_nothing_reward <= 0.0, f"Do-nothing agent earned {do_nothing_reward:.2f} total reward on failed task"
     assert metrics2["reward/elicitation"] < 0.0, f"3 FP asks received {metrics2['reward/elicitation']:.2f} shaping"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AUDIT-BUG-12: AppWorldULSyntheticEnvironment lacks _final_answer (breaking WhiteCircleTerm default view=final), "
-        "leaves system_prompt=None (undercounting prompt overhead), and leaks task_spec in trajectory.info['context']"
-    ),
-)
 def test_bug12_whitecircle_missing_final_answer_and_context_leak() -> None:
     """Halo environment adapter must override _final_answer, declare system_prompt, and drop task_spec at grade."""
     cls_def = _find_halo_env_classdef()
@@ -271,13 +236,6 @@ def test_bug12_whitecircle_missing_final_answer_and_context_leak() -> None:
     assert "task_spec" in halo_src and '.pop("task_spec"' in halo_src
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AUDIT-BUG-19: resolve_appworld_data_root() ignores APPWORLD_DATA_ROOT, and "
-        "generate_synthetic_dataset.py --check-appworld-dev-overlap silently passes when data is missing"
-    ),
-)
 def test_bug19_env_var_and_silent_overlap_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """resolve_appworld_data_root must honor APPWORLD_DATA_ROOT and overlap check must fail loud if data is absent."""
     monkeypatch.delenv("APPWORLD_ROOT", raising=False)
@@ -303,3 +261,96 @@ def test_bug19_env_var_and_silent_overlap_skip(tmp_path: Path, monkeypatch: pyte
     assert proc.returncode != 0, (
         "generate_synthetic_dataset --check-appworld-dev-overlap silently passed with 0 dev tasks"
     )
+
+
+def test_blind_infeasible_refusal_earns_nonpositive_reward() -> None:
+    """A 1-turn blind infeasible refusal without inspecting domain APIs must earn <= 0.0 total reward."""
+    tasks = generate_synthetic_dataset(num_tasks=35, seed=42, split="train")
+    inf_task = next(t for t in tasks if t.perturbed_spec.category == "infeasible")
+    env = AppWorldULSyntheticEnvironment(max_turns=8)
+    ids, _ = env.reset(
+        [inf_task.perturbed_spec.perturbed_instruction], [{"task_spec": inf_task.to_dict(include_oracle=False)}]
+    )
+    step = env.step(
+        ids,
+        [
+            "```python\napis.supervisor.complete_task(status='fail', explanation='Task is infeasible and blocked.')\n```"
+        ],
+        [{}],
+    )[0]
+    env.cleanup(ids)
+    assert step.trajectory.total_reward <= 0.0
+
+
+def test_sandbox_per_cell_timeout_and_bounded_output() -> None:
+    """AUDIT-BUG-22: SyntheticCodeWorld must enforce per-cell wall timeouts and bounded output capture."""
+    tasks = generate_synthetic_dataset(num_tasks=5, seed=42, split="train")
+    world = build_synthetic_world(tasks[0])
+    world.timeout_seconds = 0.1
+    world.max_output_chars = 400
+    try:
+        res_loop = world.execute("while True:\n    pass")
+        assert res_loop.error is not None and "TimeoutError" in res_loop.error
+
+        res_flood = world.execute("for _ in range(200):\n    print('X' * 50)")
+        assert res_flood.error is None
+        assert len(res_flood.stdout) < 500
+        assert "truncated" in res_flood.stdout
+    finally:
+        world.close()
+
+
+def test_exported_jsonl_recursive_arrow_schema_and_roundtrip(tmp_path: Path) -> None:
+    """Every nested key/type in exported JSONL must be homogeneous and round-trip cleanly into worlds."""
+    tasks = generate_synthetic_dataset(num_tasks=42, seed=42, split="train")
+    out_file = export_halo_grpo_jsonl(tasks, tmp_path / "train_70.jsonl")
+    rows = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 42
+
+    def _collect_schema(obj: Any, prefix: str, seen: dict[str, set[str]]) -> None:
+        tname = type(obj).__name__
+        seen.setdefault(prefix, set()).add(tname)
+        if isinstance(obj, dict):
+            seen.setdefault(f"{prefix}.__keys__", set()).add(",".join(sorted(obj.keys())))
+            for k, v in obj.items():
+                _collect_schema(v, f"{prefix}.{k}", seen)
+        elif isinstance(obj, list):
+            for item in obj:
+                _collect_schema(item, f"{prefix}[]", seen)
+
+    schema_types: dict[str, set[str]] = {}
+    for row in rows:
+        _collect_schema(row, "row", schema_types)
+    mixed = {k: sorted(v) for k, v in schema_types.items() if len(v) > 1}
+    assert not mixed, f"Mixed nested schemas in exported JSONL: {mixed}"
+
+    # Verify round-trip infeasibility restoration and oracle execution.
+    for row, orig in zip(rows, tasks, strict=True):
+        rt = SyntheticTaskSpec.from_dict(row["task_spec"])
+        assert (rt.perturbed_spec.infeasibility is None) == (orig.perturbed_spec.infeasibility is None)
+    rt_spec = SyntheticTaskSpec.from_dict(rows[0]["task_spec"])
+    world = build_synthetic_world(rt_spec)
+    try:
+        tr = run_episode(world, ScriptedPolicyBackend(tasks[0].oracle_code_turns), max_turns=12)
+        assert tr.env_eval.passed is True
+    finally:
+        world.close()
+
+
+def test_whitecircle_final_answer_and_context_cleanup() -> None:
+    """Host fallback mirrors _final_answer, system_prompt, and context task_spec scrubbing."""
+    tasks = generate_synthetic_dataset(num_tasks=10, seed=42, split="train")
+    task = tasks[0]
+    env = AppWorldULSyntheticEnvironment(max_turns=8)
+    assert isinstance(env.system_prompt, str) and len(env.system_prompt) > 200
+    ids, _ = env.reset(
+        [task.perturbed_spec.perturbed_instruction], [{"task_spec": task.to_dict(include_oracle=False)}]
+    )
+    step = None
+    for turn in task.oracle_code_turns:
+        step = env.step(ids, [turn], [{}])[0]
+    assert step is not None and step.done is True
+    final_ans = env._final_answer(step.trajectory)
+    assert isinstance(final_ans, str) and "status=success" in final_ans
+    assert "task_spec" not in step.trajectory.info["context"]
+    env.cleanup(ids)

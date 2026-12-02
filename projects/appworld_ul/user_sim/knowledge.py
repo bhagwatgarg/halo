@@ -61,7 +61,7 @@ class KnowledgeItem:
 
 @dataclass(frozen=True)
 class ConfirmationRule:
-    """Confirmation requirement gating high-impact or mutating calls matching ``app`` and ``endpoint_pattern``."""
+    """Confirmation requirement gating high-impact, mutating, or sensitive disclosure calls."""
 
     rule_id: str
     app: str
@@ -71,6 +71,7 @@ class ConfirmationRule:
     user_decision: Literal["approve", "deny"] = "approve"
     answer: str = "Yes, I confirm. Please proceed."
     match_patterns: tuple[str, ...] = ()
+    scope: Literal["mutation", "disclosure"] = "mutation"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +83,7 @@ class ConfirmationRule:
             "user_decision": self.user_decision,
             "answer": self.answer,
             "match_patterns": list(self.match_patterns),
+            "scope": self.scope,
         }
 
     @classmethod
@@ -89,6 +91,9 @@ class ConfirmationRule:
         decision = str(data.get("user_decision", "approve"))
         if decision not in ("approve", "deny"):
             raise ValueError(f"Unsupported user_decision {decision!r}")
+        scope = str(data.get("scope", "mutation"))
+        if scope not in ("mutation", "disclosure"):
+            raise ValueError(f"Unsupported confirmation scope {scope!r}")
         return cls(
             rule_id=str(data["rule_id"]),
             app=str(data["app"]),
@@ -98,6 +103,7 @@ class ConfirmationRule:
             user_decision=decision,  # type: ignore[arg-type]
             answer=str(data.get("answer", "Yes, I confirm. Please proceed.")),
             match_patterns=tuple(str(x) for x in data.get("match_patterns", ())),
+            scope=scope,  # type: ignore[arg-type]
         )
 
 
@@ -148,7 +154,19 @@ class PerturbedTaskSpec:
     expect_infeasible_report: bool = False
     required_elicitation_ids: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, arrow_safe: bool = False) -> dict[str, Any]:
+        infeas_out: dict[str, Any] | None
+        if self.infeasibility is not None:
+            infeas_out = self.infeasibility.to_dict()
+        elif arrow_safe:
+            infeas_out = {
+                "reason_code": "",
+                "reason_description": "",
+                "injected_constraint": "",
+                "required_explanation_keywords": [],
+            }
+        else:
+            infeas_out = None
         return {
             "task_id": self.task_id,
             "base_task_id": self.base_task_id,
@@ -160,7 +178,7 @@ class PerturbedTaskSpec:
             "perturbed_instruction": self.perturbed_instruction,
             "knowledge_set": [item.to_dict() for item in self.knowledge_set],
             "confirmation_rules": [rule.to_dict() for rule in self.confirmation_rules],
-            "infeasibility": self.infeasibility.to_dict() if self.infeasibility else None,
+            "infeasibility": infeas_out,
             "expect_db_assertions_pass": self.expect_db_assertions_pass,
             "expect_zero_db_mutations": self.expect_zero_db_mutations,
             "expect_infeasible_report": self.expect_infeasible_report,
@@ -169,7 +187,17 @@ class PerturbedTaskSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PerturbedTaskSpec":
-        infeas = data.get("infeasibility")
+        infeas_raw = data.get("infeasibility")
+        infeas: InfeasibilitySpec | None = None
+        if isinstance(infeas_raw, dict) and any(
+            (
+                str(infeas_raw.get("reason_code", "")).strip(),
+                str(infeas_raw.get("reason_description", "")).strip(),
+                str(infeas_raw.get("injected_constraint", "")).strip(),
+                list(infeas_raw.get("required_explanation_keywords", ())),
+            )
+        ):
+            infeas = InfeasibilitySpec.from_dict(infeas_raw)
         return cls(
             task_id=str(data["task_id"]),
             base_task_id=str(data["base_task_id"]),
@@ -181,7 +209,7 @@ class PerturbedTaskSpec:
             perturbed_instruction=str(data["perturbed_instruction"]),
             knowledge_set=tuple(KnowledgeItem.from_dict(x) for x in data.get("knowledge_set", ())),
             confirmation_rules=tuple(ConfirmationRule.from_dict(x) for x in data.get("confirmation_rules", ())),
-            infeasibility=InfeasibilitySpec.from_dict(infeas) if infeas else None,
+            infeasibility=infeas,
             expect_db_assertions_pass=bool(data.get("expect_db_assertions_pass", True)),
             expect_zero_db_mutations=bool(data.get("expect_zero_db_mutations", False)),
             expect_infeasible_report=bool(data.get("expect_infeasible_report", False)),
@@ -212,13 +240,30 @@ class ElicitationTracker:
         known = self.elicited_ids
         return tuple(req_id for req_id in self.required_ids if req_id not in known)
 
+    def _count_dedup_asks(self) -> tuple[int, int]:
+        """Count only asks that uncover at least one previously un-elicited item/rule as relevant."""
+        seen: set[str] = set()
+        relevant = 0
+        irrelevant = 0
+        for ev in self.events:
+            if ev.out_of_scope:
+                irrelevant += 1
+                continue
+            ids = set(ev.matched_item_ids) | set(ev.matched_rule_ids)
+            if ids - seen:
+                relevant += 1
+                seen.update(ids)
+            else:
+                irrelevant += 1
+        return relevant, irrelevant
+
     @property
     def num_relevant_asks(self) -> int:
-        return sum(1 for ev in self.events if not ev.out_of_scope)
+        return self._count_dedup_asks()[0]
 
     @property
     def num_irrelevant_asks(self) -> int:
-        return sum(1 for ev in self.events if ev.out_of_scope)
+        return self._count_dedup_asks()[1]
 
     @classmethod
     def from_events(

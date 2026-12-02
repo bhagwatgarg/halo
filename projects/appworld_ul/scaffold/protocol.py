@@ -11,6 +11,7 @@ DEFAULT_MAX_OBSERVATION_CHARS = 8000
 VALID_COMPLETION_STATUSES = frozenset({"success", "fail", "infeasible"})
 
 _FENCED_CODE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.IGNORECASE | re.DOTALL)
 
 SYSTEM_PROMPT_TEMPLATE = """You are an interactive Code Agent operating inside a Python REPL with stateful application APIs.
 
@@ -56,11 +57,19 @@ def build_system_prompt(
     return SYSTEM_PROMPT_TEMPLATE.format(apps_block=apps_block, profile_block=profile_block)
 
 
-def extract_code_block(text: str) -> str | None:
-    """Extract the first fenced Python code block from an assistant response."""
+def strip_think_blocks(text: str) -> str:
+    """Remove ``<think>...</think>`` reasoning blocks (including unclosed trailing blocks)."""
     if not text:
+        return ""
+    return _THINK_BLOCK_RE.sub("", text).strip()
+
+
+def extract_code_block(text: str) -> str | None:
+    """Extract the first fenced Python code block outside ``<think>`` blocks."""
+    cleaned = strip_think_blocks(text)
+    if not cleaned:
         return None
-    for match in _FENCED_CODE_RE.finditer(text):
+    for match in _FENCED_CODE_RE.finditer(cleaned):
         code = match.group(1).strip()
         if code:
             return code
