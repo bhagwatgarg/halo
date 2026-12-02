@@ -167,12 +167,42 @@ def _candidate_dotenv_paths(dotenv_path: Path | str | None) -> list[Path]:
     return [_PROJECT_ROOT / ".env", _REPO_ROOT / ".env"]
 
 
+def parse_secrets_dirs(raw: Path | str | Iterable[Path | str] | None) -> list[Path]:
+    """Parse colon- or comma-separated secret directory search paths cleanly."""
+    if raw is None:
+        return []
+    raw_items: Iterable[Path | str] = (raw,) if isinstance(raw, (Path, str)) else raw
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if isinstance(item, Path):
+            p = item.expanduser()
+            key = str(p)
+            if key and key not in seen:
+                seen.add(key)
+                dirs.append(p)
+            continue
+        text = str(item or "").strip()
+        if not text:
+            continue
+        for chunk in text.replace(",", ":").split(":"):
+            part = chunk.strip()
+            if not part:
+                continue
+            p = Path(part).expanduser()
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                dirs.append(p)
+    return dirs
+
+
 def resolve_secret(
     *,
     explicit_value: str | None = None,
     env_var: str = "",
     secret_file: str = "",
-    secrets_dir: Path | str | None = None,
+    secrets_dir: Path | str | Iterable[Path | str] | None = None,
     dotenv_path: Path | str | None = None,
     toml_key: str = "",
     toml_profile: str = "default",
@@ -184,7 +214,7 @@ def resolve_secret(
       1. ``explicit_value`` argument (non-empty after stripping)
       2. Standard environment variable ``env_var``
       3. Optional local ``.env`` file (explicit ``dotenv_path``, project ``.env``, or repo ``.env``)
-      4. Optional ``secrets_dir`` / ``$HALO_SECRETS_DIR`` + ``secret_file`` (.key, .env, or .toml)
+      4. Optional ``secrets_dir`` / ``$HALO_SECRETS_DIR`` (single dir or ``dir1:dir2`` / ``dir1,dir2``) + ``secret_file``
     """
     if explicit_value is not None and explicit_value.strip():
         return explicit_value.strip()
@@ -204,16 +234,16 @@ def resolve_secret(
 
     dir_raw = secrets_dir if secrets_dir is not None else os.environ.get("HALO_SECRETS_DIR")
     if dir_raw and secret_file:
-        resolved_dir = Path(dir_raw).expanduser()
-        cand_file = resolved_dir / secret_file
-        secret_val = _read_secret_from_file(
-            cand_file,
-            env_var=env_var,
-            toml_key=toml_key,
-            toml_profile=toml_profile,
-        )
-        if secret_val:
-            return secret_val
+        for resolved_dir in parse_secrets_dirs(dir_raw):
+            cand_file = resolved_dir / secret_file
+            secret_val = _read_secret_from_file(
+                cand_file,
+                env_var=env_var,
+                toml_key=toml_key,
+                toml_profile=toml_profile,
+            )
+            if secret_val:
+                return secret_val
 
     if required:
         hints: list[str] = []

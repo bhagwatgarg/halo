@@ -12,6 +12,7 @@ from projects.appworld_ul.compiler.firecrawl_grounding import (
     FirecrawlBudgetError,
     abstract_scrape_to_blueprint,
     crawl_domain_blueprints,
+    extract_compiler_improvement_insights,
     validate_blueprints_hygiene,
 )
 
@@ -45,6 +46,7 @@ def _write_test_seeds(tmp_path: Path, count: int = 3) -> Path:
         seeds.append(
             {
                 "seed_id": f"seed_{idx}",
+                "seed_kind": "policy_runbook" if idx == count - 1 else "api_doc",
                 "domain_archetype": f"enterprise_ops_{idx}",
                 "url": f"https://docs.example.test/api/resource_{idx}",
                 "suggested_apps": [f"ops_core_{idx}", f"audit_log_{idx}", f"team_dir_{idx}"],
@@ -122,6 +124,12 @@ def test_firecrawl_mock_crawl_cache_hit_and_caps(tmp_path: Path, monkeypatch: py
         assert state["scrape_calls"] == 3
         assert art1["credit_telemetry"]["credits_delta"] == 3
         assert art1["credit_telemetry"]["cache_hits"] == 0
+        insights = art1["compiler_improvement_insights"]
+        assert insights["seed_kind_counts"] == {"api_doc": 2, "policy_runbook": 1}
+        assert insights["cached_docs_scanned"] == 3
+        assert insights["cached_markdown_signal_counts"]["idempotency_key"] == 3
+        assert "emitter_response_dialect" in insights["recommended_compiler_upgrades"]
+        assert extract_compiler_improvement_insights(art1["blueprints"], cache_dir=cache_dir)["total_blueprints"] == 3
 
         # Run 2: warm cache costs 0 credits
         art2 = crawl_domain_blueprints(

@@ -2,6 +2,7 @@
 
 import os
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,30 @@ class ResolvedEndpointConfig:
     endpoints: dict[str, str] = field(default_factory=dict)
     request_extra: dict[str, Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
+    fallback_provider: str | None = None
     api_key: str = field(default="", repr=False)
+
+
+_FAILOVER_DETAIL_MARKERS: tuple[str, ...] = (
+    "insufficient_quota",
+    "billing",
+    "credit",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "unauthorized",
+    "invalid_api_key",
+    "payment required",
+    "exceeded",
+)
+
+
+def should_failover_http(status_code: int, detail: str = "") -> bool:
+    """Return True when an HTTP auth/billing/quota/rate-limit failure warrants provider failover."""
+    if int(status_code) in (401, 402, 403, 429):
+        return True
+    low = (detail or "").lower()
+    return any(marker in low for marker in _FAILOVER_DETAIL_MARKERS)
 
 
 @dataclass(frozen=True)
@@ -100,7 +124,7 @@ def resolve_provider_config(
     base_url: str | None = None,
     api_key: str | None = None,
     config_path: Path | str | None = None,
-    secrets_dir: Path | str | None = None,
+    secrets_dir: Path | str | Iterable[Path | str] | None = None,
     dotenv_path: Path | str | None = None,
     require_api_key: bool = False,
 ) -> ResolvedEndpointConfig:
@@ -188,8 +212,11 @@ def resolve_provider_config(
         "endpoints",
         "request_extra",
         "role_request_extra",
+        "fallback_provider",
     }
     extra = {k: v for k, v in pcfg.items() if k not in known_keys}
+    raw_fb = pcfg.get("fallback_provider")
+    fallback_provider = str(raw_fb).strip() or None if raw_fb else None
     request_extra = dict(pcfg.get("request_extra") or {})
     role_req_extra = (pcfg.get("role_request_extra") or {}).get(role) or {}
     if isinstance(role_req_extra, dict):
@@ -212,6 +239,7 @@ def resolve_provider_config(
         endpoints={str(k): str(v) for k, v in (pcfg.get("endpoints") or {}).items()},
         request_extra=request_extra,
         extra=extra,
+        fallback_provider=fallback_provider,
         api_key=resolved_key,
     )
 

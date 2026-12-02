@@ -1,19 +1,73 @@
 {
   "schema_version": 1,
-  "blueprint_count": 22,
+  "blueprint_count": 25,
   "failures": [],
   "credit_telemetry": {
-    "remaining_before": 11015,
-    "remaining_after": 11003,
-    "credits_billed_reported": 12,
-    "credits_delta": 12,
-    "cache_hits": 10,
-    "max_credits_cap": 150,
+    "remaining_before": 11003,
+    "remaining_after": 11000,
+    "credits_billed_reported": 3,
+    "credits_delta": 3,
+    "cache_hits": 22,
+    "max_credits_cap": 15,
     "max_urls_cap": 25
+  },
+  "compiler_improvement_insights": {
+    "total_blueprints": 25,
+    "seed_kind_counts": {
+      "api_doc": 22,
+      "policy_runbook": 3
+    },
+    "cached_docs_scanned": 25,
+    "pagination_idiom_counts": {
+      "cursor_has_more": 8,
+      "limit_offset": 20,
+      "page_token": 3,
+      "page_index_limit": 4
+    },
+    "error_idiom_counts": {
+      "http_status_dict": 8,
+      "rate_limit_retry": 12,
+      "structured_validation_error": 12,
+      "idempotency_conflict_409": 9
+    },
+    "auth_style_counts": {
+      "api_key_header": 13,
+      "oauth_or_bearer_token": 12
+    },
+    "idempotency_card_count": 2,
+    "async_webhook_card_count": 17,
+    "observed_state_machine_patterns": {
+      "draft->open->paid->void": 9,
+      "open->in_progress->closed": 4,
+      "pending->approved->rejected": 7,
+      "queued->running->completed->cancelled": 3,
+      "triggered->acknowledged->resolved": 1,
+      "draft->active->completed->cancelled": 12
+    },
+    "cached_markdown_signal_counts": {
+      "cursor_pagination": 6,
+      "rate_limit_retry_headers": 10,
+      "idempotency_key": 4,
+      "partial_update_patch": 8,
+      "optimistic_concurrency_etag": 0,
+      "async_202_or_webhook": 15,
+      "soft_delete_void_guard": 11,
+      "approval_quorum_sla_freeze": 12,
+      "scope_rbac_redaction": 18,
+      "envelope_nesting": 5
+    },
+    "recommended_compiler_upgrades": {
+      "emitter_response_dialect": "Add opaque next_cursor/cursor_has_more and meta-nested envelopes alongside page_index pagination; support async 202 job_id status polling receipts.",
+      "emitter_error_dialect": "Model HTTP 409 idempotency/state conflicts, HTTP 429 retry-after backoff headers, and structured field-level validation errors beyond empty_result/helpful_hint.",
+      "emitter_api_messiness": "Simulate ETag/If-Match optimistic locks, partial PATCH vs full PUT update quirks, and idempotency_key dedup keys across mutating endpoints.",
+      "emitter_page_size": "Exercise per_page/limit query bounds (3/5/8/10) with multi-page cursors so W2 batch scans cannot skip tail pages.",
+      "operators_f1_f5_and_c0_c3": "Expand F3/F5 with SLA breach deadlines, production change-freeze windows, and irreversible void/dispute locks; ground C1/C2/C3 in dual-control quorum signoffs and severity-downgrade conflict policies."
+    }
   },
   "blueprints": [
     {
       "blueprint_id": "billing_invoices",
+      "seed_kind": "api_doc",
       "domain_archetype": "enterprise_billing_and_invoicing",
       "source_url": "https://docs.stripe.com/api/invoices",
       "source_title": "Invoices",
@@ -157,6 +211,7 @@
         "Enforce credit memo cap validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 76822,
@@ -167,6 +222,7 @@
     },
     {
       "blueprint_id": "issue_tracking",
+      "seed_kind": "api_doc",
       "domain_archetype": "engineering_issue_tracking",
       "source_url": "https://docs.github.com/en/rest/issues/issues",
       "source_title": "REST API endpoints for issues",
@@ -304,6 +360,7 @@
         "Enforce release lock validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 157248,
@@ -314,6 +371,7 @@
     },
     {
       "blueprint_id": "support_tickets",
+      "seed_kind": "api_doc",
       "domain_archetype": "customer_support_ticketing",
       "source_url": "https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/",
       "source_title": "Tickets",
@@ -456,6 +514,7 @@
         "Enforce bulk close confirmation validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 230219,
@@ -466,6 +525,7 @@
     },
     {
       "blueprint_id": "incident_response",
+      "seed_kind": "api_doc",
       "domain_archetype": "oncall_incident_operations",
       "source_url": "https://developer.pagerduty.com/api-reference/368ae3d938c9e-list-incidents",
       "source_title": "List incidents",
@@ -563,6 +623,7 @@
         "Enforce page override validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 4654,
@@ -573,6 +634,7 @@
     },
     {
       "blueprint_id": "hr_payroll",
+      "seed_kind": "api_doc",
       "domain_archetype": "hr_people_and_timeoff",
       "source_url": "https://documentation.bamboohr.com/reference/get-employee",
       "source_title": "Get Employee",
@@ -673,6 +735,7 @@
         "Enforce manager signoff validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 3798,
@@ -683,6 +746,7 @@
     },
     {
       "blueprint_id": "inventory_fulfillment",
+      "seed_kind": "api_doc",
       "domain_archetype": "warehouse_inventory_fulfillment",
       "source_url": "https://shopify.dev/docs/api/admin-rest/latest/resources/inventorylevel",
       "source_title": "InventoryLevel",
@@ -783,6 +847,7 @@
         "Enforce transfer signoff validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 52702,
@@ -793,6 +858,7 @@
     },
     {
       "blueprint_id": "shipping_logistics",
+      "seed_kind": "api_doc",
       "domain_archetype": "parcel_shipping_and_customs",
       "source_url": "https://docs.easypost.com/docs/shipments",
       "source_title": "Shipment",
@@ -896,6 +962,7 @@
         "Enforce express surcharge approval validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 90191,
@@ -906,6 +973,7 @@
     },
     {
       "blueprint_id": "crm_pipeline",
+      "seed_kind": "api_doc",
       "domain_archetype": "enterprise_crm_deal_pipeline",
       "source_url": "https://developers.hubspot.com/docs/api/crm/deals",
       "source_title": "CRM API",
@@ -1006,6 +1074,7 @@
         "Enforce executive approval validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 13088,
@@ -1016,6 +1085,7 @@
     },
     {
       "blueprint_id": "treasury_banking",
+      "seed_kind": "api_doc",
       "domain_archetype": "corporate_treasury_accounts",
       "source_url": "https://plaid.com/docs/api/accounts/",
       "source_title": "API",
@@ -1152,6 +1222,7 @@
         "Enforce beneficiary check validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 44480,
@@ -1162,6 +1233,7 @@
     },
     {
       "blueprint_id": "scheduling_bookings",
+      "seed_kind": "api_doc",
       "domain_archetype": "enterprise_resource_scheduling",
       "source_url": "https://cal.com/docs/api-reference/v2/bookings/create-a-booking",
       "source_title": "Create a booking",
@@ -1288,6 +1360,7 @@
         "Enforce conflict check validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
+        "seed_kind": "api_doc",
         "from_cache": true,
         "status_code": 200,
         "markdown_chars": 309466,
@@ -1298,6 +1371,7 @@
     },
     {
       "blueprint_id": "observability_alerts",
+      "seed_kind": "api_doc",
       "domain_archetype": "telemetry_error_observability",
       "source_url": "https://docs.sentry.io/api/events/list-a-projects-issues/",
       "source_title": "List a Project's Issues",
@@ -1407,7 +1481,8 @@
         "Enforce deploy freeze validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 5641,
         "detected_http_ops": 0,
@@ -1417,6 +1492,7 @@
     },
     {
       "blueprint_id": "esign_contracts",
+      "seed_kind": "api_doc",
       "domain_archetype": "contract_esign_workflow",
       "source_url": "https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/",
       "source_title": "Envelopes Resource",
@@ -1543,7 +1619,8 @@
         "Enforce redline approval validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 23489,
         "detected_http_ops": 1,
@@ -1553,6 +1630,7 @@
     },
     {
       "blueprint_id": "accounting_ledger",
+      "seed_kind": "api_doc",
       "domain_archetype": "general_ledger_and_ap",
       "source_url": "https://developer.xero.com/documentation/api/accounting/invoices",
       "source_title": "Accounting API Invoices — Xero Developer",
@@ -1674,7 +1752,8 @@
         "Enforce tax code check validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 58659,
         "detected_http_ops": 1,
@@ -1684,6 +1763,7 @@
     },
     {
       "blueprint_id": "recruiting_ats",
+      "seed_kind": "api_doc",
       "domain_archetype": "applicant_tracking_and_offers",
       "source_url": "https://developers.greenhouse.io/harvest.html",
       "source_title": "Introduction – Harvest API",
@@ -1827,7 +1907,8 @@
         "Enforce candidate confidentiality validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 505088,
         "detected_http_ops": 1,
@@ -1837,6 +1918,7 @@
     },
     {
       "blueprint_id": "it_change_mgmt",
+      "seed_kind": "api_doc",
       "domain_archetype": "it_service_and_change_control",
       "source_url": "https://developer.atlassian.com/cloud/jira/service-desk/rest/api-group-request/",
       "source_title": "The Jira Service Management Cloud REST API",
@@ -1939,7 +2021,8 @@
         "Enforce rollback plan check validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 142256,
         "detected_http_ops": 0,
@@ -1949,6 +2032,7 @@
     },
     {
       "blueprint_id": "dns_edge_ops",
+      "seed_kind": "api_doc",
       "domain_archetype": "dns_routing_and_edge_security",
       "source_url": "https://developers.cloudflare.com/api/resources/dns/subresources/records/",
       "source_title": "Records",
@@ -2049,7 +2133,8 @@
         "Enforce production cutover confirm validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 899925,
         "detected_http_ops": 0,
@@ -2059,6 +2144,7 @@
     },
     {
       "blueprint_id": "transactional_comms",
+      "seed_kind": "api_doc",
       "domain_archetype": "transactional_email_dispatch",
       "source_url": "https://postmarkapp.com/developer/api/email-api",
       "source_title": "Email API",
@@ -2159,7 +2245,8 @@
         "Enforce bulk send cap validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 19058,
         "detected_http_ops": 0,
@@ -2169,6 +2256,7 @@
     },
     {
       "blueprint_id": "workspace_records",
+      "seed_kind": "api_doc",
       "domain_archetype": "collaborative_ops_tables",
       "source_url": "https://airtable.com/developers/web/api/list-records",
       "source_title": "List records",
@@ -2269,7 +2357,8 @@
         "Enforce archive confirmation validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 11902,
         "detected_http_ops": 0,
@@ -2279,6 +2368,7 @@
     },
     {
       "blueprint_id": "expense_approvals",
+      "seed_kind": "api_doc",
       "domain_archetype": "corporate_card_expense_audit",
       "source_url": "https://docs.ramp.com/developer-api/v1/api/reimbursements",
       "source_title": "Ramp API docs",
@@ -2419,7 +2509,8 @@
         "Enforce finance signoff validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 27905,
         "detected_http_ops": 2,
@@ -2429,6 +2520,7 @@
     },
     {
       "blueprint_id": "twilio_alerts",
+      "seed_kind": "api_doc",
       "domain_archetype": "sms_and_voice_dispatch",
       "source_url": "https://www.twilio.com/docs/messaging/api/message-resource",
       "source_title": "Messages resource",
@@ -2532,7 +2624,8 @@
         "Enforce high-volume approval validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 92886,
         "detected_http_ops": 0,
@@ -2542,6 +2635,7 @@
     },
     {
       "blueprint_id": "feature_flags",
+      "seed_kind": "api_doc",
       "domain_archetype": "feature_rollout_governance",
       "source_url": "https://apidocs.launchdarkly.com/tag/Feature-flags",
       "source_title": "REST API overview",
@@ -2650,7 +2744,8 @@
         "Enforce percentage cap validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 239150,
         "detected_http_ops": 417,
@@ -2660,6 +2755,7 @@
     },
     {
       "blueprint_id": "ci_deployments",
+      "seed_kind": "api_doc",
       "domain_archetype": "build_and_deployment_pipelines",
       "source_url": "https://circleci.com/docs/api/v2/index.html",
       "source_title": "CircleCI API v2 Documentation",
@@ -2786,11 +2882,369 @@
         "Enforce artifact checksum validation and approval gating prior to state mutation."
       ],
       "grounding_signals": {
-        "from_cache": false,
+        "seed_kind": "api_doc",
+        "from_cache": true,
         "status_code": 200,
         "markdown_chars": 226572,
         "detected_http_ops": 1,
         "detected_schema_fields": 2,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "sre_incident_sop",
+      "seed_kind": "policy_runbook",
+      "domain_archetype": "sre_severity_escalation_sop",
+      "source_url": "https://response.pagerduty.com/before/severity_levels/",
+      "source_title": "Severity Levels",
+      "summary": "Enterprise sre severity escalation sop domain spanning sev_router, sla_clock, comms_desk with 4 core entities (sev_incident, escalation_tier, status_update, comms_approval) and page_index_limit pagination.",
+      "suggested_apps": [
+        "sev_router",
+        "sla_clock",
+        "comms_desk"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "sev_incident",
+          "primary_key": "sev_incident_id",
+          "common_fields": [
+            "sev_incident_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "escalation_tier",
+          "primary_key": "escalation_tier_id",
+          "common_fields": [
+            "escalation_tier_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "status_update",
+          "primary_key": "status_update_id",
+          "common_fields": [
+            "status_update_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "comms_approval",
+          "primary_key": "comms_approval_id",
+          "common_fields": [
+            "comms_approval_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "active",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "completed",
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "active",
+              "action": "activate"
+            },
+            {
+              "from": "active",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "active",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "page_index_limit"
+        ],
+        "error_idioms": [
+          "http_status_dict"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce sev1 executive escalation validation and approval gating prior to state mutation.",
+        "Enforce sla breach notification validation and approval gating prior to state mutation.",
+        "Enforce severity downgrade approval validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "seed_kind": "policy_runbook",
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 4789,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "change_mgmt_sop",
+      "seed_kind": "policy_runbook",
+      "domain_archetype": "production_change_control_sop",
+      "source_url": "https://handbook.gitlab.com/handbook/engineering/infrastructure-platforms/change-management/",
+      "source_title": "Change Management",
+      "summary": "Enterprise production change control sop domain spanning change_gate, freeze_cal, rollback_ops with 4 core entities (change_ticket, criticality_tier, freeze_window, peer_signoff) and limit_offset pagination.",
+      "suggested_apps": [
+        "change_gate",
+        "freeze_cal",
+        "rollback_ops"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "change_ticket",
+          "primary_key": "change_ticket_id",
+          "common_fields": [
+            "change_ticket_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "criticality_tier",
+          "primary_key": "criticality_tier_id",
+          "common_fields": [
+            "criticality_tier_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "freeze_window",
+          "primary_key": "freeze_window_id",
+          "common_fields": [
+            "freeze_window_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "peer_signoff",
+          "primary_key": "peer_signoff_id",
+          "common_fields": [
+            "peer_signoff_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "draft",
+            "open",
+            "paid",
+            "void"
+          ],
+          "initial_state": "draft",
+          "terminal_states": [
+            "void"
+          ],
+          "transitions": [
+            {
+              "from": "draft",
+              "to": "open",
+              "action": "finalize"
+            },
+            {
+              "from": "open",
+              "to": "paid",
+              "action": "mark_paid"
+            },
+            {
+              "from": "open",
+              "to": "void",
+              "action": "void_record"
+            }
+          ]
+        },
+        {
+          "states": [
+            "queued",
+            "running",
+            "completed",
+            "cancelled"
+          ],
+          "initial_state": "queued",
+          "terminal_states": [
+            "cancelled"
+          ],
+          "transitions": [
+            {
+              "from": "queued",
+              "to": "running",
+              "action": "dispatch"
+            },
+            {
+              "from": "running",
+              "to": "completed",
+              "action": "complete"
+            },
+            {
+              "from": "queued",
+              "to": "cancelled",
+              "action": "cancel"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "rate_limit_retry"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce production change freeze validation and approval gating prior to state mutation.",
+        "Enforce c1 dual approval validation and approval gating prior to state mutation.",
+        "Enforce mandatory rollback plan validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "seed_kind": "policy_runbook",
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 43561,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
+        "has_webhook_or_async": true
+      }
+    },
+    {
+      "blueprint_id": "dispute_evidence_sop",
+      "seed_kind": "policy_runbook",
+      "domain_archetype": "payment_dispute_policy_sop",
+      "source_url": "https://docs.stripe.com/disputes/how-disputes-work",
+      "source_title": "How disputes work",
+      "summary": "Enterprise payment dispute policy sop domain spanning dispute_desk, evidence_box, risk_ledger with 4 core entities (dispute_case, evidence_bundle, chargeback_fee, policy_waiver) and limit_offset pagination.",
+      "suggested_apps": [
+        "dispute_desk",
+        "evidence_box",
+        "risk_ledger"
+      ],
+      "entity_patterns": [
+        {
+          "entity": "dispute_case",
+          "primary_key": "dispute_case_id",
+          "common_fields": [
+            "dispute_case_id",
+            "status"
+          ],
+          "has_lifecycle_status": true
+        },
+        {
+          "entity": "evidence_bundle",
+          "primary_key": "evidence_bundle_id",
+          "common_fields": [
+            "evidence_bundle_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "chargeback_fee",
+          "primary_key": "chargeback_fee_id",
+          "common_fields": [
+            "chargeback_fee_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        },
+        {
+          "entity": "policy_waiver",
+          "primary_key": "policy_waiver_id",
+          "common_fields": [
+            "policy_waiver_id",
+            "status"
+          ],
+          "has_lifecycle_status": false
+        }
+      ],
+      "state_machine_transitions": [
+        {
+          "states": [
+            "open",
+            "in_progress",
+            "closed"
+          ],
+          "initial_state": "open",
+          "terminal_states": [
+            "closed"
+          ],
+          "transitions": [
+            {
+              "from": "open",
+              "to": "in_progress",
+              "action": "start_work"
+            },
+            {
+              "from": "in_progress",
+              "to": "closed",
+              "action": "close_item"
+            }
+          ]
+        }
+      ],
+      "pagination_and_error_idioms": {
+        "pagination_styles": [
+          "limit_offset"
+        ],
+        "error_idioms": [
+          "http_status_dict"
+        ],
+        "http_methods_observed": [
+          "GET",
+          "POST",
+          "PATCH"
+        ],
+        "auth_style": "api_key_header",
+        "supports_idempotency_key": false
+      },
+      "enterprise_policy_constraints": [
+        "Enforce evidence submission deadline validation and approval gating prior to state mutation.",
+        "Enforce dispute loss threshold validation and approval gating prior to state mutation.",
+        "Enforce waiver approval validation and approval gating prior to state mutation."
+      ],
+      "grounding_signals": {
+        "seed_kind": "policy_runbook",
+        "from_cache": false,
+        "status_code": 200,
+        "markdown_chars": 25211,
+        "detected_http_ops": 0,
+        "detected_schema_fields": 1,
         "has_webhook_or_async": true
       }
     }

@@ -51,6 +51,7 @@ providers:
     api_key_env: "NEBIUS_API_KEY"
     secret_file: "nebius.key"
     keyless: false
+    fallback_provider: "jarvislabs"
     defaults:
       timeout_s: 120.0
     request_extra:
@@ -80,6 +81,44 @@ providers:
         input: 0.20
         output: 0.60
       "Qwen/Qwen3-30B-A3B-Instruct-2507":
+        input: 0.15
+        output: 0.45
+
+  jarvislabs:
+    kind: openai_compatible
+    base_url: "https://models.jarvislabs.net/v1"
+    api_key_env: "JARVISLABS_API_KEY"
+    secret_file: "jarvislabs.key"
+    keyless: false
+    defaults:
+      timeout_s: 120.0
+    request_extra:
+      chat_template_kwargs:
+        enable_thinking: false
+    available_models:
+      - "deepseek-v4.1-flash-1017"
+      - "glm-5.3-flash"
+      - "qwen-3.8-27b-fp8"
+      - "gemma-4-31b-it"
+    models:
+      world_codegen: "deepseek-v4.1-flash-1017"
+      task_codegen: "deepseek-v4.1-flash-1017"
+      prose_gen: "deepseek-v4.1-flash-1017"
+      user_sim: "deepseek-v4.1-flash-1017"
+      paraphraser: "qwen-3.8-27b-fp8"
+      judge: "deepseek-v4.1-flash-1017"
+      policy: "deepseek-v4.1-flash-1017"
+    pricing_usd_per_1m:
+      "deepseek-v4.1-flash-1017":
+        input: 0.20
+        output: 0.60
+      "glm-5.3-flash":
+        input: 0.20
+        output: 0.60
+      "qwen-3.8-27b-fp8":
+        input: 0.15
+        output: 0.45
+      "gemma-4-31b-it":
         input: 0.15
         output: 0.45
 

@@ -1,8 +1,13 @@
 """Offline tests for config-driven providers, portable secret loader, zero hardcoded URLs/models, and APPWORLD_ROOT fix."""
 
+import io
+import json
 import os
 import re
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,20 +22,22 @@ from projects.appworld_ul.compiler.providers import (
 )
 from projects.appworld_ul.compiler.secrets import (
     SecretNotFoundError,
+    parse_secrets_dirs,
     parse_toml_or_ini_secrets,
     redact_secrets,
     resolve_secret,
 )
 from projects.appworld_ul.scripts.run_eval import _resolve_local_endpoints
 from projects.appworld_ul.synthetic.paraphraser import NebiusParaphraser
+from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
 from projects.appworld_ul.user_sim.simulator import LocalVLLMUserBackend, OpenAICompatibleUserBackend
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 _FORBIDDEN_PROD_URL_RE = re.compile(r"https?://", re.IGNORECASE)
 _FORBIDDEN_PROD_MODEL_OR_HOST_RE = re.compile(
-    r"(?:Qwen/|DeepSeek-|GLM-|gpt-4|gpt-5|claude-|Llama-|mistral-|local-user-sim|local-policy|"
-    r"tokenfactory\.nebius\.com|inference\.baseten\.co|openrouter\.ai|api\.firecrawl\.dev|"
+    r"(?:Qwen/|Qwen-|DeepSeek-|GLM-|gemma-|gpt-4|gpt-5|claude-|Llama-|mistral-|local-user-sim|local-policy|"
+    r"tokenfactory\.nebius\.com|models\.jarvislabs\.net|inference\.baseten\.co|openrouter\.ai|api\.firecrawl\.dev|"
     r"api\.openai\.com|api\.mistral\.ai|api\.meta\.ai|us\.whitecircle\.com|127\.0\.0\.1)",
     re.IGNORECASE,
 )
@@ -81,6 +88,7 @@ def test_providers_yaml_catalog_roles_overrides_and_keyless_eval() -> None:
     reg = load_provider_registry()
     expected_providers = {
         "nebius",
+        "jarvislabs",
         "baseten",
         "openai",
         "openrouter",
@@ -102,6 +110,17 @@ def test_providers_yaml_catalog_roles_overrides_and_keyless_eval() -> None:
         assert model_name in nebius["available_models"]
         assert model_name in nebius["pricing_usd_per_1m"]
 
+    jarvislabs = reg.providers["jarvislabs"]
+    assert jarvislabs["base_url"] == "https://models.jarvislabs.net/v1"
+    for model_name in (
+        "deepseek-v4.1-flash-1017",
+        "glm-5.3-flash",
+        "qwen-3.8-27b-fp8",
+        "gemma-4-31b-it",
+    ):
+        assert model_name in jarvislabs["available_models"]
+        assert model_name in jarvislabs["pricing_usd_per_1m"]
+
     for role in ("world_codegen", "task_codegen", "prose_gen", "user_sim", "paraphraser", "judge"):
         cfg = resolve_provider_config(role, provider="nebius")
         assert cfg.base_url.endswith("/v1")
@@ -110,6 +129,12 @@ def test_providers_yaml_catalog_roles_overrides_and_keyless_eval() -> None:
         assert cfg.max_tokens > 0
         assert cfg.api_key_env == "NEBIUS_API_KEY"
         assert cfg.secret_file == "nebius.key"
+        assert cfg.fallback_provider == "jarvislabs"
+
+        jl_cfg = resolve_provider_config(role, provider="jarvislabs")
+        assert jl_cfg.base_url == "https://models.jarvislabs.net/v1"
+        assert jl_cfg.api_key_env == "JARVISLABS_API_KEY"
+        assert jl_cfg.secret_file == "jarvislabs.key"
 
     assert resolve_provider_config("world_codegen", provider="nebius").max_tokens == 12288
     assert resolve_provider_config("user_sim", provider="nebius").max_tokens == 512
@@ -298,3 +323,132 @@ def test_resolve_appworld_data_root_ignores_cwd_appworld_root_after_import(
     assert resolve_appworld_data_root() == explicit_data_root.resolve()
     arg_root = tmp_path / "arg_root"
     assert resolve_appworld_data_root(arg_root) == arg_root.resolve()
+
+
+class _MockFailoverHTTPResponse:
+    def __init__(self, body: dict[str, Any]) -> None:
+        self._raw = json.dumps(body).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> "_MockFailoverHTTPResponse":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+def test_multi_dir_secrets_search_and_nebius_to_jarvislabs_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    halo_dir = tmp_path / "secrets_halo"
+    base_dir = tmp_path / "secrets_base"
+    halo_dir.mkdir()
+    base_dir.mkdir()
+    (halo_dir / "nebius.key").write_text("nb-secret-token-1234\n", encoding="utf-8")
+    (base_dir / "jarvislabs.key").write_text("jl-secret-token-5678\n", encoding="utf-8")
+
+    search_spec = f"{halo_dir}:{base_dir}"
+    assert parse_secrets_dirs(search_spec) == [halo_dir, base_dir]
+    assert parse_secrets_dirs(f"{halo_dir},{base_dir}") == [halo_dir, base_dir]
+
+    monkeypatch.delenv("NEBIUS_API_KEY", raising=False)
+    monkeypatch.delenv("JARVISLABS_API_KEY", raising=False)
+    monkeypatch.setenv("HALO_SECRETS_DIR", search_spec)
+
+    assert resolve_secret(env_var="NEBIUS_API_KEY", secret_file="nebius.key") == "nb-secret-token-1234"
+    assert resolve_secret(env_var="JARVISLABS_API_KEY", secret_file="jarvislabs.key") == "jl-secret-token-5678"
+
+    budget = CallBudgetTracker(max_calls=10, max_total_tokens=100_000, max_cost_usd=1.0)
+    recorded_urls: list[str] = []
+    recorded_models: list[str] = []
+    recorded_auth: list[str] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _MockFailoverHTTPResponse:
+        del timeout
+        recorded_urls.append(req.full_url)
+        recorded_auth.append(str(req.get_header("Authorization") or ""))
+        payload = json.loads(req.data.decode("utf-8"))
+        recorded_models.append(str(payload.get("model")))
+        if "tokenfactory.nebius.com" in req.full_url:
+            code = 402 if len(recorded_urls) == 1 else 429
+            raise urllib.error.HTTPError(
+                url=req.full_url,
+                code=code,
+                msg="Quota/Billing Exceeded",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "billing quota exceeded for nb-secret-token-1234"}'),
+            )
+        if "simulated user" in str(payload.get("messages", [{}])[0].get("content", "")).lower():
+            return _MockFailoverHTTPResponse(
+                {
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 12},
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "matched_item_ids": [],
+                                        "matched_rule_ids": [],
+                                        "matched_prohibited_ids": [],
+                                        "out_of_scope": True,
+                                        "response": "Out of scope.",
+                                    }
+                                )
+                            },
+                        }
+                    ],
+                }
+            )
+        return _MockFailoverHTTPResponse(
+            {
+                "usage": {"prompt_tokens": 25, "completion_tokens": 10},
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    llm = OpenAICompatibleLLM(
+        role="world_codegen",
+        provider="nebius",
+        secrets_dir=search_spec,
+        budget=budget,
+        max_retries=0,
+        require_api_key=True,
+    )
+    out = llm.complete(system="sys", user='{"stage": "1_WORLD_IR_GEN"}', json_mode=True)
+    assert json.loads(out) == {"ok": True}
+    assert llm.provider == "jarvislabs"
+    assert llm.model == "deepseek-v4.1-flash-1017"
+    assert len(llm.failover_events) == 1
+    assert "nb-secret-token-1234" not in json.dumps(llm.failover_events)
+
+    backend = OpenAICompatibleUserBackend(
+        provider="nebius",
+        secrets_dir=search_spec,
+        budget=budget,
+        max_retries=0,
+        require_api_key=True,
+    )
+    spec = PerturbedTaskSpec(
+        task_id="fb_t1",
+        base_task_id="fb_t1",
+        scenario_id="fb_s1",
+        split="live_val",
+        category="normal",
+        sub_categories=("normal",),
+        original_instruction="Do work.",
+        perturbed_instruction="Do work.",
+    )
+    resp = backend.respond("Anything else?", spec, frozenset())
+    assert resp.out_of_scope is True
+    assert backend.provider == "jarvislabs"
+    assert backend.model == "deepseek-v4.1-flash-1017"
+    assert len(backend.failover_events) == 1
+    assert budget.calls == 2
+    assert any("models.jarvislabs.net/v1/chat/completions" in u for u in recorded_urls)
+    assert "Bearer jl-secret-token-5678" in recorded_auth
+    assert "deepseek-v4.1-flash-1017" in recorded_models

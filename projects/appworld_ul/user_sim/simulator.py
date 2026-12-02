@@ -6,11 +6,16 @@ import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from projects.appworld_ul.compiler.providers import CallBudgetTracker, resolve_provider_config
+from projects.appworld_ul.compiler.providers import (
+    CallBudgetTracker,
+    resolve_provider_config,
+    should_failover_http,
+)
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 from projects.appworld_ul.user_sim.knowledge import (
@@ -418,11 +423,13 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         timeout: float | None = None,
         max_retries: int | None = None,
         config_path: Path | str | None = None,
-        secrets_dir: Path | str | None = None,
+        secrets_dir: Path | str | Iterable[Path | str] | None = None,
         budget: CallBudgetTracker | None = None,
         stage_name: str = "user_sim",
         require_api_key: bool = False,
         trace_path: Path | str | None = None,
+        fallback_provider: str | None = None,
+        fallback_model: str | None = None,
     ) -> None:
         resolved = resolve_provider_config(
             "user_sim",
@@ -434,6 +441,8 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             secrets_dir=secrets_dir,
             require_api_key=require_api_key,
         )
+        self.config_path = config_path
+        self.secrets_dir = secrets_dir
         self.provider = resolved.provider
         self.base_url = resolved.base_url.rstrip("/")
         self.model = resolved.model
@@ -456,7 +465,47 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         self.stage_name = stage_name
         self._keyless = resolved.keyless or (base_url is not None and api_key is None)
         self.trace_path = Path(trace_path) if trace_path is not None else None
+        self.fallback_provider = (
+            resolved.fallback_provider if fallback_provider is None else (fallback_provider.strip() or None)
+        )
+        self.fallback_model = fallback_model
+        self._fallback_used = False
+        self.failover_events: list[dict[str, str]] = []
         self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+    def _activate_fallback(self, *, reason: str) -> bool:
+        if self._fallback_used or not self.fallback_provider or self.fallback_provider == self.provider:
+            return False
+        fb = resolve_provider_config(
+            "user_sim",
+            provider=self.fallback_provider,
+            model=self.fallback_model,
+            config_path=self.config_path,
+            secrets_dir=self.secrets_dir,
+            require_api_key=False,
+        )
+        if not fb.keyless and not fb.api_key:
+            return False
+        old_provider = self.provider
+        old_key = self.api_key
+        self.provider = fb.provider
+        self.base_url = fb.base_url.rstrip("/")
+        self.model = fb.model
+        self.api_key_env = fb.api_key_env
+        self.api_key = fb.api_key if fb.api_key else ("EMPTY" if fb.keyless else "")
+        self.pricing = fb.pricing
+        self.request_extra = dict(fb.request_extra)
+        self._keyless = fb.keyless
+        self._fallback_used = True
+        self.failover_events.append(
+            {
+                "from_provider": old_provider,
+                "to_provider": self.provider,
+                "to_model": self.model,
+                "reason": redact_secrets(reason[:300], [old_key, self.api_key]),
+            }
+        )
+        return True
 
     def _build_messages(
         self,
@@ -791,9 +840,6 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         if self.budget is not None:
             self.budget.check_before_call(stage=self.stage_name, model=self.model)
 
-        endpoint = (
-            self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
-        )
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": self._build_messages(question, spec, already_elicited=already_elicited),
@@ -803,13 +849,16 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         }
         for k, v in self.request_extra.items():
             payload.setdefault(k, v)
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key or 'EMPTY'}",
-        }
         data: dict[str, Any] | None = None
         last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 2):
+        for attempt in range(self.max_retries + 3):
+            endpoint = (
+                self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
+            )
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key or 'EMPTY'}",
+            }
             request = urllib.request.Request(
                 endpoint,
                 data=json.dumps(payload).encode("utf-8"),
@@ -837,6 +886,18 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                         payload = new_payload
                         last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
                         continue
+                should_fb = should_failover_http(exc.code, safe_detail)
+                if (
+                    exc.code in (401, 402, 403) or (should_fb and attempt >= self.max_retries)
+                ) and self._activate_fallback(reason=f"HTTP {exc.code}: {safe_detail}"):
+                    for k in list(payload.keys()):
+                        if k not in {"model", "messages", "temperature", "max_tokens", "response_format"}:
+                            payload.pop(k, None)
+                    payload["model"] = self.model
+                    for k, v in self.request_extra.items():
+                        payload.setdefault(k, v)
+                    last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
+                    continue
                 if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
                     last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
                     time.sleep(min(2.0 * (attempt + 1), 5.0))

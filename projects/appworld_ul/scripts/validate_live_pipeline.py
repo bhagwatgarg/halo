@@ -11,6 +11,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from projects.appworld_ul.compiler.distribution import build_realized_distribution_summary  # noqa: E402
 from projects.appworld_ul.compiler.firecrawl_grounding import (  # noqa: E402
     DEFAULT_BLUEPRINTS_PATH,
     blueprint_to_domain_grounding,
@@ -79,9 +80,37 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--provider", default=None, help="Provider name from configs/providers.yaml.")
     parser.add_argument("--model", default=None, help="Override LLM model for codegen/prose/UserSim.")
+    parser.add_argument(
+        "--fallback-provider",
+        default=None,
+        help="Optional fallback provider on auth/billing/rate failure (default from providers.yaml; pass '' to disable).",
+    )
     parser.add_argument("--provider-config", type=Path, default=None, help="Optional providers.yaml override.")
-    parser.add_argument("--secrets-dir", type=Path, default=None, help="Optional local secrets directory.")
+    parser.add_argument(
+        "--secrets-dir",
+        type=str,
+        default=None,
+        help="Optional local secrets directory or colon-/comma-separated search list (e.g., dir1:dir2).",
+    )
     parser.add_argument("--blueprints", type=Path, default=DEFAULT_BLUEPRINTS_PATH, help="Firecrawl blueprints JSON.")
+    parser.add_argument(
+        "--source-mode",
+        choices=("firecrawl", "synthetic", "mixed"),
+        default="firecrawl",
+        help="World grounding source: Firecrawl blueprints, ungrounded synthetic hints, or mixed.",
+    )
+    parser.add_argument(
+        "--synthetic-worlds",
+        type=int,
+        default=0,
+        help="Number of ungrounded synthetic worlds (when --source-mode=synthetic|mixed).",
+    )
+    parser.add_argument(
+        "--synthetic-hints",
+        type=str,
+        default="clinical_lab_qc_dispatch,renewable_microgrid_maintenance,maritime_port_berth_scheduling,pharmaceutical_coldchain_audit",
+        help="Comma-separated domain hints for purely synthetic ungrounded worlds.",
+    )
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_VALIDATION_DIR, help="Gitignored validation output.")
     parser.add_argument("--max-calls", type=int, default=80, help="Hard cumulative LLM API call cap.")
     parser.add_argument("--max-total-tokens", type=int, default=400_000, help="Hard cumulative token cap.")
@@ -267,6 +296,7 @@ def main() -> None:
         budget=budget,
         require_api_key=True,
         trace_path=trace_log,
+        fallback_provider=args.fallback_provider,
     )
     prose_llm = OpenAICompatibleLLM(
         role="prose_gen",
@@ -277,6 +307,7 @@ def main() -> None:
         budget=budget,
         require_api_key=True,
         trace_path=trace_log,
+        fallback_provider=args.fallback_provider,
     )
     user_backend = OpenAICompatibleUserBackend(
         provider=codegen_cfg.provider,
@@ -286,30 +317,57 @@ def main() -> None:
         budget=budget,
         require_api_key=True,
         trace_path=trace_log,
+        fallback_provider=args.fallback_provider,
     )
 
-    bp_payload = json.loads(Path(args.blueprints).read_text(encoding="utf-8"))
-    all_bps = [blueprint_to_domain_grounding(c) for c in bp_payload.get("blueprints", [])]
-    if not all_bps:
-        raise ValueError(f"No blueprints found in {args.blueprints}")
-    selected_bps = [all_bps[(args.world_offset + i) % len(all_bps)] for i in range(args.num_worlds)]
+    all_bps: list[dict[str, Any]] = []
+    if args.source_mode in ("firecrawl", "mixed"):
+        bp_payload = json.loads(Path(args.blueprints).read_text(encoding="utf-8"))
+        all_bps = [blueprint_to_domain_grounding(c) for c in bp_payload.get("blueprints", [])]
+        if not all_bps:
+            raise ValueError(f"No blueprints found in {args.blueprints}")
+
+    synth_hints = [h.strip() for h in str(args.synthetic_hints or "").split(",") if h.strip()]
+    world_specs: list[dict[str, Any]] = []
+    if args.source_mode in ("firecrawl", "mixed"):
+        for i in range(args.num_worlds):
+            bp = all_bps[(args.world_offset + i) % len(all_bps)]
+            world_specs.append(
+                {"source_mode": "firecrawl", "blueprint": bp, "domain_hint": str(bp["domain_archetype"])}
+            )
+    if args.source_mode in ("synthetic", "mixed"):
+        s_count = (
+            args.synthetic_worlds
+            if args.synthetic_worlds > 0
+            else (args.num_worlds if args.source_mode == "synthetic" else 2)
+        )
+        if not synth_hints:
+            synth_hints = ["operations"]
+        for i in range(s_count):
+            hint = synth_hints[i % len(synth_hints)]
+            world_specs.append({"source_mode": "synthetic", "blueprint": None, "domain_hint": hint})
 
     archetypes = ITER1_ARCHETYPES
     schedules = ITER1_SCHEDULES if args.iteration == 1 else ITER2_SCHEDULES
 
     funnel = PipelineFunnelMetrics()
     pool = CompiledAppPool()
-    compiled_tasks: list[Any] = []
+    compiled_entries: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     usersim_results: list[dict[str, Any]] = []
 
     try:
-        for w_idx, bp in enumerate(selected_bps):
+        for w_idx, wspec in enumerate(world_specs):
+            src_mode = str(wspec["source_mode"])
+            bp = wspec["blueprint"]
+            hint = str(wspec["domain_hint"])
+            world_label = str(bp.get("blueprint_id")) if bp else f"synth:{hint}"
             if args.iteration > 1 and (budget.max_calls is not None and budget.calls > budget.max_calls - 14):
                 errors.append(
                     {
                         "world_idx": str(w_idx),
-                        "blueprint_id": str(bp.get("blueprint_id")),
+                        "blueprint_id": world_label,
+                        "source_mode": src_mode,
                         "error": f"Stopped cleanly before world {w_idx} to preserve call/UserSim reserve ({budget.calls}/{budget.max_calls}).",
                     }
                 )
@@ -324,7 +382,8 @@ def main() -> None:
                 world_tasks = compile_world_and_tasks_pipeline(
                     codegen_llm,
                     prose_llm=prose_llm,
-                    blueprints=[bp],
+                    domain_hints=[hint],
+                    blueprints=[bp] if bp is not None else None,
                     num_worlds=1,
                     tasks_per_world=args.tasks_per_world,
                     archetypes=world_archetypes,
@@ -338,31 +397,52 @@ def main() -> None:
                     max_attempts=args.max_attempts,
                     funnel=funnel,
                 )
-                compiled_tasks.extend(world_tasks)
+                for wt in world_tasks:
+                    compiled_entries.append({"task": wt, "source_mode": src_mode})
             except BudgetExceededError as exc:
                 errors.append(
                     {
                         "world_idx": str(w_idx),
-                        "blueprint_id": str(bp.get("blueprint_id")),
+                        "blueprint_id": world_label,
+                        "source_mode": src_mode,
                         "error": str(exc),
                     }
                 )
                 break
             except Exception as exc:
                 errors.append(
-                    {"world_idx": str(w_idx), "blueprint_id": str(bp.get("blueprint_id")), "error": str(exc)}
+                    {
+                        "world_idx": str(w_idx),
+                        "blueprint_id": world_label,
+                        "source_mode": src_mode,
+                        "error": str(exc),
+                    }
                 )
 
-        if compiled_tasks:
-            usersim_results = _run_usersim_sanity_checks(compiled_tasks, user_backend, funnel)
+        if compiled_entries:
+            usersim_results = _run_usersim_sanity_checks(
+                [e["task"] for e in compiled_entries],
+                user_backend,
+                funnel,
+            )
     except BudgetExceededError as exc:
         errors.append({"world_idx": "budget", "blueprint_id": "", "error": str(exc)})
     finally:
         # Save compiled task artifacts and raw call traces even if the hard budget cap fires (strictly zero secrets)
-        for idx, t in enumerate(compiled_tasks):
+        for idx, entry in enumerate(compiled_entries):
+            t = entry["task"]
             lint = lint_compiled_task(t, rerun_oracle=False)
             (iter_dir / f"task_{idx:02d}_{t.task_id}.json").write_text(
-                json.dumps({"task": t.model_dump(), "lint_ok": lint.ok}, indent=2, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "task": t.model_dump(),
+                        "lint_ok": lint.ok,
+                        "proof_ok": True,
+                        "source_mode": entry["source_mode"],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
                 encoding="utf-8",
             )
 
@@ -371,14 +451,24 @@ def main() -> None:
         iter_comp = budget.completion_tokens - int(cum["completion_tokens"])
         iter_cost = budget.estimated_cost_usd - float(cum["estimated_cost_usd"])
 
+        failovers = [
+            *codegen_llm.failover_events,
+            *prose_llm.failover_events,
+            *user_backend.failover_events,
+        ]
+        dist_pre = build_realized_distribution_summary(out_dir)
+
         iter_summary = {
             "iteration": args.iteration,
+            "source_mode": args.source_mode,
             "provider": codegen_cfg.provider,
             "model": codegen_llm.model,
-            "base_url": codegen_cfg.base_url,
-            "blueprints_used": [bp["blueprint_id"] for bp in selected_bps],
-            "compiled_task_count": len(compiled_tasks),
+            "base_url": codegen_llm.base_url,
+            "blueprints_used": [w["blueprint"]["blueprint_id"] for w in world_specs if w["blueprint"] is not None],
+            "synthetic_hints_used": [w["domain_hint"] for w in world_specs if w["blueprint"] is None],
+            "compiled_task_count": len(compiled_entries),
             "errors": errors,
+            "provider_failovers": failovers,
             "funnel": funnel.to_dict(),
             "usersim_sanity": usersim_results,
             "usage_this_iteration": {
@@ -390,9 +480,14 @@ def main() -> None:
             },
             "usage_by_stage": budget.summary()["by_stage"],
             "cumulative_usage": budget.summary(),
+            "realized_distribution_totals": dist_pre.get("totals", {}),
         }
         (iter_dir / "summary.json").write_text(
             json.dumps(iter_summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        build_realized_distribution_summary(
+            out_dir,
+            output_path=out_dir / "distribution_summary.json",
         )
 
         ledger["cumulative"] = {

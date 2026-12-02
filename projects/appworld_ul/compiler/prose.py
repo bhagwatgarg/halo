@@ -5,11 +5,15 @@ import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-from projects.appworld_ul.compiler.providers import CallBudgetTracker, resolve_provider_config
+from projects.appworld_ul.compiler.providers import (
+    CallBudgetTracker,
+    resolve_provider_config,
+    should_failover_http,
+)
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, KnowledgePairSpec, WorldIR
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
@@ -154,11 +158,13 @@ class OpenAICompatibleLLM:
         timeout: float | None = None,
         max_retries: int | None = None,
         config_path: Path | str | None = None,
-        secrets_dir: Path | str | None = None,
+        secrets_dir: Path | str | Iterable[Path | str] | None = None,
         budget: CallBudgetTracker | None = None,
         stage_name: str | None = None,
         require_api_key: bool = False,
         trace_path: Path | str | None = None,
+        fallback_provider: str | None = None,
+        fallback_model: str | None = None,
     ) -> None:
         resolved = resolve_provider_config(
             role,
@@ -170,6 +176,8 @@ class OpenAICompatibleLLM:
             secrets_dir=secrets_dir,
             require_api_key=require_api_key,
         )
+        self.config_path = config_path
+        self.secrets_dir = secrets_dir
         self.provider = resolved.provider
         self.role = role
         self.base_url = resolved.base_url.rstrip("/")
@@ -194,8 +202,48 @@ class OpenAICompatibleLLM:
         self.stage_name = stage_name or role
         self._keyless = resolved.keyless or (base_url is not None and api_key is None)
         self.trace_path = Path(trace_path) if trace_path is not None else None
+        self.fallback_provider = (
+            resolved.fallback_provider if fallback_provider is None else (fallback_provider.strip() or None)
+        )
+        self.fallback_model = fallback_model
+        self._fallback_used = False
+        self.failover_events: list[dict[str, str]] = []
         self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self.call_history: list[dict[str, Any]] = []
+
+    def _activate_fallback(self, *, reason: str) -> bool:
+        if self._fallback_used or not self.fallback_provider or self.fallback_provider == self.provider:
+            return False
+        fb = resolve_provider_config(
+            self.role,
+            provider=self.fallback_provider,
+            model=self.fallback_model,
+            config_path=self.config_path,
+            secrets_dir=self.secrets_dir,
+            require_api_key=False,
+        )
+        if not fb.keyless and not fb.api_key:
+            return False
+        old_provider = self.provider
+        old_key = self.api_key
+        self.provider = fb.provider
+        self.base_url = fb.base_url.rstrip("/")
+        self.model = fb.model
+        self.api_key_env = fb.api_key_env
+        self.api_key = fb.api_key if fb.api_key else ("EMPTY" if fb.keyless else "")
+        self.pricing = fb.pricing
+        self.request_extra = dict(fb.request_extra)
+        self._keyless = fb.keyless
+        self._fallback_used = True
+        self.failover_events.append(
+            {
+                "from_provider": old_provider,
+                "to_provider": self.provider,
+                "to_model": self.model,
+                "reason": redact_secrets(reason[:300], [old_key, self.api_key]),
+            }
+        )
+        return True
 
     def _append_trace(self, entry: dict[str, Any]) -> None:
         if self.trace_path is None:
@@ -257,7 +305,7 @@ class OpenAICompatibleLLM:
 
         data: dict[str, Any] | None = None
         last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 2):
+        for attempt in range(self.max_retries + 3):
             try:
                 data = self._post_chat_completions(payload)
                 break
@@ -279,6 +327,18 @@ class OpenAICompatibleLLM:
                         payload = new_payload
                         last_exc = RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}")
                         continue
+                should_fb = should_failover_http(exc.code, safe_detail)
+                if (
+                    exc.code in (401, 402, 403) or (should_fb and attempt >= self.max_retries)
+                ) and self._activate_fallback(reason=f"HTTP {exc.code}: {safe_detail}"):
+                    for k in list(payload.keys()):
+                        if k not in {"model", "messages", "temperature", "max_tokens", "response_format"}:
+                            payload.pop(k, None)
+                    payload["model"] = self.model
+                    for k, v in self.request_extra.items():
+                        payload.setdefault(k, v)
+                    last_exc = RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}")
+                    continue
                 if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
                     last_exc = RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}")
                     time.sleep(min(2.0 * (attempt + 1), 5.0))

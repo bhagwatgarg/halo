@@ -9,6 +9,10 @@ from typing import Any
 
 import pytest
 
+from projects.appworld_ul.compiler.distribution import (
+    build_realized_distribution_summary,
+    compute_realized_distribution,
+)
 from projects.appworld_ul.compiler.linter import lint_compiled_task
 from projects.appworld_ul.compiler.llm_codegen import PipelineFunnelMetrics
 from projects.appworld_ul.compiler.perturbations import apply_perturbations, build_counterfactual_twins
@@ -534,3 +538,56 @@ def test_validate_live_pipeline_preserves_partial_usersim_results_on_budget_exce
     assert results[0]["check"] == "C1_evidence_and_approval"
     assert results[0]["ok"] is True
     assert any(ev["stage"] == "USERSIM_BUDGET" for ev in funnel.failure_events)
+
+
+def test_realized_distribution_summary_tracks_source_modes_twins_dialects_and_k_counts(tmp_path: Path) -> None:
+    world_fc = _single_draft_invoice_world()
+    base_fc = compile_task_plan(world_fc, _invoice_plan(pk_filter=3, target_pk="3"))
+    c1_fc, c0_fc = build_counterfactual_twins(base_fc, seed=42, split="live_val")
+
+    world_sy = world_fc.model_copy(
+        update={
+            "world_id": "synth_lab_world",
+            "domain": "clinical_lab_qc_dispatch",
+            "response_dialect": "paginated_items_has_more",
+            "error_dialect": "http_status_dict",
+            "api_messiness": "bundled_overlapping",
+            "page_size": 10,
+            "naming_style": "camelCase",
+        }
+    )
+    base_sy = compile_task_plan(world_sy, _invoice_plan(pk_filter=3, target_pk="3"))
+    c1_sy, c0_sy = build_counterfactual_twins(base_sy, seed=99, split="live_val")
+    u1_sy = apply_perturbations(base_sy, ("U1_db_entity_collision",), seed=120, split="live_val")
+
+    records = [
+        {"task": c1_fc.model_dump(), "lint_ok": True, "proof_ok": True, "source_mode": "firecrawl"},
+        {"task": c0_fc.model_dump(), "lint_ok": True, "proof_ok": True, "source_mode": "firecrawl"},
+        {"task": c1_sy.model_dump(), "lint_ok": True, "proof_ok": True, "source_mode": "synthetic"},
+        {"task": c0_sy.model_dump(), "lint_ok": False, "proof_ok": True, "source_mode": "synthetic"},
+        {"task": u1_sy.model_dump(), "lint_ok": True, "proof_ok": True, "source_mode": "synthetic"},
+    ]
+
+    dist = compute_realized_distribution(records)
+    assert dist["totals"]["generated_tasks"] == 5
+    assert dist["totals"]["surviving_tasks"] == 4
+    assert dist["source_mode"]["firecrawl"] == {"generated": 2, "surviving": 2}
+    assert dist["source_mode"]["synthetic"] == {"generated": 3, "surviving": 2}
+    assert dist["domain_archetype"]["enterprise_billing"] == {"generated": 2, "surviving": 2}
+    assert dist["domain_archetype"]["clinical_lab_qc_dispatch"] == {"generated": 3, "surviving": 2}
+    assert dist["workflow"]["W1"] == {"generated": 5, "surviving": 4}
+    assert dist["counterfactual_twins"]["twin_pairs_total"] == 2
+    assert dist["counterfactual_twins"]["twin_pairs_both_survived"] == 1
+    assert dist["counterfactual_twins"]["twin_pairing_survival_rate"] == 0.5
+    assert dist["emitter_dialects"]["prose_embedded_fields"]["present"] == {"generated": 5, "surviving": 4}
+    assert dist["knowledge_counts"]["k_allowed_total"] == 3
+    assert dist["knowledge_counts"]["k_prohibited_total"] == 1
+
+    iter_dir = tmp_path / "iter1"
+    iter_dir.mkdir()
+    for idx, rec in enumerate(records):
+        (iter_dir / f"task_{idx:02d}.json").write_text(json.dumps(rec), encoding="utf-8")
+    out_summary = tmp_path / "distribution_summary.json"
+    summary = build_realized_distribution_summary(tmp_path, output_path=out_summary)
+    assert out_summary.is_file()
+    assert summary["totals"]["surviving_tasks"] == 4

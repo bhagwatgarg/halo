@@ -415,6 +415,7 @@ def abstract_scrape_to_blueprint(seed: dict[str, Any], scrape_record: dict[str, 
 
     return {
         "blueprint_id": seed_id,
+        "seed_kind": str(seed.get("seed_kind") or "api_doc"),
         "domain_archetype": archetype,
         "source_url": str(seed["url"]),
         "source_title": safe_title,
@@ -425,6 +426,7 @@ def abstract_scrape_to_blueprint(seed: dict[str, Any], scrape_record: dict[str, 
         "pagination_and_error_idioms": pagination_and_errors,
         "enterprise_policy_constraints": policy_constraints,
         "grounding_signals": {
+            "seed_kind": str(seed.get("seed_kind") or "api_doc"),
             "from_cache": bool(scrape_record.get("from_cache", False)),
             "status_code": int(scrape_record.get("status_code") or 200),
             "markdown_chars": len(markdown),
@@ -469,6 +471,7 @@ def blueprint_to_domain_grounding(card: dict[str, Any]) -> dict[str, Any]:
     """Return a compact domain-grounding hint dict safe to pass into ``generate_world_ir``."""
     return {
         "blueprint_id": card.get("blueprint_id"),
+        "seed_kind": card.get("seed_kind", "api_doc"),
         "domain_archetype": card.get("domain_archetype"),
         "summary": card.get("summary"),
         "suggested_apps": list(card.get("suggested_apps") or ()),
@@ -476,6 +479,113 @@ def blueprint_to_domain_grounding(card: dict[str, Any]) -> dict[str, Any]:
         "state_machine_transitions": list(card.get("state_machine_transitions") or ()),
         "pagination_and_error_idioms": dict(card.get("pagination_and_error_idioms") or {}),
         "enterprise_policy_constraints": list(card.get("enterprise_policy_constraints") or ()),
+    }
+
+
+_DOC_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cursor_pagination", re.compile(r'link\s+header|rel="next"|starting_after|next_cursor|page_token|offset')),
+    ("rate_limit_retry_headers", re.compile(r"x-ratelimit|retry-after|\b429\b|rate[\s_-]limit")),
+    ("idempotency_key", re.compile(r"idempotency|idempotent")),
+    ("partial_update_patch", re.compile(r"\bpatch\b|partial update|merge patch")),
+    ("optimistic_concurrency_etag", re.compile(r"\betag\b|if-match|version_number|optimistic")),
+    ("async_202_or_webhook", re.compile(r"202 accepted|async|webhook|job_id|polling")),
+    ("soft_delete_void_guard", re.compile(r"\bvoid\b|soft delete|archive|deactivat|cannot be deleted")),
+    (
+        "approval_quorum_sla_freeze",
+        re.compile(r"approval|escalat|\bsla\b|severity|freeze|quorum|dual control|signoff|rollback"),
+    ),
+    ("scope_rbac_redaction", re.compile(r"oauth|scope|permission|rbac|read-only|sensitive|confidential")),
+    ("envelope_nesting", re.compile(r'"data"\s*:|"items"\s*:|"records"\s*:|"results"\s*:|"meta"\s*:')),
+)
+
+
+def extract_compiler_improvement_insights(
+    cards: list[dict[str, Any]],
+    *,
+    cache_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Summarize aggregate API, state-machine, and SOP policy signals to guide compiler upgrades."""
+    seed_kind_counts: dict[str, int] = {}
+    pagination_counts: dict[str, int] = {}
+    error_counts: dict[str, int] = {}
+    auth_counts: dict[str, int] = {}
+    idempotency_cards = 0
+    async_cards = 0
+    state_patterns: dict[str, int] = {}
+
+    for card in cards:
+        sk = str(card.get("seed_kind") or "api_doc")
+        seed_kind_counts[sk] = seed_kind_counts.get(sk, 0) + 1
+        pe = card.get("pagination_and_error_idioms") or {}
+        for ps in pe.get("pagination_styles") or ():
+            pagination_counts[ps] = pagination_counts.get(ps, 0) + 1
+        for ei in pe.get("error_idioms") or ():
+            error_counts[ei] = error_counts.get(ei, 0) + 1
+        auth = str(pe.get("auth_style") or "")
+        if auth:
+            auth_counts[auth] = auth_counts.get(auth, 0) + 1
+        if pe.get("supports_idempotency_key"):
+            idempotency_cards += 1
+        if (card.get("grounding_signals") or {}).get("has_webhook_or_async"):
+            async_cards += 1
+        for sm in card.get("state_machine_transitions") or ():
+            sig = "->".join(sm.get("states") or ())
+            if sig:
+                state_patterns[sig] = state_patterns.get(sig, 0) + 1
+
+    cached_doc_signals: dict[str, int] = {name: 0 for name, _ in _DOC_SIGNAL_PATTERNS}
+    cached_docs_scanned = 0
+    if cache_dir is not None:
+        cdir = Path(cache_dir)
+        for card in cards:
+            url = str(card.get("source_url") or "").strip()
+            if not url:
+                continue
+            digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+            cfile = cdir / f"{digest}.json"
+            if not cfile.is_file():
+                continue
+            try:
+                md = str(json.loads(cfile.read_text(encoding="utf-8")).get("markdown") or "").lower()
+            except Exception:
+                continue
+            cached_docs_scanned += 1
+            for name, pat in _DOC_SIGNAL_PATTERNS:
+                if pat.search(md):
+                    cached_doc_signals[name] += 1
+
+    return {
+        "total_blueprints": len(cards),
+        "seed_kind_counts": seed_kind_counts,
+        "cached_docs_scanned": cached_docs_scanned,
+        "pagination_idiom_counts": pagination_counts,
+        "error_idiom_counts": error_counts,
+        "auth_style_counts": auth_counts,
+        "idempotency_card_count": idempotency_cards,
+        "async_webhook_card_count": async_cards,
+        "observed_state_machine_patterns": state_patterns,
+        "cached_markdown_signal_counts": cached_doc_signals,
+        "recommended_compiler_upgrades": {
+            "emitter_response_dialect": (
+                "Add opaque next_cursor/cursor_has_more and meta-nested envelopes alongside page_index pagination; "
+                "support async 202 job_id status polling receipts."
+            ),
+            "emitter_error_dialect": (
+                "Model HTTP 409 idempotency/state conflicts, HTTP 429 retry-after backoff headers, and structured "
+                "field-level validation errors beyond empty_result/helpful_hint."
+            ),
+            "emitter_api_messiness": (
+                "Simulate ETag/If-Match optimistic locks, partial PATCH vs full PUT update quirks, and idempotency_key "
+                "dedup keys across mutating endpoints."
+            ),
+            "emitter_page_size": (
+                "Exercise per_page/limit query bounds (3/5/8/10) with multi-page cursors so W2 batch scans cannot skip tail pages."
+            ),
+            "operators_f1_f5_and_c0_c3": (
+                "Expand F3/F5 with SLA breach deadlines, production change-freeze windows, and irreversible void/dispute locks; "
+                "ground C1/C2/C3 in dual-control quorum signoffs and severity-downgrade conflict policies."
+            ),
+        },
     }
 
 
@@ -519,6 +629,7 @@ def crawl_domain_blueprints(
             failures.append({"seed_id": str(seed.get("seed_id")), "url": url, "error": str(exc)})
 
     validate_blueprints_hygiene(cards)
+    insights = extract_compiler_improvement_insights(cards, cache_dir=cache_dir)
     usage_after = client.get_credit_usage()
     rem_after = usage_after.get("remaining_credits")
 
@@ -539,6 +650,7 @@ def crawl_domain_blueprints(
             "max_credits_cap": max_credits,
             "max_urls_cap": max_urls,
         },
+        "compiler_improvement_insights": insights,
         "blueprints": cards,
     }
     serialized = json.dumps(artifact, indent=2, ensure_ascii=False)

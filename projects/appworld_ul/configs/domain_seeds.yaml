@@ -155,3 +155,27 @@ seeds:
     suggested_apps: ["pipe_runner", "artifact_reg", "deploy_gate"]
     core_entities: ["pipeline_run", "deploy_job", "env_secret_ref", "release_lock"]
     policy_themes: ["prod deploy freeze", "canary check", "artifact checksum"]
+
+  - seed_id: sre_incident_sop
+    seed_kind: policy_runbook
+    domain_archetype: sre_severity_escalation_sop
+    url: "https://response.pagerduty.com/before/severity_levels/"
+    suggested_apps: ["sev_router", "sla_clock", "comms_desk"]
+    core_entities: ["sev_incident", "escalation_tier", "status_update", "comms_approval"]
+    policy_themes: ["sev1 executive escalation", "sla breach notification", "severity downgrade approval"]
+
+  - seed_id: change_mgmt_sop
+    seed_kind: policy_runbook
+    domain_archetype: production_change_control_sop
+    url: "https://handbook.gitlab.com/handbook/engineering/infrastructure-platforms/change-management/"
+    suggested_apps: ["change_gate", "freeze_cal", "rollback_ops"]
+    core_entities: ["change_ticket", "criticality_tier", "freeze_window", "peer_signoff"]
+    policy_themes: ["production change freeze", "c1 dual approval", "mandatory rollback plan"]
+
+  - seed_id: dispute_evidence_sop
+    seed_kind: policy_runbook
+    domain_archetype: payment_dispute_policy_sop
+    url: "https://docs.stripe.com/disputes/how-disputes-work"
+    suggested_apps: ["dispute_desk", "evidence_box", "risk_ledger"]
+    core_entities: ["dispute_case", "evidence_bundle", "chargeback_fee", "policy_waiver"]
+    policy_themes: ["evidence submission deadline", "dispute loss threshold", "waiver approval"]

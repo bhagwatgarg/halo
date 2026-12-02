@@ -40,7 +40,12 @@ def parse_args() -> argparse.Namespace:
         help=f"Hard URL cap (max {HARD_MAX_URLS}).",
     )
     parser.add_argument("--provider-config", type=Path, default=None, help="Optional providers.yaml override.")
-    parser.add_argument("--secrets-dir", type=Path, default=None, help="Optional directory containing secret files.")
+    parser.add_argument(
+        "--secrets-dir",
+        type=str,
+        default=None,
+        help="Optional secret directory or colon-/comma-separated search list (e.g., dir1:dir2).",
+    )
     parser.add_argument("--no-cache", action="store_true", help="Ignore local cache and force live scrapes.")
     return parser.parse_args()
 
@@ -63,6 +68,7 @@ def main() -> None:
         "blueprint_count": artifact["blueprint_count"],
         "failures": artifact["failures"],
         "credit_telemetry": artifact["credit_telemetry"],
+        "compiler_improvement_insights": artifact.get("compiler_improvement_insights", {}),
     }
     sys.stdout.write(json.dumps(summary, indent=2) + "\n")
 

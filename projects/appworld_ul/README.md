@@ -10,9 +10,9 @@ Secrets are resolved in portable precedence order (never committed or logged):
 1. Explicit CLI/function argument (`--api-key`, `api_key=...`)
 2. Standard environment variable (e.g., `NEBIUS_API_KEY`, `FIRECRAWL_API_KEY`)
 3. Local gitignored `.env` file (see `projects/appworld_ul/.env.example`)
-4. Optional `--secrets-dir <dir>` or `$HALO_SECRETS_DIR/<secret_file>` (`.key`, `.env`, or `.toml`)
+4. Optional `--secrets-dir <dir[:dir2]>` or `$HALO_SECRETS_DIR/<secret_file>` (`.key`, `.env`, or `.toml`; supports colon- or comma-separated multi-directory search paths)
 
-The evaluation runner (`scripts/run_eval.py`) defaults to the keyless `local_vllm` profile (`http://127.0.0.1:8000/v1` and `http://127.0.0.1:8001/v1`) or deterministic offline `mock` mode so judging requires zero paid API keys.
+`nebius` is configured with `jarvislabs` (`https://models.jarvislabs.net/v1`) as an automatic HTTP 401/402/403/429/billing failover provider in `configs/providers.yaml`. The evaluation runner (`scripts/run_eval.py`) defaults to the keyless `local_vllm` profile (`http://127.0.0.1:8000/v1` and `http://127.0.0.1:8001/v1`) or deterministic offline `mock` mode so judging requires zero paid API keys.
 
 ## Common Workflows
 
