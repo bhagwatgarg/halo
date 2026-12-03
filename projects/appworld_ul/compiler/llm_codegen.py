@@ -10,6 +10,13 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from projects.appworld_ul.compiler.axes import (
+    sample_app_dialect_overrides,
+    sample_occupation_and_city,
+    sample_region,
+    sample_setting_kind,
+    sample_writing_profile,
+)
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, validate_world_ir
 from projects.appworld_ul.compiler.fake_data import (
     fake_email,
@@ -257,6 +264,10 @@ def _summarize_world_for_planner(world_ir: WorldIR) -> dict[str, Any]:
                 "name": app.name,
                 "description": app.description,
                 "requires_login": app.requires_login,
+                "response_dialect": (
+                    app.response_dialect if app.response_dialect is not None else world_ir.response_dialect
+                ),
+                "page_size": app.page_size if app.page_size is not None else world_ir.page_size,
                 "tables": tables_info,
                 "state_machines": sms_info,
                 "endpoints": eps_info,
@@ -274,41 +285,43 @@ def _summarize_world_for_planner(world_ir: WorldIR) -> dict[str, Any]:
     }
 
 
-_TZ_CHOICES: tuple[tuple[str, int], ...] = (
-    ("America/Chicago", -5),
-    ("America/Denver", -6),
-    ("America/Los_Angeles", -7),
-    ("America/Toronto", -4),
-    ("Europe/London", 1),
-    ("Europe/Berlin", 2),
-    ("Europe/Madrid", 2),
-    ("Asia/Tokyo", 9),
-    ("Asia/Singapore", 8),
-    ("Australia/Sydney", 10),
-)
-
-
-def generate_world_persona(seed: int, domain_hint: str = "") -> dict[str, Any]:
-    """Generate a deterministic, multi-locale owner persona, organization domain, and world_now clock."""
+def generate_world_persona(
+    seed: int,
+    domain_hint: str = "",
+    *,
+    b_task: int | None = None,
+) -> dict[str, Any]:
+    """Generate a deterministic, multi-region owner persona, Faker job/city, writing profile, and world_now clock."""
     persona_seed = seed * 7919 + sum(ord(c) for c in domain_hint)
     rng = random.Random(persona_seed)
+    region = sample_region(persona_seed)
+    setting_kind = sample_setting_kind(persona_seed)
+    occupation, city = sample_occupation_and_city(persona_seed, region)
+    writing_profile = sample_writing_profile(persona_seed, b_task=b_task)
+
     full_name = fake_person_name(persona_seed)
     parts = full_name.split()
     first, last = parts[0], parts[-1]
     org_display, _org_slug, email_domain = fake_org_identity(persona_seed + 17)
-    tz_name, tz_hours = rng.choice(_TZ_CHOICES)
 
-    domain_clean = re.sub(r"[^a-z0-9]+", "_", domain_hint.lower()).strip("_") or "operations"
-    role_words = [w for w in domain_clean.split("_") if w]
-    role_stem = " ".join(w.capitalize() for w in role_words[:3]) if role_words else "Operations"
-
-    base_dt = datetime(2024, 3, 1, 8, 0, tzinfo=timezone(timedelta(hours=tz_hours)))
+    base_dt = datetime(2024, 3, 1, 8, 0, tzinfo=timezone(timedelta(hours=region.tz_offset_hours)))
     offset_days = rng.randint(1, 820)
     offset_mins = rng.randint(0, 10) * 35 + rng.randint(0, 29)
     world_now = (base_dt + timedelta(days=offset_days, minutes=offset_mins)).isoformat()
 
     handle = to_ascii_slug(f"{first[0]}{last}") or "operator"
     email = fake_email(full_name, email_domain)
+    persona_card = {
+        "backstory": "",
+        "setting_kind": setting_kind,
+        "occupation": occupation,
+        "region": region.code,
+        "city": city,
+        "currency": region.currency,
+        "unit_system": region.unit_system,
+        "date_style": region.date_style,
+        **writing_profile,
+    }
     return {
         "organization": org_display,
         "email_domain": email_domain,
@@ -317,9 +330,10 @@ def generate_world_persona(seed: int, domain_hint: str = "") -> dict[str, Any]:
             "name": full_name,
             "email": email,
             "handle": handle,
-            "role": f"{role_stem} Coordinator",
-            "timezone": tz_name,
+            "role": occupation,
+            "timezone": region.timezone,
         },
+        "persona_card": persona_card,
     }
 
 
@@ -482,8 +496,9 @@ _WORLD_IR_SYSTEM_MSG = (
     "qualifier_pairs: ~6 contrasting [a, b] 2-tuples of entity/location/segment/shift qualifiers for disambiguation "
     "(e.g. ['East Dock', 'West Dock'], ['Commercial', 'Residential'], ['Morning Crew', 'Night Crew']; "
     "NEVER workflow or state-machine statuses like open/closed/pending/approved/completed/queued/dispatched), "
-    "missing_capabilities: ~4 plausible domain-native snake_case missing capability verbs/prefixes}).\n"
-    "Exact AppIR fields: {name, description, domain_tags, requires_login (bool), tables (1-2 concise tables/app), state_machines, endpoints (<= 6 if 1 table, <= 8 if 2 tables)}.\n"
+    "missing_capabilities: ~4 plausible domain-native snake_case missing capability verbs/prefixes}), "
+    "persona_card (copy world_persona.persona_card and write a coherent 2-3 sentence backstory tying together the user, their city/occupation/setting_kind, and the apps in this world).\n"
+    "Exact AppIR fields: {name, description, domain_tags, requires_login (bool), optional response_dialect/error_dialect/api_messiness/page_size overrides (or null), tables (1-2 concise tables/app), state_machines, endpoints (<= 6 if 1 table, <= 8 if 2 tables)}.\n"
     "Exact ColumnIR: {name, col_type ('str'|'int'|'float'|'bool'|'datetime'|'enum'), nullable (bool), enum_values ([] unless enum; NEVER null), foreign_key (null or 'table.col'|'app.table.col'), default}.\n"
     "Exact TableIR: {name, primary_key, columns (5-7 concise columns), owner_column ('owner_email' MUST be in columns, or null), prose_columns ([] unless world_features.require_prose_embedded), prose_embedded_fields ([] unless world_features.require_prose_embedded), prose_target_column (null unless prose_columns non-empty), seed_rows (3 compact rows)}.\n"
     "Exact StateMachineIR: {name, table, status_column (must match enum column), states, initial_states, terminal_states, "
@@ -745,6 +760,39 @@ def generate_world_ir(
                     raw_dict.get("world_lexicon"),
                     forbidden_statuses=_collect_world_status_terms(raw_dict),
                 )
+            base_card = dict(world_persona.get("persona_card") or {})
+            raw_card = raw_dict.get("persona_card")
+            merged_card = {**base_card, **(raw_card if isinstance(raw_card, dict) else {})}
+            if not str(merged_card.get("backstory") or "").strip():
+                owner_name = str(world_persona.get("owner_profile", {}).get("name") or "The user")
+                occ = str(merged_card.get("occupation") or "coordinator")
+                city = str(merged_card.get("city") or "the local office")
+                setting_lbl = "personal errands" if merged_card.get("setting_kind") == "personal" else "daily work"
+                app_names = ", ".join(
+                    str(a.get("name", "")).replace("_", " ")
+                    for a in (raw_dict.get("apps") or ())
+                    if isinstance(a, dict) and a.get("name")
+                )
+                merged_card["backstory"] = (
+                    f"{owner_name} is a {occ} based in {city} managing {setting_lbl} across {app_names or domain_hint}."
+                )
+            if merged_card:
+                raw_dict["persona_card"] = merged_card
+            if isinstance(raw_dict.get("apps"), list):
+                for app_idx, app_entry in enumerate(raw_dict["apps"]):
+                    if not isinstance(app_entry, dict):
+                        continue
+                    has_override = any(
+                        app_entry.get(k) is not None
+                        for k in ("response_dialect", "error_dialect", "api_messiness", "page_size")
+                    )
+                    if not has_override:
+                        overrides = sample_app_dialect_overrides(
+                            seed,
+                            app_index=app_idx,
+                            world_axes=target_axes,
+                        )
+                        app_entry.update(overrides)
             world_ir = WorldIR.model_validate(raw_dict)
             if funnel is not None:
                 funnel.worlds_schema_valid += 1

@@ -665,15 +665,36 @@ class CompiledWorld:
                 new_row[t_ir.primary_key] = self._generate_id(t_app, t_tbl)
             self._insert_row(t_app, t_tbl, new_row)
 
+    def _app_response_dialect(self, app_ir: AppIR | None) -> ResponseDialect:
+        if app_ir is not None and app_ir.response_dialect is not None:
+            return app_ir.response_dialect
+        return self.world_ir.response_dialect
+
+    def _app_error_dialect(self, app_ir: AppIR | None) -> ErrorDialect:
+        if app_ir is not None and app_ir.error_dialect is not None:
+            return app_ir.error_dialect
+        return self.world_ir.error_dialect
+
+    def _app_api_messiness(self, app_ir: AppIR | None) -> str:
+        if app_ir is not None and app_ir.api_messiness is not None:
+            return app_ir.api_messiness
+        return self.world_ir.api_messiness
+
+    def _app_page_size(self, app_ir: AppIR | None) -> int:
+        if app_ir is not None and app_ir.page_size is not None:
+            return int(app_ir.page_size)
+        return int(self.world_ir.page_size)
+
     def _format_success(
         self,
         payload: Any,
         *,
+        app_ir: AppIR | None = None,
         is_list: bool = False,
         has_more: bool = False,
         next_page: int | None = None,
     ) -> Any:
-        dialect = self.world_ir.response_dialect
+        dialect = self._app_response_dialect(app_ir)
         if is_list:
             rows = list(payload)
             if dialect == "bare_list_dict":
@@ -688,8 +709,14 @@ class CompiledWorld:
             return {"status": "ok", "data": payload}
         return payload
 
-    def _raise_or_format_error(self, exc: CompiledApiError, *, is_not_found: bool = False) -> Any:
-        ed: ErrorDialect = self.world_ir.error_dialect
+    def _raise_or_format_error(
+        self,
+        exc: CompiledApiError,
+        *,
+        app_ir: AppIR | None = None,
+        is_not_found: bool = False,
+    ) -> Any:
+        ed: ErrorDialect = self._app_error_dialect(app_ir)
         if ed == "http_status_dict":
             return {
                 "status_code": exc.status_code,
@@ -700,7 +727,7 @@ class CompiledWorld:
             return None
         if ed == "terse_code":
             raise CompiledApiError(exc.code, exc.status_code, f"ERR:{exc.code}") from None
-        hint_suffix = f" Hint: {exc.hint}" if exc.hint and self.world_ir.api_messiness != "unguarded" else ""
+        hint_suffix = f" Hint: {exc.hint}" if exc.hint and self._app_api_messiness(app_ir) != "unguarded" else ""
         raise CompiledApiError(
             exc.code,
             exc.status_code,
@@ -721,7 +748,7 @@ class CompiledWorld:
     def _require_auth(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> None:
         if not ep.requires_auth or not app_obj.app_ir.requires_login:
             return
-        if self.world_ir.api_messiness == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS:
+        if self._app_api_messiness(app_obj.app_ir) == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS:
             return
         token_key = _style_name("access_token", self.world_ir.naming_style)
         tok = args.get("access_token") or args.get(token_key)
@@ -739,7 +766,10 @@ class CompiledWorld:
             app_obj = CompiledApp(app_ir=app_ir, world=self, credentials=creds)
             for ep in app_ir.endpoints:
                 self._compile_endpoint(app_obj, ep)
-                if self.world_ir.api_messiness == "bundled_overlapping" and ep.kind in ("list_paginated", "search"):
+                if self._app_api_messiness(app_ir) == "bundled_overlapping" and ep.kind in (
+                    "list_paginated",
+                    "search",
+                ):
                     alias_ep = ep.model_copy(update={"name": f"{ep.name}_bundled", "is_decoy": True})
                     self._compile_endpoint(app_obj, alias_ep)
             self.apps[app_ir.name] = app_obj
@@ -815,7 +845,7 @@ class CompiledWorld:
             aliases[alias] = target
             aliases.setdefault(_to_camel(alias), target)
 
-        if self.world_ir.api_messiness == "legacy_quirky":
+        if self._app_api_messiness(app_obj.app_ir) == "legacy_quirky":
             if ep.kind in ("list_paginated", "search"):
                 aliases.setdefault("page", "page_index")
                 aliases.setdefault("limit", "page_limit")
@@ -844,9 +874,11 @@ class CompiledWorld:
             }
 
         ep_desc = ep.description or f"{ep.kind} on {ep.table or app_obj.app_name}"
+        app_mess = self._app_api_messiness(app_obj.app_ir)
+        app_ps = self._app_page_size(app_obj.app_ir)
         params: list[dict[str, Any]] = []
         if ep.kind != "login" and ep.requires_auth and app_obj.app_ir.requires_login:
-            tok_required = not (self.world_ir.api_messiness == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS)
+            tok_required = not (app_mess == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS)
             params.append(
                 p_dict(
                     "access_token",
@@ -884,8 +916,8 @@ class CompiledWorld:
                     "page_limit",
                     "integer",
                     required=False,
-                    desc=f"Page size (default {self.world_ir.page_size}).",
-                    default=self.world_ir.page_size,
+                    desc=f"Page size (default {app_ps}).",
+                    default=app_ps,
                 )
             )
             method = "GET"
@@ -912,8 +944,8 @@ class CompiledWorld:
                     "page_limit",
                     "integer",
                     required=False,
-                    desc=f"Page size (default {self.world_ir.page_size}).",
-                    default=self.world_ir.page_size,
+                    desc=f"Page size (default {app_ps}).",
+                    default=app_ps,
                 )
             )
             method = "GET"
@@ -1024,7 +1056,7 @@ class CompiledWorld:
                     params.append(p_dict("target_table", "string", required=True, desc="Target table name."))
                     params.append(p_dict("target_id", "string", required=True, desc="Target record ID."))
 
-        if self.world_ir.api_messiness == "legacy_quirky" and ep.legacy_param_aliases:
+        if app_mess == "legacy_quirky" and ep.legacy_param_aliases:
             existing_names = {p["name"] for p in params}
             for alias, target in sorted(ep.legacy_param_aliases.items()):
                 if alias not in existing_names:
@@ -1047,9 +1079,9 @@ class CompiledWorld:
             "description": ep_desc,
             "parameters": params,
             "response_schemas": {
-                "dialect": self.world_ir.response_dialect,
-                "error_dialect": self.world_ir.error_dialect,
-                "page_size": self.world_ir.page_size,
+                "dialect": self._app_response_dialect(app_obj.app_ir),
+                "error_dialect": self._app_error_dialect(app_obj.app_ir),
+                "page_size": app_ps,
                 "is_mutating": is_mutating,
             },
         }
@@ -1086,7 +1118,7 @@ class CompiledWorld:
                 raise CompiledApiError("ERR_UNSUPPORTED_ENDPOINT", 500, f"Unsupported endpoint kind {ep.kind!r}.")
             except CompiledApiError as exc:
                 is_nf = exc.status_code == 404 and ep.kind in ("get_by_id", "list_paginated", "search")
-                return self._raise_or_format_error(exc, is_not_found=is_nf)
+                return self._raise_or_format_error(exc, app_ir=app_obj.app_ir, is_not_found=is_nf)
 
         app_obj.register(ep.name, doc, endpoint_fn, is_mutating=is_mutating, aliases=aliases)
 
@@ -1108,7 +1140,7 @@ class CompiledWorld:
         token = f"tok_{app_obj.app_name}_{digest}"
         app_obj._tokens.add(token)
         tok_key = _style_name("access_token", self.world_ir.naming_style)
-        return self._format_success({tok_key: token})
+        return self._format_success({tok_key: token}, app_ir=app_obj.app_ir)
 
     def _filter_rows_common(
         self,
@@ -1167,24 +1199,28 @@ class CompiledWorld:
 
     def _paginate_and_format(
         self,
+        app_obj: CompiledApp,
         tbl: TableIR,
         ep: EndpointIR,
         rows: list[dict[str, Any]],
         args: dict[str, Any],
     ) -> Any:
         page_index = max(0, int(args.get("page_index") or 0))
-        req_limit = int(args.get("page_limit") or self.world_ir.page_size)
-        limit = max(1, min(req_limit, self.world_ir.page_size))
+        app_ps = self._app_page_size(app_obj.app_ir)
+        req_limit = int(args.get("page_limit") or app_ps)
+        limit = max(1, min(req_limit, app_ps))
         start = page_index * limit
         end = start + limit
         sliced = [self._project_row(tbl, r, hide_prose_embedded=ep.hide_prose_embedded) for r in rows[start:end]]
         has_more = end < len(rows)
         next_page = (page_index + 1) if has_more else None
-        return self._format_success(sliced, is_list=True, has_more=has_more, next_page=next_page)
+        return self._format_success(
+            sliced, app_ir=app_obj.app_ir, is_list=True, has_more=has_more, next_page=next_page
+        )
 
     def _exec_list_paginated(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         tbl, rows = self._filter_rows_common(app_obj, ep, args)
-        return self._paginate_and_format(tbl, ep, rows, args)
+        return self._paginate_and_format(app_obj, tbl, ep, rows, args)
 
     def _exec_search(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         tbl, rows = self._filter_rows_common(app_obj, ep, args)
@@ -1205,7 +1241,7 @@ class CompiledWorld:
                     q_l in str(r.get(col, "")).lower() for col in search_cols if col not in tbl.prose_embedded_fields
                 )
             ]
-        return self._paginate_and_format(tbl, ep, rows, args)
+        return self._paginate_and_format(app_obj, tbl, ep, rows, args)
 
     def _exec_get_by_id(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         tbl = self._table_ir(app_obj.app_name, ep.table)
@@ -1228,7 +1264,7 @@ class CompiledWorld:
             out[nc.alias] = [
                 self._project_row(c_ir, ch, hide_prose_embedded=ep.hide_prose_embedded) for ch in children
             ]
-        return self._format_success(out)
+        return self._format_success(out, app_ir=app_obj.app_ir)
 
     def _exec_aggregate(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         spec = ep.aggregate_spec
@@ -1264,8 +1300,8 @@ class CompiledWorld:
             for r in rows:
                 grouped.setdefault(r.get(spec.group_by), []).append(r)
             out_dict = {str(k): compute_group(v) for k, v in sorted(grouped.items(), key=lambda kv: str(kv[0]))}
-            return self._format_success({"groups": out_dict, "count": len(rows)})
-        return self._format_success({spec.result_key: compute_group(rows), "count": len(rows)})
+            return self._format_success({"groups": out_dict, "count": len(rows)}, app_ir=app_obj.app_ir)
+        return self._format_success({spec.result_key: compute_group(rows), "count": len(rows)}, app_ir=app_obj.app_ir)
 
     def _exec_crud(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         tbl = self._table_ir(app_obj.app_name, ep.table)
@@ -1273,7 +1309,7 @@ class CompiledWorld:
         sm_status_cols = {sm.status_column for sm in table_sms}
         with self._savepoint():
             if ep.kind == "create":
-                if self.world_ir.api_messiness != "unguarded":
+                if self._app_api_messiness(app_obj.app_ir) != "unguarded":
                     missing = [f for f in ep.required_fields if f not in args or args[f] is None]
                     if missing:
                         raise CompiledApiError(
@@ -1399,7 +1435,7 @@ class CompiledWorld:
                     )
                     self._delete_row(app_obj.app_name, ep.table, existing[tbl.primary_key])
                     result_payload = {"deleted": True, tbl.primary_key: existing[tbl.primary_key]}
-        return self._format_success(result_payload)
+        return self._format_success(result_payload, app_ir=app_obj.app_ir)
 
     def _find_state_machine(self, app_ir: AppIR, ep: EndpointIR) -> StateMachineIR:
         sm = _find_state_machine_ir(app_ir, ep)
@@ -1438,7 +1474,8 @@ class CompiledWorld:
                 )
                 if idemp_target is not None:
                     return self._format_success(
-                        self._project_row(tbl, existing, hide_prose_embedded=ep.hide_prose_embedded)
+                        self._project_row(tbl, existing, hide_prose_embedded=ep.hide_prose_embedded),
+                        app_ir=app_obj.app_ir,
                     )
                 if cur_state in sm.terminal_states:
                     raise CompiledApiError(
@@ -1475,7 +1512,10 @@ class CompiledWorld:
                 row_ctx=updated,
                 args_ctx=args,
             )
-        return self._format_success(self._project_row(tbl, updated, hide_prose_embedded=ep.hide_prose_embedded))
+        return self._format_success(
+            self._project_row(tbl, updated, hide_prose_embedded=ep.hide_prose_embedded),
+            app_ir=app_obj.app_ir,
+        )
 
     def _exec_batch(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         spec = ep.batch_spec
@@ -1585,7 +1625,7 @@ class CompiledWorld:
         out["items"] = [
             self._project_row(child_tbl, ch, hide_prose_embedded=ep.hide_prose_embedded) for ch in inserted_children
         ]
-        return self._format_success(out)
+        return self._format_success(out, app_ir=app_obj.app_ir)
 
     def _check_membership_fks(self, app_obj: CompiledApp, spec: Any, container_id: Any, member_id: Any) -> None:
         tbl = self._table_ir(app_obj.app_name, spec.table)
@@ -1626,7 +1666,7 @@ class CompiledWorld:
         if spec.action == "list":
             self._check_membership_fks(app_obj, spec, container_id, None)
             rows = self._fetch_rows(app_obj.app_name, spec.table, where={spec.container_fk: container_id})
-            return self._paginate_and_format(tbl, ep, rows, args)
+            return self._paginate_and_format(app_obj, tbl, ep, rows, args)
 
         member_id = args.get(spec.member_fk)
         if member_id is None or member_id == "":
@@ -1664,7 +1704,8 @@ class CompiledWorld:
                         row_data[col.name] = col.default
                 inserted = self._insert_row(app_obj.app_name, spec.table, row_data)
                 return self._format_success(
-                    self._project_row(tbl, inserted, hide_prose_embedded=ep.hide_prose_embedded)
+                    self._project_row(tbl, inserted, hide_prose_embedded=ep.hide_prose_embedded),
+                    app_ir=app_obj.app_ir,
                 )
 
             if not existing:
@@ -1674,7 +1715,10 @@ class CompiledWorld:
                     f"Membership ({container_id}, {member_id}) not found in {spec.table}.",
                 )
             self._delete_row(app_obj.app_name, spec.table, existing[0][tbl.primary_key])
-            return self._format_success({"removed": True, spec.container_fk: container_id, spec.member_fk: member_id})
+            return self._format_success(
+                {"removed": True, spec.container_fk: container_id, spec.member_fk: member_id},
+                app_ir=app_obj.app_ir,
+            )
 
     def _exec_blob(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         spec = ep.blob_spec
@@ -1686,14 +1730,17 @@ class CompiledWorld:
             prefix = _check_safe_blob_path(str(args.get("prefix") or "/"))
             rows = self._fetch_rows(app_obj.app_name, spec.table)
             filtered = [r for r in rows if str(r[spec.path_column]).startswith(prefix)]
-            return self._paginate_and_format(tbl, ep, filtered, args)
+            return self._paginate_and_format(app_obj, tbl, ep, filtered, args)
 
         if spec.action == "read":
             path = _check_safe_blob_path(str(args.get("path") or ""))
             hits = self._fetch_rows(app_obj.app_name, spec.table, where={spec.path_column: path})
             if not hits:
                 raise CompiledApiError("ERR_BLOB_NOT_FOUND", 404, f"Blob {path!r} not found.")
-            return self._format_success(self._project_row(tbl, hits[0], hide_prose_embedded=ep.hide_prose_embedded))
+            return self._format_success(
+                self._project_row(tbl, hits[0], hide_prose_embedded=ep.hide_prose_embedded),
+                app_ir=app_obj.app_ir,
+            )
 
         with self._savepoint():
             if spec.action == "write":
@@ -1722,7 +1769,8 @@ class CompiledWorld:
                             row_data[col.name] = col.default
                     res_row = self._insert_row(app_obj.app_name, spec.table, row_data)
                 return self._format_success(
-                    self._project_row(tbl, res_row, hide_prose_embedded=ep.hide_prose_embedded)
+                    self._project_row(tbl, res_row, hide_prose_embedded=ep.hide_prose_embedded),
+                    app_ir=app_obj.app_ir,
                 )
 
             if spec.action == "move":
@@ -1737,7 +1785,10 @@ class CompiledWorld:
                 if any(c.name == "updated_at" for c in tbl.columns):
                     updates["updated_at"] = self.world_ir.world_now
                 moved = self._update_row(app_obj.app_name, spec.table, hits[0][tbl.primary_key], updates)
-                return self._format_success(self._project_row(tbl, moved, hide_prose_embedded=ep.hide_prose_embedded))
+                return self._format_success(
+                    self._project_row(tbl, moved, hide_prose_embedded=ep.hide_prose_embedded),
+                    app_ir=app_obj.app_ir,
+                )
 
             if spec.action == "delete":
                 path = _check_safe_blob_path(str(args.get("path") or ""))
@@ -1745,7 +1796,7 @@ class CompiledWorld:
                 if not hits:
                     raise CompiledApiError("ERR_BLOB_NOT_FOUND", 404, f"Blob {path!r} not found.")
                 self._delete_row(app_obj.app_name, spec.table, hits[0][tbl.primary_key])
-                return self._format_success({"deleted": True, "path": path})
+                return self._format_success({"deleted": True, "path": path}, app_ir=app_obj.app_ir)
 
             if spec.action == "attach_to_record":
                 path = _check_safe_blob_path(str(args.get("path") or ""))
@@ -1807,7 +1858,8 @@ class CompiledWorld:
                             att_row[col.name] = col.default
                     res_att = self._insert_row(a_app, a_tbl, att_row)
                     return self._format_success(
-                        self._project_row(a_ir, res_att, hide_prose_embedded=ep.hide_prose_embedded)
+                        self._project_row(a_ir, res_att, hide_prose_embedded=ep.hide_prose_embedded),
+                        app_ir=app_obj.app_ir,
                     )
                 updates = {}
                 if any(c.name == "attached_table" for c in tbl.columns):
@@ -1819,7 +1871,8 @@ class CompiledWorld:
                 else:
                     res_blob = hits[0]
                 return self._format_success(
-                    self._project_row(tbl, res_blob, hide_prose_embedded=ep.hide_prose_embedded)
+                    self._project_row(tbl, res_blob, hide_prose_embedded=ep.hide_prose_embedded),
+                    app_ir=app_obj.app_ir,
                 )
 
             raise CompiledApiError("ERR_UNSUPPORTED_BLOB_ACTION", 400, f"Unknown blob action {spec.action!r}.")

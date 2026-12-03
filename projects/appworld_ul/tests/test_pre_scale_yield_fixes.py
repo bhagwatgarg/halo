@@ -557,10 +557,11 @@ def test_bug4_code_columns_preserve_short_code_shapes() -> None:
         ],
     )
 
+    orig_pks = {r["asset_id"] for r in world.apps[0].tables[0].seed_rows}
     expanded = expand_world_rows(world, target_rows_range=(12, 12), seed=7, validate=True)
     rows = expanded.apps[0].tables[0].seed_rows
     assert len(rows) == 12
-    added = rows[3:]
+    added = [r for r in rows if r["asset_id"] not in orig_pks]
 
     for col_name, pattern in (
         ("bike_code", r"^BK-\d{4}$"),

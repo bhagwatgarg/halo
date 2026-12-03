@@ -37,6 +37,7 @@ NEAR_DUP_JACCARD_THRESHOLD = 0.80
 NEAR_DUP_RATE_CAP = 0.05
 ENTITY_ENTROPY_FLOOR = 0.75
 BIGRAM_AVOID_SHARE_CAP = 0.05
+TARGET_PAGE_1_SHARE_CAP = 0.75
 
 _STACKED_PARENS_RE = re.compile(r"\([^()]+\)\s*\([^()]+\)")
 _TRAILING_PARENS_SPAN_RE = re.compile(r"(?:\s*\([^()]+\))+\s*$")
@@ -699,16 +700,78 @@ def _summarize_reuse(counter: _CanonicalCounter) -> dict[str, Any]:
     }
 
 
+def _compute_target_page_distribution(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    counts: dict[str, int] = {"page_1": 0, "page_2": 0, "page_3_plus": 0}
+    pages: list[int] = []
+    for rec in records:
+        plan = rec["spec"].get("task_plan_ir") or {}
+        target_tbl = str(plan.get("target_table") or "").strip()
+        target_pk = str(plan.get("target_pk") or "").strip()
+        if not target_tbl or not target_pk:
+            continue
+        primary_apps = {str(a) for a in (plan.get("primary_apps") or ())}
+        apps = list(rec["world_ir"].get("apps") or ())
+        ordered_apps = sorted(apps, key=lambda a: (0 if str(a.get("name") or "") in primary_apps else 1))
+        found_page: int | None = None
+        for app in ordered_apps:
+            for tbl in app.get("tables") or ():
+                if str(tbl.get("name") or "") != target_tbl:
+                    continue
+                pk_col = str(tbl.get("primary_key") or "")
+                seed_rows = tbl.get("seed_rows") or ()
+                for row_idx, row in enumerate(seed_rows):
+                    if isinstance(row, Mapping) and str(row.get(pk_col, "")) == target_pk:
+                        ps = max(1, int(app.get("page_size") or rec["world_ir"].get("page_size") or 5))
+                        found_page = (row_idx // ps) + 1
+                        break
+                if found_page is not None:
+                    break
+            if found_page is not None:
+                break
+        if found_page is not None:
+            pages.append(found_page)
+            if found_page == 1:
+                counts["page_1"] += 1
+            elif found_page == 2:
+                counts["page_2"] += 1
+            else:
+                counts["page_3_plus"] += 1
+
+    located = len(pages)
+    return {
+        "tasks_located": located,
+        "tasks_total": len(records),
+        "mean_page": round(sum(pages) / located, 2) if located else 0.0,
+        "page_1_share": round(counts["page_1"] / located, 4) if located else 0.0,
+        "counts": counts,
+        "shares": {k: round(v / located, 4) for k, v in counts.items()} if located else {k: 0.0 for k in counts},
+    }
+
+
 def _collect_structural_distributions(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     by_world = _group_records_by_world(records)
     domain_c, native_app_c, all_app_c, native_tbl_c = (_CanonicalCounter() for _ in range(4))
     row_counts: list[int] = []
+    world_regions: list[str] = []
+    world_settings: list[str] = []
+    app_dialects: dict[str, list[str]] = {
+        "response_dialect": [],
+        "error_dialect": [],
+        "api_messiness": [],
+        "page_size": [],
+    }
+    mixed_app_worlds = 0
 
     for w_records in by_world.values():
         ordered = sorted(w_records, key=lambda r: (len(r["ops"]), r["task_id"]))
-        domain_c.add(str(ordered[0]["world_ir"].get("domain") or "unknown"))
+        w_ir0 = ordered[0]["world_ir"]
+        domain_c.add(str(w_ir0.get("domain") or "unknown"))
+        pcard = w_ir0.get("persona_card") if isinstance(w_ir0.get("persona_card"), Mapping) else {}
+        world_regions.append(str(pcard.get("region") or "unspecified"))
+        world_settings.append(str(pcard.get("setting_kind") or "unspecified"))
         w_native_apps, w_all_apps, w_native_tbls = set(), set(), set()
         seen_tbls: set[tuple[str, str]] = set()
+        native_dialect_sigs: dict[str, tuple[str, str, str, str]] = {}
         for rec in ordered:
             native_names = {str(a.get("name") or "") for a in _native_apps_for_task(rec)}
             for app in rec["world_ir"].get("apps") or ():
@@ -718,6 +781,18 @@ def _collect_structural_distributions(records: Sequence[dict[str, Any]]) -> dict
                 is_native = app_n in native_names
                 if is_native:
                     w_native_apps.add(app_n)
+                    if app_n not in native_dialect_sigs:
+                        eff_r = str(
+                            app.get("response_dialect") or rec["world_ir"].get("response_dialect") or "unknown"
+                        )
+                        eff_e = str(app.get("error_dialect") or rec["world_ir"].get("error_dialect") or "unknown")
+                        eff_m = str(app.get("api_messiness") or rec["world_ir"].get("api_messiness") or "unknown")
+                        eff_p = str(app.get("page_size") or rec["world_ir"].get("page_size") or "unknown")
+                        native_dialect_sigs[app_n] = (eff_r, eff_e, eff_m, eff_p)
+                        app_dialects["response_dialect"].append(eff_r)
+                        app_dialects["error_dialect"].append(eff_e)
+                        app_dialects["api_messiness"].append(eff_m)
+                        app_dialects["page_size"].append(eff_p)
                 for tbl in app.get("tables") or ():
                     if not (tbl_n := str(tbl.get("name") or "")):
                         continue
@@ -726,12 +801,15 @@ def _collect_structural_distributions(records: Sequence[dict[str, Any]]) -> dict
                     if (app_n, tbl_n) not in seen_tbls:
                         seen_tbls.add((app_n, tbl_n))
                         row_counts.append(len(tbl.get("seed_rows") or ()))
+        if len(set(native_dialect_sigs.values())) >= 2:
+            mixed_app_worlds += 1
         native_app_c.add_unique(sorted(w_native_apps))
         all_app_c.add_unique(sorted(w_all_apps))
         native_tbl_c.add_unique(sorted(w_native_tbls))
 
     in_band = sum(10 <= n <= 25 for n in row_counts)
     dom_s = domain_c.summarize(top_k=10)
+    target_page_dist = _compute_target_page_distribution(records)
     return {
         "domains": {
             "unique_worlds": len(by_world),
@@ -753,6 +831,16 @@ def _collect_structural_distributions(records: Sequence[dict[str, Any]]) -> dict
             **_numeric_summary(row_counts),
             "in_target_band_10_25_count": in_band,
             "share_in_target_band_10_25": round(in_band / len(row_counts), 4) if row_counts else 0.0,
+        },
+        "target_page_distribution": target_page_dist,
+        "persona_distributions": {
+            "region": _summarize_categorical(world_regions),
+            "setting_kind": _summarize_categorical(world_settings),
+        },
+        "per_app_dialect_spread": {
+            "worlds_with_mixed_app_dialects": mixed_app_worlds,
+            "mixed_app_dialect_world_share": round(mixed_app_worlds / len(by_world), 4) if by_world else 0.0,
+            **{k: _summarize_categorical(vals) for k, vals in app_dialects.items()},
         },
         "task_distributions": {
             "archetype": _summarize_categorical([r["archetype"] for r in records]),
@@ -781,6 +869,7 @@ def _evaluate_health_and_avoid_list(
     prompt_text_dist: Mapping[str, Any],
     prompt_bigram_counts: Counter[str],
     prompt_dups: Mapping[str, Any],
+    target_page_dist: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     small_sample = unique_worlds < min_worlds_for_flags
     name_cap = NAME_SHARE_CAP_LARGE if unique_worlds >= LARGE_WORLD_THRESHOLD else NAME_SHARE_CAP_DEFAULT
@@ -855,6 +944,19 @@ def _evaluate_health_and_avoid_list(
                 f"Non-twin near-duplicate prompt rate {prompt_dups['near_duplicate_rate']:.2%} "
                 f"({prompt_dups['near_duplicate_task_count']}/{prompt_dups['distinct_tasks_compared']}) exceeds {NEAR_DUP_RATE_CAP:.0%}.",
             )
+        if (
+            target_page_dist
+            and target_page_dist.get("tasks_located", 0) >= 2
+            and float(target_page_dist.get("page_1_share", 0.0)) > TARGET_PAGE_1_SHARE_CAP
+        ):
+            add_flag(
+                "TARGET_PAGE_1_CONCENTRATION",
+                "structural_distributions.target_page_distribution.page_1_share",
+                target_page_dist["page_1_share"],
+                TARGET_PAGE_1_SHARE_CAP,
+                f"Target row Page 1 share {target_page_dist['page_1_share']:.2%} "
+                f"({target_page_dist['counts'].get('page_1', 0)}/{target_page_dist['tasks_located']}) exceeds {TARGET_PAGE_1_SHARE_CAP:.0%}.",
+            )
 
     total_bi = sum(prompt_bigram_counts.values())
     suggested_avoid = {
@@ -917,6 +1019,7 @@ def evaluate_dataset_diversity(
         prompt_text_dist=prompt_dist,
         prompt_bigram_counts=prompt_bi,
         prompt_dups=prompt_dups,
+        target_page_dist=structural["target_page_distribution"],
     )
     return {
         "summary": {
@@ -969,6 +1072,9 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
 
     sp, p_dist, dups = ec["stacked_parentheticals"], td["prompts"], td["prompt_duplicates"]
     dom, app_r, tbl_r, rows_d = sd["domains"], sd["app_name_reuse"], sd["table_name_reuse"], sd["table_row_counts"]
+    tpg = sd.get("target_page_distribution") or {}
+    pdist = sd.get("persona_distributions") or {}
+    app_d = sd.get("per_app_dialect_spread") or {}
     lines = [
         "# Dataset Diversity & Distribution Evaluation",
         "",
@@ -1020,6 +1126,14 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
         f"- **Native App Reuse**: `{app_r['unique_count']}/{app_r['total_count']}` unique (`reuse_rate={app_r['reuse_rate']:.2%}`)",
         f"- **Native Table Reuse**: `{tbl_r['unique_count']}/{tbl_r['total_count']}` unique (`reuse_rate={tbl_r['reuse_rate']:.2%}`)",
         f"- **Table Row Counts**: `{rows_d['table_count']}` tables, min=`{rows_d['min']}`, median=`{rows_d['median']}`, max=`{rows_d['max']}`, in `10-25` band=`{rows_d['share_in_target_band_10_25']:.1%}`",
+        f"- **Target Page Distribution**: located=`{tpg.get('tasks_located', 0)}/{tpg.get('tasks_total', 0)}`, "
+        f"page_1=`{tpg.get('shares', {}).get('page_1', 0.0):.1%}`, "
+        f"page_2=`{tpg.get('shares', {}).get('page_2', 0.0):.1%}`, "
+        f"page_3+=`{tpg.get('shares', {}).get('page_3_plus', 0.0):.1%}` (mean page `{tpg.get('mean_page', 0.0)}`)",
+        f"- **World Regions / Settings**: regions=`{pdist.get('region', {}).get('unique_count', 0)}` unique, "
+        f"settings={pdist.get('setting_kind', {}).get('counts', {})}",
+        f"- **Per-App Dialect Spread**: mixed-dialect worlds=`{app_d.get('worlds_with_mixed_app_dialects', 0)}` "
+        f"(`{app_d.get('mixed_app_dialect_world_share', 0.0):.1%}`)",
         "",
         "### Task-Level Dimensions",
         "",

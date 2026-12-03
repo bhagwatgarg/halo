@@ -266,6 +266,93 @@ class LLMClient(Protocol):
         """Return model text given isolated ``system`` and ``user`` strings."""
 
 
+_BG_PROSE_MARKER = "<FILL_BG_PROSE>"
+_PROSE_MARKERS: tuple[str, ...] = ("<FILL_PROSE>", _BG_PROSE_MARKER)
+
+
+def _offline_hydrate_6b_entry(
+    *,
+    world_id: str,
+    app_name: str,
+    table_name: str,
+    entry: dict[str, Any],
+) -> str:
+    """Synthesize a clean, varied, row-grounded note for OfflineTemplateLLM without boilerplate."""
+    pk = str(entry.get("pk") or "").strip()
+    col = str(entry.get("column") or "body").strip()
+    existing = str(entry.get("existing_prose") or "").strip()
+    for mk in _PROSE_MARKERS:
+        existing = existing.replace(mk, "").strip()
+    row_ctx = entry.get("row_context") if isinstance(entry.get("row_context"), dict) else {}
+    embedded = entry.get("embedded_pairs") if isinstance(entry.get("embedded_pairs"), dict) else {}
+
+    label = next(
+        (
+            str(row_ctx[k]).strip()
+            for k in ("title", "subject", "name", "label", "path", "summary")
+            if row_ctx.get(k) not in (None, "")
+        ),
+        f"{humanize_identifier(table_name) or 'item'} {pk}".strip(),
+    )
+    status = next(
+        (str(row_ctx[k]).strip() for k in ("status", "state", "stage") if row_ctx.get(k) not in (None, "")),
+        "",
+    )
+    detail_kv = next(
+        (
+            (humanize_identifier(k) or k, str(v).strip())
+            for k, v in row_ctx.items()
+            if k not in ("title", "subject", "name", "label", "path", "summary", "status", "state", "stage")
+            and not k.endswith("_email")
+            and v not in (None, "")
+            and len(str(v)) <= 48
+        ),
+        None,
+    )
+
+    digest = hashlib.sha256(f"{world_id}:{app_name}:{table_name}:{pk}:{col}".encode()).digest()
+    variant = digest[0] % 6
+    parts: list[str] = []
+    if existing:
+        parts.append(existing.rstrip(".") + ".")
+    else:
+        if variant == 0:
+            s = f"Checked in on {label}"
+            if status:
+                s += f" (currently {status})"
+            parts.append(s + ".")
+        elif variant == 1:
+            s = f"Follow-up regarding {label}"
+            if detail_kv:
+                s += f" with {detail_kv[0]} set to {detail_kv[1]}"
+            parts.append(s + ".")
+        elif variant == 2:
+            s = f"Updated details for {label}"
+            if status:
+                s += f" before moving from {status}"
+            parts.append(s + ".")
+        elif variant == 3:
+            s = f"Reviewed {label} in {humanize_identifier(app_name) or app_name}"
+            if detail_kv:
+                s += f"; noted {detail_kv[0]} {detail_kv[1]}"
+            parts.append(s + ".")
+        elif variant == 4:
+            s = f"Quick handoff on {label}"
+            if status:
+                s += f" while {status}"
+            parts.append(s + ".")
+        else:
+            s = f"Kept {label} on file for reference"
+            if detail_kv:
+                s += f" ({detail_kv[0]}: {detail_kv[1]})"
+            parts.append(s + ".")
+
+    for field_name, val in embedded.items():
+        if str(val) not in " ".join(parts):
+            parts.append(f"Note that {field_name.replace('_', ' ')} is {val}.")
+    return " ".join(parts).strip()
+
+
 class OfflineTemplateLLM:
     """Zero-network deterministic LLM client ($0) recording all prompts for blindness audits."""
 
@@ -279,15 +366,27 @@ class OfflineTemplateLLM:
         stage = payload.get("stage")
 
         if stage == "6B_DB_HYDRATION":
-            embedded_pairs = payload.get("embedded_pairs", {})
-            existing = str(payload.get("existing_prose") or "").strip()
-            parts: list[str] = []
-            if existing and "<FILL_PROSE>" not in existing:
-                parts.append(existing.rstrip(".") + ".")
-            for field_name, val in embedded_pairs.items():
-                label = field_name.replace("_", " ")
-                parts.append(f"Note that {label} is {val}.")
-            text = " ".join(parts) if parts else "Internal operational record logged for review."
+            if isinstance(payload.get("rows"), list):
+                entries = [
+                    {
+                        "entry_id": str(item.get("entry_id", "")),
+                        "prose": _offline_hydrate_6b_entry(
+                            world_id=str(payload.get("world_id", "")),
+                            app_name=str(payload.get("app", "")),
+                            table_name=str(payload.get("table", "")),
+                            entry=item,
+                        ),
+                    }
+                    for item in payload["rows"]
+                    if isinstance(item, dict)
+                ]
+                return json.dumps({"entries": entries}, ensure_ascii=False)
+            text = _offline_hydrate_6b_entry(
+                world_id=str(payload.get("world_id", "")),
+                app_name=str(payload.get("app", "")),
+                table_name=str(payload.get("table", "")),
+                entry=payload,
+            )
             return json.dumps({"prose": text}, ensure_ascii=False)
 
         if stage == "6A_PROMPT_WRITER":
@@ -622,52 +721,112 @@ class OpenAICompatibleLLM:
 
 
 def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
-    """Call 6B (runs once per world, strictly BLIND to tasks and K): hydrate prose & embed fields verbatim."""
+    """Call 6B (1 batched call per prose table, strictly BLIND to tasks and K): hydrate prose & embed fields verbatim."""
     if not isinstance(world_ir, WorldIR):
         raise TypeError("hydrate_db_prose_6b accepts strictly a WorldIR and LLMClient.")
     hydrated = world_ir.model_copy(deep=True)
     sys_msg = (
-        "You are Call 6B, a task-blind DB prose writer. Write concise realistic prose for the record's "
-        "prose column, embedding all embedded_pairs values verbatim without altering any structured fields. "
+        "You are Call 6B, a task-blind DB prose writer. Given a world's domain, backstory, and a batch of rows "
+        "from one table, write varied, domain-authentic notes/emails/comments/content for each entry grounded in "
+        "its row_context and backstory (including realistic near-miss details so background rows are indistinguishable "
+        "from primary rows), embedding all embedded_pairs values verbatim without altering any structured fields. "
         "Never use meta or synthetic test phrasing such as 'auto-generated', 'secondary control', 'decoy', "
-        "'dummy', or synthetic benchmark labels. "
-        'Output one JSON object ONLY: {"prose": "<text>"}.'
+        "'dummy', 'Operational log entry', or synthetic benchmark labels. "
+        'Output one JSON object ONLY: {"entries": [{"entry_id": "<id>", "prose": "<text>"}]}.'
     )
+    backstory = hydrated.persona_card.backstory if hydrated.persona_card else ""
     for app in hydrated.apps:
         for tbl in app.tables:
             target_col = tbl.prose_target_column or (tbl.prose_columns[0] if tbl.prose_columns else None)
-            if target_col is None:
+            prose_col_set = set(tbl.prose_columns) | ({target_col} if target_col else set())
+            pending_meta: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
+
+            for row_idx, row in enumerate(tbl.seed_rows):
+                cols_to_check: list[str] = []
+                if target_col is not None:
+                    cols_to_check.append(target_col)
+                for col_name, val in row.items():
+                    if col_name == target_col:
+                        continue
+                    if isinstance(val, str) and any(mk in val for mk in _PROSE_MARKERS):
+                        cols_to_check.append(col_name)
+
+                for col_name in cols_to_check:
+                    raw_prose = str(row.get(col_name) or "")
+                    embedded_pairs = (
+                        {ef: row[ef] for ef in tbl.prose_embedded_fields if ef in row and row[ef] is not None}
+                        if col_name == target_col
+                        else {}
+                    )
+                    has_marker = any(mk in raw_prose for mk in _PROSE_MARKERS)
+                    missing_embed = any(str(v) not in raw_prose for v in embedded_pairs.values())
+                    if not has_marker and not missing_embed:
+                        continue
+                    clean_existing = raw_prose
+                    for mk in _PROSE_MARKERS:
+                        clean_existing = clean_existing.replace(mk, "")
+                    row_ctx = {
+                        k: v
+                        for k, v in row.items()
+                        if k != col_name
+                        and k not in prose_col_set
+                        and k not in embedded_pairs
+                        and v is not None
+                        and not (isinstance(v, str) and any(mk in v for mk in _PROSE_MARKERS))
+                    }
+                    entry_id = f"{row_idx}:{col_name}"
+                    entry_payload = {
+                        "entry_id": entry_id,
+                        "pk": str(row.get(tbl.primary_key, "")),
+                        "column": col_name,
+                        "existing_prose": clean_existing.strip(),
+                        "row_context": row_ctx,
+                        "embedded_pairs": embedded_pairs,
+                    }
+                    pending_meta.append((row_idx, col_name, embedded_pairs, entry_payload))
+
+            if not pending_meta:
                 continue
-            for row in tbl.seed_rows:
-                raw_prose = str(row.get(target_col) or "")
-                embedded_pairs = {ef: row[ef] for ef in tbl.prose_embedded_fields if ef in row and row[ef] is not None}
-                needs_fill = "<FILL_PROSE>" in raw_prose or any(
-                    str(v) not in raw_prose for v in embedded_pairs.values()
-                )
-                if not needs_fill:
-                    continue
-                req_payload = {
-                    "stage": "6B_DB_HYDRATION",
-                    "world_id": hydrated.world_id,
-                    "app": app.name,
-                    "table": tbl.name,
-                    "pk": str(row.get(tbl.primary_key, "")),
-                    "target_column": target_col,
-                    "existing_prose": raw_prose.replace("<FILL_PROSE>", "").strip(),
-                    "embedded_pairs": embedded_pairs,
-                }
-                parsed = _complete_json_dict(
-                    llm,
-                    system=sys_msg,
-                    user=json.dumps(req_payload, ensure_ascii=False, sort_keys=True),
-                    stage="6B_DB_HYDRATION",
-                )
-                new_prose = str(parsed.get("prose", "")).strip()
-                # Guarantee verbatim presence of every prose_embedded_fields value
+
+            req_payload = {
+                "stage": "6B_DB_HYDRATION",
+                "world_id": hydrated.world_id,
+                "domain": hydrated.domain,
+                "backstory": backstory,
+                "app": app.name,
+                "table": tbl.name,
+                "rows": [item[3] for item in pending_meta],
+            }
+            parsed = _complete_json_dict(
+                llm,
+                system=sys_msg,
+                user=json.dumps(req_payload, ensure_ascii=False, sort_keys=True),
+                stage="6B_DB_HYDRATION",
+            )
+            by_id: dict[str, str] = {}
+            if isinstance(parsed.get("entries"), list):
+                for ent in parsed["entries"]:
+                    if isinstance(ent, dict) and "entry_id" in ent:
+                        by_id[str(ent["entry_id"])] = str(ent.get("prose") or "").strip()
+            elif len(pending_meta) == 1 and "prose" in parsed:
+                by_id[pending_meta[0][3]["entry_id"]] = str(parsed.get("prose") or "").strip()
+
+            for row_idx, col_name, embedded_pairs, entry_payload in pending_meta:
+                entry_id = entry_payload["entry_id"]
+                new_prose = by_id.get(entry_id, "").strip()
+                for mk in _PROSE_MARKERS:
+                    new_prose = new_prose.replace(mk, "").strip()
+                if not new_prose:
+                    new_prose = _offline_hydrate_6b_entry(
+                        world_id=hydrated.world_id,
+                        app_name=app.name,
+                        table_name=tbl.name,
+                        entry=entry_payload,
+                    )
                 for ef, ev in embedded_pairs.items():
                     if str(ev) not in new_prose:
                         new_prose = f"{new_prose} {ef}: {ev}.".strip()
-                row[target_col] = new_prose
+                tbl.seed_rows[row_idx][col_name] = new_prose
     return hydrated
 
 

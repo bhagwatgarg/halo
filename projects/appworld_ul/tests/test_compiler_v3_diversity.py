@@ -229,24 +229,19 @@ def test_upgrade2_row_expander_preserves_invariants_and_zero_extra_6b_calls() ->
                 )
                 assert t_info["row_count"] == expected_cnt
 
-    # Ensure expanded background rows do NOT emit <FILL_PROSE>, keeping 6B calls bounded to core rows
+    # Batched Call 6B hydrates all prose rows in 1 LLM call per prose table (no per-row explosion)
     raw_desk = build_deskops_studio_world()
-    fill_count_orig = sum(
-        1
-        for a in raw_desk.apps
-        for t in a.tables
-        for r in t.seed_rows
-        if any("<FILL_PROSE>" in str(v) for v in r.values())
-    )
+    prose_tbl_count = sum(1 for a in raw_desk.apps for t in a.tables if t.prose_columns or t.prose_target_column)
     exp_desk = expand_world_rows(raw_desk, target_rows_range=(10, 25), seed=7, validate=True)
     llm_6b = OfflineTemplateLLM()
     post_6b = hydrate_db_prose_6b(exp_desk, llm_6b)
-    assert len(llm_6b.calls) == fill_count_orig
+    assert len(llm_6b.calls) == prose_tbl_count
     for app in post_6b.apps:
         for tbl in app.tables:
             for row in tbl.seed_rows:
                 for val in row.values():
                     assert "<FILL_PROSE>" not in str(val)
+                    assert "<FILL_BG_PROSE>" not in str(val)
                     assert contains_purpose_leak(val) is None
 
 

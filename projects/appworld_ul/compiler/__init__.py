@@ -9,6 +9,7 @@ if TYPE_CHECKING:
         generate_world_ir,
     )
 
+from projects.appworld_ul.compiler.axes import load_datagen_axes
 from projects.appworld_ul.compiler.distribution import (
     HELDOUT_EVAL_SYNTHETIC_DOMAINS,
     SYNTHETIC_DOMAIN_CATALOG,
@@ -16,6 +17,7 @@ from projects.appworld_ul.compiler.distribution import (
     build_realized_distribution_summary,
     compute_realized_distribution,
     get_synthetic_domains,
+    sample_compatible_op_compositions,
 )
 from projects.appworld_ul.compiler.prose import (
     USER_VOICE_STYLES,
@@ -72,6 +74,7 @@ from projects.appworld_ul.compiler.schema import (
     WorkflowArchetype,
     WorldIR,
     WorldLexiconIR,
+    WorldPersonaCard,
 )
 from projects.appworld_ul.compiler.secrets import (
     SecretNotFoundError,
@@ -148,6 +151,7 @@ __all__ = [
     "WorkflowArchetype",
     "WorldIR",
     "WorldLexiconIR",
+    "WorldPersonaCard",
     "compile_world_and_tasks_pipeline",
     "compute_realized_distribution",
     "expand_world_rows",
@@ -155,10 +159,12 @@ __all__ = [
     "generate_world_ir",
     "get_synthetic_domains",
     "build_realized_distribution_summary",
+    "load_datagen_axes",
     "load_provider_registry",
     "parse_secrets_dirs",
     "redact_secrets",
     "resolve_provider_config",
     "resolve_secret",
+    "sample_compatible_op_compositions",
     "select_voice_style",
 ]

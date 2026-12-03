@@ -1,0 +1,218 @@
+# Declarative data-generation axes for AppWorld-UL v2/v3 realism overhaul.
+# Broad, non-narrow sampling coordinates (no tiny persona/setting buckets, no 1-10 scales).
+
+regions:
+  us:
+    faker_locale: en_US
+    currency: USD
+    timezone: America/New_York
+    tz_offset_hours: -5
+    unit_system: imperial
+    date_style: MM/DD/YYYY
+    cities: [Austin, Seattle, Chicago, Boston, Denver, Atlanta]
+  uk:
+    faker_locale: en_GB
+    currency: GBP
+    timezone: Europe/London
+    tz_offset_hours: 0
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [London, Manchester, Bristol, Edinburgh, Leeds]
+  india:
+    faker_locale: en_IN
+    currency: INR
+    timezone: Asia/Kolkata
+    tz_offset_hours: 5.5
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [Bengaluru, Mumbai, Pune, Hyderabad, Chennai]
+  germany:
+    faker_locale: de_DE
+    currency: EUR
+    timezone: Europe/Berlin
+    tz_offset_hours: 1
+    unit_system: metric
+    date_style: DD.MM.YYYY
+    cities: [Berlin, Munich, Hamburg, Cologne, Frankfurt]
+  netherlands:
+    faker_locale: nl_NL
+    currency: EUR
+    timezone: Europe/Amsterdam
+    tz_offset_hours: 1
+    unit_system: metric
+    date_style: DD-MM-YYYY
+    cities: [Amsterdam, Rotterdam, Utrecht, Eindhoven]
+  france:
+    faker_locale: fr_FR
+    currency: EUR
+    timezone: Europe/Paris
+    tz_offset_hours: 1
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [Paris, Lyon, Marseille, Toulouse, Nantes]
+  spain:
+    faker_locale: es_ES
+    currency: EUR
+    timezone: Europe/Madrid
+    tz_offset_hours: 1
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [Madrid, Barcelona, Valencia, Bilbao, Seville]
+  italy:
+    faker_locale: it_IT
+    currency: EUR
+    timezone: Europe/Rome
+    tz_offset_hours: 1
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [Milan, Rome, Turin, Bologna, Florence]
+  brazil:
+    faker_locale: pt_BR
+    currency: BRL
+    timezone: America/Sao_Paulo
+    tz_offset_hours: -3
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [Sao Paulo, Rio de Janeiro, Curitiba, Belo Horizonte]
+  poland:
+    faker_locale: pl_PL
+    currency: PLN
+    timezone: Europe/Warsaw
+    tz_offset_hours: 1
+    unit_system: metric
+    date_style: DD.MM.YYYY
+    cities: [Warsaw, Krakow, Gdansk, Wroclaw, Poznan]
+  canada:
+    faker_locale: en_CA
+    currency: CAD
+    timezone: America/Toronto
+    tz_offset_hours: -5
+    unit_system: metric
+    date_style: YYYY-MM-DD
+    cities: [Toronto, Vancouver, Montreal, Ottawa, Calgary]
+  australia:
+    faker_locale: en_AU
+    currency: AUD
+    timezone: Australia/Sydney
+    tz_offset_hours: 10
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [Sydney, Melbourne, Brisbane, Perth, Adelaide]
+  singapore:
+    faker_locale: en_GB
+    currency: SGD
+    timezone: Asia/Singapore
+    tz_offset_hours: 8
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    use_region_cities: true
+    cities: [Singapore, Jurong, Tampines, Clementi]
+  uae:
+    faker_locale: en_GB
+    currency: AED
+    timezone: Asia/Dubai
+    tz_offset_hours: 4
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    use_region_cities: true
+    cities: [Dubai, Abu Dhabi, Sharjah]
+  japan:
+    faker_locale: en_US
+    currency: JPY
+    timezone: Asia/Tokyo
+    tz_offset_hours: 9
+    unit_system: metric
+    date_style: YYYY/MM/DD
+    use_region_cities: true
+    cities: [Tokyo, Osaka, Kyoto, Yokohama, Fukuoka]
+  mexico:
+    faker_locale: es_MX
+    currency: MXN
+    timezone: America/Mexico_City
+    tz_offset_hours: -6
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [Mexico City, Guadalajara, Monterrey, Puebla]
+  ireland:
+    faker_locale: en_IE
+    currency: EUR
+    timezone: Europe/Dublin
+    tz_offset_hours: 0
+    unit_system: metric
+    date_style: DD/MM/YYYY
+    cities: [Dublin, Cork, Galway, Limerick]
+  sweden:
+    faker_locale: sv_SE
+    currency: SEK
+    timezone: Europe/Stockholm
+    tz_offset_hours: 1
+    unit_system: metric
+    date_style: YYYY-MM-DD
+    cities: [Stockholm, Gothenburg, Malmo, Uppsala]
+
+setting_mix:
+  personal: 0.45
+  work: 0.55
+
+writing_behavior:
+  length_style:
+    one_line_ping: 0.25
+    short_note: 0.50
+    detailed_with_context: 0.25
+  reference_style:
+    exact_id: 0.35
+    casual_shorthand: 0.35
+    name_or_description: 0.30
+  date_ref_style:
+    exact_date: 0.50
+    relative_human: 0.50
+  writing_polish:
+    clean_standard: 0.55
+    lowercase_chat_shorthand: 0.15
+    rushed_mobile_minor_typos: 0.15
+    chatty_with_aside: 0.15
+  attitude:
+    matter_of_fact: 0.40
+    warm_polite: 0.25
+    rushed_impatient: 0.15
+    cautious_double_checking: 0.10
+    mildly_frustrated: 0.10
+  turn2_style:
+    terse_one_liner: 0.30
+    brief_busy: 0.40
+    helpful_with_context: 0.30
+  b_persona:
+    clean_b_task_zero_prob: 0.85
+    nonzero_b_task_weights:
+      0: 0.40
+      1: 0.40
+      2: 0.20
+    high_friction_polish:
+      - lowercase_chat_shorthand
+      - rushed_mobile_minor_typos
+    high_friction_attitude:
+      - rushed_impatient
+      - mildly_frustrated
+
+per_app_dialects:
+  override_probability: 0.65
+  response_dialect:
+    bare_list_dict: 0.25
+    paginated_items_has_more: 0.25
+    status_data_envelope: 0.25
+    records_next_page: 0.25
+  error_dialect:
+    helpful_hint: 0.30
+    terse_code: 0.25
+    http_status_dict: 0.25
+    empty_result: 0.20
+  api_messiness:
+    clean: 0.40
+    legacy_quirky: 0.25
+    bundled_overlapping: 0.20
+    unguarded: 0.15
+  page_size:
+    3: 0.25
+    5: 0.35
+    8: 0.25
+    10: 0.15

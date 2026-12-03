@@ -1298,11 +1298,19 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
             a2 = _login_app_if_needed(cw2, app.name)
             for ep in app.endpoints:
                 if ep.kind in ("list_paginated", "search"):
-                    outs1.append(cw1.apps[app.name].call(ep.name, **a1))
-                    outs2.append(cw2.apps[app.name].call(ep.name, **a2))
+                    eff_dialect = (
+                        app.response_dialect if app.response_dialect is not None else world_ir.response_dialect
+                    )
+                    r1 = cw1.apps[app.name].call(ep.name, **a1)
+                    r2 = cw2.apps[app.name].call(ep.name, **a2)
+                    outs1.append((eff_dialect, r1))
+                    outs2.append((eff_dialect, r2))
                 elif ep.kind == "get_by_id" and ep.table:
                     rows1 = cw1._fetch_rows(app.name, ep.table)
                     if rows1:
+                        eff_dialect = (
+                            app.response_dialect if app.response_dialect is not None else world_ir.response_dialect
+                        )
                         pk_col = cw1._table_ir(app.name, ep.table).primary_key
                         pk_param = _style_name(pk_col, style)
                         pk_val = rows1[0][pk_col]
@@ -1314,11 +1322,14 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                                 f"apps.{app.name}.endpoints.{ep.name}",
                                 f"get_by_id with styled {pk_param}={pk_val!r} failed: {res1!r}.",
                             )
-                        outs1.append(res1)
-                        outs2.append(res2)
+                        outs1.append((eff_dialect, res1))
+                        outs2.append((eff_dialect, res2))
                 elif ep.kind == "aggregate_compute":
-                    outs1.append(cw1.apps[app.name].call(ep.name, **a1))
-                    outs2.append(cw2.apps[app.name].call(ep.name, **a2))
+                    eff_dialect = (
+                        app.response_dialect if app.response_dialect is not None else world_ir.response_dialect
+                    )
+                    outs1.append((eff_dialect, cw1.apps[app.name].call(ep.name, **a1)))
+                    outs2.append((eff_dialect, cw2.apps[app.name].call(ep.name, **a2)))
         if outs1 != outs2 or cw1.dump_canonical_bytes() != cw2.dump_canonical_bytes():
             report.add(
                 "NONDETERMINISTIC_EXECUTION",
@@ -1326,9 +1337,9 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                 "Double-execution across deep-copied SQLite worlds produced divergent outputs or DB bytes.",
             )
         # Verify extract_records helper sanity on list outputs
-        for item in outs1:
+        for eff_dialect, item in outs1:
             if item is not None and not is_api_error_result(item):
-                _ = extract_records(item, world_ir.response_dialect)
+                _ = extract_records(item, eff_dialect)
     finally:
         cw1.close()
         cw2.close()

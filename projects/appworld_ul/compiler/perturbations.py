@@ -130,7 +130,7 @@ def corrupt_identifier_realistic(
 
 def check_perturbation_compatibility(
     ops: Sequence[PerturbationOp],
-    base_task: BaseCompiledTask,
+    base_task: BaseCompiledTask | None = None,
     op_params: dict[str, Any] | None = None,
 ) -> list[str]:
     """Validate that composed UL operators touch disjoint slots/fields without contradictions."""
@@ -159,6 +159,9 @@ def check_perturbation_compatibility(
         "F4_missing_api_capability_pivot",
     }:
         issues.append("F5_true_abort cannot compose with mutation-completing confirmation/pivot operators.")
+
+    if base_task is None:
+        return issues
 
     if "F5_true_abort" in op_set:
         mut_app = base_task.target_context.get("mutate_app") or ""

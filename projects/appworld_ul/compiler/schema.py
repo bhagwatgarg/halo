@@ -412,9 +412,33 @@ class AppIR(_StrictModel):
     description: str = Field(min_length=1)
     domain_tags: tuple[str, ...] = ()
     requires_login: bool = True
+    response_dialect: ResponseDialect | None = None
+    error_dialect: ErrorDialect | None = None
+    api_messiness: ApiMessiness | None = None
+    page_size: PageSize | None = None
     tables: list[TableIR] = Field(min_length=1)
     state_machines: list[StateMachineIR] = Field(default_factory=list)
     endpoints: list[EndpointIR] = Field(min_length=1)
+
+
+class WorldPersonaCard(_StrictModel):
+    """Rich per-world person, localization, backstory, and observable writing-behavior profile."""
+
+    backstory: str = ""
+    setting_kind: Literal["personal", "work"] = "work"
+    occupation: str = ""
+    region: str = "us"
+    city: str = ""
+    currency: str = "USD"
+    unit_system: str = "metric"
+    date_style: str = "YYYY-MM-DD"
+    B_persona: int = 0
+    length_style: str = "short_note"
+    reference_style: str = "casual_shorthand"
+    date_ref_style: str = "exact_date"
+    writing_polish: str = "clean_standard"
+    attitude: str = "matter_of_fact"
+    turn2_style: str = "brief_busy"
 
 
 class WorldLexiconIR(_StrictModel):
@@ -443,10 +467,11 @@ class WorldIR(_StrictModel):
     id_style: IdStyle
     apps: list[AppIR] = Field(min_length=1)
     world_lexicon: WorldLexiconIR = Field(default_factory=WorldLexiconIR)
+    persona_card: WorldPersonaCard = Field(default_factory=WorldPersonaCard)
 
-    @field_validator("world_lexicon", mode="before")
+    @field_validator("world_lexicon", "persona_card", mode="before")
     @classmethod
-    def _coerce_none_world_lexicon(cls, value: Any) -> Any:
+    def _coerce_none_optional_submodels(cls, value: Any) -> Any:
         return {} if value is None else value
 
     @field_validator("world_now")

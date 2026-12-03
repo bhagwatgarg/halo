@@ -2,7 +2,9 @@
 
 import functools
 import hashlib
+import itertools
 import json
+import random
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches_banlist
+from projects.appworld_ul.compiler.perturbations import check_perturbation_compatibility
 from projects.appworld_ul.compiler.schema import (
     ALL_API_MESSINESS,
     ALL_COMPLEXITY_TIERS,
@@ -339,6 +342,42 @@ VALID_B3_COMPOSITIONS: tuple[tuple[PerturbationOp, PerturbationOp, PerturbationO
     ("U1_db_entity_collision", "F1_bad_target_api_error", "C1_conditional_trigger_positive"),
     ("U2_cross_app_partial_ref", "F2_wrong_timeframe_or_relocated", "C1_conditional_trigger_positive"),
 )
+
+
+@functools.lru_cache(maxsize=4)
+def _static_compatible_compositions(budget: int) -> tuple[tuple[PerturbationOp, ...], ...]:
+    if budget < 1:
+        return ((),)
+    return tuple(
+        combo
+        for combo in itertools.combinations(ALL_PERTURBATION_OPS, budget)
+        if not check_perturbation_compatibility(combo, None)
+    )
+
+
+def sample_compatible_op_compositions(
+    budget: int,
+    *,
+    base_task: Any = None,
+    seed: int | None = None,
+    max_candidates: int | None = None,
+) -> tuple[tuple[PerturbationOp, ...], ...]:
+    """Dynamically enumerate/sample compatible ``budget``-op compositions via ``check_perturbation_compatibility``."""
+    base_pool = _static_compatible_compositions(budget)
+    pool = (
+        tuple(c for c in base_pool if not check_perturbation_compatibility(c, base_task))
+        if base_task is not None
+        else base_pool
+    )
+    if seed is None and max_candidates is None:
+        return pool
+    items = list(pool)
+    if seed is not None:
+        random.Random(seed).shuffle(items)
+    if max_candidates is not None and max_candidates > 0:
+        items = items[:max_candidates]
+    return tuple(items)
+
 
 _SYNTHETIC_DOMAINS_PATH = Path(__file__).resolve().parent / "data" / "synthetic_domains.json"
 
@@ -728,9 +767,9 @@ class Phase2DistributionScheduler:
                 ("F2_wrong_timeframe_or_relocated",),
             )
         elif prefer_b3:
-            cand_schedules = VALID_B3_COMPOSITIONS
+            cand_schedules = sample_compatible_op_compositions(3) or VALID_B3_COMPOSITIONS
         elif prefer_b2:
-            cand_schedules = VALID_B2_COMPOSITIONS
+            cand_schedules = sample_compatible_op_compositions(2) or VALID_B2_COMPOSITIONS
         elif prefer_b0:
             cand_schedules = ((),)
         else:

@@ -20,6 +20,7 @@ _IR_JARGON_TOKENS: tuple[str, ...] = (
     "WorldIR",
     "VerifierSpec",
     "<FILL_PROSE>",
+    "<FILL_BG_PROSE>",
     "K_allowed",
     "k_prohibited",
 )
@@ -121,7 +122,7 @@ def _check_locked_db_columns(
             for idx, (r_pre, r_post) in enumerate(zip(pre_tbl.seed_rows, post_tbl.seed_rows, strict=True)):
                 all_cols = set(r_pre.keys()) | set(r_post.keys())
                 for col in all_cols:
-                    if col in prose_cols:
+                    if col in prose_cols or "<FILL_BG_PROSE>" in str(r_pre.get(col) or ""):
                         continue
                     if r_pre.get(col) != r_post.get(col):
                         report.add(

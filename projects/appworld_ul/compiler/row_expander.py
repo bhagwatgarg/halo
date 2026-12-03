@@ -34,6 +34,8 @@ from projects.appworld_ul.compiler.schema_helpers import (
     parse_foreign_key_ref,
 )
 
+BG_PROSE_MARKER = "<FILL_BG_PROSE>"
+
 _HISTORICAL_DATETIME_LOWER = frozenset(
     "created_at createdat created_time createdtime updated_at updatedat updated_time updatedtime "
     "sent_at sentat posted_at postedat added_at addedat logged_at loggedat attached_at attachedat".split()
@@ -197,21 +199,42 @@ def _pick_sm_status(sm: StateMachineIR, row_idx: int, rng: random.Random) -> str
     return sm.terminal_states[row_idx % len(sm.terminal_states)]
 
 
-def _build_clean_prose(tbl: TableIR, row: dict[str, Any], target_col: str) -> str:
-    label_val = next(
-        (
-            row[c].strip()
-            for c in ("title", "subject", "name", "label", "summary")
-            if c != target_col and isinstance(row.get(c), str) and row[c].strip()
-        ),
-        f"{humanize_identifier(tbl.name) or 'record'} {row.get(tbl.primary_key, '')}".strip(),
-    )
-    parts = [f"Operational note for {label_val}."]
-    for ef in tbl.prose_embedded_fields:
-        val = row.get(ef)
-        if val is not None and str(val) != "":
-            parts.append(f"Recorded {humanize_identifier(ef) or ef}: {val}.")
-    return " ".join(parts).strip()
+_PROSE_TEXT_COL_WORDS = frozenset("body content note notes message comment comments description memo details".split())
+_OPTIONAL_NULLABLE_PROTECTED_WORDS = frozenset(
+    "title subject name label status code path email url uri id key".split()
+)
+
+
+def _is_bg_prose_col(col: ColumnIR, tbl: TableIR, state: _TableExpandState) -> bool:
+    if col.col_type != "str" or col.name in (tbl.primary_key, tbl.owner_column) or col.foreign_key:
+        return False
+    if col.name in state.unique_set or col.name in tbl.prose_embedded_fields:
+        return False
+    if state.blob_pair is not None and col.name == state.blob_pair[1]:
+        return True
+    if col.name in tbl.prose_columns or col.name == tbl.prose_target_column:
+        return True
+    if col.name in state.grouping_pools or is_person_label_col(col.name, tbl.name) or _is_code_col(col.name):
+        return False
+    tokens = set(humanize_identifier(col.name).split())
+    return bool(tokens & _PROSE_TEXT_COL_WORDS)
+
+
+def _can_null_optional_text(col: ColumnIR, tbl: TableIR, state: _TableExpandState) -> bool:
+    if not col.nullable or col.col_type != "str":
+        return False
+    if col.name in (tbl.primary_key, tbl.owner_column) or col.foreign_key or col.name in state.unique_set:
+        return False
+    if col.name in tbl.prose_embedded_fields or col.name in tbl.prose_columns or col.name == tbl.prose_target_column:
+        return False
+    if state.sm is not None and col.name == state.sm.status_column:
+        return False
+    if state.blob_pair is not None and col.name in state.blob_pair:
+        return False
+    if col.name in state.grouping_pools or _is_code_col(col.name):
+        return False
+    tokens = set(humanize_identifier(col.name).split())
+    return not bool(tokens & _OPTIONAL_NULLABLE_PROTECTED_WORDS)
 
 
 def _next_unique_path(base_path: str, existing_paths: set[str], idx: int) -> str:
@@ -559,8 +582,10 @@ def _populate_string_columns(state: _TableExpandState, row: dict[str, Any], row_
             new_path = _next_unique_path(cur_val, existing_paths, row_idx)
             existing_paths.add(new_path)
             row[col.name] = new_path
-        elif state.blob_pair is not None and col.name == state.blob_pair[1]:
-            row[col.name] = f"Operational log entry {new_pk} recorded for {state.app_name}."
+        elif _is_bg_prose_col(col, tbl, state):
+            row[col.name] = BG_PROSE_MARKER
+        elif _can_null_optional_text(col, tbl, state) and state.rng.random() < 0.18:
+            row[col.name] = None
         elif col.name in state.grouping_pools:
             pool_vals = state.grouping_pools[col.name]
             row[col.name] = pool_vals[(row_idx // 3) % len(pool_vals)]
@@ -611,15 +636,13 @@ def _populate_string_columns(state: _TableExpandState, row: dict[str, Any], row_
             row[col.name] = new_label
 
 
-def _populate_prose_columns(tbl: TableIR, row: dict[str, Any], new_pk: Any) -> None:
+def _populate_prose_columns(tbl: TableIR, row: dict[str, Any]) -> None:
     target_prose_col = tbl.prose_target_column or (tbl.prose_columns[0] if tbl.prose_columns else None)
     if target_prose_col is not None:
-        row[target_prose_col] = _build_clean_prose(tbl, row, target_prose_col)
+        row[target_prose_col] = BG_PROSE_MARKER
     for pcol in tbl.prose_columns:
         if pcol != target_prose_col:
-            row[pcol] = (
-                str(row.get(pcol) or "").replace("<FILL_PROSE>", "").strip() or f"Operational summary for {new_pk}."
-            )
+            row[pcol] = BG_PROSE_MARKER
 
 
 def _expand_single_table(
@@ -637,6 +660,7 @@ def _expand_single_table(
     lexicon_titles: tuple[str, ...],
     lexicon_modifiers: tuple[str, ...],
     domain_terms: tuple[str, ...],
+    shuffle_rows: bool = True,
 ) -> None:
     orig_rows = [dict(r) for r in tbl.seed_rows]
     orig_n = len(orig_rows)
@@ -725,8 +749,11 @@ def _expand_single_table(
         row.update(_build_datetimes_for_row(tbl, world_now_dt=world_now_dt, row_idx=row_idx, rng=rng))
         _populate_numeric_and_bool(state, row, row_idx)
         _populate_string_columns(state, row, row_idx, new_pk)
-        _populate_prose_columns(tbl, row, new_pk)
+        _populate_prose_columns(tbl, row)
         tbl.seed_rows.append(row)
+
+    if shuffle_rows and len(tbl.seed_rows) > 1:
+        rng.shuffle(tbl.seed_rows)
 
 
 def expand_world_rows(
@@ -735,6 +762,7 @@ def expand_world_rows(
     target_rows_range: tuple[int, int] = (10, 25),
     seed: int = 0,
     validate: bool = True,
+    shuffle_rows: bool = True,
 ) -> WorldIR:
     """Deterministically expand every seeded table in ``world_ir`` to ``target_rows_range`` ($0, schema-safe)."""
     min_rows, max_rows = int(target_rows_range[0]), int(target_rows_range[1])
@@ -767,6 +795,7 @@ def expand_world_rows(
             lexicon_titles=tuple(lexicon.record_titles),
             lexicon_modifiers=tuple(lexicon.row_modifiers),
             domain_terms=domain_terms,
+            shuffle_rows=shuffle_rows,
         )
 
     if validate:

@@ -19,13 +19,16 @@ FAKER_LOCALES: tuple[str, ...] = (
     "en_IN",
     "en_CA",
     "en_AU",
+    "en_IE",
     "de_DE",
     "fr_FR",
     "es_ES",
+    "es_MX",
     "it_IT",
     "nl_NL",
     "pt_BR",
     "pl_PL",
+    "sv_SE",
 )
 
 _ORG_TLDS: tuple[str, ...] = ("org", "io", "net", "co")
