@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -60,6 +61,117 @@ def prompt_satisfies_comparator(prompt: str, comparator: str) -> bool:
     if pat is not None:
         return bool(pat.search(text))
     return comparator in text
+
+
+def _parse_tz_offset(tz_offset: str | None) -> timezone | None:
+    if not tz_offset:
+        return None
+    raw = tz_offset.strip()
+    if raw.upper() == "Z":
+        return UTC
+    m = re.fullmatch(r"([+-])(\d{2}):?(\d{2})", raw)
+    if not m:
+        return None
+    sign = 1 if m.group(1) == "+" else -1
+    return timezone(timedelta(hours=sign * int(m.group(2)), minutes=sign * int(m.group(3))))
+
+
+def format_human_time(dt: datetime, *, date_style: str = "YYYY-MM-DD") -> str:
+    """Format a datetime's wall-clock time without seconds or timezone offsets."""
+    if str(date_style or "").strip().upper() == "MM/DD/YYYY":
+        hour12 = dt.hour % 12 or 12
+        ampm = "AM" if dt.hour < 12 else "PM"
+        return f"{hour12}:{dt.minute:02d} {ampm}"
+    return f"{dt.hour:02d}:{dt.minute:02d}"
+
+
+def format_human_datetime(
+    iso_str: str,
+    *,
+    date_style: str = "YYYY-MM-DD",
+    tz_offset: str | None = None,
+) -> str:
+    """Format an ISO-8601 date or datetime into natural human English without seconds or tz offsets."""
+    raw = str(iso_str or "").strip()
+    if not raw:
+        return raw
+    style = str(date_style or "YYYY-MM-DD").strip().upper()
+    try:
+        if "T" in raw:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            target_tz = _parse_tz_offset(tz_offset)
+            if target_tz is not None and dt.tzinfo is not None:
+                dt = dt.astimezone(target_tz)
+            has_time = (dt.hour, dt.minute) != (0, 0)
+            date_part = (
+                f"{dt.strftime('%B')} {dt.day}, {dt.year}"
+                if style == "MM/DD/YYYY"
+                else f"{dt.day} {dt.strftime('%B')} {dt.year}"
+            )
+            if has_time:
+                return f"{date_part} at {format_human_time(dt, date_style=style)}"
+            return date_part
+        d = date.fromisoformat(raw)
+        if style == "MM/DD/YYYY":
+            return f"{d.strftime('%B')} {d.day}, {d.year}"
+        return f"{d.day} {d.strftime('%B')} {d.year}"
+    except ValueError:
+        return raw
+
+
+def prompt_satisfies_schedule_intent(prompt: str, intent: Mapping[str, Any]) -> bool:
+    """Return True iff ``prompt`` preserves a schedule date/time reference (exact, human, or relative)."""
+    text = str(prompt or "")
+    text_lower = text.lower()
+    if not text_lower:
+        return False
+
+    val = str(intent.get("value") or "").strip()
+    date_part = str(intent.get("date_part") or (val[:10] if len(val) >= 10 else "")).strip()
+    human_val = str(intent.get("human_value") or "").strip()
+    rel_val = str(intent.get("relative_value") or "").strip()
+
+    for exact in (val, date_part, human_val, rel_val):
+        if exact and exact.lower() in text_lower:
+            return True
+
+    if re.search(r"\b(?:5|five)\s+days?\s+ago\b", text_lower):
+        return True
+
+    parsed_date: date | None = None
+    if date_part:
+        try:
+            parsed_date = date.fromisoformat(date_part)
+        except ValueError:
+            parsed_date = None
+    if parsed_date is not None:
+        month_full = parsed_date.strftime("%B").lower()
+        month_abbr = parsed_date.strftime("%b").lower()
+        day_num = parsed_date.day
+        month_num = parsed_date.month
+        weekday = str(intent.get("weekday") or parsed_date.strftime("%A")).strip().lower()
+
+        if weekday and re.search(rf"\blast\s+{re.escape(weekday)}\b", text_lower):
+            return True
+        month_pat = rf"(?:{re.escape(month_full)}|{re.escape(month_abbr)}\.?)"
+        day_pat = rf"0?{day_num}(?:st|nd|rd|th)?"
+        if re.search(rf"\b{month_pat}\s+{day_pat}\b", text_lower) or re.search(
+            rf"\b{day_pat}\s+(?:of\s+)?{month_pat}\b", text_lower
+        ):
+            return True
+        mm_pat = rf"0?{month_num}"
+        dd_pat = rf"0?{day_num}"
+        if re.search(rf"(?<!\d)(?:{mm_pat}[/.-]{dd_pat}|{dd_pat}[/.-]{mm_pat})(?!\d)", text_lower):
+            return True
+    else:
+        month_day = str(intent.get("month_day") or "").strip().lower()
+        if month_day and month_day in text_lower:
+            return True
+        weekday = str(intent.get("weekday") or "").strip().lower()
+        if weekday and re.search(rf"\blast\s+{re.escape(weekday)}\b", text_lower):
+            return True
+
+    return False
 
 
 def render_constraint_intents_offline(
@@ -1150,7 +1262,9 @@ def _build_persona_guidance(persona_context: Mapping[str, Any], voice_style: str
             + "."
         )
     if backstory:
-        parts.append(f"Background: {backstory}")
+        parts.append(
+            f"Background (use lightly for tone only; do NOT repeat hobbies or catchphrases verbatim): {backstory}"
+        )
     levers = [
         f"{k}={persona_context[k]}"
         for k in ("length_style", "reference_style", "date_ref_style", "writing_polish", "attitude")
@@ -1181,14 +1295,23 @@ def _find_missing_6a_requirements(
     ]
     missing_comps: list[str] = []
     for intent in coarse_prompt.constraint_intents:
-        if not isinstance(intent, Mapping) or intent.get("kind") != "confirm_if_metric_gte":
+        if not isinstance(intent, Mapping):
             continue
-        thresh = str(intent.get("threshold") or "").strip()
-        comp = str(intent.get("comparator") or ">=").strip()
-        if thresh and not re.search(rf"(?<![0-9.]){re.escape(thresh)}(?![0-9.])", prompt):
-            missing_comps.append(f"threshold {thresh}")
-        if comp and not prompt_satisfies_comparator(prompt, comp):
-            missing_comps.append(f"comparator {comp} (e.g. '{comp} {thresh}' or 'at least {thresh}')")
+        kind = intent.get("kind")
+        if kind == "confirm_if_metric_gte":
+            thresh = str(intent.get("threshold") or "").strip()
+            comp = str(intent.get("comparator") or ">=").strip()
+            if thresh and not re.search(rf"(?<![0-9.]){re.escape(thresh)}(?![0-9.])", prompt):
+                missing_comps.append(f"threshold {thresh}")
+            if comp and not prompt_satisfies_comparator(prompt, comp):
+                missing_comps.append(f"comparator {comp} (e.g. '{comp} {thresh}' or 'at least {thresh}')")
+        elif kind == "requested_schedule_or_qty" and intent.get("is_schedule"):
+            if not prompt_satisfies_schedule_intent(prompt, intent):
+                hint_val = str(
+                    intent.get("human_value") or intent.get("relative_value") or intent.get("value") or ""
+                ).strip()
+                if hint_val:
+                    missing_comps.append(f"requested schedule date/time (e.g. '{hint_val}' or '5 days ago')")
     return missing_lits, missing_toks, missing_comps
 
 
@@ -1209,15 +1332,25 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         "You are Call 6A, a blind task prompt writer. Write one natural human user message matching persona_guidance "
         "that expresses goal_action and every item in constraint_intents (or required_verbatim_clauses when provided) "
         "organically in this person's voice. "
+        "Use persona backstory lightly for tone ONLY — NEVER repeat hobbies, job catchphrases, or gimmicks (e.g. "
+        "'as neat as my design files', 'I'm on recess duty'). "
         "When natural_target_hints provides preferred_entity_ref + replace_raw_pk, refer to the entity using "
-        "preferred_entity_ref instead of the raw code ID; when relative_date_hints is provided, prefer those natural "
-        "human date cues instead of raw ISO timestamps (EXCEPT never alter any value in required_write_literals or "
-        "required_verbatim_tokens). "
-        "Express domain concepts, services, and record types in plain English (e.g. 'work orders', 'grid assets') "
-        "rather than raw camelCase or snake_case code identifiers, EXCEPT keep literal quoted IDs/titles, EVERY value "
+        "preferred_entity_ref instead of the raw code ID; when relative_date_hints or human_date_hints is provided, "
+        "replace raw ISO timestamps with those natural human dates/times (NEVER output raw ISO strings like "
+        "'2024-06-10T08:36:00-05:00', EXCEPT never alter any value in required_write_literals or "
+        "required_verbatim_tokens). For requested_schedule_or_qty with is_schedule=true, prefer its natural "
+        "human_value or relative_value (e.g. 'June 10, 2024 at 8:36 AM' or '5 days ago') instead of raw ISO. "
+        "Render money and numbers naturally matching the persona's currency (e.g. '$250', '250 bucks', '€250', '250', "
+        "'2 hours') rather than robotic '250.00 USD' or '2.0 hours', while keeping the exact numeric value intact. "
+        "Express domain concepts, services, record types, and workflow/queue statuses in plain natural English "
+        "(e.g. 'work orders', 'picked up', 'in transit', 'checked in', 'at press') rather than raw camelCase or "
+        "snake_case enum strings; reserve exact code-style tokens strictly for literal IDs, file paths, EVERY value "
         "in required_write_literals, EVERY token in required_verbatim_tokens (including any partial U2 reference, "
-        "bad F1 ref, F2 scope, F3 value, F4 capability, or threshold number), and numeric comparator semantics "
-        "(e.g. '>= 150' or 'at least 150') exact. "
+        "bad F1 ref, F2 scope, F3 quantity, F4 capability, or threshold number), and numeric comparator semantics "
+        "(e.g. '>= 150' or 'at least 150'). "
+        "For confirm_if_metric_gte, you MUST ask the agent to pause and ask the user for approval or sign-off BEFORE "
+        "performing the edit (quoting the record ID and exact metric) — NEVER use ambiguous phrasing like 'go ahead "
+        "and confirm it' or 'flag it so I know it's confirmed'. "
         "Whenever required_write_literals is non-empty, weave EVERY exact target write value verbatim and naturally "
         "into the message (e.g. exact file paths like '/notes/clm-003.txt', quoted document content, exact status/label "
         "text, or exact numbers); NEVER replace required write values with vague placeholders. "

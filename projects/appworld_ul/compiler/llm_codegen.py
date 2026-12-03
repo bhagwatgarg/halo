@@ -499,7 +499,7 @@ _WORLD_IR_SYSTEM_MSG = (
     "(NO pretty-printing newlines/indentation) matching WorldIR (schema_version='v2', extra keys FORBIDDEN).\n"
     "Exact WorldIR fields:\n"
     "  schema_version='v2', world_id, domain, domain_tags (list[str]), world_now (ISO-8601 with tz offset matching world_persona.world_now), "
-    "owner_profile (copy world_persona.owner_profile {name, email, handle, role, timezone}), response_dialect, error_dialect, api_messiness, page_size (int in [3,5,8,10]), "
+    "owner_profile (copy world_persona.owner_profile {name, email, handle, role, timezone}; when world_persona.persona_card.setting_kind=='work', set BOTH owner_profile.role and persona_card.occupation to a realistic domain-native job title matching domain_hint instead of keeping an unrelated random job; when setting_kind=='personal', keep world_persona.persona_card.occupation verbatim), response_dialect, error_dialect, api_messiness, page_size (int in [3,5,8,10]), "
     "naming_style ('snake_case'|'camelCase'), id_style ('prefixed'|'numeric'|'slug'), apps (3 compact AppIR items), "
     "world_lexicon ({record_titles: ~12 domain-authentic record titles, row_modifiers: ~10 domain-authentic branch/tier/location/shift modifiers, "
     "qualifier_pairs: ~6 contrasting [a, b] 2-tuples of entity/location/segment/shift qualifiers for disambiguation "
@@ -541,7 +541,7 @@ _TASK_PLAN_SYSTEM_MSG = (
     "(extra keys are FORBIDDEN).\n"
     "Exact TaskPlanIR fields:\n"
     "  plan_id (str), archetype (exact requested string), complexity_tier ('single_write'|'multi_app_write'|'batch_multi_row', matching requested complexity_tier), primary_apps (list[str]), target_table (str), target_pk (str PK value of the primary target row e.g. '1' or 'INV-101', NOT column name), "
-    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers and stating concrete non-status mutate static_args values explicitly for ALL mutate steps, without UL hints or meta labels such as 'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', or 'dummy_'), steps (list[PlanStepIR]).\n"
+    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers and stating concrete non-status mutate static_args values explicitly for ALL mutate steps, without UL hints or meta labels such as 'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', or 'dummy_'; NEVER include pagination hints such as 'the whole list, not just the first page', NEVER volunteer negative-exclusion hints such as 'skip X' or 'record Y is wrong, don't touch it', and keep any static string write values concise: <= 1 short phrase/sentence, never multi-sentence essays), steps (list[PlanStepIR]).\n"
     "Exact PlanStepIR fields: {step_id, op, app, endpoint, table, params, depends_on}.\n"
     "Closed DSL step ops & exact params:\n"
     "  - login: app='<app>', params={}\n"
@@ -772,6 +772,26 @@ def generate_world_ir(
             base_card = dict(world_persona.get("persona_card") or {})
             raw_card = raw_dict.get("persona_card")
             merged_card = {**base_card, **(raw_card if isinstance(raw_card, dict) else {})}
+            setting_kind = str(base_card.get("setting_kind") or merged_card.get("setting_kind") or "").strip()
+            raw_owner = raw_dict.get("owner_profile")
+            if setting_kind == "work":
+                cand_occ = ""
+                if isinstance(raw_card, dict):
+                    cand_occ = str(raw_card.get("occupation") or "").strip()
+                if not cand_occ and isinstance(raw_owner, dict):
+                    cand_occ = str(raw_owner.get("role") or "").strip()
+                if cand_occ and 2 <= len(cand_occ) <= 80 and is_safe_synthetic_text(cand_occ):
+                    merged_card["occupation"] = cand_occ
+                    if isinstance(raw_owner, dict):
+                        raw_owner["role"] = cand_occ
+                elif base_card.get("occupation"):
+                    merged_card["occupation"] = str(base_card["occupation"]).strip()
+            else:
+                if base_card.get("occupation"):
+                    merged_card["occupation"] = str(base_card["occupation"]).strip()
+                base_role = str((world_persona.get("owner_profile") or {}).get("role") or "").strip()
+                if base_role and isinstance(raw_owner, dict):
+                    raw_owner["role"] = base_role
             if not str(merged_card.get("backstory") or "").strip():
                 owner_name = str(world_persona.get("owner_profile", {}).get("name") or "The user")
                 occ = str(merged_card.get("occupation") or "coordinator")

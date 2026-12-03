@@ -5,7 +5,11 @@ from dataclasses import dataclass, field
 from typing import get_args
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches_banlist
-from projects.appworld_ul.compiler.prose import prompt_contains_write_literal, prompt_satisfies_comparator
+from projects.appworld_ul.compiler.prose import (
+    prompt_contains_write_literal,
+    prompt_satisfies_comparator,
+    prompt_satisfies_schedule_intent,
+)
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec, KnowledgePairSpec, PerturbationOp, WorldIR
 from projects.appworld_ul.compiler.schema_helpers import PURPOSE_LEAK_PATTERNS
@@ -284,6 +288,13 @@ def lint_compiled_task(
                     report.add(
                         "DROPPED_VERBATIM_TOKEN",
                         f"Prompt dropped comparator {comp!r} (or natural English equivalent) from confirm_if_metric_gte intent.",
+                    )
+            elif intent.get("kind") == "requested_schedule_or_qty" and intent.get("is_schedule"):
+                if not prompt_satisfies_schedule_intent(prompt, intent):
+                    val = str(intent.get("value") or "").strip()
+                    report.add(
+                        "DROPPED_VERBATIM_TOKEN",
+                        f"Prompt dropped schedule date/time reference ({val!r}) from requested_schedule_or_qty intent.",
                     )
     else:
         for clause in task.coarse_prompt.required_verbatim_clauses:

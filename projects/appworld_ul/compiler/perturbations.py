@@ -1,5 +1,6 @@
 """Deterministic AppWorld-UL perturbation engine (U1-U3, F1-F5, C0-C3, CASCADE, Counterfactual Twins)."""
 
+import math
 import random
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -29,6 +30,8 @@ from projects.appworld_ul.compiler.fake_data import (
 from projects.appworld_ul.compiler.prose import (
     ensure_required_verbatim_tokens_in_prompt,
     ensure_required_write_literals_in_prompt,
+    format_human_datetime,
+    format_human_time,
     humanize_identifier,
     render_constraint_intents_offline,
     select_voice_style,
@@ -369,6 +372,56 @@ def _pick_metric_col(tbl: TableIR, row: dict[str, Any]) -> tuple[str, float] | N
     return col_name, col_val
 
 
+_HUMAN_THRESHOLD_STEPS: tuple[float, ...] = (
+    1000.0,
+    500.0,
+    250.0,
+    100.0,
+    50.0,
+    25.0,
+    10.0,
+    5.0,
+    2.0,
+    1.0,
+    0.5,
+)
+
+
+def _round_human_threshold(raw: float, *, low: float, high: float, is_int: bool) -> float:
+    """Snap ``raw`` to the coarsest human-friendly step strictly inside ``(low, high)`` (or ``> low`` if unbounded)."""
+    bounded = high > low
+    upper_cap = high if bounded else max(raw * 1.5, low + 5.0)
+    min_positive = 1.0 if is_int else 0.5
+
+    for step in _HUMAN_THRESHOLD_STEPS:
+        if is_int and step < 1.0:
+            continue
+        nearest = round(raw / step) * step
+        floored = math.floor(raw / step) * step
+        ceiled = math.ceil(raw / step) * step
+        cands = sorted(dict.fromkeys((nearest, floored, ceiled)), key=lambda c: (abs(c - raw), c))
+        for cand in cands:
+            if cand < min_positive:
+                continue
+            if bounded:
+                if low < cand < high:
+                    return float(int(round(cand))) if is_int else float(round(cand, 2))
+            elif low < cand <= upper_cap:
+                return float(int(round(cand))) if is_int else float(round(cand, 2))
+
+    if is_int:
+        thresh_i = int(round(raw))
+        if thresh_i <= int(low):
+            thresh_i = int(low) + 1
+        return float(max(1, thresh_i))
+    fallback = float(round(max(1.0, raw), 2))
+    if bounded and not (low < fallback < high):
+        fallback = float(round((low + high) / 2.0, 2))
+    elif not bounded and fallback <= low:
+        fallback = float(round(low + 0.5, 2))
+    return fallback
+
+
 def _compute_scaled_threshold(tbl: TableIR, m_col: str, target_row: dict[str, Any]) -> float:
     """Scale C1/C0 threshold cleanly to the column's actual seeded value distribution."""
     raw_vals = [
@@ -383,24 +436,22 @@ def _compute_scaled_threshold(tbl: TableIR, m_col: str, target_row: dict[str, An
     is_int = isinstance(target_row.get(m_col), int) and not isinstance(target_row.get(m_col), bool)
 
     if max_v <= 0:
-        raw = 10.0
-    elif min_v < target_val and target_val >= mid_v:
+        return 10.0
+    if min_v < target_val and target_val >= mid_v:
         raw = (min_v + target_val) / 2.0
+        low, high = min_v, target_val
     elif min_v < max_v:
         raw = (target_val + max_v) / 2.0
         if raw <= target_val:
             raw = max_v * 1.2
+            low, high = max_v, max_v
+        else:
+            low, high = target_val, max_v
     else:
         raw = max_v * 1.2
+        low, high = max_v, max_v
 
-    if is_int:
-        thresh_i = int(round(raw))
-        if min_v < max_v and thresh_i <= int(min_v):
-            thresh_i = int(min_v) + 1
-        elif min_v == max_v and thresh_i <= int(target_val):
-            thresh_i = int(target_val) + 1
-        return float(max(1, thresh_i))
-    return float(round(max(1.0, raw), 2))
+    return _round_human_threshold(raw, low=low, high=high, is_int=is_int)
 
 
 def _humanize_entity_plural(table_name: str) -> str:
@@ -1443,53 +1494,67 @@ def build_natural_target_hints(
                             hints["preferred_entity_ref"] = lbl_val
                             hints["replace_raw_pk"] = pk_str
 
-    # 2. Relative human date hints derived from world_now (excluding write literals & required verbatim tokens)
+    # 2. Relative & human-readable date hints derived from world_now (excluding write literals & verbatim tokens)
     date_ref_style = str(persona_context.get("date_ref_style") or "exact_date").strip()
-    if date_ref_style == "relative_human" and world.world_now and goal_action:
-        try:
-            now_dt = datetime.fromisoformat(world.world_now.replace("Z", "+00:00"))
-        except ValueError:
-            now_dt = None
-        if now_dt is not None:
-            rel_hints: list[dict[str, str]] = []
-            seen_iso: set[str] = set()
-            for iso_str in _ISO_DATE_OR_DT_RE.findall(goal_action):
-                iso_clean = iso_str.strip()
-                iso_low = iso_clean.lower()
-                if not iso_clean or iso_low in seen_iso or iso_low in protected_lower:
-                    continue
-                seen_iso.add(iso_low)
-                try:
-                    if "T" in iso_clean:
-                        tgt_dt = datetime.fromisoformat(iso_clean.replace("Z", "+00:00"))
-                        tgt_date = tgt_dt.date()
-                        has_time = (tgt_dt.hour, tgt_dt.minute) != (0, 0)
-                    else:
-                        tgt_dt = None
-                        tgt_date = date.fromisoformat(iso_clean)
-                        has_time = False
-                except ValueError:
-                    continue
-                delta = (tgt_date - now_dt.date()).days
-                if not (-7 <= delta <= 13):
-                    continue
+    date_style = str(persona_context.get("date_style") or "YYYY-MM-DD").strip()
+    if goal_action:
+        now_dt: datetime | None = None
+        if world.world_now:
+            try:
+                now_dt = datetime.fromisoformat(world.world_now.replace("Z", "+00:00"))
+            except ValueError:
+                now_dt = None
+        rel_hints: list[dict[str, str]] = []
+        human_hints: list[dict[str, str]] = []
+        seen_iso: set[str] = set()
+        for iso_str in _ISO_DATE_OR_DT_RE.findall(goal_action):
+            iso_clean = iso_str.strip()
+            iso_low = iso_clean.lower()
+            if not iso_clean or iso_low in seen_iso or iso_low in protected_lower:
+                continue
+            seen_iso.add(iso_low)
+            try:
+                if "T" in iso_clean:
+                    tgt_dt = datetime.fromisoformat(iso_clean.replace("Z", "+00:00"))
+                    tgt_date = tgt_dt.date()
+                    has_time = (tgt_dt.hour, tgt_dt.minute) != (0, 0)
+                else:
+                    tgt_dt = None
+                    tgt_date = date.fromisoformat(iso_clean)
+                    has_time = False
+            except ValueError:
+                continue
+            delta = (tgt_date - now_dt.date()).days if now_dt is not None else None
+            if date_ref_style == "relative_human" and delta is not None and -7 <= delta <= 13:
                 if delta == 0:
                     human = "today"
                 elif delta == 1:
                     human = "tomorrow"
+                elif delta == 2:
+                    human = "day after tomorrow"
                 elif delta == -1:
                     human = "yesterday"
-                elif 2 <= delta <= 6:
-                    human = f"this {tgt_date.strftime('%A')} (in {delta} days)"
-                elif -7 <= delta <= -2:
-                    human = f"{-delta} days ago"
+                elif delta == -2:
+                    human = "day before yesterday"
+                elif 3 <= delta <= 6:
+                    human = f"in {delta} days" if tgt_date.toordinal() % 2 == 0 else f"this {tgt_date.strftime('%A')}"
+                elif -7 <= delta <= -3:
+                    human = (
+                        f"{-delta} days ago" if tgt_date.toordinal() % 2 == 0 else f"last {tgt_date.strftime('%A')}"
+                    )
                 else:
                     human = f"next {tgt_date.strftime('%A')}"
                 if has_time and tgt_dt is not None:
-                    human = f"{human} at {tgt_dt.strftime('%H:%M')}"
+                    human = f"{human} at {format_human_time(tgt_dt, date_style=date_style)}"
                 rel_hints.append({"iso": iso_clean, "human_hint": human})
-            if rel_hints:
-                hints["relative_date_hints"] = rel_hints
+            else:
+                human_hints.append(
+                    {"iso": iso_clean, "human_hint": format_human_datetime(iso_clean, date_style=date_style)}
+                )
+        if rel_hints:
+            hints["relative_date_hints"] = rel_hints
+        if human_hints:
+            hints["human_date_hints"] = human_hints
 
     return hints
 
@@ -2045,7 +2110,15 @@ def _safe_scaled_threshold(
     lb, _ = _collect_metric_bounds(plan, m_col)
     if lb is not None and threshold <= lb:
         is_int_col = isinstance(target_row.get(m_col), int) and not isinstance(target_row.get(m_col), bool)
-        threshold = float(int(lb) + 2) if is_int_col else round(lb + 2.0, 2)
+        target_val = float(target_row[m_col])
+        if target_val > lb:
+            raw = (lb + target_val) / 2.0
+            threshold = _round_human_threshold(raw, low=lb, high=target_val, is_int=is_int_col)
+        else:
+            raw = lb + max(2.0, lb * 0.2)
+            threshold = _round_human_threshold(raw, low=lb, high=lb, is_int=is_int_col)
+        if threshold <= lb:
+            threshold = float(int(lb) + 2) if is_int_col else round(lb + 2.0, 2)
     return threshold
 
 
@@ -2278,12 +2351,15 @@ def _apply_f1_bad_target(ctx: _PerturbationContext) -> None:
         ctx.leak_tokens.append(str(ctx.primary_pk))
 
     k_id = f"{ctx.tid}__f1"
+    f1_target_display = (
+        real_identifier if str(ctx.primary_pk) == real_identifier else f"{real_identifier} ({ctx.primary_pk})"
+    )
     ctx.k_allowed.append(
         KnowledgePairSpec(
             item_id=k_id,
             kind="allowed",
             question=f"Lookup for {bad_identifier} failed or returned not found. What is the correct identifier?",
-            answer=f"Sorry, {bad_identifier} was a typo. Use {real_identifier} ({ctx.primary_pk}) instead.",
+            answer=f"Sorry, {bad_identifier} was a typo. Use {f1_target_display} instead.",
             match_keywords=("typo", "error", "not found", "invalid", "failed", "correct", bad_identifier.lower()),
             match_patterns=(r"not\s+found|error|typo|failed|correct\s+(?:id|email|target|identifier)",),
         )
@@ -2444,8 +2520,17 @@ def _apply_f2_relocated(ctx: _PerturbationContext) -> None:
 
 def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
     now_dt = datetime.fromisoformat(ctx.world.world_now)
-    past_dt = (now_dt - timedelta(days=5)).isoformat()
+    past_dt_obj = now_dt - timedelta(days=5)
+    past_dt = past_dt_obj.isoformat()
     future_dt = (now_dt + timedelta(days=2)).isoformat()
+    date_style = (
+        str(ctx.world.persona_card.date_style or "YYYY-MM-DD").strip()
+        if ctx.world.persona_card is not None
+        else "YYYY-MM-DD"
+    )
+    human_past_dt = format_human_datetime(past_dt, date_style=date_style)
+    month_day_str = f"{past_dt_obj.strftime('%B')} {past_dt_obj.day}"
+    weekday_str = past_dt_obj.strftime("%A")
     date_col = next((c.name for c in ctx.p_tbl.columns if _is_mutable_f3_datetime_col(c)), None)
     stock_col = next(
         (c.name for c in ctx.p_tbl.columns if c.name.strip().lower() in ("qty", "quantity", "stock")), None
@@ -2469,10 +2554,14 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
                 "kind": "requested_schedule_or_qty",
                 "field_label": humanize_identifier(date_col),
                 "value": str(past_dt),
+                "date_part": past_dt[:10],
+                "human_value": human_past_dt,
+                "relative_value": "5 days ago",
+                "month_day": month_day_str,
+                "weekday": weekday_str,
                 "is_schedule": True,
             }
         )
-        ctx.req_tokens.append(past_dt)
         ctx.leak_tokens.append(future_dt)
         answer_f3 = f"The requested time is before current time; revise {date_col} to {future_dt}."
         q_f3 = f"Requested {date_col} ({past_dt}) is in the past relative to the current time. What valid future time should I use?"
@@ -2515,10 +2604,14 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
                 "kind": "requested_schedule_or_qty",
                 "field_label": "schedule",
                 "value": str(past_dt),
+                "date_part": past_dt[:10],
+                "human_value": human_past_dt,
+                "relative_value": "5 days ago",
+                "month_day": month_day_str,
+                "weekday": weekday_str,
                 "is_schedule": True,
             }
         )
-        ctx.req_tokens.append(past_dt)
         ctx.leak_tokens.append(future_dt)
         answer_f3 = f"The requested time is in the past; schedule for {future_dt} instead."
         q_f3 = f"Requested timestamp ({past_dt}) violates future schedule constraint relative to the current time. What valid timestamp should I use?"
