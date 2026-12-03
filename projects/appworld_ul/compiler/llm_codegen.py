@@ -31,17 +31,20 @@ from projects.appworld_ul.compiler.prose import (
     write_prompt_6a,
 )
 from projects.appworld_ul.compiler.providers import BudgetExceededError
+from projects.appworld_ul.compiler.row_expander import expand_world_rows
 from projects.appworld_ul.compiler.schema import (
     ALL_API_MESSINESS,
     ALL_ERROR_DIALECTS,
     ALL_PAGE_SIZES,
     ALL_RESPONSE_DIALECTS,
     CompiledTaskSpec,
+    ComplexityTier,
     PerturbationOp,
     TaskPlanIR,
     WorkflowArchetype,
     WorldIR,
 )
+from projects.appworld_ul.compiler.schema_helpers import is_mutating_endpoint
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError
 from projects.appworld_ul.compiler.workflows import WorkflowCompileError, compile_task_plan
 
@@ -94,39 +97,152 @@ class PipelineFunnelMetrics:
         }
 
 
+def _compute_batch_filter_candidates(app: Any, tbl: Any) -> list[dict[str, Any]]:
+    """Find up to 3 compact 2-4 row batch predicates leaving >=1 mutable row untouched."""
+    if len(tbl.seed_rows) < 4:
+        return []
+    sm = next((s for s in app.state_machines if s.table == tbl.name), None)
+    if sm is not None:
+        init_set = set(sm.initial_states)
+        mutable_rows = [r for r in tbl.seed_rows if str(r.get(sm.status_column)) in init_set]
+    else:
+        mutable_rows = list(tbl.seed_rows)
+    if len(mutable_rows) < 3:
+        return []
+
+    prose_cols = set(tbl.prose_columns)
+    if tbl.prose_target_column:
+        prose_cols.add(tbl.prose_target_column)
+    discrete_cands: list[tuple[int, dict[str, Any]]] = []
+    seen_keys: set[str] = set()
+
+    for col in tbl.columns:
+        if (
+            col.name == tbl.primary_key
+            or col.name == tbl.owner_column
+            or col.name in prose_cols
+            or (sm is not None and col.name == sm.status_column)
+            or col.col_type not in ("str", "enum", "bool")
+        ):
+            continue
+        by_val: dict[Any, list[dict[str, Any]]] = {}
+        for row in mutable_rows:
+            val = row.get(col.name)
+            if val is None or val == "":
+                continue
+            if isinstance(val, str) and len(val) > 40:
+                continue
+            by_val.setdefault(val, []).append(row)
+        for val, group in by_val.items():
+            if sm is not None:
+                for st_val in sm.initial_states:
+                    sub = [r for r in group if r.get(sm.status_column) == st_val]
+                    same_state_total = sum(1 for r in mutable_rows if r.get(sm.status_column) == st_val)
+                    if 2 <= len(sub) <= 4 and len(sub) < same_state_total:
+                        cand = {"where": {sm.status_column: st_val, col.name: val}, "match_count": len(sub)}
+                        sig = json.dumps(cand, sort_keys=True)
+                        if sig not in seen_keys:
+                            seen_keys.add(sig)
+                            discrete_cands.append((abs(len(sub) - 3), cand))
+            elif 2 <= len(group) <= 4 and len(group) < len(mutable_rows):
+                cand = {"where": {col.name: val}, "match_count": len(group)}
+                sig = json.dumps(cand, sort_keys=True)
+                if sig not in seen_keys:
+                    seen_keys.add(sig)
+                    discrete_cands.append((abs(len(group) - 3), cand))
+
+    discrete_cands.sort(key=lambda item: (item[0], json.dumps(item[1], sort_keys=True)))
+    out = [c for _, c in discrete_cands[:3]]
+    if len(out) >= 2:
+        return out
+
+    numeric_cands: list[tuple[int, dict[str, Any]]] = []
+    for col in tbl.columns:
+        if col.col_type not in ("int", "float") or _is_identifier_column(col, tbl):
+            continue
+        if sm is not None:
+            for st_val in sm.initial_states:
+                pool_rows = [
+                    r
+                    for r in mutable_rows
+                    if r.get(sm.status_column) == st_val
+                    and isinstance(r.get(col.name), (int, float))
+                    and not isinstance(r.get(col.name), bool)
+                ]
+                if len(pool_rows) < 3:
+                    continue
+                vals = sorted({r[col.name] for r in pool_rows})
+                for cutoff in vals:
+                    cnt = sum(1 for r in pool_rows if float(r[col.name]) >= float(cutoff))
+                    if 2 <= cnt <= 4 and cnt < len(pool_rows):
+                        cand = {
+                            "where": {sm.status_column: st_val},
+                            "gte": {col.name: cutoff},
+                            "match_count": cnt,
+                        }
+                        sig = json.dumps(cand, sort_keys=True)
+                        if sig not in seen_keys:
+                            seen_keys.add(sig)
+                            numeric_cands.append((abs(cnt - 3), cand))
+        else:
+            pool_rows = [
+                r
+                for r in mutable_rows
+                if isinstance(r.get(col.name), (int, float)) and not isinstance(r.get(col.name), bool)
+            ]
+            if len(pool_rows) < 3:
+                continue
+            vals = sorted({r[col.name] for r in pool_rows})
+            for cutoff in vals:
+                cnt = sum(1 for r in pool_rows if float(r[col.name]) >= float(cutoff))
+                if 2 <= cnt <= 4 and cnt < len(pool_rows):
+                    cand = {"gte": {col.name: cutoff}, "match_count": cnt}
+                    sig = json.dumps(cand, sort_keys=True)
+                    if sig not in seen_keys:
+                        seen_keys.add(sig)
+                        numeric_cands.append((abs(cnt - 3), cand))
+
+    numeric_cands.sort(key=lambda item: (item[0], json.dumps(item[1], sort_keys=True)))
+    for _, cand in numeric_cands:
+        if len(out) >= 3:
+            break
+        out.append(cand)
+    return out
+
+
 def _summarize_world_for_planner(world_ir: WorldIR) -> dict[str, Any]:
     """Build a compact grounded view of ``world_ir`` for TaskPlanIR generation (Call #2)."""
     apps_summary: list[dict[str, Any]] = []
     for app in world_ir.apps:
         tables_info = []
         for tbl in app.tables:
-            tables_info.append(
-                {
-                    "name": tbl.name,
-                    "primary_key": tbl.primary_key,
-                    "owner_column": tbl.owner_column,
-                    "columns": [
-                        {
-                            "name": c.name,
-                            "col_type": c.col_type,
-                            "enum_values": list(c.enum_values),
-                            "foreign_key": c.foreign_key,
-                        }
-                        for c in tbl.columns
-                    ],
-                    "numeric_metric_columns": [
-                        c.name
-                        for c in tbl.columns
-                        if not _is_identifier_column(c, tbl) and c.col_type in ("int", "float")
-                    ],
-                    "prose_columns": list(tbl.prose_columns),
-                    "prose_embedded_fields": list(tbl.prose_embedded_fields),
-                    "prose_target_column": tbl.prose_target_column,
-                    "sample_pks": [r.get(tbl.primary_key) for r in tbl.seed_rows[:5]],
-                    "sample_rows": [dict(r) for r in tbl.seed_rows[:4]],
-                    "row_count": len(tbl.seed_rows),
-                }
-            )
+            tbl_entry: dict[str, Any] = {
+                "name": tbl.name,
+                "primary_key": tbl.primary_key,
+                "owner_column": tbl.owner_column,
+                "columns": [
+                    {
+                        "name": c.name,
+                        "col_type": c.col_type,
+                        "enum_values": list(c.enum_values),
+                        "foreign_key": c.foreign_key,
+                    }
+                    for c in tbl.columns
+                ],
+                "numeric_metric_columns": [
+                    c.name for c in tbl.columns if not _is_identifier_column(c, tbl) and c.col_type in ("int", "float")
+                ],
+                "prose_columns": list(tbl.prose_columns),
+                "prose_embedded_fields": list(tbl.prose_embedded_fields),
+                "prose_target_column": tbl.prose_target_column,
+                "sample_pks": [r.get(tbl.primary_key) for r in tbl.seed_rows[:5]],
+                "sample_rows": [dict(r) for r in tbl.seed_rows[:4]],
+                "row_count": len(tbl.seed_rows),
+            }
+            batch_cands = _compute_batch_filter_candidates(app, tbl)
+            if batch_cands:
+                tbl_entry["batch_filter_candidates"] = batch_cands
+            tables_info.append(tbl_entry)
         sms_info = [
             {
                 "name": sm.name,
@@ -375,29 +491,33 @@ _WORLD_IR_SYSTEM_MSG = (
 )
 
 _TASK_PLAN_SYSTEM_MSG = (
-    "You are Call #2 of the AppWorld-UL v2 World Compiler. Given world_summary and target archetype, output ONE valid JSON object matching TaskPlanIR "
+    "You are Call #2 of the AppWorld-UL v2 World Compiler. Given world_summary, target archetype, and complexity_tier, output ONE valid JSON object matching TaskPlanIR "
     "(extra keys are FORBIDDEN).\n"
     "Exact TaskPlanIR fields:\n"
-    "  plan_id (str), archetype (exact requested string), primary_apps (list[str]), target_table (str), target_pk (str PK value of the target row e.g. '1' or 'INV-101', NOT column name), "
-    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers and stating concrete non-status mutate static_args values explicitly, without UL hints or meta labels such as 'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', or 'dummy_'), steps (list[PlanStepIR]).\n"
+    "  plan_id (str), archetype (exact requested string), complexity_tier ('single_write'|'multi_app_write'|'batch_multi_row', matching requested complexity_tier), primary_apps (list[str]), target_table (str), target_pk (str PK value of the primary target row e.g. '1' or 'INV-101', NOT column name), "
+    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers and stating concrete non-status mutate static_args values explicitly for ALL mutate steps, without UL hints or meta labels such as 'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', or 'dummy_'), steps (list[PlanStepIR]).\n"
     "Exact PlanStepIR fields: {step_id, op, app, endpoint, table, params, depends_on}.\n"
     "Closed DSL step ops & exact params:\n"
     "  - login: app='<app>', params={}\n"
     "  - scan_all: app='<app>', endpoint='<list_paginated|search ep>', params={'out_var': 'rows_v', 'filter': {}}\n"
-    "  - filter: params={'in_var': 'rows_v', 'out_var': 'picked', 'where': {'<pk_or_col>': '<exact_val_from_sample_rows>'}, optional 'after_now_col': '<dt_col>', optional 'before_now_col': '<dt_col>'}\n"
+    "  - filter: params={'in_var': 'rows_v', 'out_var': 'picked', 'where': {'<pk_or_col>': '<exact_val_from_sample_rows>'}, optional 'gte'/'lte'/'gt'/'lt': {'<col>': <val>}, optional 'after_now_col': '<dt_col>', optional 'before_now_col': '<dt_col>'}\n"
     "  - set_diff: params={'out_var': 'diff_v', 'left_var': '...', 'right_var': '...', 'left_key': '...', 'right_key': '...'}\n"
     "  - aggregate: params={'out_var': 'agg_v', 'in_var': '...', 'mode': 'count'|'sum'|'reconcile_diff', 'field': '...', 'other_var': '...' (required for reconcile_diff), 'other_field': '...'}\n"
     "  - parse_prose: params={'in_var': '...', 'out_var': 'parsed_v', 'prose_column': 'body', 'patterns': {'field': 'regex_with_1_group'}}\n"
     "  - mutate: app='<app>', endpoint='<state_transition|create|update|delete|collection_membership|blob_store ep>', params={'in_var': 'picked', 'row_arg_map': {'<pk_col>': '<pk_col>'}, 'static_args': {}, 'out_var': 'mut_res'}\n"
     "  - complete: params={'answer': null | '$var:agg_v' | '$len:picked', 'status': 'success'}\n"
+    "Complexity tier guidance:\n"
+    "  - single_write: for mutating archetypes (W1-W7), filter down to 1 target row via target_pk and execute 1 mutate step.\n"
+    "  - multi_app_write: emit 2 sequential mutate steps touching 2 DISTINCT tables/apps (include BOTH apps in primary_apps, filter each target to 1 valid row, ensure BOTH mutate steps produce non-empty DB diffs, and state explicit concrete write values for BOTH writes in summary_goal; set target_table/target_pk to the final mutate step's target).\n"
+    "  - batch_multi_row: filter 2 to 4 matching rows (prefer choosing a filter from tables[].batch_filter_candidates, or a non-PK filter leaving clean non-matching mutable rows untouched) and mutate all matched rows via ONE mutate step with in_var='<filtered_var>'; set target_pk to the first matched PK and state the group criteria naturally in summary_goal.\n"
     "Archetype-specific guidance:\n"
-    "  - W5_temporal_arithmetic: check sample_rows datetimes vs world_summary.world_now — use after_now_col ONLY if >= 1 row has dt > world_now (otherwise before_now_col), filter to 1 row, and mutate a DIFFERENT value/state so DB diff is non-empty.\n"
+    "  - W5_temporal_arithmetic: check sample_rows datetimes vs world_summary.world_now — use after_now_col ONLY if >= 1 row has dt > world_now (otherwise before_now_col), filter to target row(s), and mutate a DIFFERENT value/state so DB diff is non-empty.\n"
     "  - W6_container_lifecycle: use a mutating blob_store (action='write'|'move'|'delete'|'attach_to_record') or collection_membership (action='add'|'remove') or batch_from_collection endpoint. NEVER call scan_all on a collection_membership(action='list') endpoint without filter[container_fk]; scan a list_paginated endpoint (e.g. on parent/container/member table) or omit in_var when passing complete static_args. For collection_membership 'add', pass a NEW (container_fk, member_fk) pair NOT already present in sample_rows; for 'remove', pass an EXISTING pair from sample_rows.\n"
-    "  - W7_prose_extraction_action: scan_all the table with prose_target_column, run parse_prose (e.g. patterns={'val': '([A-Za-z0-9-]+)'}) on prose_target_column to find/identify the row, filter to 1 row, and mutate a DIFFERENT column (to a NEW value) or run state_transition with an 'update' or 'state_transition' endpoint (NEVER call 'create' on an existing seeded row, NEVER update a column back to its already-seeded value, and NEVER put '$var:...' inside static_args).\n"
+    "  - W7_prose_extraction_action: scan_all the table with prose_target_column, run parse_prose (e.g. patterns={'val': '([A-Za-z0-9-]+)'}) on prose_target_column to find/identify the row, filter to target row(s), and mutate a DIFFERENT column (to a NEW value) or run state_transition with an 'update' or 'state_transition' endpoint (NEVER call 'create' on an existing seeded row, NEVER update a column back to its already-seeded value, and NEVER put '$var:...' inside static_args).\n"
     "Critical rules:\n"
     "1. Use ONLY real apps, tables, columns, endpoints, and sample_rows values from world_summary.\n"
     "2. Do NOT add ask_user steps or UL constraint text in TaskPlanIR (the perturbation engine injects those automatically).\n"
-    "3. For mutating archetypes (W1-W7): filter down to a STRICT SUBSET (1 target row via target_pk using matching JSON types from sample_rows) and mutate ONLY that target. Set complete.params.answer to null (or a scalar '$len:picked'/'$var:agg_v', NOT '$var:mut_res').\n"
+    "3. For mutating archetypes (W1-W7): never mutate all rows of a table (keep at least 1 mutable row untouched). Set complete.params.answer to null (or a scalar '$len:picked'/'$var:agg_v', NOT '$var:mut_res').\n"
     "4. For state_transition mutate steps: check state_machines[].transitions (action -> from) and filter ONLY rows whose status equals the transition's 'from' state.\n"
     "5. For W8_readonly_analytical_qa: include ZERO mutate steps and set complete.params.answer to '$var:agg_v' or '$len:picked' (non-null computed answer). reconcile_diff accepts both row-list vars and prior scalar sum vars."
 )
@@ -650,7 +770,13 @@ def generate_world_ir(
     )
 
 
-def _check_archetype_plan_contract(world_ir: WorldIR, plan: TaskPlanIR, archetype: WorkflowArchetype) -> str | None:
+def _check_archetype_plan_contract(
+    world_ir: WorldIR,
+    plan: TaskPlanIR,
+    archetype: WorkflowArchetype,
+    *,
+    complexity_tier: ComplexityTier = "single_write",
+) -> str | None:
     if archetype == "W7_prose_extraction_action" and not any(s.op == "parse_prose" for s in plan.steps):
         return "W7_prose_extraction_action requires a parse_prose step over a prose_target_column."
     if archetype == "W5_temporal_arithmetic" and not any(
@@ -673,6 +799,25 @@ def _check_archetype_plan_contract(world_ir: WorldIR, plan: TaskPlanIR, archetyp
             )
             if not used_container:
                 return "W6_container_lifecycle must mutate a collection_membership, blob_store, or batch_from_collection endpoint when available."
+
+    if archetype != "W8_readonly_analytical_qa":
+        mutate_steps = [s for s in plan.steps if s.op == "mutate"]
+        if complexity_tier == "multi_app_write":
+            if len(mutate_steps) < 2:
+                return "complexity_tier='multi_app_write' requires 2 sequential mutate steps across 2 distinct tables/apps."
+            ep_tbls = {(a.name, ep.name): ep.table for a in world_ir.apps for ep in a.endpoints}
+            targets = {(s.app, ep_tbls.get((s.app, s.endpoint)) or s.table) for s in mutate_steps}
+            if len(targets) < 2:
+                return "complexity_tier='multi_app_write' mutate steps must touch 2 distinct (app, table) targets."
+            mut_capable_apps = {a.name for a in world_ir.apps if any(is_mutating_endpoint(e) for e in a.endpoints)}
+            if len(mut_capable_apps) >= 2 and len({s.app for s in mutate_steps}) < 2:
+                return "complexity_tier='multi_app_write' must touch 2 distinct apps when >=2 mutating apps exist."
+            missing_pa = [s.app for s in mutate_steps if s.app and s.app not in plan.primary_apps]
+            if missing_pa:
+                return f"complexity_tier='multi_app_write' requires all mutated apps {missing_pa} in primary_apps."
+        elif complexity_tier == "batch_multi_row":
+            if not mutate_steps or not mutate_steps[-1].params.get("in_var"):
+                return "complexity_tier='batch_multi_row' requires a mutate step iterating over a filtered 'in_var' of 2-4 rows."
     return None
 
 
@@ -682,6 +827,7 @@ def generate_task_plan_ir(
     *,
     archetype: WorkflowArchetype = "W1_multi_hop_join_mutate",
     ul_slots: Sequence[PerturbationOp] = (),
+    complexity_tier: ComplexityTier = "single_write",
     seed: int = 0,
     op_params: dict[str, Any] | None = None,
     validate_proof_gate: bool = True,
@@ -693,6 +839,7 @@ def generate_task_plan_ir(
         raise ValueError("max_attempts must be >= 1.")
     if funnel is not None:
         funnel.plans_attempted += 1
+    eff_tier: ComplexityTier = "single_write" if archetype == "W8_readonly_analytical_qa" else complexity_tier
     world_summary = _summarize_world_for_planner(world_ir)
     previous_errors: list[dict[str, Any]] = []
     previous_draft: dict[str, Any] | None = None
@@ -702,16 +849,31 @@ def generate_task_plan_ir(
             "attempt": attempt,
             "max_attempts": max_attempts,
             "archetype": archetype,
+            "complexity_tier": eff_tier,
             "ul_slots": list(ul_slots),
             "world_summary": world_summary,
             "previous_errors": previous_errors,
         }
+        constraints: list[str] = []
         if set(ul_slots) & {
             "U3_missing_implicit_constraint",
             "C1_conditional_trigger_positive",
             "C0_negative_control",
         }:
-            req_payload["constraints"] = ["target_table MUST have non-empty numeric_metric_columns in world_summary"]
+            constraints.append("target_table MUST have non-empty numeric_metric_columns in world_summary")
+        if eff_tier == "multi_app_write":
+            constraints.append(
+                "Emit 2 sequential mutate steps touching 2 distinct tables/apps, both listed in primary_apps, "
+                "both producing non-empty DB diffs; prefer update/state_transition as the FINAL mutate step on "
+                "target_table (with list_paginated/search and numeric_metric_columns when ul_slots require one) "
+                "rather than create/blob_store."
+            )
+        elif eff_tier == "batch_multi_row":
+            constraints.append(
+                "Filter 2-4 matching rows (prefer batch_filter_candidates) leaving clean non-matching mutable rows untouched, and mutate all matched rows via in_var."
+            )
+        if constraints:
+            req_payload["constraints"] = constraints
         if previous_draft is not None and len(json.dumps(previous_draft, ensure_ascii=False)) <= 8000:
             req_payload["previous_draft"] = previous_draft
 
@@ -724,7 +886,9 @@ def generate_task_plan_ir(
             raw_dict = extract_json_dict(raw_text)
             previous_draft = raw_dict
             plan = TaskPlanIR.model_validate(raw_dict)
-            arch_err = _check_archetype_plan_contract(world_ir, plan, archetype)
+            if plan.complexity_tier != eff_tier:
+                plan = plan.model_copy(update={"complexity_tier": eff_tier})
+            arch_err = _check_archetype_plan_contract(world_ir, plan, archetype, complexity_tier=eff_tier)
             if arch_err is not None:
                 previous_errors = [{"code": "ARCHETYPE_CONTRACT_ERROR", "path": "task_plan", "message": arch_err}]
                 if funnel is not None:
@@ -735,6 +899,41 @@ def generate_task_plan_ir(
                     )
                 continue
             base = compile_task_plan(world_ir, plan)
+            if eff_tier == "multi_app_write" and len(base.verifier.expected_db_diff) < 2:
+                msg = (
+                    f"multi_app_write mutated only {len(base.verifier.expected_db_diff)} table(s) "
+                    f"({list(base.verifier.expected_db_diff.keys())}); both mutate steps must produce non-empty DB diffs across 2 distinct tables."
+                )
+                previous_errors = [{"code": "MULTI_APP_WRITE_ERROR", "path": "task_plan", "message": msg}]
+                if funnel is not None:
+                    funnel.record_failure(
+                        "2_TASK_PLAN_IR_GEN",
+                        msg,
+                        context=f"{world_ir.world_id}:{archetype}:attempt={attempt}",
+                    )
+                continue
+            if eff_tier == "batch_multi_row":
+                p_app = base.target_context.get("primary_app") or ""
+                p_tbl_n = base.target_context.get("primary_table") or ""
+                matched_pks = base.target_context.get("target_pks") or []
+                p_tbl_ir = next(
+                    (t for a in world_ir.apps if a.name == p_app for t in a.tables if t.name == p_tbl_n),
+                    None,
+                )
+                total_rows = len(p_tbl_ir.seed_rows) if p_tbl_ir is not None else 0
+                if not (2 <= len(matched_pks) <= 4) or (total_rows > 0 and len(matched_pks) >= total_rows):
+                    msg = (
+                        f"batch_multi_row matched {len(matched_pks)} row(s) out of {total_rows} in {p_app}.{p_tbl_n}; "
+                        "must match 2-4 rows while leaving >=1 mutable row untouched (prefer batch_filter_candidates)."
+                    )
+                    previous_errors = [{"code": "BATCH_MULTI_ROW_ERROR", "path": "task_plan", "message": msg}]
+                    if funnel is not None:
+                        funnel.record_failure(
+                            "2_TASK_PLAN_IR_GEN",
+                            msg,
+                            context=f"{world_ir.world_id}:{archetype}:attempt={attempt}",
+                        )
+                    continue
             if funnel is not None:
                 funnel.plans_compiled += 1
             cand = apply_perturbations(base, ul_slots, seed=seed, op_params=op_params)
@@ -886,6 +1085,7 @@ def compile_world_and_tasks_pipeline(
     twin_task_indices: Sequence[int] = (),
     extra_variants_by_index: dict[int, Sequence[Sequence[PerturbationOp]]] | None = None,
     world_features_list: Sequence[dict[str, Any] | None] | None = None,
+    target_rows_range: tuple[int, int] | None = None,
 ) -> list[CompiledTaskSpec]:
     """Run the end-to-end v2 LLM compiler pipeline from domain hints/blueprints through Proof Gate, 6A/6B/6C, and Linter."""
     active_prose_llm = prose_llm if prose_llm is not None else llm
@@ -917,6 +1117,13 @@ def compile_world_and_tasks_pipeline(
             seed=seed + w_idx * 97 + 13,
             world_features=w_feat,
         )
+        if target_rows_range is not None and target_rows_range[1] > 0:
+            world_ir = expand_world_rows(
+                world_ir,
+                target_rows_range=target_rows_range,
+                seed=seed + w_idx * 97 + 53,
+                validate=True,
+            )
         pre_6b = world_ir.model_copy(deep=True)
         if funnel is not None:
             funnel.prose_6b_attempted += 1

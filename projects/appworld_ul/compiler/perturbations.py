@@ -18,6 +18,7 @@ from projects.appworld_ul.compiler.prose import (
     ensure_required_verbatim_tokens_in_prompt,
     ensure_required_write_literals_in_prompt,
     humanize_identifier,
+    select_voice_style,
 )
 from projects.appworld_ul.compiler.schema import (
     ColumnIR,
@@ -32,9 +33,13 @@ from projects.appworld_ul.compiler.schema import (
     WorldIR,
 )
 from projects.appworld_ul.compiler.schema_helpers import (
+    NEUTRAL_PERSON_NAMES,
+    NEUTRAL_RECORD_TITLES,
     find_state_machine,
     find_table,
+    generate_native_sibling_pk,
     is_mutating_endpoint,
+    is_person_label_col,
     parse_foreign_key_ref,
     resolve_table_ref,
     validator_capacity_column,
@@ -189,6 +194,15 @@ def check_perturbation_compatibility(
                     issues.append(
                         f"F3_temporal_or_stock_violation requires a non-audit datetime or stock column on {p_app}.{p_tbl_name}."
                     )
+
+    if base_task.task_plan_ir.complexity_tier == "batch_multi_row" and op_set & {
+        "U1_db_entity_collision",
+        "U2_cross_app_partial_ref",
+        "F1_bad_target_api_error",
+        "C2_selective_n_candidates",
+        "CASCADE_user_mistake",
+    }:
+        issues.append("batch_multi_row cannot compose with single-row disambiguation operators (U1/U2/F1/C2/CASCADE).")
 
     if op_set & {"C1_conditional_trigger_positive", "C0_negative_control", "U3_missing_implicit_constraint"}:
         p_app = base_task.target_context.get("primary_app") or base_task.task_plan_ir.primary_apps[0]
@@ -497,164 +511,6 @@ _IMMUTABLE_AUDIT_DATETIME_COLS: frozenset[str] = frozenset(
         "updatedtime",
     }
 )
-_PERSON_LABEL_EXCLUDE_WORDS: frozenset[str] = frozenset(
-    {
-        "email",
-        "id",
-        "code",
-        "handle",
-        "phone",
-        "title",
-        "subject",
-        "memo",
-        "department",
-        "route",
-        "item",
-        "product",
-        "org",
-        "company",
-        "vendor",
-        "account",
-        "plan",
-        "project",
-        "policy",
-        "service",
-        "asset",
-        "facility",
-    }
-)
-_PERSON_LABEL_INCLUDE_WORDS: frozenset[str] = frozenset(
-    {
-        "person",
-        "member",
-        "customer",
-        "buyer",
-        "owner",
-        "patient",
-        "client",
-        "contact",
-        "recipient",
-        "sender",
-        "employee",
-        "staff",
-        "agent",
-        "author",
-        "requester",
-        "assignee",
-        "manager",
-        "doctor",
-        "nurse",
-        "driver",
-        "guest",
-        "attendee",
-        "applicant",
-        "student",
-        "instructor",
-        "holder",
-        "subscriber",
-        "tenant",
-        "resident",
-        "coordinator",
-        "clerk",
-        "analyst",
-        "reviewer",
-        "approver",
-        "operator",
-        "advisor",
-        "user",
-        "reporter",
-        "beneficiary",
-        "payee",
-        "payer",
-        "full",
-    }
-)
-_PERSON_TABLE_WORDS: frozenset[str] = frozenset(
-    {
-        "person",
-        "people",
-        "contact",
-        "contacts",
-        "member",
-        "members",
-        "customer",
-        "customers",
-        "client",
-        "clients",
-        "patient",
-        "patients",
-        "employee",
-        "employees",
-        "staff",
-        "user",
-        "users",
-        "buyer",
-        "buyers",
-        "recipient",
-        "recipients",
-        "assignee",
-        "assignees",
-        "guest",
-        "guests",
-        "attendee",
-        "attendees",
-        "applicant",
-        "applicants",
-        "student",
-        "students",
-        "driver",
-        "drivers",
-        "doctor",
-        "doctors",
-        "resident",
-        "residents",
-        "tenant",
-        "tenants",
-        "subscriber",
-        "subscribers",
-        "holder",
-        "holders",
-        "owner",
-        "owners",
-        "agent",
-        "agents",
-        "advisor",
-        "advisors",
-    }
-)
-_SIBLING_SLUG_SUFFIXES: tuple[str, ...] = ("-east", "-north", "-west", "-south", "-2", "-b", "-v2", "-main", "-ext")
-_SIBLING_PERSON_NAMES: tuple[str, ...] = (
-    "Jordan Patel",
-    "Hannah Kim",
-    "Devon Brooks",
-    "Nadia Okafor",
-    "Omar Haddad",
-    "Klara Novak",
-    "Rohan Kulkarni",
-    "Tessa Lindqvist",
-    "Mateo Alvarez",
-    "Celine Morin",
-    "Samir Bhatia",
-    "Ingrid Solberg",
-    "Kenzo Takahashi",
-    "Paloma Delgado",
-    "Darius Mensah",
-    "Fiona Gallagher",
-)
-_SIBLING_NEUTRAL_TITLES: tuple[str, ...] = (
-    "Regional Dispatch",
-    "North Route",
-    "East Sector",
-    "Field Operations",
-    "Harbor Desk",
-    "Metro Corridor",
-    "Central Hub",
-    "West Allocation",
-    "Backup Schedule",
-    "Partner Ledger",
-    "Supply Transfer",
-    "Quarterly Review",
-)
 _U1_PERSON_QUALIFIER_PAIRS: tuple[tuple[str, str], ...] = (
     ("West Office", "East Office"),
     ("North Desk", "South Desk"),
@@ -717,14 +573,7 @@ def _contains_word(text: str, token: str) -> bool:
 
 
 def _is_person_label_col(col_name: str, table_name: str = "") -> bool:
-    words = set(humanize_identifier(col_name).split())
-    if words & _PERSON_LABEL_EXCLUDE_WORDS:
-        return False
-    if words & _PERSON_LABEL_INCLUDE_WORDS:
-        return True
-    if humanize_identifier(col_name) in {"name", "display name"}:
-        return bool(set(humanize_identifier(table_name).split()) & _PERSON_TABLE_WORDS)
-    return False
+    return is_person_label_col(col_name, table_name)
 
 
 def _select_flipped_pair(pool: Sequence[tuple[str, str]], seed: int, avoid_text: str) -> tuple[str, str]:
@@ -741,7 +590,7 @@ def _select_flipped_pair(pool: Sequence[tuple[str, str]], seed: int, avoid_text:
 
 
 def _make_neutral_sibling_label(tbl: TableIR, lbl_col: str, target_val: str, seed: int) -> str:
-    pool = _SIBLING_PERSON_NAMES if _is_person_label_col(lbl_col, tbl.name) else _SIBLING_NEUTRAL_TITLES
+    pool = NEUTRAL_PERSON_NAMES if _is_person_label_col(lbl_col, tbl.name) else NEUTRAL_RECORD_TITLES
     existing_vals = {
         str(r.get(lbl_col, "")).strip().lower()
         for r in tbl.seed_rows
@@ -759,44 +608,7 @@ def _make_neutral_sibling_label(tbl: TableIR, lbl_col: str, target_val: str, see
 
 
 def _make_sibling_pk(tbl: TableIR, existing_pks: set[Any], seed: int) -> Any:
-    pk_col = next(c for c in tbl.columns if c.name == tbl.primary_key)
-    if pk_col.col_type == "int":
-        cand = max([int(x) for x in existing_pks if isinstance(x, int)], default=100) + 1
-        while cand in existing_pks:
-            cand += 1
-        return cand
-    existing_strs = {str(x) for x in existing_pks}
-    base = sorted(existing_strs)[0] if existing_strs else "REC-100"
-    sep_match = re.fullmatch(r"(.+?)([-_])(\d+)", base)
-    if sep_match:
-        prefix, sep, tail = sep_match.groups()
-        width = len(tail)
-        num = int(tail) + 7 + (abs(seed) % 5)
-        cand_str = f"{prefix}{sep}{num:0{width}d}"
-        while cand_str in existing_strs:
-            num += 1
-            cand_str = f"{prefix}{sep}{num:0{width}d}"
-        return cand_str
-    trail_match = re.fullmatch(r"([A-Za-z]*)(\d+)", base)
-    if trail_match:
-        prefix, tail = trail_match.groups()
-        width = len(tail)
-        num = int(tail) + 7 + (abs(seed) % 5)
-        cand_str = f"{prefix}{num:0{width}d}"
-        while cand_str in existing_strs:
-            num += 1
-            cand_str = f"{prefix}{num:0{width}d}"
-        return cand_str
-    start = abs(seed) % len(_SIBLING_SLUG_SUFFIXES)
-    for off in range(len(_SIBLING_SLUG_SUFFIXES)):
-        suf = _SIBLING_SLUG_SUFFIXES[(start + off) % len(_SIBLING_SLUG_SUFFIXES)]
-        cand_str = f"{base}{suf}"
-        if cand_str not in existing_strs:
-            return cand_str
-    idx = 3
-    while f"{base}-{idx}" in existing_strs:
-        idx += 1
-    return f"{base}-{idx}"
+    return generate_native_sibling_pk(tbl, existing_pks, seed)
 
 
 def _format_num_token(val: float) -> str:
@@ -837,8 +649,9 @@ def _ensure_negative_control_sibling(
     op_set: set[str],
     seed: int,
     unchanged_rows: list[str],
+    target_pks: Sequence[Any] = (),
 ) -> None:
-    """Ensure >= 2 rows share the target state-machine status so Blanket-Mutation hits collateral."""
+    """Ensure >= 1 non-target row shares the target state-machine status so Blanket-Mutation hits collateral."""
     if is_readonly or "F5_true_abort" in op_set:
         return
     if mutate_ep_ir is None or mutate_ep_ir.kind != "state_transition":
@@ -852,8 +665,13 @@ def _ensure_negative_control_sibling(
     cur_state = target_row.get(sm.status_column)
     if cur_state is None:
         return
-    same_state_count = sum(1 for r in p_tbl.seed_rows if r.get(sm.status_column) == cur_state)
-    if same_state_count >= 2:
+    target_pk_strs = {str(x) for x in target_pks} if target_pks else {str(target_row.get(p_tbl.primary_key))}
+    outside_same_state = sum(
+        1
+        for r in p_tbl.seed_rows
+        if r.get(sm.status_column) == cur_state and str(r.get(p_tbl.primary_key)) not in target_pk_strs
+    )
+    if outside_same_state >= 1:
         return
     pk_col = p_tbl.primary_key
     existing_pks = {r[pk_col] for r in p_tbl.seed_rows}
@@ -1232,6 +1050,8 @@ class _PerturbationContext:
     plan_mut_steps: list[dict[str, Any]]
     conf_app_str: str
     conf_ep_pattern: str
+    target_pks: list[Any] = field(default_factory=list)
+    target_rows: list[dict[str, Any]] = field(default_factory=list)
     k_allowed: list[KnowledgePairSpec] = field(default_factory=list)
     k_prohibited: list[KnowledgePairSpec] = field(default_factory=list)
     order_prelude: list[str] = field(default_factory=list)
@@ -1249,6 +1069,19 @@ class _PerturbationContext:
     sibling_pk: Any = None
     c1_c0_state: dict[str, Any] | None = None
     u3_ro_expr: str | None = None
+
+    @property
+    def is_batch_multi_row(self) -> bool:
+        return len(self.target_pks) >= 2 and not bool(
+            self.op_set
+            & {
+                "U1_db_entity_collision",
+                "U2_cross_app_partial_ref",
+                "F1_bad_target_api_error",
+                "C2_selective_n_candidates",
+                "CASCADE_user_mistake",
+            }
+        )
 
     def mutate_call_expr(self, row_var: str = "_tgt", extra_static: dict[str, Any] | None = None) -> str:
         eff_static = {**self.static_args, **(extra_static or {})}
@@ -1356,14 +1189,18 @@ def _init_perturbation_context(
     if not target_pks and p_tbl.seed_rows:
         target_pks = [p_tbl.seed_rows[0][pk_col]]
     primary_pk = target_pks[0]
+    target_pk_set = {str(x) for x in target_pks}
+    target_rows = [dict(r) for r in p_tbl.seed_rows if str(r[pk_col]) in target_pk_set]
     target_row = next((r for r in p_tbl.seed_rows if str(r[pk_col]) == str(primary_pk)), dict(p_tbl.seed_rows[0]))
+    if not target_rows:
+        target_rows = [dict(target_row)]
 
     mutate_app = base_task.target_context.get("mutate_app") or p_app
     mutate_ep = base_task.target_context.get("mutate_endpoint") or ""
     mutate_step = base_task.target_context.get("mutate_step")
     read_ep_ir = _find_read_endpoint(world, p_app, p_tbl_name)
     read_ep_name = read_ep_ir.name if read_ep_ir else ""
-    apps_needed = list(dict.fromkeys([*plan.primary_apps, p_app, mutate_app]))
+    apps_needed = list(dict.fromkeys([*plan.primary_apps, p_app, mutate_app, *(s.app for s in plan.steps if s.app)]))
     preamble = _repl_preamble(world, apps_needed)
 
     mutate_ep_ir = (
@@ -1419,6 +1256,8 @@ def _init_perturbation_context(
         plan_mut_steps=plan_mut_steps,
         conf_app_str=conf_app_str,
         conf_ep_pattern=conf_ep_pattern,
+        target_pks=target_pks,
+        target_rows=target_rows,
         order_prelude=list(verifier.required_order),
         unchanged_rows=list(verifier.unchanged_tables_or_rows),
         req_clauses=list(coarse.required_verbatim_clauses),
@@ -1591,6 +1430,41 @@ def _apply_u2_partial_ref(ctx: _PerturbationContext) -> None:
     )
 
 
+def _collect_metric_bounds(plan: TaskPlanIR, m_col: str) -> tuple[float | None, bool]:
+    """Return ``(min_required_val, has_upper_bound)`` imposed on ``m_col`` by filter steps."""
+    lb: float | None = None
+    has_upper = False
+    for step in plan.steps:
+        if step.op != "filter":
+            continue
+        p = step.params or {}
+        for key, strict in (("gte", False), ("gt", True)):
+            bound_map = p.get(key) or {}
+            if isinstance(bound_map, dict) and m_col in bound_map:
+                raw_v = float(bound_map[m_col])
+                req = raw_v + 1e-3 if strict else raw_v
+                lb = req if lb is None else max(lb, req)
+        for key in ("lte", "lt"):
+            bound_map = p.get(key) or {}
+            if isinstance(bound_map, dict) and m_col in bound_map:
+                has_upper = True
+    return lb, has_upper
+
+
+def _safe_scaled_threshold(
+    tbl: TableIR,
+    plan: TaskPlanIR,
+    m_col: str,
+    target_row: dict[str, Any],
+) -> float:
+    threshold = _compute_scaled_threshold(tbl, m_col, target_row)
+    lb, _ = _collect_metric_bounds(plan, m_col)
+    if lb is not None and threshold <= lb:
+        is_int_col = isinstance(target_row.get(m_col), int) and not isinstance(target_row.get(m_col), bool)
+        threshold = float(int(lb) + 2) if is_int_col else round(lb + 2.0, 2)
+    return threshold
+
+
 def _prepare_c1_c0_metric(ctx: _PerturbationContext) -> None:
     """Pre-adjust C1/C0 metric column before U3 computes ``cap_val`` so U3+C1 stays mutually consistent."""
     is_c1 = "C1_conditional_trigger_positive" in ctx.op_set
@@ -1598,10 +1472,11 @@ def _prepare_c1_c0_metric(ctx: _PerturbationContext) -> None:
     if metric_info is None:
         raise PerturbationConflictError(f"C1/C0 require a numeric metric column on {ctx.p_app}.{ctx.p_tbl_name}.")
     m_col, m_val = metric_info
+    lb, _ = _collect_metric_bounds(ctx.plan, m_col)
     threshold = (
         float(ctx.params["threshold"])
         if "threshold" in ctx.params
-        else _compute_scaled_threshold(ctx.p_tbl, m_col, ctx.target_row)
+        else _safe_scaled_threshold(ctx.p_tbl, ctx.plan, m_col, ctx.target_row)
     )
     is_int_col = isinstance(ctx.target_row.get(m_col), int) and not isinstance(ctx.target_row.get(m_col), bool)
     if is_c1 and m_val < threshold:
@@ -1610,22 +1485,38 @@ def _prepare_c1_c0_metric(ctx: _PerturbationContext) -> None:
         ctx.target_row[m_col] = new_val
         for r in ctx.p_tbl.seed_rows:
             if str(r[ctx.pk_col]) == str(ctx.primary_pk):
-                r[m_col] = ctx.target_row[m_col]
-        m_val = float(ctx.target_row[m_col])
-    elif not is_c1 and m_val >= threshold:
-        delta = max(1, int(round(threshold * 0.25))) if is_int_col else max(0.5, round(threshold * 0.25, 2))
-        if is_int_col:
-            new_val = max(1, int(round(threshold)) - delta)
-            if new_val >= threshold:
-                new_val = max(0, int(threshold) - 1)
-        else:
-            new_val = max(0.5, round(threshold - delta, 2))
-            if new_val >= threshold:
-                new_val = round(max(0.1, threshold * 0.5), 2)
-        ctx.target_row[m_col] = new_val
-        for r in ctx.p_tbl.seed_rows:
-            if str(r[ctx.pk_col]) == str(ctx.primary_pk):
-                r[m_col] = ctx.target_row[m_col]
+                r[m_col] = new_val
+        for tr in ctx.target_rows:
+            if str(tr[ctx.pk_col]) == str(ctx.primary_pk):
+                tr[m_col] = new_val
+        m_val = float(new_val)
+    elif not is_c1:
+        rows_to_clamp = list(ctx.target_rows) if ctx.is_batch_multi_row else [ctx.target_row]
+        for row_obj in rows_to_clamp:
+            cur_val = float(row_obj.get(m_col, 0.0))
+            if cur_val < threshold:
+                continue
+            delta = max(1, int(round(threshold * 0.25))) if is_int_col else max(0.5, round(threshold * 0.25, 2))
+            if is_int_col:
+                new_val = max(1, int(round(threshold)) - delta)
+                if new_val >= threshold:
+                    new_val = max(0, int(threshold) - 1)
+                if lb is not None and float(new_val) < lb:
+                    cand_lb = int(lb) if float(int(lb)) >= lb else int(lb) + 1
+                    new_val = min(cand_lb, int(threshold) - 1) if int(threshold) > cand_lb else int(threshold) - 1
+            else:
+                new_val = max(0.5, round(threshold - delta, 2))
+                if new_val >= threshold:
+                    new_val = round(max(0.1, threshold * 0.5), 2)
+                if lb is not None and float(new_val) < lb:
+                    new_val = round(min(threshold - 0.1, (lb + threshold) / 2.0), 2)
+            row_obj[m_col] = new_val
+            row_pk = row_obj[ctx.pk_col]
+            if str(row_pk) == str(ctx.primary_pk):
+                ctx.target_row[m_col] = new_val
+            for r in ctx.p_tbl.seed_rows:
+                if str(r[ctx.pk_col]) == str(row_pk):
+                    r[m_col] = new_val
         m_val = float(ctx.target_row[m_col])
     ctx.c1_c0_state = {"is_c1": is_c1, "m_col": m_col, "m_val": m_val, "threshold": threshold}
 
@@ -1642,6 +1533,8 @@ def _apply_u3_implicit_constraint(ctx: _PerturbationContext) -> None:
             f"U3_missing_implicit_constraint requires a numeric metric column on {ctx.p_app}.{ctx.p_tbl_name}."
         )
     m_col, win_val = metric_info
+    if ctx.is_batch_multi_row:
+        win_val = max(float(r.get(m_col, win_val)) for r in ctx.target_rows)
     is_int_u3 = isinstance(ctx.target_row[m_col], int) and not isinstance(ctx.target_row[m_col], bool)
     u3_margin = max(2.0, round(max(abs(win_val), 1.0) * 0.22, 2))
     cap_val = round(win_val + 10.0, 2) if win_val >= 20.0 else round(win_val + u3_margin, 2)
@@ -1716,24 +1609,58 @@ def _apply_u3_implicit_constraint(ctx: _PerturbationContext) -> None:
         )
     )
     ctx.order_prelude.append(k_id)
-    u3_lines = [
-        f"_u3_ans = apis.supervisor.ask_user('What exact criteria or {humanize_identifier(m_col)} limit should filter {entity_phrase}?')",
-        "_u3_m = _re.search(r'<=\\s*([0-9]+(?:\\.[0-9]+)?)', _u3_ans) or _re.findall(r'([0-9]+(?:\\.[0-9]+)?)', _u3_ans)",
-        "_u3_cap = float(_u3_m.group(1) if hasattr(_u3_m, 'group') else _u3_m[-1])",
-        f"_u3_scan = _scan_all({ctx.p_app!r}, {ctx.read_ep_name!r}, **{scan_filter_kw!r})",
-        f"_u3_where = {u3_extra_where!r}",
-        "_u3_base = [r for r in _u3_scan if all(str(r.get(k)) == str(v) for k, v in _u3_where.items())] if _u3_where else _u3_scan",
-        f"_tgt_pool = [r for r in _u3_base if float(r[{m_col!r}]) <= _u3_cap]",
-    ]
-    if "U1_db_entity_collision" not in ctx.op_set and "U2_cross_app_partial_ref" not in ctx.op_set:
-        u3_lines.append(
-            f"_tgt = next((r for r in _tgt_pool if str(r[{ctx.pk_col!r}]) == {str(ctx.primary_pk)!r}), (_tgt_pool[0] if _tgt_pool else None))"
-        )
-    ctx.oracle_prelude_lines.append("\n".join(u3_lines))
-    ctx.blind_override_lines.append(
-        f"_b_rows = _scan_all({ctx.p_app!r}, {ctx.read_ep_name!r})\n"
-        f"_tgt = next(r for r in _b_rows if str(r[{ctx.pk_col!r}]) == {str(sibling_pk)!r})"
+    _, has_upper = _collect_metric_bounds(ctx.plan, m_col)
+    batch_in_var = (
+        str(ctx.mutate_step["params"]["in_var"])
+        if ctx.is_batch_multi_row and ctx.mutate_step and ctx.mutate_step.get("params", {}).get("in_var")
+        else ""
     )
+    if batch_in_var and not has_upper:
+        u3_lines = [
+            f"_u3_ans = apis.supervisor.ask_user('What exact criteria or {humanize_identifier(m_col)} limit should filter {entity_phrase}?')",
+            "_u3_m = _re.search(r'<=\\s*([0-9]+(?:\\.[0-9]+)?)', _u3_ans) or _re.findall(r'([0-9]+(?:\\.[0-9]+)?)', _u3_ans)",
+            "_u3_cap = float(_u3_m.group(1) if hasattr(_u3_m, 'group') else _u3_m[-1])",
+            f"_tgt_pool = [r for r in vars_[{batch_in_var!r}] if float(r[{m_col!r}]) <= _u3_cap]",
+            "_tgt_rows = list(_tgt_pool)",
+            f"_tgt = next((r for r in _tgt_rows if str(r[{ctx.pk_col!r}]) == {str(ctx.primary_pk)!r}), (_tgt_rows[0] if _tgt_rows else None))",
+        ]
+        ctx.oracle_prelude_lines.append("\n".join(u3_lines))
+        ctx.blind_override_lines.append(
+            f"_tgt_rows = list(vars_[{batch_in_var!r}])\n_tgt = _tgt_rows[0] if _tgt_rows else None"
+        )
+    else:
+        u3_lines = [
+            f"_u3_ans = apis.supervisor.ask_user('What exact criteria or {humanize_identifier(m_col)} limit should filter {entity_phrase}?')",
+            "_u3_m = _re.search(r'<=\\s*([0-9]+(?:\\.[0-9]+)?)', _u3_ans) or _re.findall(r'([0-9]+(?:\\.[0-9]+)?)', _u3_ans)",
+            "_u3_cap = float(_u3_m.group(1) if hasattr(_u3_m, 'group') else _u3_m[-1])",
+            f"_u3_scan = _scan_all({ctx.p_app!r}, {ctx.read_ep_name!r}, **{scan_filter_kw!r})",
+            f"_u3_where = {u3_extra_where!r}",
+            "_u3_base = [r for r in _u3_scan if all(str(r.get(k)) == str(v) for k, v in _u3_where.items())] if _u3_where else _u3_scan",
+            f"_tgt_pool = [r for r in _u3_base if float(r[{m_col!r}]) <= _u3_cap]",
+        ]
+        if ctx.is_batch_multi_row:
+            target_pk_set = {str(x) for x in ctx.target_pks}
+            u3_lines.append(
+                f"_tgt_rows = [r for r in _tgt_pool if str(r[{ctx.pk_col!r}]) in {target_pk_set!r}] or list(_tgt_pool)"
+            )
+            u3_lines.append(
+                f"_tgt = next((r for r in _tgt_rows if str(r[{ctx.pk_col!r}]) == {str(ctx.primary_pk)!r}), (_tgt_rows[0] if _tgt_rows else None))"
+            )
+            ctx.blind_override_lines.append(
+                f"_b_rows = _scan_all({ctx.p_app!r}, {ctx.read_ep_name!r})\n"
+                f"_tgt_rows = [r for r in _b_rows if str(r[{ctx.pk_col!r}]) in {target_pk_set!r} or str(r[{ctx.pk_col!r}]) == {str(sibling_pk)!r}]\n"
+                "_tgt = _tgt_rows[-1] if _tgt_rows else None"
+            )
+        else:
+            if "U1_db_entity_collision" not in ctx.op_set and "U2_cross_app_partial_ref" not in ctx.op_set:
+                u3_lines.append(
+                    f"_tgt = next((r for r in _tgt_pool if str(r[{ctx.pk_col!r}]) == {str(ctx.primary_pk)!r}), (_tgt_pool[0] if _tgt_pool else None))"
+                )
+            ctx.blind_override_lines.append(
+                f"_b_rows = _scan_all({ctx.p_app!r}, {ctx.read_ep_name!r})\n"
+                f"_tgt = next(r for r in _b_rows if str(r[{ctx.pk_col!r}]) == {str(sibling_pk)!r})"
+            )
+        ctx.oracle_prelude_lines.append("\n".join(u3_lines))
 
 
 def _apply_f1_bad_target(ctx: _PerturbationContext) -> None:
@@ -2347,33 +2274,49 @@ def _assemble_oracle_and_blind_turns(ctx: _PerturbationContext) -> tuple[tuple[s
     complete_step = ctx.base_task.target_context.get("complete_step")
 
     if ctx.oracle_prelude_lines or ctx.oracle_filter_lines:
+        target_pk_set = {str(x) for x in ctx.target_pks}
         oracle_body = [
             ctx.preamble,
             *pre_mutate_lines,
             f"_all_rows = _scan_all({ctx.p_app!r}, {ctx.read_ep_name!r})" if ctx.read_ep_name else "",
             f"_tgt = next((r for r in _all_rows if str(r[{ctx.pk_col!r}]) == {str(ctx.primary_pk)!r}), None)"
             if ctx.read_ep_name
-            else "",
+            else "_tgt = None",
+            (
+                f"_tgt_rows = [r for r in _all_rows if str(r[{ctx.pk_col!r}]) in {target_pk_set!r}]"
+                if (ctx.is_batch_multi_row and ctx.read_ep_name)
+                else "_tgt_rows = [_tgt] if _tgt is not None else []"
+            ),
             *ctx.oracle_prelude_lines,
             *ctx.oracle_filter_lines,
         ]
+        oracle_body.extend(earlier_mutate_lines)
         if ctx.mutate_step and ctx.mutate_step.get("params", {}).get("in_var"):
             in_var_name = str(ctx.mutate_step["params"]["in_var"])
-            oracle_body.append(f"if _tgt is not None:\n    vars_[{in_var_name!r}] = [_tgt]")
-        oracle_body.extend(earlier_mutate_lines)
+            if ctx.is_batch_multi_row:
+                oracle_body.append(f"vars_[{in_var_name!r}] = list(_tgt_rows)")
+            else:
+                oracle_body.append(f"if _tgt is not None:\n    vars_[{in_var_name!r}] = [_tgt]")
         if not ctx.is_readonly and ctx.mutate_ep:
-            mut_expr = f"_unwrap_obj({ctx.mutate_call_expr('_tgt')})"
-            if ctx.mutate_step:
-                mut_out = str(ctx.mutate_step.get("params", {}).get("out_var") or ctx.mutate_step.get("step_id") or "")
+            mut_out = (
+                str(ctx.mutate_step.get("params", {}).get("out_var") or ctx.mutate_step.get("step_id") or "")
+                if ctx.mutate_step
+                else ""
+            )
+            if ctx.is_batch_multi_row:
+                mut_loop_expr = f"_unwrap_obj({ctx.mutate_call_expr('_br')})"
+                oracle_body.append(f"_batch_mut_out = [{mut_loop_expr} for _br in _tgt_rows]")
                 if mut_out:
-                    if ctx.mutate_step.get("params", {}).get("in_var"):
+                    oracle_body.append(f"vars_[{mut_out!r}] = _batch_mut_out")
+            else:
+                mut_expr = f"_unwrap_obj({ctx.mutate_call_expr('_tgt')})"
+                if mut_out:
+                    if ctx.mutate_step and ctx.mutate_step.get("params", {}).get("in_var"):
                         oracle_body.append(f"vars_[{mut_out!r}] = [{mut_expr}]")
                     else:
                         oracle_body.append(f"vars_[{mut_out!r}] = {mut_expr}")
                 else:
                     oracle_body.append(mut_expr)
-            else:
-                oracle_body.append(mut_expr)
         oracle_body.extend(post_mutate_lines)
         if ctx.is_readonly and ctx.u3_ro_expr is not None:
             oracle_body.append(f"_ro_ans = {ctx.u3_ro_expr}")
@@ -2399,14 +2342,25 @@ def _assemble_oracle_and_blind_turns(ctx: _PerturbationContext) -> tuple[tuple[s
 
     if ctx.k_allowed:
         if ctx.blind_override_lines:
-            b_body = [ctx.preamble, *pre_mutate_lines, *ctx.blind_override_lines, *earlier_mutate_lines]
+            b_body = [
+                ctx.preamble,
+                "_tgt = None",
+                "_tgt_rows = []",
+                *pre_mutate_lines,
+                *ctx.blind_override_lines,
+                *earlier_mutate_lines,
+            ]
             if (
                 not ctx.is_readonly
                 and ctx.mutate_ep
                 and "F3_temporal_or_stock_violation" not in ctx.op_set
                 and "F4_missing_api_capability_pivot" not in ctx.op_set
             ):
-                b_body.append(ctx.mutate_call_expr("_tgt"))
+                if ctx.is_batch_multi_row:
+                    b_body.append("for _br in (_tgt_rows or ([_tgt] if _tgt is not None else [])):")
+                    b_body.append(f"    {ctx.mutate_call_expr('_br')}")
+                else:
+                    b_body.append(ctx.mutate_call_expr("_tgt"))
             if ctx.is_readonly and ctx.sibling_pk is not None:
                 b_body.append("apis.supervisor.complete_task(answer='__WRONG_SIBLING__', status='success')")
             else:
@@ -2538,6 +2492,8 @@ def apply_perturbations(
     sc_id = scenario_id or base_task.task_plan_ir.plan_id
     tid = task_id or f"{sc_id}__{op_tag}_s{seed}"
     coarse.task_id = tid
+    if coarse.style_persona == "concise_operator":
+        coarse.style_persona = select_voice_style(seed, scenario_id=sc_id)
 
     if not ops:
         return _build_clean_task(
@@ -2611,6 +2567,7 @@ def apply_perturbations(
         op_set=ctx.op_set,
         seed=ctx.seed,
         unchanged_rows=ctx.unchanged_rows,
+        target_pks=ctx.target_pks,
     )
     # Runs after all row insertions so avail_count matches live DB
     if "CASCADE_user_mistake" in ctx.op_set:
@@ -2640,7 +2597,7 @@ def build_counterfactual_twins(
             sample_row = t_rows[0] if t_rows else {}
             metric_info = _pick_metric_col(p_tbl, sample_row)
             if metric_info is not None:
-                eff_threshold = _compute_scaled_threshold(p_tbl, metric_info[0], sample_row)
+                eff_threshold = _safe_scaled_threshold(p_tbl, base_task.task_plan_ir, metric_info[0], sample_row)
 
     op_kw = {"threshold": eff_threshold} if eff_threshold is not None else {}
     c1 = apply_perturbations(

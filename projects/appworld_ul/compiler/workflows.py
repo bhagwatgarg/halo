@@ -227,8 +227,8 @@ def _collect_parse_prose_values(world_ir: WorldIR, plan: TaskPlanIR) -> list[str
                         m = re.search(str(pat), txt)
                     except re.error:
                         continue
-                    if m and m.groups():
-                        val = str(m.group(1) or "").strip()
+                    if m:
+                        val = str((m.group(1) if m.lastindex else m.group(0)) or "").strip()
                         if val:
                             out.append(val)
     return out
@@ -527,16 +527,22 @@ def _compile_step_lines(world_ir: WorldIR, step: Any) -> list[str]:
         in_var = p["in_var"]
         out_var = p.get("out_var", step.step_id)
         prose_col = p.get("prose_column", "body")
-        patterns: dict[str, str] = p["patterns"]
+        patterns = p["patterns"]
+        if not isinstance(patterns, dict) or not patterns:
+            raise WorkflowCompileError(f"parse_prose step {step.step_id!r} requires a non-empty patterns dict.")
         lines.append("import re as _re")
         lines.append("_parsed = []")
         lines.append(f"for _r in vars_[{in_var!r}]:")
         lines.append(f"    _txt = str(_r.get({prose_col!r}, ''))")
         lines.append("    _nr = dict(_r)")
         for fld_name, pat in patterns.items():
-            lines.append(f"    _m = _re.search({pat!r}, _txt)")
+            try:
+                re.compile(str(pat))
+            except re.error as exc:
+                raise WorkflowCompileError(f"Invalid parse_prose regex for {fld_name!r} ({pat!r}): {exc}") from exc
+            lines.append(f"    _m = _re.search({str(pat)!r}, _txt)")
             lines.append("    if _m:")
-            lines.append(f"        _nr[{fld_name!r}] = _m.group(1)")
+            lines.append(f"        _nr[{fld_name!r}] = _m.group(1) if _m.lastindex else _m.group(0)")
         lines.append("    _parsed.append(_nr)")
         lines.append(f"vars_[{out_var!r}] = _parsed")
         return lines
@@ -926,7 +932,12 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     first_mutate_idx = mutate_indices[0] if mutate_indices else len(plan.steps)
     last_mutate_idx = mutate_indices[-1] if mutate_indices else len(plan.steps)
     for idx, step in enumerate(plan.steps):
-        compiled_lines = _compile_step_lines(world_ir, step)
+        try:
+            compiled_lines = _compile_step_lines(world_ir, step)
+        except (KeyError, TypeError, ValueError, AttributeError, re.error) as exc:
+            if isinstance(exc, WorkflowCompileError):
+                raise
+            raise WorkflowCompileError(f"Step {step.step_id!r} compilation failed: {exc}") from exc
         step_lines.extend(compiled_lines)
         if step.op == "complete":
             continue
@@ -944,7 +955,17 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
 
     try:
         expected_diff, unchanged, allowed_tables, captured_answer = execute_oracle_and_diff(world_ir, oracle_code)
-    except (CompiledApiError, KeyError, TypeError, StopIteration, ZeroDivisionError) as exc:
+    except (
+        CompiledApiError,
+        KeyError,
+        IndexError,
+        ValueError,
+        AttributeError,
+        TypeError,
+        re.error,
+        StopIteration,
+        ZeroDivisionError,
+    ) as exc:
         raise WorkflowCompileError(f"Oracle execution failed during plan verification: {exc}") from exc
 
     mutate_steps = [s for s in plan.steps if s.op == "mutate"]
@@ -972,11 +993,29 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
 
     scan_steps = [s for s in plan.steps if s.op == "scan_all"]
     primary_app = mutate_steps[-1].app if mutate_steps else (scan_steps[0].app if scan_steps else plan.primary_apps[0])
-    primary_table = plan.target_table or (
-        _find_app_endpoint(world_ir, mutate_steps[-1].app, mutate_steps[-1].endpoint).table
-        if mutate_steps
-        else (_find_app_endpoint(world_ir, scan_steps[0].app, scan_steps[0].endpoint).table if scan_steps else "")
-    )
+    primary_app_tables = {t.name for a in world_ir.apps if a.name == primary_app for t in a.tables}
+    last_ep_tbl = ""
+    if mutate_steps:
+        last_ep = _find_app_endpoint(world_ir, mutate_steps[-1].app, mutate_steps[-1].endpoint)
+        last_ep_tbl = last_ep.table or (
+            last_ep.blob_spec.table
+            if last_ep.blob_spec
+            else (
+                last_ep.membership_spec.table
+                if last_ep.membership_spec
+                else (last_ep.batch_spec.parent_table if last_ep.batch_spec else "")
+            )
+        )
+    elif scan_steps:
+        last_ep_tbl = _find_app_endpoint(world_ir, scan_steps[0].app, scan_steps[0].endpoint).table
+    if (
+        plan.target_table
+        and plan.target_table in primary_app_tables
+        and (not last_ep_tbl or plan.target_table == last_ep_tbl)
+    ):
+        primary_table = plan.target_table
+    else:
+        primary_table = last_ep_tbl or (plan.target_table if plan.target_table in primary_app_tables else "")
 
     target_pks: list[Any] = []
     if primary_table and f"{primary_app}.{primary_table}" in expected_diff:
@@ -1044,6 +1083,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         "primary_table": primary_table,
         "target_pks": target_pks,
         "target_rows": target_rows,
+        "complexity_tier": plan.complexity_tier,
         "mutate_app": mutate_steps[-1].app if mutate_steps else "",
         "mutate_endpoint": mutate_steps[-1].endpoint if mutate_steps else "",
         "mutate_step": mutate_steps[-1].model_dump() if mutate_steps else None,

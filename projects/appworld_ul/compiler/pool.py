@@ -1,18 +1,205 @@
 """Shared Compiled App Pool for borrowing real rich distractor and near-neighbor confuser apps."""
 
+import json
 import random
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
 
-from projects.appworld_ul.compiler.schema import AppIR, WorldIR
+from projects.appworld_ul.compiler.consistency import _matches_banlist
+from projects.appworld_ul.compiler.schema import AppIR, TableIR, WorldIR
+from projects.appworld_ul.compiler.schema_helpers import (
+    NEUTRAL_PERSON_NAMES,
+    NEUTRAL_RECORD_QUALIFIERS,
+    NEUTRAL_RECORD_TITLES,
+    contains_purpose_leak,
+    generate_native_sibling_pk,
+    is_person_label_col,
+    parse_foreign_key_ref,
+)
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def _tokenize(text: str) -> set[str]:
     return {tok for tok in _TOKEN_RE.findall(text.lower()) if len(tok) >= 3}
+
+
+def _sync_table_prose_embedded(tbl: TableIR) -> None:
+    if not tbl.prose_embedded_fields:
+        return
+    target_col = tbl.prose_target_column or (tbl.prose_columns[0] if tbl.prose_columns else None)
+    if not target_col:
+        return
+    for row in tbl.seed_rows:
+        prose_val = str(row.get(target_col) or "").replace("<FILL_PROSE>", "").strip()
+        additions: list[str] = []
+        for ef in tbl.prose_embedded_fields:
+            val = row.get(ef)
+            if val is None or str(val) == "":
+                continue
+            if str(val) not in prose_val:
+                additions.append(f"{ef}: {val}.")
+        if additions or "<FILL_PROSE>" in str(row.get(target_col) or ""):
+            row[target_col] = f"{prose_val} {' '.join(additions)}".strip() or "Internal record note."
+
+
+def _pick_neutral_label(
+    tbl: TableIR,
+    col_name: str,
+    orig_val: str,
+    existing_vals: set[str],
+    seed: int,
+) -> str:
+    if is_person_label_col(col_name, tbl.name):
+        n = len(NEUTRAL_PERSON_NAMES)
+        for off in range(n):
+            cand = NEUTRAL_PERSON_NAMES[(abs(seed) + off) % n]
+            if cand.lower() not in existing_vals:
+                return cand
+        return f"{NEUTRAL_PERSON_NAMES[abs(seed) % n]} ({NEUTRAL_RECORD_QUALIFIERS[abs(seed) % len(NEUTRAL_RECORD_QUALIFIERS)]})"
+
+    stem = re.sub(r"\s*\([^)]*\)\s*$", "", orig_val).strip()
+    stem = re.sub(r"\[Archive\]\s*", "", stem, flags=re.IGNORECASE).strip()
+    if stem and contains_purpose_leak(stem) is None:
+        nq = len(NEUTRAL_RECORD_QUALIFIERS)
+        for off in range(nq):
+            qual = NEUTRAL_RECORD_QUALIFIERS[(abs(seed) + off) % nq]
+            cand = f"{stem} ({qual})"
+            if cand.lower() not in existing_vals:
+                return cand
+    nt = len(NEUTRAL_RECORD_TITLES)
+    for off in range(nt):
+        cand = NEUTRAL_RECORD_TITLES[(abs(seed) + off) % nt]
+        if cand.lower() not in existing_vals:
+            return cand
+    return f"{NEUTRAL_RECORD_TITLES[abs(seed) % nt]} ({NEUTRAL_RECORD_QUALIFIERS[abs(seed) % len(NEUTRAL_RECORD_QUALIFIERS)]})"
+
+
+def _next_sibling_blob_path(orig_path: str, existing_paths: set[str], seed: int) -> str:
+    cleaned = orig_path.strip() or "/docs/entry.txt"
+    if "." in cleaned.rsplit("/", 1)[-1]:
+        stem, ext = cleaned.rsplit(".", 1)
+        dot_ext = f".{ext}"
+    else:
+        stem, dot_ext = cleaned, ""
+    idx = 2 + (abs(seed) % 4)
+    cand = f"{stem}-{idx}{dot_ext}"
+    while cand in existing_paths:
+        idx += 1
+        cand = f"{stem}-{idx}{dot_ext}"
+    return cand
+
+
+def _sanitize_legacy_cell_text(
+    tbl: TableIR,
+    col_name: str,
+    val_s: str,
+    existing_vals: set[str],
+    seed: int,
+) -> str:
+    if re.search(r"\bsecondary\s+control\b", val_s, re.IGNORECASE):
+        return _pick_neutral_label(tbl, col_name, "", existing_vals, seed)
+
+    cleaned = re.sub(r"\s*\[Archive\]\s*", " ", val_s, flags=re.IGNORECASE)
+    had_std_archive = bool(re.search(r"\(\s*standard\s+archive\s*\)", cleaned, re.IGNORECASE))
+    cleaned = re.sub(r"\s*\(\s*priority\s+batch\s*\)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*\(\s*standard\s+archive\s*\)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bbulk_auto_", "batch_", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bauto[-_\s]generated\b", "standard entry", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<![A-Za-z])decoy(?![A-Za-z])", "secondary", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<![A-Za-z])dummy_", "sample_", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"fake_target", "alt_target", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<![A-Za-z])pert_", "op_", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"__twin_", "_v2_", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"-alt\d+\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bDCY-\d+\b", "ALT-901", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    if had_std_archive and cleaned and cleaned.lower() in existing_vals:
+        cleaned = _pick_neutral_label(tbl, col_name, cleaned, existing_vals, seed + 3)
+    if not cleaned or contains_purpose_leak(cleaned) is not None:
+        cleaned = _pick_neutral_label(tbl, col_name, "", existing_vals, seed + 5)
+    return cleaned
+
+
+def _sanitize_legacy_app_for_pool(app_ir: AppIR, world_ir: WorldIR, *, seed: int) -> AppIR | None:
+    """Return a clean deep-copied AppIR stripped of legacy purpose-leak markers, or None if unfixable."""
+    del world_ir
+    cloned = app_ir.model_copy(deep=True)
+    pk_remap: dict[tuple[str, str], Any] = {}
+
+    # Pass 1: repair leaked PKs and record remappings for intra-app FKs
+    for tbl_idx, tbl in enumerate(cloned.tables):
+        pk_col = tbl.primary_key
+        clean_pks = {
+            r.get(pk_col)
+            for r in tbl.seed_rows
+            if r.get(pk_col) is not None and contains_purpose_leak(r.get(pk_col)) is None
+        }
+        for r_idx, row in enumerate(tbl.seed_rows):
+            old_pk = row.get(pk_col)
+            if old_pk is not None and contains_purpose_leak(old_pk) is not None:
+                new_pk = generate_native_sibling_pk(tbl, clean_pks, seed + tbl_idx * 31 + r_idx)
+                clean_pks.add(new_pk)
+                pk_remap[(tbl.name, str(old_pk))] = new_pk
+                row[pk_col] = new_pk
+
+    # Pass 2: propagate remapped PKs across intra-app FK columns and prose text
+    for tbl in cloned.tables:
+        for col in tbl.columns:
+            if not col.foreign_key:
+                continue
+            t_app, t_tbl, _t_col = parse_foreign_key_ref(col.foreign_key, cloned.name)
+            if t_app == cloned.name:
+                for row in tbl.seed_rows:
+                    fv = row.get(col.name)
+                    if fv is not None and (t_tbl, str(fv)) in pk_remap:
+                        row[col.name] = pk_remap[(t_tbl, str(fv))]
+
+    # Pass 3: clean any remaining purpose-leaking text cells
+    for tbl_idx, tbl in enumerate(cloned.tables):
+        col_existing: dict[str, set[str]] = {}
+        for col in tbl.columns:
+            if col.col_type == "str":
+                col_existing[col.name] = {
+                    str(r.get(col.name, "")).strip().lower()
+                    for r in tbl.seed_rows
+                    if r.get(col.name) is not None and contains_purpose_leak(r.get(col.name)) is None
+                }
+        for r_idx, row in enumerate(tbl.seed_rows):
+            for col_name, val in list(row.items()):
+                if val is None or col_name == tbl.primary_key:
+                    continue
+                val_s = str(val)
+                if contains_purpose_leak(val_s) is not None:
+                    existing_vals = col_existing.setdefault(str(col_name), set())
+                    cleaned = _sanitize_legacy_cell_text(
+                        tbl,
+                        str(col_name),
+                        val_s,
+                        existing_vals,
+                        seed + tbl_idx * 41 + r_idx * 7,
+                    )
+                    existing_vals.add(cleaned.lower())
+                    row[col_name] = cleaned
+        _sync_table_prose_embedded(tbl)
+
+    # Pass 4: verify zero remaining purpose leaks and unique non-null PKs
+    for tbl in cloned.tables:
+        seen_pks: set[Any] = set()
+        for row in tbl.seed_rows:
+            pk_val = row.get(tbl.primary_key)
+            if pk_val is None or pk_val == "" or pk_val in seen_pks:
+                return None
+            seen_pks.add(pk_val)
+            for val in row.values():
+                if contains_purpose_leak(val) is not None:
+                    return None
+    return cloned
 
 
 @dataclass(frozen=True)
@@ -65,6 +252,97 @@ class CompiledAppPool:
     def list_entries(self) -> list[PoolEntry]:
         """Return all registered pool entries in deterministic insertion order."""
         return list(self._entries.values())
+
+    def seed_from_dir(
+        self,
+        seed_dir: Path | str,
+        *,
+        seed: int = 0,
+        target_rows_range: tuple[int, int] | None = None,
+    ) -> int:
+        """Pre-seed pool from cached task/world JSON files, stripping borrowed distractors and legacy leaks."""
+        root = Path(seed_dir)
+        if not root.exists():
+            return 0
+        files = sorted(root.rglob("task_*.json"))
+        if not files:
+            files = sorted(root.rglob("*.json"))
+
+        best_by_key: dict[tuple[str, str], tuple[tuple[int, int, str], AppIR, WorldIR]] = {}
+        for fpath in files:
+            try:
+                raw = json.loads(fpath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            task_obj = raw.get("task", raw) if isinstance(raw.get("task"), dict) else raw
+            raw_world = task_obj.get("world_ir") if isinstance(task_obj, dict) else None
+            if raw_world is None and "apps" in raw:
+                raw_world = raw
+            if not isinstance(raw_world, dict):
+                continue
+            try:
+                world_ir = WorldIR.model_validate(raw_world)
+            except Exception:
+                continue
+            borrowed_set = set(task_obj.get("borrowed_distractors") or ()) if isinstance(task_obj, dict) else set()
+            op_count = (
+                len((task_obj.get("perturbation") or {}).get("ops") or ())
+                if isinstance(task_obj, dict) and isinstance(task_obj.get("perturbation"), dict)
+                else 0
+            )
+            for app_ir in world_ir.apps:
+                if app_ir.name in borrowed_set or _matches_banlist(app_ir.name, frozenset()):
+                    continue
+                leak_count = sum(
+                    1
+                    for tbl in app_ir.tables
+                    for row in tbl.seed_rows
+                    for val in row.values()
+                    if contains_purpose_leak(val) is not None
+                )
+                score = (leak_count, op_count, str(fpath))
+                key = (world_ir.world_id, app_ir.name)
+                prev = best_by_key.get(key)
+                if prev is None or score < prev[0]:
+                    best_by_key[key] = (score, app_ir, world_ir)
+
+        expand_fn = None
+        exp_range: tuple[int, int] | None = None
+        if target_rows_range is not None:
+            min_r, max_r = target_rows_range
+            if max_r > 0:
+                from projects.appworld_ul.compiler.row_expander import expand_world_rows  # noqa: PLC0415
+
+                expand_fn = expand_world_rows
+                exp_range = (min_r, max(min_r, max_r - 1))
+
+        added = 0
+        for idx, (key, (_score, app_ir, world_ir)) in enumerate(sorted(best_by_key.items())):
+            if key in self._entries:
+                continue
+            cleaned = _sanitize_legacy_app_for_pool(app_ir, world_ir, seed=seed + idx * 13)
+            if cleaned is None:
+                continue
+            if expand_fn is not None and exp_range is not None:
+                single_app_world = world_ir.model_copy(update={"apps": [cleaned]})
+                expanded_world = expand_fn(
+                    single_app_world,
+                    target_rows_range=exp_range,
+                    seed=seed + idx * 19 + 53,
+                    validate=False,
+                )
+                cleaned = expanded_world.apps[0]
+            self.register_app(
+                cleaned,
+                source_world_id=world_ir.world_id,
+                domain=world_ir.domain,
+                domain_tags=world_ir.domain_tags,
+                source_world_now=world_ir.world_now,
+            )
+            added += 1
+        return added
 
     @staticmethod
     def _similarity_score(entry: PoolEntry, target_world: WorldIR) -> tuple[int, int]:
@@ -148,19 +426,38 @@ class CompiledAppPool:
             if inject_decoy_record and tbl.seed_rows:
                 base_row = dict(tbl.seed_rows[0])
                 pk_col = tbl.primary_key
-                base_pk = base_row.get(pk_col)
-                if isinstance(base_pk, int):
-                    base_row[pk_col] = 90000 + (seed % 9000)
-                else:
-                    base_row[pk_col] = f"DCY-{abs(seed) % 9000 + 100}"
+                existing_pks = {r.get(pk_col) for r in tbl.seed_rows if r.get(pk_col) is not None}
+                base_row[pk_col] = generate_native_sibling_pk(tbl, existing_pks, seed + 19)
                 if tbl.owner_column:
                     base_row[tbl.owner_column] = target_world.owner_profile.email
-                for text_col in ("title", "subject", "summary", "name", "label"):
+                for text_col in (
+                    "title",
+                    "subject",
+                    "summary",
+                    "name",
+                    "label",
+                    "buyer_name",
+                    "member_name",
+                    "customer_name",
+                    "contact_name",
+                    "patient_name",
+                ):
                     if text_col in base_row and isinstance(base_row[text_col], str):
-                        base_row[text_col] = f"[Archive] {base_row[text_col]}"
+                        existing_vals = {
+                            str(r.get(text_col, "")).strip().lower()
+                            for r in tbl.seed_rows
+                            if r.get(text_col) is not None
+                        }
+                        base_row[text_col] = _pick_neutral_label(
+                            tbl, text_col, base_row[text_col], existing_vals, seed + 19
+                        )
                         break
-                if base_row[pk_col] not in {r.get(pk_col) for r in tbl.seed_rows}:
+                if "path" in base_row and isinstance(base_row["path"], str) and base_row["path"].startswith("/"):
+                    existing_paths = {str(r.get("path", "")) for r in tbl.seed_rows if r.get("path") is not None}
+                    base_row["path"] = _next_sibling_blob_path(base_row["path"], existing_paths, seed + 19)
+                if base_row[pk_col] not in existing_pks:
                     tbl.seed_rows.append(base_row)
+                    _sync_table_prose_embedded(tbl)
 
         cleaned_endpoints = []
         for ep in cloned.endpoints:

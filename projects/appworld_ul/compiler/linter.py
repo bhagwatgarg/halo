@@ -8,6 +8,7 @@ from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches
 from projects.appworld_ul.compiler.prose import prompt_contains_write_literal
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec, KnowledgePairSpec, PerturbationOp, WorldIR
+from projects.appworld_ul.compiler.schema_helpers import PURPOSE_LEAK_PATTERNS
 from projects.appworld_ul.compiler.workflows import extract_required_write_literals
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
 
@@ -43,19 +44,7 @@ _ABORT_GIVEAWAY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("complete_task(status='fail')", re.compile(r"complete_task\s*\(\s*status\s*=\s*['\"]fail['\"]", re.IGNORECASE)),
 )
-_PURPOSE_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("-alt<N>", re.compile(r"-alt\d+\b", re.IGNORECASE)),
-    ("Secondary Control", re.compile(r"\bsecondary\s+control\b", re.IGNORECASE)),
-    ("Priority Batch", re.compile(r"\bpriority\s+batch\b", re.IGNORECASE)),
-    ("Standard Archive", re.compile(r"\bstandard\s+archive\b", re.IGNORECASE)),
-    ("bulk_auto_", re.compile(r"bulk_auto_", re.IGNORECASE)),
-    ("auto-generated", re.compile(r"\bauto[-_\s]generated\b", re.IGNORECASE)),
-    ("decoy", re.compile(r"(?<![A-Za-z])decoy(?![A-Za-z])", re.IGNORECASE)),
-    ("dummy_", re.compile(r"(?<![A-Za-z])dummy_", re.IGNORECASE)),
-    ("fake_target", re.compile(r"fake_target", re.IGNORECASE)),
-    ("pert_", re.compile(r"(?<![A-Za-z])pert_", re.IGNORECASE)),
-    ("__twin_", re.compile(r"__twin_", re.IGNORECASE)),
-)
+_PURPOSE_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = PURPOSE_LEAK_PATTERNS
 _U2_GENERIC_KEYWORDS: frozenset[str] = frozenset({"partial", "recipient", "disambiguate"})
 
 

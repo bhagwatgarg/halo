@@ -67,6 +67,10 @@ providers:
     request_extra:
       chat_template_kwargs:
         enable_thinking: false
+    model_request_extra:
+      "zai-org/GLM-5.3-Flash":
+        thinking:
+          type: "disabled"
     available_models:
       - "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       - "deepseek-ai/DeepSeek-V4-Pro-0813"
@@ -107,6 +111,10 @@ providers:
     request_extra:
       chat_template_kwargs:
         enable_thinking: false
+    model_request_extra:
+      "zai-org/GLM-5.3-Flash":
+        thinking:
+          type: "disabled"
     available_models:
       - "deepseek-v4.1-flash-1017"
       - "glm-5.3-flash"

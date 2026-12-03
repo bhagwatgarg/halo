@@ -211,6 +211,7 @@ def resolve_provider_config(
         "role_defaults",
         "endpoints",
         "request_extra",
+        "model_request_extra",
         "role_request_extra",
         "fallback_provider",
     }
@@ -218,6 +219,9 @@ def resolve_provider_config(
     raw_fb = pcfg.get("fallback_provider")
     fallback_provider = str(raw_fb).strip() or None if raw_fb else None
     request_extra = dict(pcfg.get("request_extra") or {})
+    model_req_extra = (pcfg.get("model_request_extra") or {}).get(resolved_model) or {}
+    if isinstance(model_req_extra, dict):
+        request_extra.update(model_req_extra)
     role_req_extra = (pcfg.get("role_request_extra") or {}).get(role) or {}
     if isinstance(role_req_extra, dict):
         request_extra.update(role_req_extra)

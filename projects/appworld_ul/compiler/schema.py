@@ -89,6 +89,9 @@ PerturbationOp = Literal[
 ]
 
 TaskCategory = Literal["normal", "underspecified", "confirmation", "infeasible", "compositional"]
+ComplexityTier = Literal["single_write", "multi_app_write", "batch_multi_row"]
+
+ALL_COMPLEXITY_TIERS: tuple[ComplexityTier, ...] = ("single_write", "multi_app_write", "batch_multi_row")
 
 ALL_RESPONSE_DIALECTS: tuple[ResponseDialect, ...] = (
     "bare_list_dict",
@@ -460,6 +463,7 @@ class TaskPlanIR(_StrictModel):
     primary_apps: tuple[str, ...] = Field(min_length=1)
     target_table: str = ""
     target_pk: str = ""
+    complexity_tier: ComplexityTier = "single_write"
     steps: list[PlanStepIR] = Field(min_length=1)
     ul_slots: tuple[PerturbationOp, ...] = ()
     summary_goal: str = ""

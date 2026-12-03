@@ -1,20 +1,23 @@
 """Realized dataset distribution telemetry across compiler modes, workflows, perturbations, and dialects."""
 
+import hashlib
 import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches_banlist
 from projects.appworld_ul.compiler.schema import (
     ALL_API_MESSINESS,
+    ALL_COMPLEXITY_TIERS,
     ALL_ERROR_DIALECTS,
     ALL_PAGE_SIZES,
     ALL_RESPONSE_DIALECTS,
     ALL_WORKFLOW_ARCHETYPES,
     CompiledTaskSpec,
+    ComplexityTier,
     PerturbationOp,
     WorkflowArchetype,
 )
@@ -76,6 +79,10 @@ def _normalize_task_record(raw: Any, *, default_source_mode: str = "firecrawl") 
     prose_embed_tables = sum(1 for a in apps for t in (a.get("tables") or ()) if t.get("prose_embedded_fields"))
     archetype = str(task_dict.get("archetype") or "")
     workflow_short = archetype.split("_", 1)[0] if archetype else "unknown"
+    task_plan = task_dict.get("task_plan_ir") or {}
+    coarse_prompt = task_dict.get("coarse_prompt") or {}
+    complexity_tier = str(task_plan.get("complexity_tier") or "single_write")
+    voice_style = str(coarse_prompt.get("style_persona") or "unknown")
 
     return {
         "task_id": str(task_dict.get("task_id") or ""),
@@ -85,6 +92,8 @@ def _normalize_task_record(raw: Any, *, default_source_mode: str = "firecrawl") 
         "domain_archetype": str(world_ir.get("domain") or "unknown"),
         "archetype": archetype,
         "workflow_short": workflow_short,
+        "complexity_tier": complexity_tier,
+        "voice_style": voice_style,
         "category": str(task_dict.get("category") or ""),
         "ops": ops,
         "twin_of": pert.get("twin_of"),
@@ -132,11 +141,15 @@ def compute_realized_distribution(
     by_naming_style: dict[str, dict[str, int]] = {}
     by_id_style: dict[str, dict[str, int]] = {}
     by_prose_embedded: dict[str, dict[str, int]] = {}
+    by_complexity_tier: dict[str, dict[str, int]] = {}
+    by_voice_style: dict[str, dict[str, int]] = {}
 
     def _record_dims(item: dict[str, Any], *, generated: bool, surviving: bool) -> None:
         _bump(by_source_mode, item["source_mode"], generated=generated, surviving=surviving)
         _bump(by_domain_archetype, item["domain_archetype"], generated=generated, surviving=surviving)
         _bump(by_workflow, item["workflow_short"], generated=generated, surviving=surviving)
+        _bump(by_complexity_tier, item["complexity_tier"], generated=generated, surviving=surviving)
+        _bump(by_voice_style, item["voice_style"], generated=generated, surviving=surviving)
         _bump(by_category, item["category"], generated=generated, surviving=surviving)
         _bump(by_response_dialect, item["response_dialect"], generated=generated, surviving=surviving)
         _bump(by_error_dialect, item["error_dialect"], generated=generated, surviving=surviving)
@@ -214,6 +227,8 @@ def compute_realized_distribution(
         "source_mode": dict(sorted(by_source_mode.items())),
         "domain_archetype": dict(sorted(by_domain_archetype.items())),
         "workflow": dict(sorted(by_workflow.items())),
+        "complexity_tier": dict(sorted(by_complexity_tier.items())),
+        "voice_style": dict(sorted(by_voice_style.items())),
         "category": dict(sorted(by_category.items())),
         "perturbation_family": {
             "by_operator": dict(sorted(by_operator.items())),
@@ -324,7 +339,7 @@ VALID_B3_COMPOSITIONS: tuple[tuple[PerturbationOp, PerturbationOp, PerturbationO
     ("U2_cross_app_partial_ref", "F2_wrong_timeframe_or_relocated", "C1_conditional_trigger_positive"),
 )
 
-SYNTHETIC_DOMAIN_CATALOG: tuple[dict[str, Any], ...] = (
+TRAIN_SYNTHETIC_DOMAINS: tuple[dict[str, Any], ...] = (
     {
         "domain_id": "travel_itinerary_hotel_booking",
         "domain_hint": "travel_itinerary_and_hotel_reservations (trips, hotel bookings, room upgrades)",
@@ -405,7 +420,386 @@ SYNTHETIC_DOMAIN_CATALOG: tuple[dict[str, Any], ...] = (
         "domain_hint": "municipal_parks_campground_permits (campsite permits, ranger checks, visitor passes)",
         "category": "consumer_everyday",
     },
+    {
+        "domain_id": "personal_budget_savings_goals",
+        "domain_hint": "personal_monthly_budget_and_savings_goals (spending envelopes, savings targets, bill reminders)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "household_subscription_renewals",
+        "domain_hint": "household_streaming_and_app_subscriptions (recurring plans, renewal dates, family seats)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "family_chore_allowance_tracker",
+        "domain_hint": "family_chore_schedule_and_allowance_tracker (weekly chores, kid allowances, reward points)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "roadtrip_route_stop_planner",
+        "domain_hint": "weekend_roadtrip_route_and_fuel_stops (scenic stops, charging stations, motel holds)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "international_visa_packing_prep",
+        "domain_hint": "international_trip_visa_and_packing_checklists (embassy appointments, luggage items, travel docs)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "neighborhood_book_club_rotations",
+        "domain_hint": "neighborhood_book_club_reading_rotations (monthly picks, host homes, discussion prompts)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "tabletop_boardgame_night_library",
+        "domain_hint": "tabletop_boardgame_collection_and_game_nights (game boxes, RSVP tables, session scores)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "marathon_running_club_workouts",
+        "domain_hint": "local_running_club_training_workouts (pace groups, long runs, shoe mileage logs)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "daily_habit_streak_journal",
+        "domain_hint": "personal_habit_streaks_and_daily_checkins (habit goals, streak logs, weekly reflections)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "home_appliance_warranty_vault",
+        "domain_hint": "home_appliance_serials_and_warranty_claims (kitchen appliances, receipt dates, service tickets)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "household_online_return_parcels",
+        "domain_hint": "household_retail_orders_and_return_labels (home deliveries, return windows, store credits)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "personal_recipe_box_meal_prep",
+        "domain_hint": "personal_recipe_box_and_weekly_meal_prep (saved recipes, spice inventory, prep timers)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "vinyl_record_shelf_wishlist",
+        "domain_hint": "personal_vinyl_and_film_collection_shelf (pressing editions, turntable logs, shelf wishlist)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "flashcard_study_deck_scheduler",
+        "domain_hint": "spaced_repetition_study_decks_and_exam_prep (flashcard decks, review intervals, quiz scores)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "school_run_carpool_roster",
+        "domain_hint": "neighborhood_school_carpool_driver_roster (pickup windows, booster seats, parent swaps)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "youth_soccer_league_fixtures",
+        "domain_hint": "youth_soccer_team_snack_and_match_roster (match fields, jersey sizes, snack duty)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "backyard_compost_seedling_log",
+        "domain_hint": "backyard_seedling_trays_and_compost_bins (seed packets, frost dates, watering logs)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "indoor_houseplant_watering_care",
+        "domain_hint": "indoor_houseplant_care_and_repotting_log (pot sizes, misting schedules, fertilizer guides)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "sitter_caregiver_shift_calendar",
+        "domain_hint": "family_babysitter_and_caregiver_shifts (sitter availability, bedtime checklists, payout tabs)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "commuter_bicycle_tuneup_log",
+        "domain_hint": "commuter_bicycle_parts_and_tuneup_log (chain wear, tire pressure, shop work orders)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "freelance_client_retainer_hours",
+        "domain_hint": "freelance_design_retainers_and_milestones (client retainers, logged hours, deliverable drafts)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "personal_tax_deduction_receipts",
+        "domain_hint": "personal_tax_category_and_donation_receipts (charity receipts, mileage logs, filing checklists)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "home_woodworking_project_bench",
+        "domain_hint": "garage_woodworking_lumber_and_cut_lists (lumber stock, joinery plans, finish coats)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "block_party_potluck_dishes",
+        "domain_hint": "neighborhood_potluck_dish_and_supply_signups (dish signups, allergy tags, folding tables)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "cold_chain_warehouse_lots",
+        "domain_hint": "cold_chain_warehouse_and_pallet_lots (refrigerated bays, lot expirations, dock transfers)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "saas_vendor_procurement_renewals",
+        "domain_hint": "enterprise_software_vendor_procurement (license tiers, security reviews, renewal contracts)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "corporate_it_laptop_provisioning",
+        "domain_hint": "corporate_hardware_asset_provisioning (employee laptops, MDM enrollment, return kits)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "clinical_trial_biobank_samples",
+        "domain_hint": "clinical_trial_specimen_and_freezer_rack_ops (cryo vials, site transfers, chain custody)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "commercial_office_lease_abstracts",
+        "domain_hint": "commercial_real_estate_lease_administration (tenant suites, CAM reconciliations, renewal notices)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "factory_qa_capa_deviations",
+        "domain_hint": "manufacturing_quality_deviation_and_capa_ops (lot holds, root cause actions, signoff audits)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "customs_brokerage_import_entries",
+        "domain_hint": "customs_brokerage_tariff_and_entry_filings (HS codes, port releases, duty invoices)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "solar_microgrid_battery_dispatch",
+        "domain_hint": "solar_microgrid_inverter_and_storage_dispatch (feeder zones, battery reserves, curtailment orders)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "university_chemistry_lab_bookings",
+        "domain_hint": "university_research_instrument_time_bookings (spectrometer slots, safety trainings, recharge grants)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "legal_docket_court_deadlines",
+        "domain_hint": "law_firm_litigation_docket_and_filing_dates (case dockets, filing deadlines, paralegal assignments)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "cloud_oncall_incident_rotations",
+        "domain_hint": "engineering_oncall_shift_and_incident_handoffs (pager rotations, postmortems, escalation policies)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "retail_store_planogram_rollouts",
+        "domain_hint": "retail_branch_planogram_and_promo_displays (endcap kits, store compliance, signage batches)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "boutique_hotel_housekeeping_turns",
+        "domain_hint": "hotel_room_turnover_and_linen_inventory (room inspections, minibar restocks, VIP arrivals)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "conference_banquet_catering_prep",
+        "domain_hint": "event_banquet_catering_menus_and_prep_sheets (dietary counts, chafing gear, banquet captains)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "municipal_water_meter_inspections",
+        "domain_hint": "municipal_water_utility_meter_work_orders (curb stops, backflow tests, leak alerts)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "nonprofit_grant_disbursements",
+        "domain_hint": "nonprofit_foundation_grant_tranches_and_reports (grantee milestones, site visits, tranche releases)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "commercial_print_shop_press_runs",
+        "domain_hint": "commercial_print_shop_press_and_paper_stock (press queues, ink plates, bindery jobs)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "temp_staffing_shift_placements",
+        "domain_hint": "healthcare_and_warehouse_shift_placements (credential checks, open shifts, timesheet approvals)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "commercial_hvac_rooftop_pm",
+        "domain_hint": "commercial_hvac_preventive_maintenance_routes (chiller units, filter belts, technician dispatches)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "compounding_pharmacy_batch_logs",
+        "domain_hint": "compounding_pharmacy_formula_and_lot_release (active ingredients, potency assays, beyond-use dates)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "film_set_daily_call_sheets",
+        "domain_hint": "film_production_call_sheets_and_prop_rentals (scene call times, camera packages, location permits)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "maritime_container_berth_schedule",
+        "domain_hint": "maritime_port_berth_and_crane_allocations (vessel berths, gantry crews, customs holds)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "airport_ramp_ground_turnaround",
+        "domain_hint": "airport_ground_crew_baggage_and_fuel_turns (gate assignments, tug carts, catering trucks)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "corporate_expense_audit_vouchers",
+        "domain_hint": "corporate_travel_expense_voucher_audits (receipt policies, per-diem caps, manager approvals)",
+        "category": "ops_enterprise",
+    },
 )
+
+HELDOUT_EVAL_SYNTHETIC_DOMAINS: tuple[dict[str, Any], ...] = (
+    {
+        "domain_id": "aquarium_reef_tank_chemistry",
+        "domain_hint": "saltwater_reef_aquarium_dosing_and_water_tests (alkalinity logs, coral frags, RO filter changes)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "amateur_astronomy_observing_log",
+        "domain_hint": "backyard_telescope_deep_sky_observing_log (eyepiece targets, seeing ratings, mount calibration)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "sourdough_bakery_starter_schedule",
+        "domain_hint": "home_sourdough_starter_and_bake_schedule (levain feedings, bulk hydration, dutch oven bakes)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "beekeeping_apiary_hive_checks",
+        "domain_hint": "backyard_beekeeping_apiary_hive_inspections (brood frames, mite counts, honey supers)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "ceramic_pottery_kiln_firings",
+        "domain_hint": "community_ceramics_kiln_bisque_and_glaze_firings (cone targets, shelf space, glaze recipes)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "neighborhood_chess_ladder_matches",
+        "domain_hint": "neighborhood_chess_ladder_pairings_and_ratings (round pairings, time controls, ladder challenges)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "language_tutor_vocabulary_sessions",
+        "domain_hint": "private_language_tutor_lesson_and_vocab_logs (grammar drills, audio clips, homework prompts)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "family_genealogy_census_archive",
+        "domain_hint": "family_genealogy_census_records_and_tree_links (vital records, ancestor branches, archive citations)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "home_espresso_roast_dialin",
+        "domain_hint": "home_espresso_bean_roasts_and_shot_dialins (grind settings, extraction yields, tasting profiles)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "community_choir_sheet_scores",
+        "domain_hint": "community_choir_rehearsal_and_sheet_music_folders (vocal parts, concert cues, attendance logs)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "backcountry_ski_avalanche_gear",
+        "domain_hint": "backcountry_ski_beacon_and_avalanche_pack_checks (probe checks, skin glue, trailhead permits)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "vintage_watch_movement_service",
+        "domain_hint": "vintage_mechanical_watch_collector_service_vault (caliber specs, amplitude tests, strap inventory)",
+        "category": "consumer_everyday",
+    },
+    {
+        "domain_id": "vineyard_harvest_fermentation_cellar",
+        "domain_hint": "winery_vineyard_brix_and_barrel_cellar_ops (crush lots, oak barrels, lab sulfur checks)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "geothermal_wellhead_telemetry_ops",
+        "domain_hint": "geothermal_steam_wellhead_valve_and_brine_ops (well pressures, turbine bypasses, scale treatments)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "railway_rolling_stock_depot",
+        "domain_hint": "freight_railway_locomotive_and_bogie_depot (wheel inspections, consist plans, track sidings)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "museum_conservation_artifact_loans",
+        "domain_hint": "museum_artifact_conservation_and_crate_loans (humidity loggers, courier escorts, condition reports)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "botanical_conservatory_greenhouses",
+        "domain_hint": "botanical_conservatory_biome_mist_and_pest_ops (canopy vents, beneficial mites, orchid collections)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "undersea_cable_survey_vessels",
+        "domain_hint": "subsea_telecom_cable_rov_survey_vessel_ops (sonar transects, splice buoys, deck winch checks)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "broadcast_radio_tower_compliance",
+        "domain_hint": "broadcast_fm_transmitter_tower_compliance_logs (beacon strobes, ERP power readings, transmitter logs)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "timber_forestry_reforestation_blocks",
+        "domain_hint": "sustainable_timber_stand_and_sapling_blocks (harvest units, soil plots, replanting crews)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "precision_optics_cleanroom_coating",
+        "domain_hint": "precision_optics_vacuum_coating_and_metrology (lens batches, interferometry passes, cleanroom hoods)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "municipal_snowplow_brine_routes",
+        "domain_hint": "winter_road_snowplow_and_salt_brine_corridors (plow blades, brine tanks, storm priorities)",
+        "category": "ops_logistics",
+    },
+    {
+        "domain_id": "wildlife_sanctuary_rehab_enclosures",
+        "domain_hint": "wildlife_rehabilitation_enclosure_and_feeding_ops (diet weights, vet releases, aviary repairs)",
+        "category": "ops_enterprise",
+    },
+    {
+        "domain_id": "earthquake_seismograph_station_net",
+        "domain_hint": "seismic_monitoring_station_solar_and_telemetry_ops (geophone nodes, battery swaps, packet gaps)",
+        "category": "ops_enterprise",
+    },
+)
+
+SYNTHETIC_DOMAIN_CATALOG: tuple[dict[str, Any], ...] = (
+    *TRAIN_SYNTHETIC_DOMAINS,
+    *HELDOUT_EVAL_SYNTHETIC_DOMAINS,
+)
+
+
+def get_synthetic_domains(split: Literal["train", "heldout", "all"] = "train") -> tuple[dict[str, Any], ...]:
+    """Return the locked synthetic domain slice for ``train``, ``heldout``, or ``all``."""
+    if split == "train":
+        return TRAIN_SYNTHETIC_DOMAINS
+    if split == "heldout":
+        return HELDOUT_EVAL_SYNTHETIC_DOMAINS
+    if split == "all":
+        return SYNTHETIC_DOMAIN_CATALOG
+    raise ValueError(f"Unsupported domain_split {split!r}; expected 'train', 'heldout', or 'all'.")
 
 
 @dataclass(frozen=True)
@@ -416,6 +810,7 @@ class TaskSlotSpec:
     archetype: WorkflowArchetype
     ops: tuple[PerturbationOp, ...] = ()
     is_twin_pair: bool = False
+    complexity_tier: ComplexityTier = "single_write"
     extra_variants: tuple[tuple[PerturbationOp, ...], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -424,6 +819,7 @@ class TaskSlotSpec:
             "archetype": self.archetype,
             "ops": list(self.ops),
             "is_twin_pair": self.is_twin_pair,
+            "complexity_tier": self.complexity_tier,
             "extra_variants": [list(v) for v in self.extra_variants],
         }
 
@@ -466,6 +862,24 @@ _MUTATING_WORKFLOWS: tuple[WorkflowArchetype, ...] = tuple(
 )
 
 
+_COMPLEXITY_TARGET_RATIOS: dict[ComplexityTier, float] = {
+    "single_write": 0.55,
+    "multi_app_write": 0.25,
+    "batch_multi_row": 0.20,
+}
+
+_BATCH_INCOMPATIBLE_OPS: frozenset[PerturbationOp] = frozenset(
+    {
+        "U1_db_entity_collision",
+        "U2_cross_app_partial_ref",
+        "F1_bad_target_api_error",
+        "C2_selective_n_candidates",
+        "CASCADE_user_mistake",
+        "F5_true_abort",
+    }
+)
+
+
 class Phase2DistributionScheduler:
     """Deterministic ``t=2`` pairwise-deficit & quota-balanced scheduler for Phase 2 generation."""
 
@@ -475,14 +889,17 @@ class Phase2DistributionScheduler:
         seed: int = 2025,
         synthetic_ratio: float = 0.80,
         blueprints: Sequence[dict[str, Any]] = (),
-        synthetic_domains: Sequence[dict[str, Any]] = SYNTHETIC_DOMAIN_CATALOG,
+        synthetic_domains: Sequence[dict[str, Any]] | None = None,
+        domain_split: Literal["train", "heldout", "all"] = "train",
         prose_embedded_ratio: float = 0.30,
     ) -> None:
         self.seed = int(seed)
         self.synthetic_ratio = float(synthetic_ratio)
+        self.domain_split = domain_split
         self.prose_embedded_ratio = float(prose_embedded_ratio)
         self.blueprints = [dict(b) for b in blueprints]
-        self.synthetic_domains = [dict(d) for d in synthetic_domains]
+        domains_seq = get_synthetic_domains(domain_split) if synthetic_domains is None else synthetic_domains
+        self.synthetic_domains = [dict(d) for d in domains_seq]
 
         self.m_world: dict[str, dict[str, int]] = {
             "source_mode": {"synthetic": 0, "firecrawl": 0},
@@ -508,6 +925,7 @@ class Phase2DistributionScheduler:
             "operator": {op: 0 for op in ALL_PERTURBATION_OPS},
             "budget": {"B=0": 0, "B=1": 0, "B=2": 0, "B>=3": 0},
             "twins": {"pair": 0},
+            "complexity_tier": {t: 0 for t in ALL_COMPLEXITY_TIERS},
         }
         self.p_task: dict[str, dict[tuple[str, str], int]] = {
             "wf_op": {(w, op): 0 for w in ALL_WORKFLOW_ARCHETYPES for op in ALL_PERTURBATION_OPS},
@@ -547,6 +965,7 @@ class Phase2DistributionScheduler:
                 resp_dialect=item["response_dialect"],
                 err_dialect=item["error_dialect"],
                 is_twin=bool(item.get("twin_of")),
+                complexity_tier=item["complexity_tier"],
             )
 
     def _record_world_counts(
@@ -591,10 +1010,14 @@ class Phase2DistributionScheduler:
         resp_dialect: str,
         err_dialect: str,
         is_twin: bool = False,
+        complexity_tier: str = "single_write",
     ) -> None:
         bkt = _budget_bucket(len(ops))
         if archetype in self.m_task["workflow"]:
             self.m_task["workflow"][archetype] += 1
+        if archetype != "W8_readonly_analytical_qa":
+            tier_key = complexity_tier if complexity_tier in self.m_task["complexity_tier"] else "single_write"
+            self.m_task["complexity_tier"][tier_key] += 1
         self.m_task["budget"][bkt] += 1
         if is_twin:
             self.m_task["twins"]["pair"] += 1
@@ -672,10 +1095,35 @@ class Phase2DistributionScheduler:
             key=lambda d: (
                 self.m_world["domain_hint"].get(str(d["domain_hint"]), 0),
                 self.m_world["domain_hint"].get(str(d["domain_id"]), 0),
+                hashlib.sha256(f"{self.seed}:{d['domain_id']}".encode()).hexdigest(),
                 str(d["domain_id"]),
             ),
         )
         return str(best_synth["domain_hint"]), None
+
+    def _pick_complexity_tier(
+        self,
+        wf: WorkflowArchetype,
+        ops: Sequence[PerturbationOp],
+        *,
+        is_twin_pair: bool,
+    ) -> ComplexityTier:
+        if wf == "W8_readonly_analytical_qa":
+            return "single_write"
+        op_set = {"C1_conditional_trigger_positive", "C0_negative_control"} if is_twin_pair else set(ops)
+        if "U1_db_entity_collision" in op_set or "F5_true_abort" in op_set:
+            return "single_write"
+        eligible: list[ComplexityTier] = ["single_write", "multi_app_write"]
+        if wf != "W6_container_lifecycle" and not (op_set & _BATCH_INCOMPATIBLE_OPS):
+            eligible.append("batch_multi_row")
+        total_mut = sum(self.m_task["complexity_tier"].values()) + (2 if is_twin_pair else 1)
+        return max(
+            eligible,
+            key=lambda tier: (
+                _COMPLEXITY_TARGET_RATIOS[tier] * total_mut - self.m_task["complexity_tier"][tier],
+                -ALL_COMPLEXITY_TIERS.index(tier),
+            ),
+        )
 
     def _pick_task_slot(
         self,
@@ -698,7 +1146,8 @@ class Phase2DistributionScheduler:
             ),
         )
         if prefer_twin and wf not in ("W8_readonly_analytical_qa", "W6_container_lifecycle"):
-            return TaskSlotSpec(slot_index=slot_idx, archetype=wf, is_twin_pair=True)
+            twin_tier = self._pick_complexity_tier(wf, (), is_twin_pair=True)
+            return TaskSlotSpec(slot_index=slot_idx, archetype=wf, is_twin_pair=True, complexity_tier=twin_tier)
 
         if wf == "W8_readonly_analytical_qa":
             cand_schedules = _READONLY_COMPATIBLE_SCHEDULES
@@ -706,7 +1155,6 @@ class Phase2DistributionScheduler:
             cand_schedules = (
                 (),
                 ("F4_missing_api_capability_pivot",),
-                ("F5_true_abort",),
                 ("F1_bad_target_api_error",),
                 ("C3_cross_app_discrepancy",),
                 ("F2_wrong_timeframe_or_relocated",),
@@ -736,7 +1184,8 @@ class Phase2DistributionScheduler:
             return cost, ",".join(ops)
 
         best_ops = min(cand_schedules, key=_sched_cost)
-        return TaskSlotSpec(slot_index=slot_idx, archetype=wf, ops=best_ops, is_twin_pair=False)
+        tier = self._pick_complexity_tier(wf, best_ops, is_twin_pair=False)
+        return TaskSlotSpec(slot_index=slot_idx, archetype=wf, ops=best_ops, is_twin_pair=False, complexity_tier=tier)
 
     def schedule_batch(
         self,
@@ -834,6 +1283,7 @@ class Phase2DistributionScheduler:
                         resp_dialect=resp_d,
                         err_dialect=err_d,
                         is_twin=True,
+                        complexity_tier=slot.complexity_tier,
                     )
                     self._record_task_counts(
                         archetype=slot.archetype,
@@ -841,6 +1291,7 @@ class Phase2DistributionScheduler:
                         resp_dialect=resp_d,
                         err_dialect=err_d,
                         is_twin=True,
+                        complexity_tier=slot.complexity_tier,
                     )
                 else:
                     self._record_task_counts(
@@ -848,6 +1299,7 @@ class Phase2DistributionScheduler:
                         ops=slot.ops,
                         resp_dialect=resp_d,
                         err_dialect=err_d,
+                        complexity_tier=slot.complexity_tier,
                     )
 
             self._record_world_counts(

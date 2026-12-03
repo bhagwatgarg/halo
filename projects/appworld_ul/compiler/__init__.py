@@ -10,8 +10,17 @@ if TYPE_CHECKING:
     )
 
 from projects.appworld_ul.compiler.distribution import (
+    HELDOUT_EVAL_SYNTHETIC_DOMAINS,
+    SYNTHETIC_DOMAIN_CATALOG,
+    TRAIN_SYNTHETIC_DOMAINS,
     build_realized_distribution_summary,
     compute_realized_distribution,
+    get_synthetic_domains,
+)
+from projects.appworld_ul.compiler.prose import (
+    USER_VOICE_STYLES,
+    VOICE_STYLE_GUIDANCE,
+    select_voice_style,
 )
 from projects.appworld_ul.compiler.providers import (
     BudgetExceededError,
@@ -19,7 +28,9 @@ from projects.appworld_ul.compiler.providers import (
     load_provider_registry,
     resolve_provider_config,
 )
+from projects.appworld_ul.compiler.row_expander import expand_world_rows
 from projects.appworld_ul.compiler.schema import (
+    ALL_COMPLEXITY_TIERS,
     APPWORLD_RESERVED_APPS,
     AggregateSpec,
     AlsoUpdateRule,
@@ -33,6 +44,7 @@ from projects.appworld_ul.compiler.schema import (
     ColumnIR,
     ColumnType,
     CompiledTaskSpec,
+    ComplexityTier,
     DeltaRule,
     EmitRowRule,
     EndpointIR,
@@ -85,6 +97,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "ALL_COMPLEXITY_TIERS",
     "APPWORLD_RESERVED_APPS",
     "AggregateSpec",
     "AlsoUpdateRule",
@@ -100,11 +113,13 @@ __all__ = [
     "ColumnIR",
     "ColumnType",
     "CompiledTaskSpec",
+    "ComplexityTier",
     "DeltaRule",
     "EmitRowRule",
     "EndpointIR",
     "EndpointKind",
     "ErrorDialect",
+    "HELDOUT_EVAL_SYNTHETIC_DOMAINS",
     "IdStyle",
     "KnowledgePairSpec",
     "NamingStyle",
@@ -115,13 +130,17 @@ __all__ = [
     "PerturbationSpec",
     "PlanStepIR",
     "ResponseDialect",
+    "SYNTHETIC_DOMAIN_CATALOG",
     "SecretNotFoundError",
     "StateMachineIR",
     "StepOp",
+    "TRAIN_SYNTHETIC_DOMAINS",
     "TableIR",
     "TaskCategory",
     "TaskPlanIR",
     "TransitionRule",
+    "USER_VOICE_STYLES",
+    "VOICE_STYLE_GUIDANCE",
     "ValidatorKind",
     "ValidatorRule",
     "VerifierSpec",
@@ -129,12 +148,15 @@ __all__ = [
     "WorldIR",
     "compile_world_and_tasks_pipeline",
     "compute_realized_distribution",
+    "expand_world_rows",
     "generate_task_plan_ir",
     "generate_world_ir",
+    "get_synthetic_domains",
     "build_realized_distribution_summary",
     "load_provider_registry",
     "parse_secrets_dirs",
     "redact_secrets",
     "resolve_provider_config",
     "resolve_secret",
+    "select_voice_style",
 ]

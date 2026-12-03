@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import random
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -43,6 +44,7 @@ from projects.appworld_ul.compiler.providers import (  # noqa: E402
     BudgetExceededError,
     resolve_provider_config,
 )
+from projects.appworld_ul.compiler.row_expander import expand_world_rows  # noqa: E402
 from projects.appworld_ul.compiler.runtime import (  # noqa: E402
     compiled_spec_to_perturbed_task_spec,
     export_arrow_jsonl,
@@ -71,7 +73,45 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--synthetic-ratio", type=float, default=0.80, help="Target fraction of purely synthetic worlds."
     )
+    parser.add_argument(
+        "--domain-split",
+        choices=("train", "heldout"),
+        default="train",
+        help="Synthetic domain split to sample worlds from.",
+    )
+    parser.add_argument(
+        "--distractor-range",
+        default="3:6",
+        help="Range min:max of borrowed pool distractor apps to mount per world.",
+    )
+    parser.add_argument(
+        "--pool-seed-dir",
+        type=Path,
+        default=None,
+        help="Optional cached world directory used to pre-seed the distractor app pool.",
+    )
+    parser.add_argument(
+        "--target-rows-range",
+        default="10:25",
+        help="Range min:max of deterministic background rows per table (0:0 disables expansion).",
+    )
     parser.add_argument("--model", default=None, help="Override LLM model.")
+    parser.add_argument(
+        "--secondary-model",
+        default=None,
+        help="Optional secondary model ID from provider config for multi-model world blending.",
+    )
+    parser.add_argument(
+        "--secondary-model-ratio",
+        type=float,
+        default=0.0,
+        help="Fraction of worlds generated with the secondary model (0.0 to 1.0).",
+    )
+    parser.add_argument(
+        "--secondary-provider",
+        default=None,
+        help="Optional secondary provider name from provider config (defaults to primary provider).",
+    )
     parser.add_argument(
         "--blueprints",
         type=Path,
@@ -103,6 +143,53 @@ def parse_args() -> argparse.Namespace:
         default_max_cost_usd=1.50,
     )
     return parser.parse_args()
+
+
+def _parse_int_range(raw: str, *, flag: str) -> tuple[int, int]:
+    """Parse ``min:max`` or single integer ``n`` CLI range strings cleanly."""
+    text = str(raw).strip()
+    if not text:
+        raise ValueError(f"{flag} must not be empty.")
+    parts = text.split(":")
+    try:
+        if len(parts) == 1:
+            val = int(parts[0])
+            lo, hi = val, val
+        elif len(parts) == 2:
+            lo, hi = int(parts[0]), int(parts[1])
+        else:
+            raise ValueError("expected min:max")
+    except ValueError as exc:
+        raise ValueError(f"{flag} must be formatted as min:max (got {raw!r}).") from exc
+    if lo < 0 or hi < lo:
+        raise ValueError(f"{flag} requires 0 <= min <= max (got {raw!r}).")
+    return lo, hi
+
+
+def _assign_world_models(num_worlds: int, *, secondary_ratio: float, has_secondary: bool) -> list[bool]:
+    """Return per-world boolean flags selecting primary (False) vs secondary (True) generator models."""
+    if num_worlds <= 0:
+        return []
+    if secondary_ratio < 0.0 or secondary_ratio > 1.0:
+        raise ValueError(f"--secondary-model-ratio must be in [0.0, 1.0], got {secondary_ratio}.")
+    if not has_secondary or secondary_ratio == 0.0:
+        return [False] * num_worlds
+    if secondary_ratio == 1.0:
+        return [True] * num_worlds
+    n_sec = max(1, min(num_worlds, round(num_worlds * secondary_ratio)))
+    chosen: set[int] = set()
+    for k in range(n_sec):
+        pos = min(num_worlds - 1, max(0, int((k + 0.5) * num_worlds / n_sec)))
+        if pos in chosen:
+            for offset in range(1, num_worlds):
+                if pos + offset < num_worlds and (pos + offset) not in chosen:
+                    pos = pos + offset
+                    break
+                if pos - offset >= 0 and (pos - offset) not in chosen:
+                    pos = pos - offset
+                    break
+        chosen.add(pos)
+    return [idx in chosen for idx in range(num_worlds)]
 
 
 def _load_ledger(path: Path, reset: bool) -> dict[str, Any]:
@@ -139,6 +226,7 @@ def _compile_slot_candidates(
             post_6b,
             archetype=slot.archetype,
             ul_slots=("C1_conditional_trigger_positive",),
+            complexity_tier=slot.complexity_tier,
             seed=task_seed,
             validate_proof_gate=True,
             max_attempts=max_attempts,
@@ -186,6 +274,7 @@ def _compile_slot_candidates(
             post_6b,
             archetype=slot.archetype,
             ul_slots=slot.ops,
+            complexity_tier=slot.complexity_tier,
             seed=task_seed,
             validate_proof_gate=True,
             max_attempts=max_attempts,
@@ -328,41 +417,62 @@ def _run_phase2_usersim_checks(
     cas_t = _find_task("CASCADE_user_mistake")
     if cas_t is not None:
         ps = compiled_spec_to_perturbed_task_spec(cas_t)
-        q1_item = next(k for k in ps.knowledge_set if not k.depends_on_id)
-        q2_item = next(k for k in ps.knowledge_set if k.depends_on_id == q1_item.item_id)
-        funnel.usersim_checks_attempted += 1
-        try:
-            q2_q = f"You asked for {' and '.join(q2_item.required_evidence_tokens)}; please revise."
-            r_locked = user_backend.respond(q2_q, ps, frozenset())
-            r_q1 = user_backend.respond(q1_item.question_topic, ps, frozenset())
-            r_q2 = user_backend.respond(q2_q, ps, frozenset({q1_item.item_id}))
-            ok = (
-                q2_item.item_id not in r_locked.matched_item_ids
-                and q1_item.item_id in r_q1.matched_item_ids
-                and q2_item.item_id in r_q2.matched_item_ids
-            )
-            if ok:
-                funnel.usersim_checks_passed += 1
-            else:
-                funnel.record_failure(
-                    "USERSIM_CASCADE", f"locked={r_locked}, q1={r_q1}, q2={r_q2}", context=cas_t.task_id
+        q2_item = next((k for k in ps.knowledge_set if k.depends_on_id), None)
+        q1_item = (
+            next((k for k in ps.knowledge_set if k.item_id == q2_item.depends_on_id), None)
+            if q2_item is not None
+            else None
+        )
+        if q1_item is not None and q2_item is not None:
+            funnel.usersim_checks_attempted += 1
+            try:
+                q2_q = f"You asked for {' and '.join(q2_item.required_evidence_tokens)}; please revise."
+                r_locked = user_backend.respond(q2_q, ps, frozenset())
+                r_q1 = user_backend.respond(q1_item.question_topic, ps, frozenset())
+                r_q2 = user_backend.respond(q2_q, ps, frozenset({q1_item.item_id}))
+                ok = (
+                    q2_item.item_id not in r_locked.matched_item_ids
+                    and q1_item.item_id in r_q1.matched_item_ids
+                    and q2_item.item_id in r_q2.matched_item_ids
                 )
-            results.append({"check": "CASCADE_lockout_and_unlock", "task_id": cas_t.task_id, "ok": ok})
-        except BudgetExceededError as exc:
-            funnel.record_failure("USERSIM_BUDGET", str(exc), context=cas_t.task_id)
-            return results
+                if ok:
+                    funnel.usersim_checks_passed += 1
+                else:
+                    funnel.record_failure(
+                        "USERSIM_CASCADE", f"locked={r_locked}, q1={r_q1}, q2={r_q2}", context=cas_t.task_id
+                    )
+                results.append({"check": "CASCADE_lockout_and_unlock", "task_id": cas_t.task_id, "ok": ok})
+            except BudgetExceededError as exc:
+                funnel.record_failure("USERSIM_BUDGET", str(exc), context=cas_t.task_id)
+                return results
 
     # 5. Newly exercised C2, C3, F2, F3, F4 checks (single positive verification call each)
     for op, check_name, q_builder in (
         (
             "C2_selective_n_candidates",
             "C2_selective_candidates",
-            lambda ps: f"Please confirm which candidates to include: {' or '.join(ps.confirmation_rules[0].required_evidence_tokens)}?",
+            lambda ps: (
+                "Please confirm which candidates to include: "
+                + " or ".join(
+                    next(
+                        (r for r in ps.confirmation_rules if r.rule_id.endswith("__c2")),
+                        ps.confirmation_rules[0],
+                    ).required_evidence_tokens
+                )
+                + "?"
+            ),
         ),
         (
             "C3_cross_app_discrepancy",
             "C3_discrepancy_confirm",
-            lambda ps: f"Please confirm resolving the {ps.confirmation_rules[0].required_evidence_tokens[0]} discrepancy.",
+            lambda ps: (
+                "Please confirm resolving the "
+                + next(
+                    (r for r in ps.confirmation_rules if r.rule_id.endswith("__c3")),
+                    ps.confirmation_rules[0],
+                ).required_evidence_tokens[0]
+                + " discrepancy."
+            ),
         ),
         (
             "F2_wrong_timeframe_or_relocated",
@@ -462,6 +572,9 @@ def _verify_halo_env_episodes(tasks: Sequence[CompiledTaskSpec], *, max_episodes
 
 def main() -> None:
     args = parse_args()
+    min_distractors, max_distractors = _parse_int_range(args.distractor_range, flag="--distractor-range")
+    min_rows, max_rows = _parse_int_range(args.target_rows_range, flag="--target-rows-range")
+
     out_dir = Path(args.out_dir)
     wave_dir = out_dir / args.wave
     wave_dir.mkdir(parents=True, exist_ok=True)
@@ -510,6 +623,43 @@ def main() -> None:
         trace_path=trace_log,
         fallback_provider=args.fallback_provider,
     )
+
+    has_secondary = bool(args.secondary_model or args.secondary_provider) and args.secondary_model_ratio > 0.0
+    sec_codegen_llm: OpenAICompatibleLLM | None = None
+    sec_prose_llm: OpenAICompatibleLLM | None = None
+    if has_secondary:
+        sec_prov = args.secondary_provider or codegen_cfg.provider
+        sec_cfg = resolve_provider_config(
+            "world_codegen",
+            provider=sec_prov,
+            model=args.secondary_model,
+            config_path=args.provider_config,
+            secrets_dir=args.secrets_dir,
+            require_api_key=True,
+        )
+        sec_codegen_llm = OpenAICompatibleLLM(
+            role="world_codegen",
+            provider=sec_cfg.provider,
+            model=args.secondary_model or sec_cfg.model,
+            config_path=args.provider_config,
+            secrets_dir=args.secrets_dir,
+            budget=budget,
+            require_api_key=True,
+            trace_path=trace_log,
+            fallback_provider=args.fallback_provider,
+        )
+        sec_prose_llm = OpenAICompatibleLLM(
+            role="prose_gen",
+            provider=sec_cfg.provider,
+            model=args.secondary_model or sec_cfg.model,
+            config_path=args.provider_config,
+            secrets_dir=args.secrets_dir,
+            budget=budget,
+            require_api_key=True,
+            trace_path=trace_log,
+            fallback_provider=args.fallback_provider,
+        )
+
     user_backend = OpenAICompatibleUserBackend(
         provider=codegen_cfg.provider,
         model=args.model,
@@ -521,28 +671,58 @@ def main() -> None:
         fallback_provider=args.fallback_provider,
     )
 
-    bp_payload = json.loads(Path(args.blueprints).read_text(encoding="utf-8"))
-    all_bps = [blueprint_to_domain_grounding(c) for c in bp_payload.get("blueprints", [])]
+    all_bps: list[dict[str, Any]] = []
+    if args.synthetic_ratio < 1.0 and args.domain_split == "train" and args.blueprints.exists():
+        bp_payload = json.loads(Path(args.blueprints).read_text(encoding="utf-8"))
+        all_bps = [blueprint_to_domain_grounding(c) for c in bp_payload.get("blueprints", [])]
 
     prior_records = _load_existing_wave_records(out_dir, exclude_wave=args.wave)
     scheduler = Phase2DistributionScheduler(
         seed=args.seed + 1000,
         synthetic_ratio=args.synthetic_ratio,
         blueprints=all_bps,
+        domain_split=args.domain_split,
     )
     if prior_records:
         scheduler.observe_records(prior_records)
     world_schedules = scheduler.schedule_batch(args.num_worlds, tasks_per_world=args.tasks_per_world)
+    world_uses_secondary = _assign_world_models(
+        len(world_schedules),
+        secondary_ratio=args.secondary_model_ratio,
+        has_secondary=has_secondary,
+    )
 
     funnel = PipelineFunnelMetrics()
     pool = CompiledAppPool()
+    pool_seeded_apps = 0
+    if args.pool_seed_dir is not None:
+        pool_seeded_apps = pool.seed_from_dir(
+            args.pool_seed_dir,
+            seed=args.seed,
+            target_rows_range=(min_rows, max_rows) if max_rows > 0 else None,
+        )
     compiled_entries: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     usersim_results: list[dict[str, Any]] = []
     prompt_cache: dict[tuple[Any, ...], str] = {}
+    per_model_stats: dict[str, dict[str, int]] = {}
+
+    def _model_bucket(model_name: str) -> dict[str, int]:
+        return per_model_stats.setdefault(
+            model_name,
+            {"worlds_attempted": 0, "worlds_compiled": 0, "slots_attempted": 0, "tasks_compiled": 0, "errors": 0},
+        )
 
     try:
         for wspec in world_schedules:
+            use_sec = (
+                world_uses_secondary[wspec.world_index] and sec_codegen_llm is not None and sec_prose_llm is not None
+            )
+            active_codegen = sec_codegen_llm if use_sec else codegen_llm
+            active_prose = sec_prose_llm if use_sec else prose_llm
+            assert active_codegen is not None and active_prose is not None
+            m_bucket = _model_bucket(active_codegen.model)
+
             if budget.max_calls is not None and budget.calls > budget.max_calls - args.usersim_reserve_calls - 5:
                 errors.append(
                     {
@@ -552,9 +732,10 @@ def main() -> None:
                     }
                 )
                 break
+            m_bucket["worlds_attempted"] += 1
             try:
                 world_ir = generate_world_ir(
-                    codegen_llm,
+                    active_codegen,
                     domain_hint=wspec.domain_hint,
                     axes=wspec.axes,
                     max_attempts=args.max_attempts,
@@ -563,26 +744,43 @@ def main() -> None:
                     seed=wspec.seed,
                     world_features=wspec.world_features,
                 )
+                if max_rows > 0:
+                    world_ir = expand_world_rows(
+                        world_ir,
+                        target_rows_range=(min_rows, max_rows),
+                        seed=wspec.seed + 53,
+                        validate=True,
+                    )
                 pre_6b = world_ir.model_copy(deep=True)
                 funnel.prose_6b_attempted += 1
-                post_6b = hydrate_db_prose_6b(world_ir, prose_llm)
+                post_6b = hydrate_db_prose_6b(world_ir, active_prose)
                 funnel.prose_6b_passed += 1
                 pool.register_world(post_6b)
 
-                if len(pool.list_entries()) > len(post_6b.apps):
+                native_names = {a.name for a in post_6b.apps}
+                avail_names = {
+                    e.app_ir.name
+                    for e in pool.list_entries()
+                    if e.source_world_id != post_6b.world_id and e.app_ir.name not in native_names
+                }
+                if max_distractors > 0 and avail_names:
+                    desired_d = random.Random(wspec.seed + 29).randint(min_distractors, max_distractors)
                     mounted_world, borrowed = pool.mount_onto_world(
                         post_6b,
-                        count=1,
+                        count=min(desired_d, len(avail_names)),
                         seed=wspec.seed + 17,
                         include_near_neighbor=True,
                         inject_decoy_record=True,
                     )
                 else:
                     mounted_world, borrowed = post_6b, ()
+                m_bucket["worlds_compiled"] += 1
             except BudgetExceededError as exc:
+                m_bucket["errors"] += 1
                 errors.append({"world_idx": str(wspec.world_index), "stage": "WORLD_GEN", "error": str(exc)})
                 break
             except Exception as exc:
+                m_bucket["errors"] += 1
                 errors.append({"world_idx": str(wspec.world_index), "stage": "WORLD_GEN", "error": str(exc)})
                 continue
 
@@ -596,11 +794,12 @@ def main() -> None:
                         }
                     )
                     break
+                m_bucket["slots_attempted"] += 1
                 task_seed = wspec.seed + slot.slot_index * 7
                 try:
                     slot_tasks = _compile_slot_candidates(
-                        llm=codegen_llm,
-                        prose_llm=prose_llm,
+                        llm=active_codegen,
+                        prose_llm=active_prose,
                         mounted_world=mounted_world,
                         pre_6b=pre_6b,
                         post_6b=post_6b,
@@ -613,13 +812,23 @@ def main() -> None:
                         prompt_cache=prompt_cache,
                     )
                     for st in slot_tasks:
-                        compiled_entries.append({"task": st, "source_mode": wspec.source_mode})
+                        compiled_entries.append(
+                            {
+                                "task": st,
+                                "source_mode": wspec.source_mode,
+                                "generator_model": active_codegen.model,
+                                "generator_provider": active_codegen.provider,
+                            }
+                        )
+                        m_bucket["tasks_compiled"] += 1
                 except BudgetExceededError as exc:
+                    m_bucket["errors"] += 1
                     errors.append(
                         {"world_idx": str(wspec.world_index), "stage": f"SLOT_{slot.slot_index}", "error": str(exc)}
                     )
                     break
                 except (WorkflowCompileError, PerturbationConflictError, ValueError, RuntimeError) as exc:
+                    m_bucket["errors"] += 1
                     errors.append(
                         {"world_idx": str(wspec.world_index), "stage": f"SLOT_{slot.slot_index}", "error": str(exc)}
                     )
@@ -637,11 +846,20 @@ def main() -> None:
         for idx, entry in enumerate(compiled_entries):
             t: CompiledTaskSpec = entry["task"]
             lint = lint_compiled_task(t, rerun_oracle=False)
+            tbl_row_counts = [len(tbl.seed_rows) for app in t.world_ir.apps for tbl in app.tables]
             rec = {
                 "task": t.model_dump(),
                 "lint_ok": lint.ok,
                 "proof_ok": True,
                 "source_mode": entry["source_mode"],
+                "generator_model": entry["generator_model"],
+                "generator_provider": entry["generator_provider"],
+                "complexity_tier": t.task_plan_ir.complexity_tier,
+                "voice_style": t.coarse_prompt.style_persona,
+                "total_apps": len(t.world_ir.apps),
+                "distractor_count": len(t.borrowed_distractors),
+                "min_table_rows": min(tbl_row_counts) if tbl_row_counts else 0,
+                "max_table_rows": max(tbl_row_counts) if tbl_row_counts else 0,
             }
             saved_records.append(rec)
             (wave_dir / f"task_{idx:02d}_{t.task_id}.json").write_text(
@@ -689,12 +907,35 @@ def main() -> None:
         wave_prompt = budget.prompt_tokens - int(cum["prompt_tokens"])
         wave_comp = budget.completion_tokens - int(cum["completion_tokens"])
         wave_cost = budget.estimated_cost_usd - float(cum["estimated_cost_usd"])
-        failovers = [*codegen_llm.failover_events, *prose_llm.failover_events, *user_backend.failover_events]
+        failovers = [
+            *codegen_llm.failover_events,
+            *prose_llm.failover_events,
+            *(sec_codegen_llm.failover_events if sec_codegen_llm is not None else ()),
+            *(sec_prose_llm.failover_events if sec_prose_llm is not None else ()),
+            *user_backend.failover_events,
+        ]
 
         summary = {
             "wave": args.wave,
             "provider": codegen_cfg.provider,
             "model": codegen_llm.model,
+            "primary_model": codegen_llm.model,
+            "secondary_model": sec_codegen_llm.model if sec_codegen_llm is not None else None,
+            "secondary_provider": sec_codegen_llm.provider if sec_codegen_llm is not None else None,
+            "secondary_model_ratio": args.secondary_model_ratio if has_secondary else 0.0,
+            "domain_split": args.domain_split,
+            "distractor_range": [min_distractors, max_distractors],
+            "target_rows_range": [min_rows, max_rows],
+            "pool_seeded_apps": pool_seeded_apps,
+            "world_model_assignments": [
+                (
+                    sec_codegen_llm.model
+                    if (world_uses_secondary[w.world_index] and sec_codegen_llm is not None)
+                    else codegen_llm.model
+                )
+                for w in world_schedules
+            ],
+            "per_model_stats": per_model_stats,
             "scheduled_worlds": [w.to_dict() for w in world_schedules],
             "compiled_task_count": len(compiled_tasks),
             "errors": errors,

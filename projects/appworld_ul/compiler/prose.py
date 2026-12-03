@@ -1,5 +1,6 @@
 """3-Way Blind Prose Isolation (Calls 6A, 6B, 6C) with deterministic OfflineTemplateLLM and OpenAI adapter."""
 
+import hashlib
 import json
 import re
 import time
@@ -15,6 +16,7 @@ from projects.appworld_ul.compiler.providers import (
     should_failover_http,
 )
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, KnowledgePairSpec, WorldIR
+from projects.appworld_ul.compiler.schema_helpers import humanize_identifier
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 
@@ -28,15 +30,6 @@ _EMAIL_STRIP_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PATH_STRIP_RE = re.compile(r"/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+")
 _NUM_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)")
-
-
-def humanize_identifier(name: str) -> str:
-    """Convert ``camelCase`` or ``snake_case`` identifiers into plain English words."""
-    text = str(name or "").strip().replace("-", "_")
-    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
-    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-    text = re.sub(r"_+", " ", text)
-    return re.sub(r"\s+", " ", text).strip().lower()
 
 
 def repair_prompt_identifiers(
@@ -116,15 +109,23 @@ def format_missing_write_literals_clause(missing: Sequence[tuple[str, str]]) -> 
     """Format omitted write literals into one concise plain-English fallback sentence."""
     if not missing:
         return ""
-    by_field = {str(fld).strip().lower(): str(val).strip() for fld, val in missing if str(val).strip()}
+    field_counts: dict[str, int] = {}
+    by_field: dict[str, str] = {}
+    for fld, val in missing:
+        val_s = str(val).strip()
+        if not val_s:
+            continue
+        f_key = str(fld).strip().lower()
+        field_counts[f_key] = field_counts.get(f_key, 0) + 1
+        by_field[f_key] = val_s
     parts: list[str] = []
     used: set[int] = set()
-    if "path" in by_field and "content" in by_field:
+    if field_counts.get("path") == 1 and field_counts.get("content") == 1:
         parts.append(f"Use path '{by_field['path']}' with content '{by_field['content']}'")
         for idx, (fld, _) in enumerate(missing):
             if str(fld).strip().lower() in ("path", "content"):
                 used.add(idx)
-    elif "dst_path" in by_field:
+    elif field_counts.get("dst_path") == 1:
         parts.append(f"Move it to '{by_field['dst_path']}'")
         for idx, (fld, _) in enumerate(missing):
             if str(fld).strip().lower() == "dst_path":
@@ -299,11 +300,23 @@ class OfflineTemplateLLM:
                 if isinstance(item, dict) and str(item.get("value", "")).strip()
             ]
             clarity = str(payload.get("style_clarity", "direct"))
+            voice_style = str(payload.get("voice_style") or payload.get("style_persona") or "direct_concise")
             opening = {
-                "direct": "",
-                "conversational": "Please help me with this: ",
-                "urgent": "Time-sensitive request: ",
-            }.get(clarity, "")
+                "terse_slack": "Quick ask: ",
+                "casual_conversational": "Hey, can you help with this: ",
+                "busy_executive": "Priority request — ",
+                "detailed_checklist": "Requested items: ",
+                "indirect_polite": "Would you mind helping with this: ",
+                "ops_ticket": "Work request: ",
+                "friendly_followup": "Following up — ",
+                "direct_concise": "",
+            }.get(voice_style, "")
+            if not opening:
+                opening = {
+                    "direct": "",
+                    "conversational": "Please help me with this: ",
+                    "urgent": "Time-sensitive request: ",
+                }.get(clarity, "")
             out_parts = [f"{opening}{goal}".strip()] + clauses
             combined = " ".join(out_parts)
             missing = [tok for tok in tokens if tok not in combined]
@@ -658,15 +671,49 @@ def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
     return hydrated
 
 
+USER_VOICE_STYLES: tuple[str, ...] = (
+    "terse_slack",
+    "casual_conversational",
+    "busy_executive",
+    "detailed_checklist",
+    "indirect_polite",
+    "ops_ticket",
+    "friendly_followup",
+    "direct_concise",
+)
+
+VOICE_STYLE_GUIDANCE: dict[str, str] = {
+    "terse_slack": "Write like a quick Slack ping: punchy, informal, minimal filler, straight to the action.",
+    "casual_conversational": "Write like a friendly teammate messaging naturally in everyday plain language.",
+    "busy_executive": "Write like a time-pressed lead delegating clearly with crisp priority and zero fluff.",
+    "detailed_checklist": "Write as a clear, structured short instruction covering each step cleanly without robotic boilerplate.",
+    "indirect_polite": "Write politely and diplomatically (e.g., 'Could you please...', 'Would you mind...') while staying concrete.",
+    "ops_ticket": "Write like an internal operations work-request note: factual, structured, objective, and specific.",
+    "friendly_followup": "Write like a warm follow-up check-in asking to wrap up the action smoothly.",
+    "direct_concise": "Write cleanly and directly in one or two crisp plain-English sentences.",
+}
+
+
+def select_voice_style(seed: int, *, scenario_id: str = "") -> str:
+    """Deterministically select a natural user voice style for Call 6A (identical across C1/C0 twins)."""
+    digest = hashlib.sha256(f"{seed}:{scenario_id}".encode()).digest()
+    idx = int.from_bytes(digest[:4], "big") % len(USER_VOICE_STYLES)
+    return USER_VOICE_STYLES[idx]
+
+
 def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     """Call 6A (Prompt Writer): physically accepts ONLY ``CoarsePromptSpec``; blind to K, collisions, C1/C0."""
     if type(coarse_prompt) is not CoarsePromptSpec:
         raise TypeError("write_prompt_6a accepts strictly a CoarsePromptSpec instance (no K or Verifier access).")
+    voice_style = (
+        coarse_prompt.style_persona if coarse_prompt.style_persona in VOICE_STYLE_GUIDANCE else "direct_concise"
+    )
+    voice_guidance = VOICE_STYLE_GUIDANCE[voice_style]
     sys_msg = (
         "You are Call 6A, a blind task prompt writer. Turn goal_action and required_verbatim_clauses into a natural "
-        "user instruction. Express domain concepts, services, and record types in plain English (e.g. 'work orders', "
+        "user instruction matching voice_style and voice_guidance. Express domain concepts, services, and record types in plain English (e.g. 'work orders', "
         "'grid assets') rather than raw camelCase or snake_case code identifiers, EXCEPT keep literal quoted IDs/titles, "
-        "every value in required_write_literals, and every token in required_verbatim_tokens, comparators (<=, >=, <, >), "
+        "every value in required_write_literals, and every token in required_verbatim_tokens (including any partial U2 reference), comparators (<=, >=, <, >), "
         "and numbers exact. Whenever required_write_literals is non-empty, weave EVERY exact target write value verbatim "
         "and naturally into the user instruction (e.g. exact file paths like '/notes/clm-003.txt', quoted document content, "
         "exact status/label text like 'broken', or exact numbers); NEVER replace required write values with vague "
@@ -685,7 +732,9 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         "required_verbatim_clauses": list(coarse_prompt.required_verbatim_clauses),
         "required_verbatim_tokens": list(coarse_prompt.required_verbatim_tokens),
         "required_write_literals": [{"field": f, "value": v} for f, v in req_write_lits],
-        "style_persona": coarse_prompt.style_persona,
+        "voice_style": voice_style,
+        "voice_guidance": voice_guidance,
+        "style_persona": voice_style,
         "style_clarity": coarse_prompt.style_clarity,
         "style_noise": coarse_prompt.style_noise,
     }
