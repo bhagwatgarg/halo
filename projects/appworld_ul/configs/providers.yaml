@@ -20,7 +20,7 @@ role_defaults:
     max_retries: 2
   prose_gen:
     temperature: 0.2
-    max_tokens: 1024
+    max_tokens: 4096
     timeout_s: 60.0
     max_retries: 2
   user_sim:

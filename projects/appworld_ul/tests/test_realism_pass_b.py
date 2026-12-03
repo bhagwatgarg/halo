@@ -13,8 +13,14 @@ try:
 except ImportError:
     pa = None
 
+from projects.appworld_ul.compiler.axes import get_region_specs
 from projects.appworld_ul.compiler.linter import lint_compiled_task
-from projects.appworld_ul.compiler.llm_codegen import _coarse_prompt_signature
+from projects.appworld_ul.compiler.llm_codegen import (
+    _WORLD_IR_SYSTEM_MSG,
+    _coarse_prompt_signature,
+    generate_world_ir,
+    generate_world_persona,
+)
 from projects.appworld_ul.compiler.perturbations import (
     apply_perturbations,
     build_counterfactual_twins,
@@ -24,10 +30,12 @@ from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
     OfflineTemplateLLM,
     _preserves_k_answer_contract,
+    hydrate_db_prose_6b,
     phrase_knowledge_6c,
     render_constraint_intents_offline,
     write_prompt_6a,
 )
+from projects.appworld_ul.compiler.providers import resolve_provider_config
 from projects.appworld_ul.compiler.runtime import compiled_spec_to_perturbed_task_spec
 from projects.appworld_ul.compiler.schema import (
     AppIR,
@@ -614,3 +622,140 @@ def test_reference_suite_and_f2_scope_diversification() -> None:
     assert render_constraint_intents_offline(
         [{"kind": "batch_unspecified_count", "entity_plural": "purchase orders"}], seed=0
     )
+
+
+def test_world_ir_prompt_forbids_optional_key_and_strips_null_optional() -> None:
+    assert "optional response_dialect" not in _WORLD_IR_SYSTEM_MSG
+    assert "NEVER emit an 'optional' key" in _WORLD_IR_SYSTEM_MSG
+
+    world, _ = _make_two_app_world()
+    raw_world = world.model_dump(mode="json")
+    for app_entry in raw_world["apps"]:
+        app_entry["optional"] = None
+
+    calls = 0
+
+    class _OptionalNullLLM:
+        def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+            nonlocal calls
+            del system, user, json_mode
+            calls += 1
+            return json.dumps(raw_world)
+
+    generated = generate_world_ir(
+        _OptionalNullLLM(),
+        domain_hint="warehouse_procurement",
+        enforce_app_count=False,
+        run_runtime_smoke=False,
+        max_attempts=2,
+        seed=11,
+    )
+    assert calls == 1
+    assert len(generated.apps) == 2
+
+
+def test_6b_prose_gen_budget_and_truncation_batch_splitting() -> None:
+    assert resolve_provider_config("prose_gen").max_tokens >= 4096
+
+    world, _ = _make_two_app_world()
+    rows = [
+        {
+            "shipment_id": f"SHP-{500 + idx}",
+            "title": f"Crate Dispatch {idx}",
+            "budget_id": "BG-101",
+            "cost_total": float(100 + idx * 10),
+            "status": "pending",
+            "owner_email": "mina.patel@example.org",
+            "notes": "<FILL_PROSE>",
+        }
+        for idx in range(6)
+    ]
+    ship_tbl = (
+        world.apps[1]
+        .tables[0]
+        .model_copy(
+            update={
+                "columns": [
+                    *world.apps[1].tables[0].columns,
+                    ColumnIR(name="notes", col_type="str"),
+                ],
+                "prose_columns": ("notes",),
+                "prose_target_column": "notes",
+                "seed_rows": rows,
+            }
+        )
+    )
+    prose_world = world.model_copy(
+        update={
+            "apps": [
+                world.apps[0],
+                world.apps[1].model_copy(update={"tables": [ship_tbl]}),
+            ]
+        }
+    )
+
+    # Untruncated path: strictly 1 call for the whole table
+    untruncated_calls: list[int] = []
+
+    class _SingleShot6BLLM:
+        def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+            del system, json_mode
+            payload = json.loads(user)
+            untruncated_calls.append(len(payload["rows"]))
+            return json.dumps(
+                {
+                    "entries": [
+                        {"entry_id": r["entry_id"], "prose": f"Verified note for {r['pk']}."} for r in payload["rows"]
+                    ]
+                }
+            )
+
+    hydrated_one = hydrate_db_prose_6b(prose_world, _SingleShot6BLLM())
+    assert untruncated_calls == [6]
+    assert all(
+        "<FILL_PROSE>" not in str(r["notes"]) and str(r["notes"]).startswith("Verified note")
+        for r in hydrated_one.apps[1].tables[0].seed_rows
+    )
+
+    # Truncated path: recursively halves batch on length-truncation ValueError
+    batch_sizes: list[int] = []
+
+    class _Truncating6BLLM:
+        def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+            del system, json_mode
+            payload = json.loads(user)
+            batch_rows = payload["rows"]
+            batch_sizes.append(len(batch_rows))
+            if len(batch_rows) > 2:
+                raise ValueError("LLM output truncated (finish_reason='length', max_tokens=1024) in 6B_DB_HYDRATION")
+            return json.dumps(
+                {"entries": [{"entry_id": r["entry_id"], "prose": f"Compact note for {r['pk']}."} for r in batch_rows]}
+            )
+
+    hydrated_split = hydrate_db_prose_6b(prose_world, _Truncating6BLLM())
+    assert batch_sizes[0] == 6
+    assert len(batch_sizes) > 1
+    assert all(
+        "<FILL_PROSE>" not in str(r["notes"]) and str(r["notes"]).startswith("Compact note")
+        for r in hydrated_split.apps[1].tables[0].seed_rows
+    )
+
+
+def test_world_persona_uses_grounded_region_cities_and_diverse_names() -> None:
+    specs = get_region_specs()
+    assert len(specs) == 18
+    for code, spec in specs.items():
+        assert 8 <= len(spec.cities) <= 10, f"region {code} expected 8-10 cities, got {len(spec.cities)}"
+
+    names: set[str] = set()
+    emails: set[str] = set()
+    for seed in range(24):
+        persona = generate_world_persona(seed, domain_hint=f"ops_domain_{seed}")
+        card = persona["persona_card"]
+        region_code = card["region"]
+        assert card["city"] in specs[region_code].cities
+        names.add(persona["owner_profile"]["name"])
+        emails.add(persona["owner_profile"]["email"])
+
+    assert len(names) >= 16
+    assert len(emails) >= 20

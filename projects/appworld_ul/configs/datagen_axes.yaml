@@ -9,7 +9,7 @@ regions:
     tz_offset_hours: -5
     unit_system: imperial
     date_style: MM/DD/YYYY
-    cities: [Austin, Seattle, Chicago, Boston, Denver, Atlanta]
+    cities: [Austin, Seattle, Chicago, Boston, Denver, Atlanta, Portland, Minneapolis, San Diego, Philadelphia]
   uk:
     faker_locale: en_GB
     currency: GBP
@@ -17,7 +17,7 @@ regions:
     tz_offset_hours: 0
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [London, Manchester, Bristol, Edinburgh, Leeds]
+    cities: [London, Manchester, Bristol, Edinburgh, Leeds, Birmingham, Glasgow, Liverpool, Sheffield]
   india:
     faker_locale: en_IN
     currency: INR
@@ -25,7 +25,7 @@ regions:
     tz_offset_hours: 5.5
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [Bengaluru, Mumbai, Pune, Hyderabad, Chennai]
+    cities: [Bengaluru, Mumbai, Pune, Hyderabad, Chennai, New Delhi, Kolkata, Ahmedabad, Jaipur]
   germany:
     faker_locale: de_DE
     currency: EUR
@@ -33,7 +33,7 @@ regions:
     tz_offset_hours: 1
     unit_system: metric
     date_style: DD.MM.YYYY
-    cities: [Berlin, Munich, Hamburg, Cologne, Frankfurt]
+    cities: [Berlin, Munich, Hamburg, Cologne, Frankfurt, Stuttgart, Dusseldorf, Leipzig, Dresden]
   netherlands:
     faker_locale: nl_NL
     currency: EUR
@@ -41,7 +41,7 @@ regions:
     tz_offset_hours: 1
     unit_system: metric
     date_style: DD-MM-YYYY
-    cities: [Amsterdam, Rotterdam, Utrecht, Eindhoven]
+    cities: [Amsterdam, Rotterdam, Utrecht, Eindhoven, The Hague, Groningen, Tilburg, Maastricht]
   france:
     faker_locale: fr_FR
     currency: EUR
@@ -49,7 +49,7 @@ regions:
     tz_offset_hours: 1
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [Paris, Lyon, Marseille, Toulouse, Nantes]
+    cities: [Paris, Lyon, Marseille, Toulouse, Nantes, Bordeaux, Lille, Strasbourg, Nice]
   spain:
     faker_locale: es_ES
     currency: EUR
@@ -57,7 +57,7 @@ regions:
     tz_offset_hours: 1
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [Madrid, Barcelona, Valencia, Bilbao, Seville]
+    cities: [Madrid, Barcelona, Valencia, Bilbao, Seville, Malaga, Zaragoza, Palma]
   italy:
     faker_locale: it_IT
     currency: EUR
@@ -65,7 +65,7 @@ regions:
     tz_offset_hours: 1
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [Milan, Rome, Turin, Bologna, Florence]
+    cities: [Milan, Rome, Turin, Bologna, Florence, Naples, Venice, Genoa, Verona]
   brazil:
     faker_locale: pt_BR
     currency: BRL
@@ -73,7 +73,7 @@ regions:
     tz_offset_hours: -3
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [Sao Paulo, Rio de Janeiro, Curitiba, Belo Horizonte]
+    cities: [Sao Paulo, Rio de Janeiro, Curitiba, Belo Horizonte, Porto Alegre, Brasilia, Salvador, Recife, Fortaleza]
   poland:
     faker_locale: pl_PL
     currency: PLN
@@ -81,7 +81,7 @@ regions:
     tz_offset_hours: 1
     unit_system: metric
     date_style: DD.MM.YYYY
-    cities: [Warsaw, Krakow, Gdansk, Wroclaw, Poznan]
+    cities: [Warsaw, Krakow, Gdansk, Wroclaw, Poznan, Lodz, Szczecin, Lublin]
   canada:
     faker_locale: en_CA
     currency: CAD
@@ -89,7 +89,7 @@ regions:
     tz_offset_hours: -5
     unit_system: metric
     date_style: YYYY-MM-DD
-    cities: [Toronto, Vancouver, Montreal, Ottawa, Calgary]
+    cities: [Toronto, Vancouver, Montreal, Ottawa, Calgary, Edmonton, Winnipeg, Halifax, Quebec City]
   australia:
     faker_locale: en_AU
     currency: AUD
@@ -97,7 +97,7 @@ regions:
     tz_offset_hours: 10
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [Sydney, Melbourne, Brisbane, Perth, Adelaide]
+    cities: [Sydney, Melbourne, Brisbane, Perth, Adelaide, Canberra, Hobart, Gold Coast]
   singapore:
     faker_locale: en_GB
     currency: SGD
@@ -106,7 +106,7 @@ regions:
     unit_system: metric
     date_style: DD/MM/YYYY
     use_region_cities: true
-    cities: [Singapore, Jurong, Tampines, Clementi]
+    cities: [Singapore, Jurong, Tampines, Clementi, Woodlands, Bedok, Punggol, Bishan]
   uae:
     faker_locale: en_GB
     currency: AED
@@ -115,7 +115,7 @@ regions:
     unit_system: metric
     date_style: DD/MM/YYYY
     use_region_cities: true
-    cities: [Dubai, Abu Dhabi, Sharjah]
+    cities: [Dubai, Abu Dhabi, Sharjah, Ajman, Al Ain, Fujairah, Ras Al Khaimah, Umm Al Quwain]
   japan:
     faker_locale: en_US
     currency: JPY
@@ -124,7 +124,7 @@ regions:
     unit_system: metric
     date_style: YYYY/MM/DD
     use_region_cities: true
-    cities: [Tokyo, Osaka, Kyoto, Yokohama, Fukuoka]
+    cities: [Tokyo, Osaka, Kyoto, Yokohama, Fukuoka, Nagoya, Sapporo, Kobe, Sendai]
   mexico:
     faker_locale: es_MX
     currency: MXN
@@ -132,7 +132,7 @@ regions:
     tz_offset_hours: -6
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [Mexico City, Guadalajara, Monterrey, Puebla]
+    cities: [Mexico City, Guadalajara, Monterrey, Puebla, Queretaro, Merida, Tijuana, Leon]
   ireland:
     faker_locale: en_IE
     currency: EUR
@@ -140,7 +140,7 @@ regions:
     tz_offset_hours: 0
     unit_system: metric
     date_style: DD/MM/YYYY
-    cities: [Dublin, Cork, Galway, Limerick]
+    cities: [Dublin, Cork, Galway, Limerick, Waterford, Kilkenny, Drogheda, Dundalk]
   sweden:
     faker_locale: sv_SE
     currency: SEK
@@ -148,7 +148,7 @@ regions:
     tz_offset_hours: 1
     unit_system: metric
     date_style: YYYY-MM-DD
-    cities: [Stockholm, Gothenburg, Malmo, Uppsala]
+    cities: [Stockholm, Gothenburg, Malmo, Uppsala, Linkoping, Orebro, Vasteras, Helsingborg]
 
 setting_mix:
   personal: 0.45

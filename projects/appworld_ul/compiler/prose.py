@@ -887,6 +887,71 @@ class OpenAICompatibleLLM:
         return content
 
 
+def _hydrate_6b_batch(
+    llm: LLMClient,
+    *,
+    sys_msg: str,
+    world_id: str,
+    domain: str,
+    backstory: str,
+    app_name: str,
+    table_name: str,
+    batch: Sequence[tuple[int, str, dict[str, Any], dict[str, Any]]],
+) -> dict[str, str]:
+    """Hydrate a batch of 6B prose entries in 1 LLM call, halving recursively only on length truncation."""
+    req_payload = {
+        "stage": "6B_DB_HYDRATION",
+        "world_id": world_id,
+        "domain": domain,
+        "backstory": backstory,
+        "app": app_name,
+        "table": table_name,
+        "rows": [item[3] for item in batch],
+    }
+    try:
+        parsed = _complete_json_dict(
+            llm,
+            system=sys_msg,
+            user=json.dumps(req_payload, ensure_ascii=False, sort_keys=True),
+            stage="6B_DB_HYDRATION",
+        )
+    except ValueError as exc:
+        msg = str(exc).lower()
+        if len(batch) > 1 and ("truncated" in msg or "length" in msg):
+            mid = len(batch) // 2
+            left = _hydrate_6b_batch(
+                llm,
+                sys_msg=sys_msg,
+                world_id=world_id,
+                domain=domain,
+                backstory=backstory,
+                app_name=app_name,
+                table_name=table_name,
+                batch=batch[:mid],
+            )
+            right = _hydrate_6b_batch(
+                llm,
+                sys_msg=sys_msg,
+                world_id=world_id,
+                domain=domain,
+                backstory=backstory,
+                app_name=app_name,
+                table_name=table_name,
+                batch=batch[mid:],
+            )
+            return {**left, **right}
+        raise
+
+    by_id: dict[str, str] = {}
+    if isinstance(parsed.get("entries"), list):
+        for ent in parsed["entries"]:
+            if isinstance(ent, dict) and "entry_id" in ent:
+                by_id[str(ent["entry_id"])] = str(ent.get("prose") or "").strip()
+    elif len(batch) == 1 and "prose" in parsed:
+        by_id[batch[0][3]["entry_id"]] = str(parsed.get("prose") or "").strip()
+    return by_id
+
+
 def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
     """Call 6B (1 batched call per prose table, strictly BLIND to tasks and K): hydrate prose & embed fields verbatim."""
     if not isinstance(world_ir, WorldIR):
@@ -897,6 +962,7 @@ def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
         "from one table, write varied, domain-authentic notes/emails/comments/content for each entry grounded in "
         "its row_context and backstory (including realistic near-miss details so background rows are indistinguishable "
         "from primary rows), embedding all embedded_pairs values verbatim without altering any structured fields. "
+        "Keep each entry concise and natural (1-2 sentences, ~15-35 words) so the full JSON batch stays compact. "
         "Never use meta or synthetic test phrasing such as 'auto-generated', 'secondary control', 'decoy', "
         "'dummy', 'Operational log entry', or synthetic benchmark labels. "
         'Output one JSON object ONLY: {"entries": [{"entry_id": "<id>", "prose": "<text>"}]}.'
@@ -955,28 +1021,16 @@ def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
             if not pending_meta:
                 continue
 
-            req_payload = {
-                "stage": "6B_DB_HYDRATION",
-                "world_id": hydrated.world_id,
-                "domain": hydrated.domain,
-                "backstory": backstory,
-                "app": app.name,
-                "table": tbl.name,
-                "rows": [item[3] for item in pending_meta],
-            }
-            parsed = _complete_json_dict(
+            by_id = _hydrate_6b_batch(
                 llm,
-                system=sys_msg,
-                user=json.dumps(req_payload, ensure_ascii=False, sort_keys=True),
-                stage="6B_DB_HYDRATION",
+                sys_msg=sys_msg,
+                world_id=hydrated.world_id,
+                domain=hydrated.domain,
+                backstory=backstory,
+                app_name=app.name,
+                table_name=tbl.name,
+                batch=pending_meta,
             )
-            by_id: dict[str, str] = {}
-            if isinstance(parsed.get("entries"), list):
-                for ent in parsed["entries"]:
-                    if isinstance(ent, dict) and "entry_id" in ent:
-                        by_id[str(ent["entry_id"])] = str(ent.get("prose") or "").strip()
-            elif len(pending_meta) == 1 and "prose" in parsed:
-                by_id[pending_meta[0][3]["entry_id"]] = str(parsed.get("prose") or "").strip()
 
             for row_idx, col_name, embedded_pairs, entry_payload in pending_meta:
                 entry_id = entry_payload["entry_id"]

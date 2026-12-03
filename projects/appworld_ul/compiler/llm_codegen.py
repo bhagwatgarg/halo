@@ -299,10 +299,10 @@ def generate_world_persona(
     occupation, city = sample_occupation_and_city(persona_seed, region)
     writing_profile = sample_writing_profile(persona_seed, b_task=b_task)
 
-    full_name = fake_person_name(persona_seed)
+    full_name = fake_person_name(persona_seed, locale=region.faker_locale)
     parts = full_name.split()
     first, last = parts[0], parts[-1]
-    org_display, _org_slug, email_domain = fake_org_identity(persona_seed + 17)
+    org_display, _org_slug, email_domain = fake_org_identity(persona_seed + 17, locale=region.faker_locale)
 
     base_dt = datetime(2024, 3, 1, 8, 0, tzinfo=timezone(timedelta(hours=region.tz_offset_hours)))
     offset_days = rng.randint(1, 820)
@@ -498,7 +498,7 @@ _WORLD_IR_SYSTEM_MSG = (
     "NEVER workflow or state-machine statuses like open/closed/pending/approved/completed/queued/dispatched), "
     "missing_capabilities: ~4 plausible domain-native snake_case missing capability verbs/prefixes}), "
     "persona_card (copy world_persona.persona_card and write a coherent 2-3 sentence backstory tying together the user, their city/occupation/setting_kind, and the apps in this world).\n"
-    "Exact AppIR fields: {name, description, domain_tags, requires_login (bool), optional response_dialect/error_dialect/api_messiness/page_size overrides (or null), tables (1-2 concise tables/app), state_machines, endpoints (<= 6 if 1 table, <= 8 if 2 tables)}.\n"
+    "Exact AppIR fields: {name, description, domain_tags, requires_login (bool), tables (1-2 concise tables/app), state_machines, endpoints (<= 6 if 1 table, <= 8 if 2 tables)} — OMIT per-app dialect fields (the compiler assigns per-app dialect overrides automatically); NEVER emit an 'optional' key.\n"
     "Exact ColumnIR: {name, col_type ('str'|'int'|'float'|'bool'|'datetime'|'enum'), nullable (bool), enum_values ([] unless enum; NEVER null), foreign_key (null or 'table.col'|'app.table.col'), default}.\n"
     "Exact TableIR: {name, primary_key, columns (5-7 concise columns), owner_column ('owner_email' MUST be in columns, or null), prose_columns ([] unless world_features.require_prose_embedded), prose_embedded_fields ([] unless world_features.require_prose_embedded), prose_target_column (null unless prose_columns non-empty), seed_rows (3 compact rows)}.\n"
     "Exact StateMachineIR: {name, table, status_column (must match enum column), states, initial_states, terminal_states, "
@@ -782,6 +782,8 @@ def generate_world_ir(
                 for app_idx, app_entry in enumerate(raw_dict["apps"]):
                     if not isinstance(app_entry, dict):
                         continue
+                    if app_entry.get("optional") is None:
+                        app_entry.pop("optional", None)
                     has_override = any(
                         app_entry.get(k) is not None
                         for k in ("response_dialect", "error_dialect", "api_messiness", "page_size")

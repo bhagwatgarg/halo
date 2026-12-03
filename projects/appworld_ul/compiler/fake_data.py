@@ -60,14 +60,20 @@ _TRAILING_PARENS_RE = re.compile(r"(?:\s*\([^()]*\))+\s*$")
 _WORD_ALPHA_RE = re.compile(r"[A-Za-z]{2,}")
 
 
-@functools.lru_cache(maxsize=len(FAKER_LOCALES))
+@functools.lru_cache(maxsize=32)
 def _get_locale_faker(locale: str) -> Faker:
     return Faker(locale)
 
 
-def _seeded_faker(seed: int) -> Faker:
-    locale = FAKER_LOCALES[abs(seed) % len(FAKER_LOCALES)]
-    fk = _get_locale_faker(locale)
+def _seeded_faker(seed: int, locale: str | None = None) -> Faker:
+    chosen = str(locale).strip() if locale else ""
+    if chosen:
+        try:
+            fk = _get_locale_faker(chosen)
+        except Exception:
+            fk = _get_locale_faker(FAKER_LOCALES[abs(seed) % len(FAKER_LOCALES)])
+    else:
+        fk = _get_locale_faker(FAKER_LOCALES[abs(seed) % len(FAKER_LOCALES)])
     mixed = ((abs(seed) + 1) * 2654435761) & 0xFFFFFFFF
     fk.seed_instance(mixed)
     return fk
@@ -136,11 +142,11 @@ def _clean_name_token(raw: str, *, skip_particles: bool = False) -> str:
     return tok[0].upper() + tok[1:].lower()
 
 
-def fake_person_name(seed: int, *, existing: Collection[str] = ()) -> str:
+def fake_person_name(seed: int, *, existing: Collection[str] = (), locale: str | None = None) -> str:
     """Generate a deterministic, multi-locale ASCII person name avoiding ``existing`` and leaks."""
     existing_lower = {str(x).strip().lower() for x in existing if str(x).strip()}
     for attempt in range(64):
-        fk = _seeded_faker(seed * 997 + attempt * 37)
+        fk = _seeded_faker(seed * 997 + attempt * 37, locale=locale)
         first = _clean_name_token(fk.first_name())
         last = _clean_name_token(fk.last_name(), skip_particles=True)
         if not first or not last or first.lower() == last.lower():
@@ -148,8 +154,8 @@ def fake_person_name(seed: int, *, existing: Collection[str] = ()) -> str:
         cand = f"{first} {last}"
         if cand.lower() not in existing_lower and is_safe_synthetic_text(cand):
             return cand
-    fk_a = _seeded_faker(seed * 997 + 1009)
-    fk_b = _seeded_faker(seed * 997 + 2017)
+    fk_a = _seeded_faker(seed * 997 + 1009, locale=locale)
+    fk_b = _seeded_faker(seed * 997 + 2017, locale=locale)
     first = _clean_name_token(fk_a.first_name()) or "Jordan"
     last = _clean_name_token(fk_b.last_name(), skip_particles=True) or "Patel"
     return f"{first} {last}"
@@ -173,11 +179,11 @@ def fake_surname_pair(seed: int, *, avoid_text: str = "") -> tuple[str, str]:
     return ("Kowalski", "Sorensen")
 
 
-def fake_org_identity(seed: int) -> tuple[str, str, str]:
+def fake_org_identity(seed: int, *, locale: str | None = None) -> tuple[str, str, str]:
     """Generate deterministic ``(org_display, org_slug, email_domain)`` using multi-locale Faker."""
     tld = _ORG_TLDS[abs(seed) % len(_ORG_TLDS)]
     for attempt in range(48):
-        fk = _seeded_faker(seed * 887 + attempt * 29)
+        fk = _seeded_faker(seed * 887 + attempt * 29, locale=locale)
         raw_company = to_ascii_text(fk.company())
         words = [w for w in _WORD_ALPHA_RE.findall(raw_company) if len(w) >= 3 and w.lower() not in _ORG_NOISE_WORDS]
         if not words:

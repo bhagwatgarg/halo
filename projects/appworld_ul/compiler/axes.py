@@ -128,15 +128,15 @@ def sample_occupation_and_city(seed: int, region: RegionSpec) -> tuple[str, str]
             break
 
     city = ""
-    if not region.use_region_cities:
+    if region.cities:
+        city = region.cities[rng.randrange(len(region.cities))]
+    else:
         for attempt in range(12):
             fk_city = _seeded_locale_faker(region.faker_locale, seed * 881 + attempt * 31)
             cand_city = to_ascii_text(fk_city.city())
             if cand_city and len(cand_city) >= 3 and is_safe_synthetic_text(cand_city):
                 city = cand_city
                 break
-    if not city and region.cities:
-        city = region.cities[rng.randrange(len(region.cities))]
     if not city:
         city = "Austin"
     return occupation, city
