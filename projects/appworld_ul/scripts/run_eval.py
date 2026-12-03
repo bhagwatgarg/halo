@@ -16,6 +16,12 @@ if str(_REPO_ROOT) not in sys.path:
 from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_benchmark  # noqa: E402
 from projects.appworld_ul.appworld_ul.runtime import AppWorldCodeBackend, resolve_appworld_data_root  # noqa: E402
 from projects.appworld_ul.compiler.providers import resolve_provider_config  # noqa: E402
+from projects.appworld_ul.compiler.runtime import (  # noqa: E402
+    build_compiled_world,
+    compiled_spec_to_perturbed_task_spec,
+    load_arrow_jsonl,
+)
+from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.eval.evaluator import evaluate_suite  # noqa: E402
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend  # noqa: E402
 from projects.appworld_ul.scaffold.runner import (  # noqa: E402
@@ -23,7 +29,6 @@ from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     PolicyBackend,
     ScriptedPolicyBackend,
 )
-from projects.appworld_ul.synthetic.generator import build_synthetic_world, generate_synthetic_dataset  # noqa: E402
 from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec  # noqa: E402
 from projects.appworld_ul.user_sim.simulator import (  # noqa: E402
     DeterministicMockUserBackend,
@@ -35,20 +40,26 @@ from projects.appworld_ul.user_sim.simulator import (  # noqa: E402
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate a Code Agent on held-out AppWorld-UL or synthetic worlds with zero paid API keys."
+        description="Evaluate a Code Agent on held-out AppWorld-UL or compiled v2 worlds with zero paid API keys."
     )
     parser.add_argument(
         "--suite",
-        choices=("appworld_ul", "synthetic"),
+        choices=("appworld_ul", "compiled"),
         default="appworld_ul",
         help="Benchmark suite to evaluate.",
+    )
+    parser.add_argument(
+        "--dataset-jsonl",
+        type=Path,
+        default=None,
+        help="Path to compiled v2 Arrow JSONL file when --suite compiled.",
     )
     parser.add_argument(
         "--split",
         default="dev",
         help="AppWorld held-out split (dev, test_normal, test_challenge). train is rejected.",
     )
-    parser.add_argument("--max-tasks", type=int, default=2, help="Number of base tasks (AppWorld) or synthetic tasks.")
+    parser.add_argument("--max-tasks", type=int, default=2, help="Number of base tasks (AppWorld) or compiled tasks.")
     parser.add_argument("--max-turns", type=int, default=16, help="Maximum REPL turns per episode.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic seed.")
     parser.add_argument(
@@ -178,14 +189,20 @@ def main() -> None:
     items: list[tuple[PerturbedTaskSpec, Callable[[], CodeWorldBackend]]] = []
     policy_factory: Callable[[PerturbedTaskSpec], PolicyBackend]
 
-    if args.suite == "synthetic":
-        syn_tasks = generate_synthetic_dataset(num_tasks=args.max_tasks, seed=args.seed, split="eval")
-        syn_by_id = {t.perturbed_spec.task_id: t for t in syn_tasks}
-        for t in syn_tasks:
+    if args.suite == "compiled":
+        if args.dataset_jsonl is None or not args.dataset_jsonl.is_file():
+            raise FileNotFoundError(
+                f"--dataset-jsonl must point to an existing compiled JSONL file; got {args.dataset_jsonl!r}"
+            )
+        rows = load_arrow_jsonl(args.dataset_jsonl)[: args.max_tasks]
+        compiled_tasks = [CompiledTaskSpec.model_validate_json(row.spec_json) for row in rows]
+        compiled_by_id = {t.task_id: t for t in compiled_tasks}
+        for t in compiled_tasks:
+            p_spec = compiled_spec_to_perturbed_task_spec(t)
             items.append(
                 (
-                    t.perturbed_spec,
-                    lambda task=t: build_synthetic_world(task, user_sim_backend=user_backend),
+                    p_spec,
+                    lambda task=t: build_compiled_world(task, user_sim_backend=user_backend),
                 )
             )
         if args.policy_backend == "openai":
@@ -196,7 +213,14 @@ def main() -> None:
             )
             policy_factory = lambda _spec: policy_client  # noqa: E731
         else:
-            policy_factory = lambda spec: ScriptedPolicyBackend(syn_by_id[spec.task_id].oracle_code_turns)  # noqa: E731
+
+            def _mock_compiled_policy(spec: PerturbedTaskSpec) -> PolicyBackend:
+                task_obj = compiled_by_id[spec.task_id]
+                if task_obj.oracle_code_turns:
+                    return ScriptedPolicyBackend(task_obj.oracle_code_turns)
+                return _make_mock_appworld_policy(spec)
+
+            policy_factory = _mock_compiled_policy
     else:
         data_root = resolve_appworld_data_root(args.data_root)
         specs = build_appworld_ul_benchmark(

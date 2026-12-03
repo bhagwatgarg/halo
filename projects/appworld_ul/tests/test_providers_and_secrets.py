@@ -28,7 +28,6 @@ from projects.appworld_ul.compiler.secrets import (
     resolve_secret,
 )
 from projects.appworld_ul.scripts.run_eval import _resolve_local_endpoints
-from projects.appworld_ul.synthetic.paraphraser import NebiusParaphraser
 from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
 from projects.appworld_ul.user_sim.simulator import LocalVLLMUserBackend, OpenAICompatibleUserBackend
 
@@ -45,7 +44,7 @@ _PERSONAL_PATH_RE = re.compile(r"(?:/home/|/Users/)[A-Za-z0-9._-]+/")
 
 
 def test_zero_hardcoded_urls_models_and_personal_paths_in_project() -> None:
-    prod_dirs = ("compiler", "synthetic", "user_sim", "appworld_ul", "scripts", "eval", "metrics", "scaffold")
+    prod_dirs = ("compiler", "user_sim", "appworld_ul", "scripts", "eval", "metrics", "scaffold")
     prod_files: list[Path] = [PROJECT_ROOT / "halo_env.py"]
     for d in prod_dirs:
         prod_files.extend(sorted((PROJECT_ROOT / d).rglob("*.py")))
@@ -158,7 +157,6 @@ def test_providers_yaml_catalog_roles_overrides_and_keyless_eval() -> None:
     assert llm.model == resolve_provider_config("world_codegen").model
     assert LocalVLLMUserBackend().base_url.endswith(":8001/v1")
     assert OpenAICompatibleUserBackend().model == resolve_provider_config("user_sim").model
-    assert NebiusParaphraser().model == resolve_provider_config("paraphraser", provider="nebius").model
 
 
 def test_provider_env_overrides_and_secret_repr_redaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

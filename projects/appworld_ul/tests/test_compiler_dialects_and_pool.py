@@ -6,11 +6,6 @@ from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_worl
 from projects.appworld_ul.compiler.perturbations import apply_perturbations
 from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.prose import OfflineTemplateLLM, hydrate_db_prose_6b
-from projects.appworld_ul.compiler.reference_worlds import (
-    build_clinic_ops_world,
-    build_deskops_studio_world,
-    build_logistics_dispatch_world,
-)
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import (
     ALL_API_MESSINESS,
@@ -27,6 +22,11 @@ from projects.appworld_ul.compiler.schema import (
     WorldIR,
 )
 from projects.appworld_ul.compiler.workflows import compile_task_plan
+from projects.appworld_ul.tests.fixtures.reference_worlds import (
+    build_clinic_ops_world,
+    build_deskops_studio_world,
+    build_logistics_dispatch_world,
+)
 
 
 def _matrix_world(

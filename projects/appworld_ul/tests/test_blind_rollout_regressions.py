@@ -13,7 +13,6 @@ from projects.appworld_ul.compiler.perturbations import (
     apply_perturbations,
 )
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
-from projects.appworld_ul.compiler.reference_worlds import build_deskops_studio_world
 from projects.appworld_ul.compiler.runtime import WorldRuntime, _answers_equal
 from projects.appworld_ul.compiler.schema import (
     AppIR,
@@ -32,6 +31,7 @@ from projects.appworld_ul.metrics.scoring import score_episode
 from projects.appworld_ul.scaffold.protocol import SYSTEM_PROMPT_TEMPLATE
 from projects.appworld_ul.scaffold.repl import EnvironmentEvalResult, EpisodeTrace
 from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
+from projects.appworld_ul.tests.fixtures.reference_worlds import build_deskops_studio_world
 from projects.appworld_ul.user_sim.knowledge import (
     InfeasibilitySpec,
     PerturbedTaskSpec,

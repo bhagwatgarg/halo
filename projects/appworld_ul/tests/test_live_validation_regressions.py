@@ -32,7 +32,7 @@ from projects.appworld_ul.compiler.schema import (
     WorldIR,
 )
 from projects.appworld_ul.compiler.workflows import WorkflowCompileError, compile_task_plan
-from projects.appworld_ul.scripts.validate_live_pipeline import _run_usersim_sanity_checks
+from projects.appworld_ul.scripts.generate_phase2_dataset import _run_phase2_usersim_checks
 from projects.appworld_ul.user_sim.knowledge import ConfirmationRule, KnowledgeItem, PerturbedTaskSpec
 from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend
 
@@ -533,7 +533,7 @@ def test_validate_live_pipeline_preserves_partial_usersim_results_on_budget_exce
     backend = OpenAICompatibleUserBackend(provider="nebius", api_key="dummy-key", budget=budget, max_retries=0)
     funnel = PipelineFunnelMetrics()
 
-    results = _run_usersim_sanity_checks([c1_task, c0_task], backend, funnel)
+    results = _run_phase2_usersim_checks([c1_task, c0_task], backend, funnel)
     assert len(results) == 1
     assert results[0]["check"] == "C1_evidence_and_approval"
     assert results[0]["ok"] is True

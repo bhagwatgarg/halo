@@ -23,12 +23,6 @@ from projects.appworld_ul.compiler.perturbations import PerturbationConflictErro
 from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import OfflineTemplateLLM, hydrate_db_prose_6b, write_prompt_6a
-from projects.appworld_ul.compiler.reference_worlds import (
-    build_clinic_ops_world,
-    build_deskops_studio_world,
-    build_logistics_dispatch_world,
-    compile_reference_suite,
-)
 from projects.appworld_ul.compiler.runtime import (
     WorldRuntime,
     compiled_spec_to_perturbed_task_spec,
@@ -65,6 +59,12 @@ from projects.appworld_ul.halo_env import (
     EPISODE_SLICES_KEY,
     AppWorldULStepDriver,
     AppWorldULSyntheticEnvironment,
+)
+from projects.appworld_ul.tests.fixtures.reference_worlds import (
+    build_clinic_ops_world,
+    build_deskops_studio_world,
+    build_logistics_dispatch_world,
+    compile_reference_suite,
 )
 from projects.appworld_ul.tests.test_submission_hygiene import (
     test_halo_core_and_competition_manifests_untouched as _check_halo_and_manifests_untouched,

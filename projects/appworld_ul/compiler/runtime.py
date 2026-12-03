@@ -17,6 +17,16 @@ from typing import Any, Literal
 
 from projects.appworld_ul.compiler.emitter import CompiledApp, CompiledWorld, compile_world, is_api_error_result
 from projects.appworld_ul.compiler.pool import CompiledAppPool
+from projects.appworld_ul.compiler.sandbox import (
+    _API_DOCS_DOCS,
+    _ISOLATED_EXEC,
+    _SUPERVISOR_DOCS,
+    _BoundedOutputBuffer,
+    _build_safe_builtins,
+    _ExecutionTimeoutError,
+    _make_sandbox_print,
+    _validate_synthetic_ast,
+)
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec
 from projects.appworld_ul.metrics.scoring import EpisodeScore, score_episode
 from projects.appworld_ul.scaffold.protocol import normalize_completion_status
@@ -27,16 +37,6 @@ from projects.appworld_ul.scaffold.repl import (
     EnvironmentEvalResult,
     EpisodeTrace,
     ExecutionResult,
-)
-from projects.appworld_ul.synthetic.world import (
-    _API_DOCS_DOCS,
-    _ISOLATED_EXEC,
-    _SUPERVISOR_DOCS,
-    _BoundedOutputBuffer,
-    _build_safe_builtins,
-    _ExecutionTimeoutError,
-    _make_sandbox_print,
-    _validate_synthetic_ast,
 )
 from projects.appworld_ul.user_sim.knowledge import (
     ConfirmationRule,
@@ -1115,6 +1115,28 @@ class WorldRuntime(CodeWorldBackend):
                 self._compiled_world.close()
                 self._compiled_world = None
                 self._closed = True
+
+
+def build_compiled_world(
+    spec: str | dict[str, Any] | CompiledTaskSpec,
+    *,
+    user_sim_backend: UserSimulatorBackend | None = None,
+    user_sim_mode: Literal["stub", "local_vllm", "openai_compatible"] = "stub",
+    user_sim_kwargs: dict[str, Any] | None = None,
+    timeout_seconds: float = 10.0,
+    max_output_chars: int = 32_768,
+    max_interactions: int = 1000,
+) -> WorldRuntime:
+    """Construct a ``WorldRuntime`` from a ``CompiledTaskSpec``, dict, or JSON string."""
+    return WorldRuntime.from_spec_json(
+        spec,
+        user_sim_backend=user_sim_backend,
+        user_sim_mode=user_sim_mode,
+        user_sim_kwargs=user_sim_kwargs,
+        timeout_seconds=timeout_seconds,
+        max_output_chars=max_output_chars,
+        max_interactions=max_interactions,
+    )
 
 
 def _coerce_compiled_spec(raw: str | dict[str, Any] | CompiledTaskSpec) -> CompiledTaskSpec:

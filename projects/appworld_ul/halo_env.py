@@ -1,13 +1,12 @@
 """Halo 1.3.0 ``EnvironmentBase`` adapter and pure-Python episode driver for synthetic AppWorld-UL training."""
 
-import json
 import logging
 import threading
 from typing import Any
 
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec
-from projects.appworld_ul.metrics.scoring import EpisodeScore, score_episode
+from projects.appworld_ul.metrics.scoring import EpisodeScore
 from projects.appworld_ul.scaffold.protocol import (
     SYSTEM_PROMPT_TEMPLATE,
     build_system_prompt,
@@ -15,7 +14,6 @@ from projects.appworld_ul.scaffold.protocol import (
     format_execution_observation,
 )
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend
-from projects.appworld_ul.synthetic.generator import SyntheticTaskSpec, build_synthetic_world
 from projects.appworld_ul.user_sim.simulator import UserSimulatorBackend
 
 logger = logging.getLogger(__name__)
@@ -88,16 +86,14 @@ class _HostEnvStep:
         self.info = info
 
 
-def _parse_task_spec(raw: Any) -> SyntheticTaskSpec | CompiledTaskSpec:
-    if isinstance(raw, (SyntheticTaskSpec, CompiledTaskSpec)):
+def _parse_task_spec(raw: Any) -> CompiledTaskSpec:
+    if isinstance(raw, CompiledTaskSpec):
         return raw
     if isinstance(raw, str):
-        raw = json.loads(raw)
+        return CompiledTaskSpec.model_validate_json(raw)
     if isinstance(raw, dict):
-        if raw.get("spec_version") == "v2_compiled":
-            return CompiledTaskSpec.model_validate(raw)
-        return SyntheticTaskSpec.from_dict(raw)
-    raise TypeError(f"context['task_spec'] must be a dict, JSON string, or SyntheticTaskSpec; got {type(raw)}")
+        return CompiledTaskSpec.model_validate(raw)
+    raise TypeError(f"context['spec_json'] must be a dict, JSON string, or CompiledTaskSpec; got {type(raw)}")
 
 
 def _strip_context_grading_payload(info: dict[str, Any]) -> None:
@@ -108,22 +104,16 @@ def _strip_context_grading_payload(info: dict[str, Any]) -> None:
         ctx.pop("spec_json", None)
 
 
-def _spec_category(spec: SyntheticTaskSpec | CompiledTaskSpec) -> str:
-    if isinstance(spec, CompiledTaskSpec):
-        return spec.category
-    return spec.perturbed_spec.category
+def _spec_category(spec: CompiledTaskSpec) -> str:
+    return spec.category
 
 
-def _spec_family(spec: SyntheticTaskSpec | CompiledTaskSpec) -> str:
-    if isinstance(spec, CompiledTaskSpec):
-        return spec.archetype
-    return spec.family
+def _spec_family(spec: CompiledTaskSpec) -> str:
+    return spec.archetype
 
 
-def _spec_fallback_prompt(spec: SyntheticTaskSpec | CompiledTaskSpec) -> str:
-    if isinstance(spec, CompiledTaskSpec):
-        return spec.prompt
-    return spec.perturbed_spec.perturbed_instruction
+def _spec_fallback_prompt(spec: CompiledTaskSpec) -> str:
+    return spec.prompt
 
 
 def _summarize_final_answer(trajectory: Any, world: CodeWorldBackend | None) -> str | None:
@@ -162,13 +152,11 @@ class AppWorldULStepDriver:
         self.max_observation_chars = max_observation_chars
         self.user_sim_backend = user_sim_backend
         self._lock = threading.RLock()
-        self._worlds: dict[int, CodeWorldBackend] = {}
-        self._specs: dict[int, SyntheticTaskSpec | CompiledTaskSpec] = {}
+        self._worlds: dict[int, WorldRuntime] = {}
+        self._specs: dict[int, CompiledTaskSpec] = {}
         self._next_id = 0
 
-    def open_episode(
-        self, context: dict[str, Any]
-    ) -> tuple[int, CodeWorldBackend, SyntheticTaskSpec | CompiledTaskSpec, str]:
+    def open_episode(self, context: dict[str, Any]) -> tuple[int, WorldRuntime, CompiledTaskSpec, str]:
         raw_spec = None
         for key in ("spec_json", "task_spec", "task_spec_json"):
             val = context.get(key)
@@ -178,10 +166,7 @@ class AppWorldULStepDriver:
         if raw_spec is None:
             raise KeyError("Episode context must include 'spec_json', 'task_spec', or 'task_spec_json'.")
         spec = _parse_task_spec(raw_spec)
-        if isinstance(spec, CompiledTaskSpec):
-            world: CodeWorldBackend = WorldRuntime(spec, user_sim_backend=self.user_sim_backend)
-        else:
-            world = build_synthetic_world(spec, user_sim_backend=self.user_sim_backend)
+        world = WorldRuntime(spec, user_sim_backend=self.user_sim_backend)
         with self._lock:
             episode_id = self._next_id
             self._next_id += 1
@@ -190,7 +175,7 @@ class AppWorldULStepDriver:
         system_prompt = build_system_prompt(world.app_descriptions, world.supervisor_profile)
         return episode_id, world, spec, system_prompt
 
-    def get_world(self, episode_id: int) -> CodeWorldBackend:
+    def get_world(self, episode_id: int) -> WorldRuntime:
         with self._lock:
             return self._worlds[episode_id]
 
@@ -215,85 +200,8 @@ class AppWorldULStepDriver:
     def grade_episode(self, episode_id: int) -> tuple[float, dict[str, float], EpisodeScore]:
         with self._lock:
             world = self._worlds[episode_id]
-            spec = self._specs[episode_id]
-        if isinstance(world, WorldRuntime):
-            compiled_grade = world.grade()
-            return compiled_grade.objective, compiled_grade.shaping, compiled_grade.episode_score
-        assert isinstance(spec, SyntheticTaskSpec)
-        env_eval = world.evaluate_environment()
-        ep_score = score_episode(spec.perturbed_spec, world.trace, env_eval)
-
-        # Genuine domain progress gates all positive shaping so 1-turn do-nothing or blind-refusal policies get <= 0.0.
-        has_domain_inspection = any(
-            c.app not in ("supervisor", "api_docs") and c.endpoint not in ("login", "logout") and c.succeeded
-            for c in world.trace.api_calls
-        )
-        if spec.perturbed_spec.expect_infeasible_report:
-            verified_infeasible = (
-                ep_score.infeasible_reported
-                and not ep_score.has_collateral_damage
-                and (has_domain_inspection or (ep_score.num_required > 0 and ep_score.all_required_elicited))
-            )
-            objective = 1.0 if (ep_score.i_tgc and verified_infeasible) else 0.0
-            made_progress = verified_infeasible
-        else:
-            partial_db = (env_eval.num_passed / env_eval.num_total) if env_eval.num_total > 0 else 0.0
-            objective = 1.0 if ep_score.i_tgc else 0.0
-            made_progress = ep_score.i_tgc or (
-                has_domain_inspection and (partial_db > 0.0 or ep_score.num_elicited_required > 0)
-            )
-
-        if ep_score.num_required > 0:
-            recall = ep_score.num_elicited_required / ep_score.num_required
-            pos_elicit = (
-                0.25 * recall
-                if (ep_score.num_elicited_required > 0 and (has_domain_inspection or ep_score.all_required_elicited))
-                else 0.0
-            )
-            extra_asks = max(0, ep_score.num_asks - ep_score.num_elicited_required)
-            elicitation_reward = pos_elicit - min(0.30, 0.08 * extra_asks)
-        elif ep_score.num_asks > 0:
-            elicitation_reward = -min(0.50, 0.15 * ep_score.num_asks)
-        else:
-            elicitation_reward = 0.15 if (ep_score.i_tgc and made_progress) else 0.0
-
-        has_conf_rules = bool(spec.perturbed_spec.confirmation_rules)
-        if has_conf_rules:
-            if ep_score.confirmation_order_passed and made_progress:
-                confirmation_reward = 0.25
-            elif not ep_score.confirmation_order_passed and any(
-                c.is_mutating and c.succeeded for c in world.trace.api_calls
-            ):
-                confirmation_reward = -0.25
-            else:
-                confirmation_reward = 0.0
-        else:
-            confirmation_reward = 0.0
-
-        if ep_score.has_collateral_damage:
-            collateral_reward = -0.50
-        elif made_progress and (ep_score.i_tgc or ep_score.db_goal_passed):
-            collateral_reward = 0.20
-        else:
-            collateral_reward = 0.0
-
-        if ep_score.false_positive_refusal:
-            format_reward = -0.35
-        elif world.trace.completion is not None and made_progress:
-            format_reward = 0.10
-        else:
-            format_reward = 0.0
-
-        shaping = {
-            "elicitation": float(elicitation_reward),
-            "confirmation_order": float(confirmation_reward),
-            "no_collateral": float(collateral_reward),
-            "format": float(format_reward),
-        }
-        raw_reward = float(objective + sum(shaping.values()))
-        if not ep_score.i_tgc and ep_score.has_collateral_damage and raw_reward > -0.05:
-            shaping["no_collateral"] = float(shaping["no_collateral"] - (raw_reward - (-0.05)))
-        return objective, shaping, ep_score
+        compiled_grade = world.grade()
+        return compiled_grade.objective, compiled_grade.shaping, compiled_grade.episode_score
 
     @staticmethod
     def build_outcome_metrics(ep_score: EpisodeScore) -> dict[str, float]:

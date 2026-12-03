@@ -14,7 +14,6 @@ from projects.appworld_ul.compiler.distribution import (
     ALL_PERTURBATION_OPS,
     SYNTHETIC_DOMAIN_CATALOG,
     Phase2DistributionScheduler,
-    build_wave1_stress_schedule,
     compute_pairwise_coverage_report,
     verify_compiled_zero_appworld_overlap,
 )
@@ -40,12 +39,6 @@ from projects.appworld_ul.compiler.prose import (
     prompt_contains_write_literal,
     repair_prompt_identifiers,
     write_prompt_6a,
-)
-from projects.appworld_ul.compiler.reference_worlds import (
-    build_clinic_ops_world,
-    build_deskops_studio_world,
-    build_logistics_dispatch_world,
-    compile_reference_suite,
 )
 from projects.appworld_ul.compiler.runtime import WorldRuntime, compiled_spec_to_perturbed_task_spec
 from projects.appworld_ul.compiler.schema import (
@@ -76,6 +69,12 @@ from projects.appworld_ul.compiler.workflows import (
 )
 from projects.appworld_ul.halo_env import AppWorldULStepDriver
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
+from projects.appworld_ul.tests.fixtures.reference_worlds import (
+    build_clinic_ops_world,
+    build_deskops_studio_world,
+    build_logistics_dispatch_world,
+    compile_reference_suite,
+)
 from projects.appworld_ul.tests.test_providers_and_secrets import _PERSONAL_PATH_RE
 from projects.appworld_ul.user_sim.simulator import DeterministicMockUserBackend
 
@@ -610,10 +609,6 @@ def test_part_b_scheduler_coverage_ratios_and_zero_appworld_overlap() -> None:
     bp_payload = json.loads((PROJECT_ROOT / "configs" / "domain_blueprints_v1.json").read_text(encoding="utf-8"))
     bps = [blueprint_to_domain_grounding(c) for c in bp_payload["blueprints"]]
 
-    w1 = build_wave1_stress_schedule(seed=2025)
-    assert len(w1) == 4
-    assert all(w.source_mode == "synthetic" for w in w1)
-
     sched_a = Phase2DistributionScheduler(seed=2025, synthetic_ratio=0.80, blueprints=bps)
     sched_b = Phase2DistributionScheduler(seed=2025, synthetic_ratio=0.80, blueprints=bps)
     batch_a = sched_a.schedule_batch(10, tasks_per_world=5)
@@ -631,6 +626,7 @@ def test_part_b_scheduler_coverage_ratios_and_zero_appworld_overlap() -> None:
     assert sum(1 for w in batch_a if w.world_features["require_prose_embedded"]) == 3
 
     wfs_seen = {s.archetype for w in batch_a for s in w.task_slots}
+    assert {"W5_temporal_arithmetic", "W6_container_lifecycle", "W7_prose_extraction_action"} <= wfs_seen
     assert wfs_seen == set(ALL_WORKFLOW_ARCHETYPES)
     ops_seen = {
         op
@@ -645,6 +641,7 @@ def test_part_b_scheduler_coverage_ratios_and_zero_appworld_overlap() -> None:
         for w in batch_a
         for s in w.task_slots
     }
+    assert {2, 3} <= budgets_seen
     assert budgets_seen == {0, 1, 2, 3}
 
     # Verify pairwise coverage report & overlap checker on compiled reference tasks

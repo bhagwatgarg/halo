@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from projects.appworld_ul.compiler.reference_worlds import compile_reference_suite
 from projects.appworld_ul.compiler.runtime import WorldRuntime, export_arrow_jsonl, load_arrow_jsonl
 from projects.appworld_ul.compiler.schema import ArrowTaskRow
 from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment
+from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 from projects.appworld_ul.user_sim.simulator import (
     LocalVLLMUserBackend,
     OpenAICompatibleUserBackend,

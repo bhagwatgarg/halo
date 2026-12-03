@@ -9,11 +9,11 @@ from projects.appworld_ul.compiler.perturbations import (
     corrupt_identifier_realistic,
 )
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
-from projects.appworld_ul.compiler.reference_worlds import build_deskops_studio_world, compile_reference_suite
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import ALL_WORKFLOW_ARCHETYPES, PlanStepIR, TaskPlanIR
 from projects.appworld_ul.compiler.workflows import compile_task_plan
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
+from projects.appworld_ul.tests.fixtures.reference_worlds import build_deskops_studio_world, compile_reference_suite
 
 
 def test_all_eight_workflows_and_thirteen_ul_operators_end_to_end() -> None:

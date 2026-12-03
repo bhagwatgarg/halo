@@ -12,7 +12,7 @@ from projects.appworld_ul.compiler.prose import (
     phrase_knowledge_6c,
     write_prompt_6a,
 )
-from projects.appworld_ul.compiler.reference_worlds import build_deskops_studio_world, compile_reference_suite
+from projects.appworld_ul.tests.fixtures.reference_worlds import build_deskops_studio_world, compile_reference_suite
 
 
 def test_structural_blindness_on_call_6a_and_call_6b() -> None:

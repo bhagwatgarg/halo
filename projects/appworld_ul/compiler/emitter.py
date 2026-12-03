@@ -25,6 +25,22 @@ from projects.appworld_ul.compiler.schema import (
     ValidatorRule,
     WorldIR,
 )
+from projects.appworld_ul.compiler.schema_helpers import (
+    extract_pk_arg as _extract_pk_arg,
+)
+from projects.appworld_ul.compiler.schema_helpers import (
+    find_state_machine as _find_state_machine_ir,
+)
+from projects.appworld_ul.compiler.schema_helpers import (
+    get_pk_column,
+    is_mutating_endpoint,
+    parse_iso_datetime,
+    resolve_blob_target_table,
+    resolve_membership_fk_target,
+    resolve_table_ref,
+    validator_capacity_column,
+    validator_target_ref,
+)
 
 _SQL_TYPE_MAP: dict[str, str] = {
     "str": "TEXT",
@@ -35,16 +51,6 @@ _SQL_TYPE_MAP: dict[str, str] = {
     "bool": "INTEGER",
 }
 
-_MUTATING_ENDPOINT_KINDS = frozenset(
-    {
-        "create",
-        "update",
-        "delete",
-        "state_transition",
-        "batch_from_collection",
-    }
-)
-
 _UNGUARDED_READ_KINDS = frozenset(
     {
         "list_paginated",
@@ -53,15 +59,6 @@ _UNGUARDED_READ_KINDS = frozenset(
         "aggregate_compute",
     }
 )
-
-
-def _extract_pk_arg(args: dict[str, Any], primary_key: str) -> Any:
-    """Return the primary key value without treating integer ``0`` as missing."""
-    for key in (primary_key, "record_id", "id"):
-        val = args.get(key)
-        if val is not None and val != "":
-            return val
-    return None
 
 
 class CompiledApiError(ValueError):
@@ -97,14 +94,6 @@ def _normalize_kwargs(kwargs: dict[str, Any], aliases: dict[str, str]) -> dict[s
         if canon not in out:
             out[canon] = v
     return out
-
-
-def resolve_table_ref(world_ir: WorldIR, ref: str, default_app: str) -> tuple[str, str]:
-    """Resolve ``'table'`` or ``'app.table'`` into ``(app_name, table_name)``."""
-    if "." in ref:
-        app_name, table_name = ref.split(".", 1)
-        return app_name, table_name
-    return default_app, ref
 
 
 def is_api_error_result(res: Any) -> bool:
@@ -368,7 +357,7 @@ class CompiledWorld:
 
     def _generate_id(self, app_name: str, table_name: str, prefix: str = "") -> str:
         tbl = self._table_ir(app_name, table_name)
-        pk_col = next(c for c in tbl.columns if c.name == tbl.primary_key)
+        pk_col = get_pk_column(tbl)
         key = (app_name, table_name)
         self._id_counters[key] = self._id_counters.get(key, 1000) + 1
         seq = self._id_counters[key]
@@ -492,7 +481,7 @@ class CompiledWorld:
     def _delete_row(self, app_name: str, table_name: str, pk_val: Any) -> None:
         tbl = self._table_ir(app_name, table_name)
         phys = self._phys(app_name, table_name)
-        pk_col = next(c for c in tbl.columns if c.name == tbl.primary_key)
+        pk_col = get_pk_column(tbl)
         self.conn.execute(
             f"DELETE FROM {_quote_ident(phys)} WHERE {_quote_ident(tbl.primary_key)} = ?",
             [_coerce_for_sqlite(pk_col, pk_val)],
@@ -513,7 +502,7 @@ class CompiledWorld:
                 val = row_ctx.get(v.field)
                 if val is None:
                     continue
-                t_app, t_tbl = resolve_table_ref(self.world_ir, v.target_table or table_name, app_name)
+                t_app, t_tbl = validator_target_ref(self.world_ir, v, app_name, table_name)
                 t_ir = self._table_ir(t_app, t_tbl)
                 t_col = v.target_column or t_ir.primary_key
                 hits = self._fetch_rows(t_app, t_tbl, where={t_col: val})
@@ -528,9 +517,9 @@ class CompiledWorld:
                 val = row_ctx.get(v.field)
                 if val is None:
                     raise CompiledApiError("ERR_MISSING_DATETIME", 400, f"Missing datetime field {v.field!r}.")
-                dt = _parse_iso_dt(str(val))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=world_now_dt.tzinfo)
+                dt = parse_iso_datetime(str(val), default_tz=world_now_dt.tzinfo)
+                if dt is None:
+                    dt = _parse_iso_dt(str(val))
                 if dt <= world_now_dt:
                     raise CompiledApiError(
                         "ERR_PAST_DATETIME",
@@ -550,14 +539,14 @@ class CompiledWorld:
                     )
             elif v.kind in ("budget_lte_limit", "qty_lte_stock"):
                 amt = float(row_ctx[v.field])
-                t_app, t_tbl = resolve_table_ref(self.world_ir, v.target_table or table_name, app_name)
+                t_app, t_tbl = validator_target_ref(self.world_ir, v, app_name, table_name)
                 t_ir = self._table_ir(t_app, t_tbl)
                 lookup_val = row_ctx.get(v.lookup_field or v.field)
                 lookup_col = v.target_column or t_ir.primary_key
                 hits = self._fetch_rows(t_app, t_tbl, where={lookup_col: lookup_val})
                 if not hits:
                     raise CompiledApiError("ERR_FK_NOT_FOUND", 404, f"Target row {lookup_val!r} missing in {t_tbl}.")
-                cap_col = v.compare_field or ("remaining" if v.kind == "budget_lte_limit" else "stock")
+                cap_col = validator_capacity_column(v)
                 cap = float(hits[0][cap_col])
                 if amt > cap:
                     err_code = "ERR_BUDGET_EXCEEDED" if v.kind == "budget_lte_limit" else "ERR_OUT_OF_STOCK"
@@ -1067,11 +1056,7 @@ class CompiledWorld:
 
     def _compile_endpoint(self, app_obj: CompiledApp, ep: EndpointIR) -> None:
         aliases = self._build_endpoint_aliases(app_obj, ep)
-        is_mutating = ep.kind in _MUTATING_ENDPOINT_KINDS
-        if ep.kind == "collection_membership" and ep.membership_spec is not None:
-            is_mutating = ep.membership_spec.action != "list"
-        if ep.kind == "blob_store" and ep.blob_spec is not None:
-            is_mutating = ep.blob_spec.action not in ("list_path", "read")
+        is_mutating = is_mutating_endpoint(ep)
         doc = self._build_api_doc(app_obj, ep, is_mutating)
 
         def endpoint_fn(**raw_kwargs: Any) -> Any:
@@ -1308,7 +1293,7 @@ class CompiledWorld:
                         row_data[col.name] = self.world_ir.owner_profile.email
                     else:
                         row_data[col.name] = col.default
-                pk_col_ir = next(c for c in tbl.columns if c.name == tbl.primary_key)
+                pk_col_ir = get_pk_column(tbl)
                 if pk_col_ir.col_type == "int":
                     row_data[tbl.primary_key] = int(row_data[tbl.primary_key])
                 for sm in table_sms:
@@ -1417,11 +1402,9 @@ class CompiledWorld:
         return self._format_success(result_payload)
 
     def _find_state_machine(self, app_ir: AppIR, ep: EndpointIR) -> StateMachineIR:
-        for sm in app_ir.state_machines:
-            if ep.state_machine and sm.name == ep.state_machine:
-                return sm
-            if not ep.state_machine and sm.table == ep.table:
-                return sm
+        sm = _find_state_machine_ir(app_ir, ep)
+        if sm is not None:
+            return sm
         raise CompiledApiError("ERR_MISSING_STATE_MACHINE", 500, f"No StateMachineIR bound to {ep.name!r}.")
 
     def _exec_state_transition(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
@@ -1613,33 +1596,16 @@ class CompiledWorld:
         ):
             if val is None:
                 continue
-            if (
-                override_tbl
-                and "." not in override_tbl
-                and (app_obj.app_name, override_tbl) not in self.table_map
-                and col_map[fk_col_name].foreign_key
-            ):
-                fk_ref = col_map[fk_col_name].foreign_key
-            elif override_tbl and "." not in override_tbl and (app_obj.app_name, override_tbl) not in self.table_map:
-                matches = [(a_n, t_n) for (a_n, t_n) in self.table_map if t_n == override_tbl]
-                fk_ref = f"{matches[0][0]}.{matches[0][1]}" if len(matches) == 1 else override_tbl
-            else:
-                fk_ref = override_tbl or col_map[fk_col_name].foreign_key
-            if not fk_ref:
+            target = resolve_membership_fk_target(
+                self.world_ir,
+                app_obj.app_name,
+                col_map[fk_col_name],
+                override_tbl,
+                table_map=self.table_map,
+            )
+            if target is None:
                 continue
-            if "." in fk_ref:
-                parts = fk_ref.split(".")
-                if len(parts) == 3:
-                    t_app, t_tbl, t_col = parts
-                elif (parts[0], parts[1]) in self.table_map:
-                    t_app, t_tbl = parts[0], parts[1]
-                    t_col = self._table_ir(t_app, t_tbl).primary_key
-                else:
-                    t_app, t_tbl = app_obj.app_name, parts[0]
-                    t_col = parts[1]
-            else:
-                t_app, t_tbl = app_obj.app_name, fk_ref
-                t_col = self._table_ir(t_app, t_tbl).primary_key
+            t_app, t_tbl, t_col = target
             hits = self._fetch_rows(t_app, t_tbl, where={t_col: val})
             if not hits:
                 raise CompiledApiError(
@@ -1794,8 +1760,15 @@ class CompiledWorld:
                         400,
                         f"Target table {target_table!r} is not allowed for attachments.",
                     )
-                t_app, t_tbl = resolve_table_ref(self.world_ir, target_table, app_obj.app_name)
-                t_ir = self._table_ir(t_app, t_tbl)
+                t_app, t_tbl, t_ir, _ = resolve_blob_target_table(
+                    self.world_ir,
+                    app_obj.app_name,
+                    spec,
+                    target_table=target_table,
+                    table_map=self.table_map,
+                )
+                if t_ir is None:
+                    raise CompiledApiError("ERR_UNKNOWN_TABLE", 400, f"Unknown table {t_app}.{t_tbl}.")
                 if not self._fetch_rows(t_app, t_tbl, where={t_ir.primary_key: target_id}):
                     raise CompiledApiError(
                         "ERR_FK_NOT_FOUND",

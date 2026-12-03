@@ -13,15 +13,13 @@ from typing import Any
 import pytest
 import yaml
 
-from projects.appworld_ul.appworld_ul.runtime import resolve_appworld_data_root
+from projects.appworld_ul.appworld_ul.runtime import load_held_out_task_ids, resolve_appworld_data_root
+from projects.appworld_ul.compiler.distribution import verify_compiled_zero_appworld_overlap
+from projects.appworld_ul.compiler.runtime import WorldRuntime, export_arrow_jsonl, load_arrow_jsonl
+from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec
 from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
-from projects.appworld_ul.synthetic.generator import (
-    SyntheticTaskSpec,
-    build_synthetic_world,
-    export_halo_grpo_jsonl,
-    generate_synthetic_dataset,
-)
+from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PROJECT_ROOT = REPO_ROOT / "projects" / "appworld_ul"
@@ -57,26 +55,26 @@ def _find_halo_env_classdef() -> ast.ClassDef:
 
 
 def test_grpo_yaml_keys_exist_in_halo_or_trl_configs() -> None:
-    """Verify grpo_synthetic_template.yaml keys align with Halo config dataclasses and TRL GRPO/Model keys."""
-    cfg = yaml.safe_load((PROJECT_ROOT / "configs/grpo_synthetic_template.yaml").read_text(encoding="utf-8"))
-    assert isinstance(cfg, dict)
-
+    """Verify GRPO YAML template keys align with Halo config dataclasses and TRL GRPO/Model keys."""
     halo_fields = _collect_halo_dataclass_fields()
-    assert "num_rollout_workers" not in cfg  # retired key in halo/configs/parser.py
-    assert cfg["environment_type"] == "appworld_ul_synthetic"
-    assert cfg["rewards"] == [{"source": "environment"}]
-    assert (cfg["per_device_train_batch_size"] * cfg["gradient_accumulation_steps"]) % cfg["num_generations"] == 0
-    assert cfg["per_device_eval_batch_size"] % cfg["num_generations"] == 0
-
     example_keys: set[str] = set()
     for p in (REPO_ROOT / "examples").rglob("*.yaml"):
         loaded = yaml.safe_load(p.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             example_keys.update(loaded.keys())
-
     known_keys = halo_fields | example_keys
-    unknown = sorted(set(cfg.keys()) - known_keys)
-    assert not unknown, f"Unknown keys in grpo_synthetic_template.yaml: {unknown}"
+
+    for fname in ("grpo_compiled_v2_template.yaml", "grpo_synthetic_template.yaml"):
+        cfg = yaml.safe_load((PROJECT_ROOT / "configs" / fname).read_text(encoding="utf-8"))
+        assert isinstance(cfg, dict)
+        assert "num_rollout_workers" not in cfg  # retired key in halo/configs/parser.py
+        assert cfg["environment_type"] == "appworld_ul_synthetic"
+        assert cfg["rewards"] == [{"source": "environment"}]
+        assert (cfg["per_device_train_batch_size"] * cfg["gradient_accumulation_steps"]) % cfg["num_generations"] == 0
+        assert cfg["per_device_eval_batch_size"] % cfg["num_generations"] == 0
+        assert "spec_json" in set(cfg["context_fields"])
+        unknown = sorted(set(cfg.keys()) - known_keys)
+        assert not unknown, f"Unknown keys in {fname}: {unknown}"
 
 
 def test_halo_env_class_ast_conforms_to_environment_base_hooks() -> None:
@@ -95,11 +93,11 @@ def test_halo_env_class_ast_conforms_to_environment_base_hooks() -> None:
 
 def test_bug01_sqlite_cross_thread_step_and_release_crash() -> None:
     """World opened in executor thread must step and release cleanly on another thread."""
-    tasks = generate_synthetic_dataset(num_tasks=5, seed=42, split="train")
+    tasks = compile_reference_suite(seed=42, split="train_synth")
     driver = AppWorldULStepDriver(max_turns=8)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         ep_id, _world, _spec, _sys = pool.submit(
-            driver.open_episode, {"task_spec": tasks[0].to_dict(include_oracle=False)}
+            driver.open_episode, {"spec_json": tasks[0].model_dump_json()}
         ).result()
     try:
         _obs, _done, _rew, info = driver.step_world(
@@ -107,8 +105,8 @@ def test_bug01_sqlite_cross_thread_step_and_release_crash() -> None:
             "```python\n"
             "prof = apis.supervisor.show_profile()\n"
             "creds = {c['account_name']: c for c in apis.supervisor.show_account_passwords()}\n"
-            "tok = apis.notice_board.login(username=prof['email'], password=creds['notice_board']['password'])['access_token']\n"
-            "print(apis.notice_board.list_notices(access_token=tok))\n"
+            "tok = apis.desk_mail.login(username=prof['email'], password=creds['desk_mail']['password'])['access_token']\n"
+            "print(apis.desk_mail.list_messages(access_token=tok))\n"
             "```",
         )
         assert "execution_error" not in info, f"Cross-thread SQLite error: {info.get('execution_error')}"
@@ -117,8 +115,8 @@ def test_bug01_sqlite_cross_thread_step_and_release_crash() -> None:
 
 
 def test_bug02_concurrent_redirect_stdout_bleed_and_corruption() -> None:
-    """Concurrent SyntheticCodeWorld.execute() calls must isolate stdout/stderr and preserve sys.stdout."""
-    tasks = generate_synthetic_dataset(num_tasks=5, seed=42, split="train")
+    """Concurrent WorldRuntime.execute() calls must isolate stdout/stderr and preserve sys.stdout."""
+    tasks = compile_reference_suite(seed=42, split="train_synth")
     orig_stdout = sys.stdout
     orig_stderr = sys.stderr
     b1 = threading.Barrier(2, timeout=2.0)
@@ -127,7 +125,7 @@ def test_bug02_concurrent_redirect_stdout_bleed_and_corruption() -> None:
     errors: list[BaseException] = []
 
     def run_world(label: str, task_idx: int, marker: str) -> None:
-        world = build_synthetic_world(tasks[task_idx])
+        world = WorldRuntime(tasks[task_idx])
         world._ns["_b1"] = b1
         world._ns["_b2"] = b2
         try:
@@ -161,18 +159,16 @@ def test_bug02_concurrent_redirect_stdout_bleed_and_corruption() -> None:
 
 
 def test_bug03_exported_jsonl_heterogeneous_arrow_schema(tmp_path: Path) -> None:
-    """Exported GRPO JSONL must have Arrow-compatible homogeneous column and nested struct schemas."""
-    tasks = generate_synthetic_dataset(num_tasks=35, seed=42, split="train")
-    out_file = export_halo_grpo_jsonl(tasks, tmp_path / "train.jsonl")
+    """Exported v2 Arrow JSONL must have homogeneous flat primitive-string column schemas."""
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    out_file = export_arrow_jsonl(tasks, tmp_path / "train.jsonl", include_oracle=False)
     rows = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines()]
-
-    answer_types = {type(r["answer"]).__name__ for r in rows}
-    expected_types = {type(a["expected"]).__name__ for r in rows for a in r["task_spec"]["assertions"]}
-    where_schemas = {tuple(sorted((a["where"] or {}).keys())) for r in rows for a in r["task_spec"]["assertions"]}
-
-    assert len(answer_types) == 1, f"Heterogeneous row['answer'] types: {sorted(answer_types)}"
-    assert len(expected_types) == 1, f"Heterogeneous assertions[].expected types: {sorted(expected_types)}"
-    assert len(where_schemas) == 1, f"Heterogeneous assertions[].where schemas: {len(where_schemas)} variants"
+    expected_cols = set(ArrowTaskRow.model_fields.keys())
+    assert len(rows) == len(tasks)
+    for row in rows:
+        assert set(row.keys()) == expected_cols
+        for col, val in row.items():
+            assert isinstance(val, str), f"Heterogeneous column {col}={type(val)}"
 
 
 def test_bug04_train_grpo_wrapper_import_without_pythonpath(tmp_path: Path) -> None:
@@ -193,20 +189,16 @@ def test_bug04_train_grpo_wrapper_import_without_pythonpath(tmp_path: Path) -> N
 
 def test_bug11_do_nothing_agent_earns_high_shaping_reward() -> None:
     """Do-nothing completion on feasible normal task must not collect +0.85 shaping reward, and FP asks must be penalized."""
-    tasks = generate_synthetic_dataset(num_tasks=15, seed=42, split="train")
-    normal_task = next(t for t in tasks if t.perturbed_spec.category == "normal")
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    normal_task = next(t for t in tasks if t.category == "normal" and not t.perturbation.ops)
 
     env = AppWorldULSyntheticEnvironment(max_turns=8)
-    ids1, _ = env.reset(
-        [normal_task.perturbed_spec.perturbed_instruction], [{"task_spec": normal_task.to_dict(include_oracle=False)}]
-    )
+    ids1, _ = env.reset([normal_task.prompt], [{"spec_json": normal_task.model_dump_json()}])
     step1 = env.step(ids1, ["```python\napis.supervisor.complete_task(status='success')\n```"], [{}])[0]
     do_nothing_reward = step1.trajectory.total_reward
     env.cleanup(ids1)
 
-    ids2, _ = env.reset(
-        [normal_task.perturbed_spec.perturbed_instruction], [{"task_spec": normal_task.to_dict(include_oracle=False)}]
-    )
+    ids2, _ = env.reset([normal_task.prompt], [{"spec_json": normal_task.model_dump_json()}])
     step2 = env.step(
         ids2,
         [
@@ -226,51 +218,40 @@ def test_bug11_do_nothing_agent_earns_high_shaping_reward() -> None:
 
 
 def test_bug12_whitecircle_missing_final_answer_and_context_leak() -> None:
-    """Halo environment adapter must override _final_answer, declare system_prompt, and drop task_spec at grade."""
+    """Halo environment adapter must override _final_answer, declare system_prompt, and drop grading payloads at grade."""
     cls_def = _find_halo_env_classdef()
     methods = {n.name for n in cls_def.body if isinstance(n, ast.FunctionDef)}
     assigns = {t.id for n in cls_def.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
     halo_src = (PROJECT_ROOT / "halo_env.py").read_text(encoding="utf-8")
     assert "_final_answer" in methods
     assert "system_prompt" in assigns
-    assert "task_spec" in halo_src and '.pop("task_spec"' in halo_src
+    assert '.pop("spec_json"' in halo_src and '.pop("task_spec"' in halo_src
 
 
 def test_bug19_env_var_and_silent_overlap_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """resolve_appworld_data_root must honor APPWORLD_DATA_ROOT and overlap check must fail loud if data is absent."""
+    """resolve_appworld_data_root honors APPWORLD_DATA_ROOT, absent data fails loud, and overlap checker catches leaks."""
     monkeypatch.delenv("APPWORLD_ROOT", raising=False)
     monkeypatch.setenv("APPWORLD_DATA_ROOT", str(tmp_path))
     assert resolve_appworld_data_root() == tmp_path.resolve()
 
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "projects.appworld_ul.scripts.generate_synthetic_dataset",
-            "--num-tasks",
-            "7",
-            "--output",
-            str(tmp_path / "syn.jsonl"),
-            "--check-appworld-dev-overlap",
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode != 0, (
-        "generate_synthetic_dataset --check-appworld-dev-overlap silently passed with 0 dev tasks"
-    )
+    with pytest.raises(Exception, match="task directory"):
+        load_held_out_task_ids("dev", data_root=tmp_path)
+
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    clean_rep = verify_compiled_zero_appworld_overlap(tasks, ["Check your venmo balance and splitwise debt."])
+    assert clean_rep["clean"] is True
+    leaked_task = tasks[0].model_copy(update={"prompt": "Open spotify and venmo to pay the balance."})
+    leak_rep = verify_compiled_zero_appworld_overlap([leaked_task], [])
+    assert leak_rep["clean"] is False
+    assert leak_rep["forbidden_mentions"]
 
 
 def test_blind_infeasible_refusal_earns_nonpositive_reward() -> None:
     """A 1-turn blind infeasible refusal without inspecting domain APIs must earn <= 0.0 total reward."""
-    tasks = generate_synthetic_dataset(num_tasks=35, seed=42, split="train")
-    inf_task = next(t for t in tasks if t.perturbed_spec.category == "infeasible")
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    inf_task = next(t for t in tasks if t.verifier.expect_infeasible_report)
     env = AppWorldULSyntheticEnvironment(max_turns=8)
-    ids, _ = env.reset(
-        [inf_task.perturbed_spec.perturbed_instruction], [{"task_spec": inf_task.to_dict(include_oracle=False)}]
-    )
+    ids, _ = env.reset([inf_task.prompt], [{"spec_json": inf_task.model_dump_json()}])
     step = env.step(
         ids,
         [
@@ -283,11 +264,9 @@ def test_blind_infeasible_refusal_earns_nonpositive_reward() -> None:
 
 
 def test_sandbox_per_cell_timeout_and_bounded_output() -> None:
-    """AUDIT-BUG-22: SyntheticCodeWorld must enforce per-cell wall timeouts and bounded output capture."""
-    tasks = generate_synthetic_dataset(num_tasks=5, seed=42, split="train")
-    world = build_synthetic_world(tasks[0])
-    world.timeout_seconds = 0.1
-    world.max_output_chars = 400
+    """AUDIT-BUG-22: WorldRuntime must enforce per-cell wall timeouts and bounded output capture."""
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    world = WorldRuntime(tasks[0], timeout_seconds=0.1, max_output_chars=400)
     try:
         res_loop = world.execute("while True:\n    pass")
         assert res_loop.error is not None and "TimeoutError" in res_loop.error
@@ -301,11 +280,11 @@ def test_sandbox_per_cell_timeout_and_bounded_output() -> None:
 
 
 def test_exported_jsonl_recursive_arrow_schema_and_roundtrip(tmp_path: Path) -> None:
-    """Every nested key/type in exported JSONL must be homogeneous and round-trip cleanly into worlds."""
-    tasks = generate_synthetic_dataset(num_tasks=42, seed=42, split="train")
-    out_file = export_halo_grpo_jsonl(tasks, tmp_path / "train_70.jsonl")
-    rows = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines()]
-    assert len(rows) == 42
+    """Every key/type in exported v2 JSONL must be homogeneous and round-trip cleanly into WorldRuntime."""
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    out_file = export_arrow_jsonl(tasks, tmp_path / "train_v2.jsonl", include_oracle=False)
+    raw_rows = [json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines()]
+    assert len(raw_rows) == len(tasks)
 
     def _collect_schema(obj: Any, prefix: str, seen: dict[str, set[str]]) -> None:
         tname = type(obj).__name__
@@ -319,17 +298,21 @@ def test_exported_jsonl_recursive_arrow_schema_and_roundtrip(tmp_path: Path) -> 
                 _collect_schema(item, f"{prefix}[]", seen)
 
     schema_types: dict[str, set[str]] = {}
-    for row in rows:
+    for row in raw_rows:
         _collect_schema(row, "row", schema_types)
     mixed = {k: sorted(v) for k, v in schema_types.items() if len(v) > 1}
     assert not mixed, f"Mixed nested schemas in exported JSONL: {mixed}"
 
     # Verify round-trip infeasibility restoration and oracle execution.
-    for row, orig in zip(rows, tasks, strict=True):
-        rt = SyntheticTaskSpec.from_dict(row["task_spec"])
-        assert (rt.perturbed_spec.infeasibility is None) == (orig.perturbed_spec.infeasibility is None)
-    rt_spec = SyntheticTaskSpec.from_dict(rows[0]["task_spec"])
-    world = build_synthetic_world(rt_spec)
+    reloaded = load_arrow_jsonl(out_file)
+    for arrow_row, orig in zip(reloaded, tasks, strict=True):
+        rt = CompiledTaskSpec.model_validate_json(arrow_row.spec_json)
+        assert rt.verifier.expect_infeasible_report == orig.verifier.expect_infeasible_report
+        assert rt.oracle_code_turns == ()
+    rt_spec = CompiledTaskSpec.model_validate_json(reloaded[0].spec_json).model_copy(
+        update={"oracle_code_turns": tasks[0].oracle_code_turns}
+    )
+    world = WorldRuntime(rt_spec)
     try:
         tr = run_episode(world, ScriptedPolicyBackend(tasks[0].oracle_code_turns), max_turns=12)
         assert tr.env_eval.passed is True
@@ -338,19 +321,17 @@ def test_exported_jsonl_recursive_arrow_schema_and_roundtrip(tmp_path: Path) -> 
 
 
 def test_whitecircle_final_answer_and_context_cleanup() -> None:
-    """Host fallback mirrors _final_answer, system_prompt, and context task_spec scrubbing."""
-    tasks = generate_synthetic_dataset(num_tasks=10, seed=42, split="train")
+    """Host fallback mirrors _final_answer, system_prompt, and context spec_json scrubbing."""
+    tasks = compile_reference_suite(seed=42, split="train_synth")
     task = tasks[0]
     env = AppWorldULSyntheticEnvironment(max_turns=8)
     assert isinstance(env.system_prompt, str) and len(env.system_prompt) > 200
-    ids, _ = env.reset(
-        [task.perturbed_spec.perturbed_instruction], [{"task_spec": task.to_dict(include_oracle=False)}]
-    )
+    ids, _ = env.reset([task.prompt], [{"spec_json": task.model_dump_json()}])
     step = None
     for turn in task.oracle_code_turns:
         step = env.step(ids, [turn], [{}])[0]
     assert step is not None and step.done is True
     final_ans = env._final_answer(step.trajectory)
     assert isinstance(final_ans, str) and "status=success" in final_ans
-    assert "task_spec" not in step.trajectory.info["context"]
+    assert "spec_json" not in step.trajectory.info["context"]
     env.cleanup(ids)

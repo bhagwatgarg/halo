@@ -5,7 +5,6 @@ from pydantic import ValidationError
 
 from projects.appworld_ul.compiler.consistency import validate_world_ir
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, extract_records
-from projects.appworld_ul.compiler.reference_worlds import build_deskops_studio_world
 from projects.appworld_ul.compiler.schema import (
     AlsoUpdateRule,
     AppIR,
@@ -23,6 +22,7 @@ from projects.appworld_ul.compiler.schema import (
     ValidatorRule,
     WorldIR,
 )
+from projects.appworld_ul.tests.fixtures.reference_worlds import build_deskops_studio_world
 
 
 def _mini_world(

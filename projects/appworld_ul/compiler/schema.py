@@ -119,6 +119,19 @@ ALL_WORKFLOW_ARCHETYPES: tuple[WorkflowArchetype, ...] = (
     "W7_prose_extraction_action",
     "W8_readonly_analytical_qa",
 )
+APPWORLD_RESERVED_APPS: frozenset[str] = frozenset(
+    {
+        "amazon",
+        "gmail",
+        "phone",
+        "venmo",
+        "spotify",
+        "todoist",
+        "splitwise",
+        "simple_note",
+        "file_system",
+    }
+)
 
 
 class _StrictModel(BaseModel):

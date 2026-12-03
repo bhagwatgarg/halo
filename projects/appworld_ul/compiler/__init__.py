@@ -20,6 +20,7 @@ from projects.appworld_ul.compiler.providers import (
     resolve_provider_config,
 )
 from projects.appworld_ul.compiler.schema import (
+    APPWORLD_RESERVED_APPS,
     AggregateSpec,
     AlsoUpdateRule,
     ApiMessiness,
@@ -84,6 +85,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "APPWORLD_RESERVED_APPS",
     "AggregateSpec",
     "AlsoUpdateRule",
     "ApiMessiness",

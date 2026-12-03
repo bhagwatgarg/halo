@@ -12,8 +12,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from projects.appworld_ul.compiler.linter import lint_compiled_task  # noqa: E402
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate  # noqa: E402
-from projects.appworld_ul.compiler.reference_worlds import compile_reference_suite  # noqa: E402
 from projects.appworld_ul.compiler.runtime import export_arrow_jsonl, load_arrow_jsonl  # noqa: E402
+from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:

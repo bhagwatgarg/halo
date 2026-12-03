@@ -16,8 +16,6 @@ from projects.appworld_ul.appworld_ul.runtime import load_held_out_task_ids, res
 from projects.appworld_ul.compiler.distribution import (  # noqa: E402
     Phase2DistributionScheduler,
     build_realized_distribution_summary,
-    build_wave1_stress_schedule,
-    build_wave4_verify_schedule,
     compute_pairwise_coverage_report,
     compute_realized_distribution,
     verify_compiled_zero_appworld_overlap,
@@ -43,7 +41,6 @@ from projects.appworld_ul.compiler.proof_gate import run_proof_gate  # noqa: E40
 from projects.appworld_ul.compiler.prose import OpenAICompatibleLLM, hydrate_db_prose_6b  # noqa: E402
 from projects.appworld_ul.compiler.providers import (  # noqa: E402
     BudgetExceededError,
-    CallBudgetTracker,
     resolve_provider_config,
 )
 from projects.appworld_ul.compiler.runtime import (  # noqa: E402
@@ -54,6 +51,11 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.compiler.workflows import WorkflowCompileError, compile_task_plan  # noqa: E402
 from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment  # noqa: E402
+from projects.appworld_ul.scripts._cli_common import (  # noqa: E402
+    add_provider_and_budget_args,
+    load_budget_ledger,
+    make_tracker_from_ledger,
+)
 from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend  # noqa: E402
 
 DEFAULT_PHASE2_DIR = Path(__file__).resolve().parents[1] / ".cache" / "phase2_bughunt"
@@ -63,19 +65,13 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run Phase 2 scheduled AppWorld-UL v2 generation, live UserSim checks, and Halo/Arrow verification."
     )
-    parser.add_argument(
-        "--wave", default="wave1", help="Wave label (wave1 runs targeted stress schedule; others use t=2 scheduler)."
-    )
+    parser.add_argument("--wave", default="batch1", help="Batch/wave output subdirectory label.")
     parser.add_argument("--num-worlds", type=int, default=4, help="Number of worlds to generate.")
     parser.add_argument("--tasks-per-world", type=int, default=5, help="Task slots per world.")
     parser.add_argument(
         "--synthetic-ratio", type=float, default=0.80, help="Target fraction of purely synthetic worlds."
     )
-    parser.add_argument("--provider", default=None, help="Provider name from configs/providers.yaml.")
     parser.add_argument("--model", default=None, help="Override LLM model.")
-    parser.add_argument("--fallback-provider", default=None, help="Optional fallback provider override.")
-    parser.add_argument("--provider-config", type=Path, default=None, help="Optional providers.yaml override.")
-    parser.add_argument("--secrets-dir", type=str, default=None, help="Colon/comma-separated secrets dir list.")
     parser.add_argument(
         "--blueprints",
         type=Path,
@@ -91,35 +87,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--verify-halo-env", action="store_true", help="Run dry episodes through AppWorldULSyntheticEnvironment."
     )
-    parser.add_argument("--max-calls", type=int, default=350, help="Hard cumulative API call cap.")
     parser.add_argument(
         "--usersim-reserve-calls",
         type=int,
         default=15,
         help="Minimum calls reserved at the end of a wave for live UserSim sanity checks.",
     )
-    parser.add_argument("--max-total-tokens", type=int, default=1_500_000, help="Hard cumulative token cap.")
-    parser.add_argument("--max-cost-usd", type=float, default=1.50, help="Hard cumulative USD cap.")
     parser.add_argument("--max-attempts", type=int, default=3, help="Max repair attempts per WorldIR / TaskPlanIR.")
     parser.add_argument("--seed", type=int, default=2025, help="Deterministic RNG seed.")
     parser.add_argument("--split", default="train_phase2", help="Split tag written into generated tasks.")
-    parser.add_argument("--reset-ledger", action="store_true", help="Reset cumulative budget ledger before running.")
+    add_provider_and_budget_args(
+        parser,
+        default_max_calls=350,
+        default_max_total_tokens=1_500_000,
+        default_max_cost_usd=1.50,
+    )
     return parser.parse_args()
 
 
 def _load_ledger(path: Path, reset: bool) -> dict[str, Any]:
-    if not reset and path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return {
-        "cumulative": {
-            "calls": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "estimated_cost_usd": 0.0,
-        },
-        "waves": {},
-    }
+    return load_budget_ledger(path, reset=reset, extra_defaults={"waves": dict})
 
 
 def _load_existing_wave_records(out_dir: Path, *, exclude_wave: str) -> list[dict[str, Any]]:
@@ -482,14 +469,11 @@ def main() -> None:
     ledger = _load_ledger(ledger_path, reset=args.reset_ledger)
     cum = ledger["cumulative"]
 
-    budget = CallBudgetTracker(
+    budget = make_tracker_from_ledger(
+        ledger,
         max_calls=args.max_calls,
         max_total_tokens=args.max_total_tokens,
         max_cost_usd=args.max_cost_usd,
-        initial_calls=int(cum["calls"]),
-        initial_prompt_tokens=int(cum["prompt_tokens"]),
-        initial_completion_tokens=int(cum["completion_tokens"]),
-        initial_cost_usd=float(cum["estimated_cost_usd"]),
     )
 
     codegen_cfg = resolve_provider_config(
@@ -541,19 +525,14 @@ def main() -> None:
     all_bps = [blueprint_to_domain_grounding(c) for c in bp_payload.get("blueprints", [])]
 
     prior_records = _load_existing_wave_records(out_dir, exclude_wave=args.wave)
-    if args.wave == "wave1":
-        world_schedules = build_wave1_stress_schedule(seed=args.seed)[: args.num_worlds]
-    elif args.wave == "wave4_verify":
-        world_schedules = build_wave4_verify_schedule(seed=args.seed)[: args.num_worlds]
-    else:
-        scheduler = Phase2DistributionScheduler(
-            seed=args.seed + 1000,
-            synthetic_ratio=args.synthetic_ratio,
-            blueprints=all_bps,
-        )
-        if prior_records:
-            scheduler.observe_records(prior_records)
-        world_schedules = scheduler.schedule_batch(args.num_worlds, tasks_per_world=args.tasks_per_world)
+    scheduler = Phase2DistributionScheduler(
+        seed=args.seed + 1000,
+        synthetic_ratio=args.synthetic_ratio,
+        blueprints=all_bps,
+    )
+    if prior_records:
+        scheduler.observe_records(prior_records)
+    world_schedules = scheduler.schedule_batch(args.num_worlds, tasks_per_world=args.tasks_per_world)
 
     funnel = PipelineFunnelMetrics()
     pool = CompiledAppPool()

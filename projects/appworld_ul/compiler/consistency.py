@@ -12,9 +12,9 @@ from projects.appworld_ul.compiler.emitter import (
     compile_world,
     extract_records,
     is_api_error_result,
-    resolve_table_ref,
 )
 from projects.appworld_ul.compiler.schema import (
+    APPWORLD_RESERVED_APPS,
     AppIR,
     ColumnIR,
     EndpointIR,
@@ -23,20 +23,22 @@ from projects.appworld_ul.compiler.schema import (
     ValidatorRule,
     WorldIR,
 )
-
-APPWORLD_CANONICAL_NAMES: frozenset[str] = frozenset(
-    {
-        "spotify",
-        "venmo",
-        "amazon",
-        "gmail",
-        "phone",
-        "simple_note",
-        "splitwise",
-        "todoist",
-        "file_system",
-    }
+from projects.appworld_ul.compiler.schema_helpers import (
+    blob_write_auto_filled_columns,
+    build_table_map,
+    endpoints_for_state_machine,
+    find_state_machine,
+    membership_auto_filled_columns,
+    parse_foreign_key_ref,
+    parse_iso_datetime,
+    resolve_blob_target_table,
+    resolve_membership_target_ref,
+    resolve_table_ref,
+    validator_capacity_column,
+    validator_target_ref,
 )
+
+APPWORLD_CANONICAL_NAMES: frozenset[str] = APPWORLD_RESERVED_APPS
 
 APPWORLD_ALIAS_NAMES: frozenset[str] = frozenset(
     {
@@ -219,11 +221,7 @@ def _check_tables_fks_dates_owners(world_ir: WorldIR, report: ValidationReport) 
         for col in tbl.columns:
             if not col.foreign_key:
                 continue
-            parts = col.foreign_key.split(".")
-            if len(parts) == 2:
-                t_app, t_tbl, t_col = app_name, parts[0], parts[1]
-            else:
-                t_app, t_tbl, t_col = parts[0], parts[1], parts[2]
+            t_app, t_tbl, t_col = parse_foreign_key_ref(col.foreign_key, app_name)
             if (t_app, t_tbl) not in table_lookup:
                 report.add(
                     "MISSING_FK_TARGET_TABLE",
@@ -277,11 +275,9 @@ def _check_row_chronology(
     for col in tbl.columns:
         if col.col_type != "datetime":
             continue
-        dt = _parse_iso(row.get(col.name))
+        dt = parse_iso_datetime(row.get(col.name), default_tz=world_now_dt.tzinfo)
         if dt is None:
             continue
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=world_now_dt.tzinfo)
         parsed[col.name] = dt
         if col.name in _HISTORICAL_DATE_COLUMNS and dt > world_now_dt:
             report.add(
@@ -345,7 +341,7 @@ def _readable_columns_by_table(world_ir: WorldIR) -> dict[tuple[str, str], set[s
 
 def _check_read_visibility(world_ir: WorldIR, report: ValidationReport) -> None:
     readable = _readable_columns_by_table(world_ir)
-    table_lookup = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
+    table_lookup = build_table_map(world_ir)
 
     def require_readable(app_name: str, tbl_name: str, col_name: str, path: str) -> None:
         if not col_name:
@@ -406,7 +402,7 @@ def _check_validators_integrity(
     path: str,
     report: ValidationReport,
 ) -> None:
-    table_lookup = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
+    table_lookup = build_table_map(world_ir)
     src_ir = table_lookup.get((app.name, src_table))
     src_cols = {c.name for c in src_ir.columns} if src_ir else set()
 
@@ -434,7 +430,7 @@ def _check_validators_integrity(
             )
 
         if v.kind in ("fk_exists", "budget_lte_limit", "qty_lte_stock"):
-            t_app, t_tbl = resolve_table_ref(world_ir, v.target_table or src_table, app.name)
+            t_app, t_tbl = validator_target_ref(world_ir, v, app.name, src_table)
             t_ir = table_lookup.get((t_app, t_tbl))
             if t_ir is None:
                 report.add(
@@ -457,7 +453,7 @@ def _check_validators_integrity(
                     f"Validator {v.kind} lookup_field {src_table}.{v.lookup_field} missing.",
                 )
             if v.kind in ("budget_lte_limit", "qty_lte_stock"):
-                cap_col = v.compare_field or ("remaining" if v.kind == "budget_lte_limit" else "stock")
+                cap_col = validator_capacity_column(v)
                 if cap_col not in t_cols:
                     report.add(
                         "BAD_VALIDATOR_COMPARE_FIELD",
@@ -476,7 +472,7 @@ def _check_side_effect_integrity(
     path: str,
     report: ValidationReport,
 ) -> None:
-    table_lookup = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
+    table_lookup = build_table_map(world_ir)
     src_ir = table_lookup.get((app.name, src_table))
     src_cols = {c.name for c in src_ir.columns} if src_ir else set()
     src_col_map = {c.name: c for c in src_ir.columns} if src_ir else {}
@@ -716,36 +712,7 @@ def _verify_state_machine_static(world_ir: WorldIR, app: AppIR, sm: StateMachine
         )
 
 
-def _resolve_membership_target_table(
-    world_ir: WorldIR,
-    app: AppIR,
-    ref: str,
-) -> tuple[str, str] | None:
-    app_tables = {(a.name, t.name) for a in world_ir.apps for t in a.tables}
-    parts = [p.strip() for p in ref.split(".") if p.strip()]
-    if len(parts) == 1:
-        if (app.name, parts[0]) in app_tables:
-            return (app.name, parts[0])
-        matches = [(a.name, t.name) for a in world_ir.apps for t in a.tables if t.name == parts[0]]
-        return matches[0] if len(matches) == 1 else None
-    if len(parts) == 2:
-        if (parts[0], parts[1]) in app_tables:
-            return (parts[0], parts[1])
-        if (app.name, parts[0]) in app_tables:
-            t_ir = next(t for t in app.tables if t.name == parts[0])
-            if any(c.name == parts[1] for c in t_ir.columns):
-                return (app.name, parts[0])
-        return None
-    if len(parts) == 3 and (parts[0], parts[1]) in app_tables:
-        t_ir = next(t for a in world_ir.apps if a.name == parts[0] for t in a.tables if t.name == parts[1])
-        if any(c.name == parts[2] for c in t_ir.columns):
-            return (parts[0], parts[1])
-    return None
-
-
 def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationReport) -> None:
-    sm_by_name = {sm.name: sm for sm in app.state_machines}
-    sm_by_table = {sm.table: sm for sm in app.state_machines}
     sms_by_table: dict[str, list[StateMachineIR]] = defaultdict(list)
     for sm in app.state_machines:
         sms_by_table[sm.table].append(sm)
@@ -812,24 +779,15 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
                         )
                     for target_ref in (ms.container_target_table, ms.member_target_table):
                         if target_ref:
-                            resolved = _resolve_membership_target_table(world_ir, app, target_ref)
-                            if resolved is None or resolved == (app.name, ms.table):
+                            resolved = resolve_membership_target_ref(world_ir, app.name, target_ref)
+                            if resolved is None or resolved[:2] == (app.name, ms.table):
                                 report.add(
                                     "INVALID_MEMBERSHIP_SPEC",
                                     f"{path}.membership_spec",
                                     f"membership_spec target table {target_ref!r} must resolve to another existing table (not {ms.table!r}).",
                                 )
                     if ms.action == "add":
-                        auto_filled = {
-                            tbl.primary_key,
-                            ms.container_fk,
-                            ms.member_fk,
-                            tbl.owner_column,
-                            "created_at",
-                            "added_at",
-                            "updated_at",
-                            *ms.extra_fields,
-                        }
+                        auto_filled = membership_auto_filled_columns(tbl, ms)
                         for c in tbl.columns:
                             if c.name not in auto_filled and not c.nullable and c.default is None:
                                 report.add(
@@ -868,14 +826,7 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
                             f"blob_spec attachment_table {bs.attachment_table!r} missing from {app.name!r}.",
                         )
                     if bs.action == "write":
-                        auto_filled = {
-                            tbl.primary_key,
-                            bs.path_column,
-                            bs.content_column,
-                            tbl.owner_column,
-                            "created_at",
-                            "updated_at",
-                        }
+                        auto_filled = blob_write_auto_filled_columns(tbl, bs)
                         for c in tbl.columns:
                             if c.name not in auto_filled and not c.nullable and c.default is None:
                                 report.add(
@@ -940,7 +891,7 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
                             f"to {st_col.default!r} outside initial_states {sm.initial_states}.",
                         )
         if ep.kind == "state_transition":
-            sm = sm_by_name.get(ep.state_machine or "") or sm_by_table.get(ep.table)
+            sm = find_state_machine(app, ep)
             if sm is None:
                 report.add("UNWIRED_TRANSITION_ENDPOINT", path, f"state_transition {ep.name!r} has no StateMachineIR.")
                 continue
@@ -953,12 +904,7 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
                 )
 
     for sm in app.state_machines:
-        st_eps = [
-            ep
-            for ep in app.endpoints
-            if ep.kind == "state_transition"
-            and (ep.state_machine == sm.name or (not ep.state_machine and ep.table == sm.table))
-        ]
+        st_eps = endpoints_for_state_machine(app, sm, strict=True)
         has_generic = any(ep.action_name is None for ep in st_eps)
         wired_actions = {ep.action_name for ep in st_eps if ep.action_name}
         for tr in sm.transitions:
@@ -1021,9 +967,7 @@ def _prepare_smoke_transition_preconditions(
     world_now_dt = datetime.fromisoformat(cw.world_ir.world_now)
     for v in list(ep.validators) + list(tr.guards):
         if v.kind == "datetime_must_be_future":
-            dt = _parse_iso(row.get(v.field))
-            if dt is not None and dt.tzinfo is None:
-                dt = dt.replace(tzinfo=world_now_dt.tzinfo)
+            dt = parse_iso_datetime(row.get(v.field), default_tz=world_now_dt.tzinfo)
             if dt is None or dt <= world_now_dt:
                 row = cw._update_row(
                     app_name, sm.table, pk_val, {v.field: (world_now_dt + timedelta(days=2)).isoformat()}
@@ -1032,13 +976,13 @@ def _prepare_smoke_transition_preconditions(
             if float(row.get(v.field, 0.0)) > float(row.get(v.compare_field, 0.0)):
                 row = cw._update_row(app_name, sm.table, pk_val, {v.field: row[v.compare_field]})
         elif v.kind in ("budget_lte_limit", "qty_lte_stock"):
-            t_app, t_tbl = resolve_table_ref(cw.world_ir, v.target_table or sm.table, app_name)
+            t_app, t_tbl = validator_target_ref(cw.world_ir, v, app_name, sm.table)
             t_ir = cw._table_ir(t_app, t_tbl)
             lookup_val = row.get(v.lookup_field or v.field)
             lookup_col = v.target_column or t_ir.primary_key
             hits = cw._fetch_rows(t_app, t_tbl, where={lookup_col: lookup_val})
             if hits:
-                cap_col = v.compare_field or ("remaining" if v.kind == "budget_lte_limit" else "stock")
+                cap_col = validator_capacity_column(v)
                 needed = float(row.get(v.field, 0.0))
                 if float(hits[0].get(cap_col, 0.0)) < needed:
                     cw._update_row(t_app, t_tbl, hits[0][t_ir.primary_key], {cap_col: needed + 100.0})
@@ -1078,11 +1022,7 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
     # 1. State-machine runtime walk (every non-self transition, including guarded & side-effect) + rollback
     for app in world_ir.apps:
         for sm in app.state_machines:
-            st_eps = [
-                ep
-                for ep in app.endpoints
-                if ep.kind == "state_transition" and (ep.state_machine == sm.name or ep.table == sm.table)
-            ]
+            st_eps = endpoints_for_state_machine(app, sm, strict=False)
             if not st_eps:
                 continue
             tbl = next(t for t in app.tables if t.name == sm.table)
@@ -1246,17 +1186,7 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                         bad_args["path"] = "/docs/../secret"
                         bad_args["content"] = "bad"
                     elif action == "attach_to_record":
-                        tgt_tbl_trav = (
-                            ep.blob_spec.allowed_target_tables[0]
-                            if ep.blob_spec.allowed_target_tables
-                            else ep.blob_spec.table
-                        )
-                        tgt_ir_trav = next((t for t in app.tables if t.name == tgt_tbl_trav), None)
-                        pk_ir_trav = (
-                            next((c for c in tgt_ir_trav.columns if c.name == tgt_ir_trav.primary_key), None)
-                            if tgt_ir_trav is not None
-                            else None
-                        )
+                        _, tgt_tbl_trav, _, pk_ir_trav = resolve_blob_target_table(world_ir, app.name, ep.blob_spec)
                         bad_args["path"] = "/docs/../secret"
                         bad_args["target_table"] = tgt_tbl_trav
                         bad_args["target_id"] = _missing_fk_sentinel(pk_ir_trav, "__missing__")
@@ -1272,17 +1202,7 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                     if action == "attach_to_record":
                         blob_rows = cw._fetch_rows(app.name, ep.blob_spec.table)
                         if blob_rows:
-                            tgt_tbl = (
-                                ep.blob_spec.allowed_target_tables[0]
-                                if ep.blob_spec.allowed_target_tables
-                                else ep.blob_spec.table
-                            )
-                            tgt_ir = next((t for t in app.tables if t.name == tgt_tbl), None)
-                            pk_ir = (
-                                next((c for c in tgt_ir.columns if c.name == tgt_ir.primary_key), None)
-                                if tgt_ir is not None
-                                else None
-                            )
+                            _, tgt_tbl, _, pk_ir = resolve_blob_target_table(world_ir, app.name, ep.blob_spec)
                             errored_fk, unchanged_fk = _call_expect_error_and_rollback(
                                 cw,
                                 app.name,

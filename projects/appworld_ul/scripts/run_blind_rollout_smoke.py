@@ -35,6 +35,13 @@ from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     OpenAICompatiblePolicyBackend,
     run_episode,
 )
+from projects.appworld_ul.scripts._cli_common import (  # noqa: E402
+    add_provider_and_budget_args,
+    make_tracker_from_ledger,
+)
+from projects.appworld_ul.scripts._cli_common import (  # noqa: E402
+    load_budget_ledger as _shared_load_budget_ledger,
+)
 from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec  # noqa: E402
 from projects.appworld_ul.user_sim.simulator import (  # noqa: E402
     KnowledgeBoundedUserSimulator,
@@ -121,10 +128,6 @@ def parse_args() -> argparse.Namespace:
         default="user_sim",
         help="Role key from configs/providers.yaml for the UserSim backend.",
     )
-    parser.add_argument("--provider", default=None, help="Optional provider override (defaults to providers.yaml).")
-    parser.add_argument("--fallback-provider", default=None, help="Optional fallback provider override.")
-    parser.add_argument("--provider-config", type=Path, default=None, help="Optional providers.yaml path.")
-    parser.add_argument("--secrets-dir", type=str, default=None, help="Colon/comma-separated secrets dir list.")
     parser.add_argument(
         "--dataset-jsonl",
         type=Path,
@@ -151,11 +154,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-turns", type=int, default=12, help="Maximum REPL turns per episode.")
     parser.add_argument("--max-observation-chars", type=int, default=6000, help="Observation truncation limit.")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Gitignored output root.")
-    parser.add_argument("--max-cost-usd", type=float, default=0.50, help="Hard cumulative USD cap.")
-    parser.add_argument("--max-calls", type=int, default=600, help="Hard cumulative LLM call cap.")
-    parser.add_argument("--max-total-tokens", type=int, default=2_000_000, help="Hard cumulative token cap.")
-    parser.add_argument("--reset-ledger", action="store_true", help="Reset budget_ledger.json before starting.")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic seed for AppWorld-UL overlays.")
+    add_provider_and_budget_args(
+        parser,
+        default_max_calls=600,
+        default_max_total_tokens=2_000_000,
+        default_max_cost_usd=0.50,
+        provider_help="Optional provider override (defaults to providers.yaml).",
+        max_calls_help="Hard cumulative LLM call cap.",
+    )
     return parser.parse_args()
 
 
@@ -173,43 +180,7 @@ def load_firecrawl_domain_set(blueprints_path: Path = DEFAULT_BLUEPRINTS_PATH) -
 
 def load_budget_ledger(path: Path, *, reset: bool = False) -> dict[str, Any]:
     """Load persistent budget ledger JSON or initialize an empty ledger."""
-    if not reset and path.is_file():
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("cumulative"), dict):
-            data.setdefault("arms", {})
-            data.setdefault("runs", [])
-            return data
-    return {
-        "cumulative": {
-            "calls": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "estimated_cost_usd": 0.0,
-        },
-        "arms": {},
-        "runs": [],
-    }
-
-
-def make_tracker_from_ledger(
-    ledger: dict[str, Any],
-    *,
-    max_calls: int,
-    max_total_tokens: int,
-    max_cost_usd: float,
-) -> CallBudgetTracker:
-    """Create a ``CallBudgetTracker`` initialized with prior cumulative usage from ``ledger``."""
-    cum = ledger.get("cumulative") or {}
-    return CallBudgetTracker(
-        max_calls=max_calls,
-        max_total_tokens=max_total_tokens,
-        max_cost_usd=max_cost_usd,
-        initial_calls=int(cum.get("calls", 0)),
-        initial_prompt_tokens=int(cum.get("prompt_tokens", 0)),
-        initial_completion_tokens=int(cum.get("completion_tokens", 0)),
-        initial_cost_usd=float(cum.get("estimated_cost_usd", 0.0)),
-    )
+    return _shared_load_budget_ledger(path, reset=reset, extra_defaults={"arms": dict, "runs": list})
 
 
 def update_ledger_from_tracker(
