@@ -22,6 +22,7 @@ from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
     LLMClient,
+    ensure_required_verbatim_tokens_in_prompt,
     ensure_required_write_literals_in_prompt,
     extract_json_dict,
     hydrate_db_prose_6b,
@@ -369,7 +370,8 @@ _WORLD_IR_SYSTEM_MSG = (
     "5. Every AppIR MUST have 'login' plus 'list_paginated'/'get_by_id' covering all tables. If world_features.require_search_and_date is true, include at least one 'search' endpoint and set date_column on a list/search endpoint.\n"
     "6. Use ONE generic state_transition endpoint (action_name=null) per StateMachineIR so every non-self transition is callable. Every non-terminal state MUST reach a terminal state; terminal states MUST have NO outgoing non-self transitions. Every final state with NO outgoing transitions (e.g. 'paid', 'approved', 'completed', 'void', 'rejected') MUST be listed in terminal_states so DEADLOCK_STATE never fires.\n"
     "7. NEVER expose status_column in 'update' (always specify non-empty writable_fields omitting status_column), and OMIT status_column from 'create' required_fields/optional_fields/writable_fields so it auto-defaults cleanly to initial_states[0] without validators.\n"
-    "8. If world_features.require_prose_embedded is true, pick 1 communication/note table, include 'list_paginated', 'get_by_id', AND an 'update' (or 'state_transition') endpoint on that table (NOT create-only), set prose_columns=['body'], prose_target_column='body', prose_embedded_fields=[1-2 hidden field names present in columns], and put '<FILL_PROSE>' on >= 2 rows (while keeping valid values in those hidden columns). Otherwise leave prose_columns=[] and prose_embedded_fields=[]."
+    "8. If world_features.require_prose_embedded is true, pick 1 communication/note table, include 'list_paginated', 'get_by_id', AND an 'update' (or 'state_transition') endpoint on that table (NOT create-only), set prose_columns=['body'], prose_target_column='body', prose_embedded_fields=[1-2 hidden field names present in columns], and put '<FILL_PROSE>' on >= 2 rows (while keeping valid values in those hidden columns). Otherwise leave prose_columns=[] and prose_embedded_fields=[].\n"
+    "9. Keep all seed_rows strings realistic and domain-natural; NEVER use synthetic/meta markers such as 'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', 'dummy_', 'fake_target', or '-alt1' suffixes."
 )
 
 _TASK_PLAN_SYSTEM_MSG = (
@@ -377,7 +379,7 @@ _TASK_PLAN_SYSTEM_MSG = (
     "(extra keys are FORBIDDEN).\n"
     "Exact TaskPlanIR fields:\n"
     "  plan_id (str), archetype (exact requested string), primary_apps (list[str]), target_table (str), target_pk (str PK value of the target row e.g. '1' or 'INV-101', NOT column name), "
-    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers and stating concrete non-status mutate static_args values explicitly, without UL hints), steps (list[PlanStepIR]).\n"
+    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers and stating concrete non-status mutate static_args values explicitly, without UL hints or meta labels such as 'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', or 'dummy_'), steps (list[PlanStepIR]).\n"
     "Exact PlanStepIR fields: {step_id, op, app, endpoint, table, params, depends_on}.\n"
     "Closed DSL step ops & exact params:\n"
     "  - login: app='<app>', params={}\n"
@@ -446,7 +448,20 @@ def _check_world_features_and_persona(
                 )
     if world_features.get("require_temporal_columns"):
         has_dt = any(
-            c.col_type == "datetime" and c.name not in ("created_at", "updated_at", "sent_at")
+            c.col_type == "datetime"
+            and c.name.strip().lower()
+            not in {
+                "created_at",
+                "updated_at",
+                "createdat",
+                "updatedat",
+                "created_time",
+                "updated_time",
+                "createdtime",
+                "updatedtime",
+                "sent_at",
+                "sentat",
+            }
             for a in world_ir.apps
             for t in a.tables
             for c in t.columns
@@ -805,6 +820,7 @@ def _finalize_with_prose_and_lint(
         preserve_tokens=preserve_toks,
     )
     prompt_text = ensure_required_write_literals_in_prompt(prompt_text, cand.coarse_prompt.required_write_literals)
+    prompt_text = ensure_required_verbatim_tokens_in_prompt(prompt_text, cand.coarse_prompt.required_verbatim_tokens)
 
     verifier_summary = {
         "expect_zero_mutations": cand.verifier.expect_zero_mutations,
@@ -963,6 +979,9 @@ def compile_world_and_tasks_pipeline(
                 )
                 shared_prompt = ensure_required_write_literals_in_prompt(
                     shared_prompt, c1_raw.coarse_prompt.required_write_literals
+                )
+                shared_prompt = ensure_required_verbatim_tokens_in_prompt(
+                    shared_prompt, c1_raw.coarse_prompt.required_verbatim_tokens
                 )
                 if funnel is not None:
                     funnel.prose_6a_attempted += 1

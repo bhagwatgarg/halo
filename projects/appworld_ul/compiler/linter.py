@@ -7,7 +7,7 @@ from typing import get_args
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches_banlist
 from projects.appworld_ul.compiler.prose import prompt_contains_write_literal
 from projects.appworld_ul.compiler.runtime import WorldRuntime
-from projects.appworld_ul.compiler.schema import CompiledTaskSpec, PerturbationOp, WorldIR
+from projects.appworld_ul.compiler.schema import CompiledTaskSpec, KnowledgePairSpec, PerturbationOp, WorldIR
 from projects.appworld_ul.compiler.workflows import extract_required_write_literals
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
 
@@ -43,6 +43,20 @@ _ABORT_GIVEAWAY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("complete_task(status='fail')", re.compile(r"complete_task\s*\(\s*status\s*=\s*['\"]fail['\"]", re.IGNORECASE)),
 )
+_PURPOSE_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("-alt<N>", re.compile(r"-alt\d+\b", re.IGNORECASE)),
+    ("Secondary Control", re.compile(r"\bsecondary\s+control\b", re.IGNORECASE)),
+    ("Priority Batch", re.compile(r"\bpriority\s+batch\b", re.IGNORECASE)),
+    ("Standard Archive", re.compile(r"\bstandard\s+archive\b", re.IGNORECASE)),
+    ("bulk_auto_", re.compile(r"bulk_auto_", re.IGNORECASE)),
+    ("auto-generated", re.compile(r"\bauto[-_\s]generated\b", re.IGNORECASE)),
+    ("decoy", re.compile(r"(?<![A-Za-z])decoy(?![A-Za-z])", re.IGNORECASE)),
+    ("dummy_", re.compile(r"(?<![A-Za-z])dummy_", re.IGNORECASE)),
+    ("fake_target", re.compile(r"fake_target", re.IGNORECASE)),
+    ("pert_", re.compile(r"(?<![A-Za-z])pert_", re.IGNORECASE)),
+    ("__twin_", re.compile(r"__twin_", re.IGNORECASE)),
+)
+_U2_GENERIC_KEYWORDS: frozenset[str] = frozenset({"partial", "recipient", "disambiguate"})
 
 
 def _contains_banned_appworld_token(text: str, banned: str) -> bool:
@@ -151,6 +165,93 @@ def _check_prose_embedded_fields(world_ir: WorldIR, report: LintReport) -> None:
                             "PROSE_EMBEDDED_FIELD_MISSING",
                             f"{app.name}.{tbl.name}[{idx}].{target_col} missing verbatim {ef}={val!r}.",
                         )
+
+
+def _check_purpose_leaks(
+    task: CompiledTaskSpec,
+    prompt: str,
+    post_6b_world_ir: WorldIR | None,
+    report: LintReport,
+) -> None:
+    for label, pat in _PURPOSE_LEAK_PATTERNS:
+        if pat.search(prompt):
+            report.add(
+                "PROMPT_PURPOSE_LEAK",
+                f"Prompt contains purpose-leaking marker {label!r}.",
+            )
+
+    worlds = [task.world_ir]
+    if post_6b_world_ir is not None and post_6b_world_ir is not task.world_ir:
+        worlds.append(post_6b_world_ir)
+    seen_hits: set[tuple[str, str, int, str, str]] = set()
+    for w_ir in worlds:
+        for app in w_ir.apps:
+            for tbl in app.tables:
+                for idx, row in enumerate(tbl.seed_rows):
+                    for col_name, val in row.items():
+                        if val is None:
+                            continue
+                        val_s = str(val)
+                        for label, pat in _PURPOSE_LEAK_PATTERNS:
+                            if pat.search(val_s):
+                                hit_key = (app.name, tbl.name, idx, str(col_name), label)
+                                if hit_key in seen_hits:
+                                    continue
+                                seen_hits.add(hit_key)
+                                report.add(
+                                    "DB_PURPOSE_LEAK",
+                                    f"DB cell {app.name}.{tbl.name}[{idx}].{col_name}={val_s!r} "
+                                    f"contains purpose-leaking marker {label!r}.",
+                                )
+
+
+def _extract_u2_partial_ref_token(task: CompiledTaskSpec) -> str | None:
+    u2_k: KnowledgePairSpec | None = next((k for k in task.k_allowed if k.item_id.endswith("__u2")), None)
+    if u2_k is None:
+        u2_k = next(
+            (
+                k
+                for k in task.k_allowed
+                if not k.is_confirmation
+                and ("partial" in k.question.lower() or "partial" in {kw.lower() for kw in k.match_keywords})
+            ),
+            None,
+        )
+    if u2_k is None:
+        return None
+    for pat in (
+        r"partial\s+(?:reference|ref|name|token)\s+['\"]([^'\"]+)['\"]",
+        r"['\"]([^'\"]+)['\"]\s+matches\s+(?:two|multiple)",
+    ):
+        m = re.search(pat, u2_k.question, re.IGNORECASE)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    surface_by_lower = {
+        str(t).strip().lower(): str(t).strip() for t in task.coarse_prompt.target_surface_terms if str(t).strip()
+    }
+    candidates = [
+        str(kw).strip()
+        for kw in u2_k.match_keywords
+        if str(kw).strip()
+        and str(kw).strip().lower() not in _U2_GENERIC_KEYWORDS
+        and " " not in str(kw).strip()
+        and _contains_token_boundary(u2_k.answer, str(kw).strip())
+    ]
+    for kw in candidates:
+        if kw.lower() in surface_by_lower:
+            return surface_by_lower[kw.lower()]
+    return candidates[0] if candidates else None
+
+
+def _check_u2_partial_ref_in_prompt(task: CompiledTaskSpec, prompt: str, report: LintReport) -> None:
+    if "U2_cross_app_partial_ref" not in task.perturbation.ops:
+        return
+    partial_tok = _extract_u2_partial_ref_token(task)
+    if not partial_tok or not _contains_token_boundary(prompt, partial_tok):
+        report.add(
+            "U2_MISSING_PARTIAL_REF",
+            f"Prompt omits U2 partial reference token {partial_tok!r} required for cross-app disambiguation.",
+        )
 
 
 def lint_compiled_task(
@@ -313,6 +414,10 @@ def lint_compiled_task(
                 "MISSING_REQUIRED_WRITE_LITERAL",
                 f"Prompt omits required write target literal {fld}={val!r}; blind agents cannot guess this value.",
             )
+
+    # 3d. Hard DB/prompt purpose-leak & U2 partial-ref presence gates
+    _check_purpose_leaks(task, prompt, post_6b_world_ir, report)
+    _check_u2_partial_ref_in_prompt(task, prompt, report)
 
     # 4. Re-run Oracle Sandbox #1 on the final prose-hydrated SQLite DB
     if rerun_oracle:

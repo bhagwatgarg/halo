@@ -176,6 +176,29 @@ def ensure_required_write_literals_in_prompt(
     return f"{text}{sep}{clause}".strip()
 
 
+def ensure_required_verbatim_tokens_in_prompt(
+    prompt: str,
+    required_verbatim_tokens: Sequence[str],
+) -> str:
+    """Ensure every non-empty token in ``required_verbatim_tokens`` appears verbatim in ``prompt``."""
+    text = str(prompt or "").strip()
+    text_lower = text.lower()
+    missing = list(
+        dict.fromkeys(
+            str(tok).strip()
+            for tok in required_verbatim_tokens
+            if str(tok).strip() and str(tok).strip().lower() not in text_lower
+        )
+    )
+    if not missing:
+        return text
+    ref_clause = f"Reference: {', '.join(missing)}."
+    if not text:
+        return ref_clause
+    sep = " " if text.endswith((".", "!", "?")) else ". "
+    return f"{text}{sep}{ref_clause}".strip()
+
+
 def extract_json_dict(content: str) -> dict[str, Any]:
     """Extract a JSON object dict from raw, ``<think>``-wrapped, or markdown-fenced LLM output."""
     text = strip_think_blocks(content or "")
@@ -593,6 +616,8 @@ def hydrate_db_prose_6b(world_ir: WorldIR, llm: LLMClient) -> WorldIR:
     sys_msg = (
         "You are Call 6B, a task-blind DB prose writer. Write concise realistic prose for the record's "
         "prose column, embedding all embedded_pairs values verbatim without altering any structured fields. "
+        "Never use meta or synthetic test phrasing such as 'auto-generated', 'secondary control', 'decoy', "
+        "'dummy', or synthetic benchmark labels. "
         'Output one JSON object ONLY: {"prose": "<text>"}.'
     )
     for app in hydrated.apps:
@@ -647,8 +672,9 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         "exact status/label text like 'broken', or exact numbers); NEVER replace required write values with vague "
         "placeholders such as 'at a fresh path', 'to a new value', or 'with updated policy content'. "
         "When goal_action describes processing a batch of multiple entities, keep plural batch phrasing coherent. "
-        "NEVER invent distinguishing hints, NEVER mention internal schema names, and NEVER append abort or blocker "
-        "meta-warnings (such as 'do not force an invalid state change' or 'if the live system blocks'). "
+        "NEVER invent distinguishing hints, NEVER mention internal schema names, NEVER use meta or synthetic labels "
+        "(such as 'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', 'dummy'), and "
+        "NEVER append abort or blocker meta-warnings (such as 'do not force an invalid state change' or 'if the live system blocks'). "
         'Output one JSON object ONLY: {"prompt": "<instruction text>"}.'
     )
     req_write_lits = list(coarse_prompt.required_write_literals)
@@ -678,7 +704,8 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         schema_identifiers=coarse_prompt.target_surface_terms,
         preserve_tokens=preserve,
     )
-    return ensure_required_write_literals_in_prompt(repaired, req_write_lits)
+    repaired = ensure_required_write_literals_in_prompt(repaired, req_write_lits)
+    return ensure_required_verbatim_tokens_in_prompt(repaired, coarse_prompt.required_verbatim_tokens)
 
 
 def phrase_knowledge_6c(
@@ -694,7 +721,8 @@ def phrase_knowledge_6c(
         "You are Call 6C, the post-freeze user-knowledge phraser. Given the frozen user prompt, verifier summary, "
         "and knowledge_items, lightly polish each item's question and answer for natural clarity while preserving "
         "every item_id, exact record ID, and exact numeric value verbatim. NEVER include internal compiler words "
-        "(such as ALLOWED_Q, PROHIBITED_Q, WorldIR, TaskPlanIR, or VerifierSpec). "
+        "(such as ALLOWED_Q, PROHIBITED_Q, WorldIR, TaskPlanIR, or VerifierSpec) or meta/synthetic phrasing "
+        "(such as 'auto-generated', 'secondary control', 'decoy', or 'dummy'). "
         'Output one JSON object ONLY: {"items": [{"item_id": "...", "question": "...", "answer": "..."}]}.'
     )
     payload = {

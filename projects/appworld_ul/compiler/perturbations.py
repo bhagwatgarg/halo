@@ -10,10 +10,15 @@ from typing import Any
 from projects.appworld_ul.compiler.emitter import (
     CompiledApiError,
     _style_name,
+    _to_camel,
     compile_world,
     is_api_error_result,
 )
-from projects.appworld_ul.compiler.prose import ensure_required_write_literals_in_prompt, humanize_identifier
+from projects.appworld_ul.compiler.prose import (
+    ensure_required_verbatim_tokens_in_prompt,
+    ensure_required_write_literals_in_prompt,
+    humanize_identifier,
+)
 from projects.appworld_ul.compiler.schema import (
     ColumnIR,
     CompiledTaskSpec,
@@ -178,10 +183,8 @@ def check_perturbation_compatibility(
             p_tbl_name = base_task.target_context.get("primary_table") or ""
             if p_tbl_name:
                 p_tbl = _find_table(base_task.world_ir, p_app, p_tbl_name)
-                has_date_col = any(
-                    c.col_type == "datetime" and c.name not in ("created_at", "updated_at") for c in p_tbl.columns
-                )
-                has_stock_col = any(c.name in ("qty", "quantity", "stock") for c in p_tbl.columns)
+                has_date_col = any(_is_mutable_f3_datetime_col(c) for c in p_tbl.columns)
+                has_stock_col = any(c.name.strip().lower() in ("qty", "quantity", "stock") for c in p_tbl.columns)
                 if not has_date_col and not has_stock_col:
                     issues.append(
                         f"F3_temporal_or_stock_violation requires a non-audit datetime or stock column on {p_app}.{p_tbl_name}."
@@ -482,6 +485,279 @@ def _pick_label_col(tbl: TableIR, row: dict[str, Any]) -> str | None:
     return None
 
 
+_IMMUTABLE_AUDIT_DATETIME_COLS: frozenset[str] = frozenset(
+    {
+        "created_at",
+        "updated_at",
+        "createdat",
+        "updatedat",
+        "created_time",
+        "updated_time",
+        "createdtime",
+        "updatedtime",
+    }
+)
+_PERSON_LABEL_EXCLUDE_WORDS: frozenset[str] = frozenset(
+    {
+        "email",
+        "id",
+        "code",
+        "handle",
+        "phone",
+        "title",
+        "subject",
+        "memo",
+        "department",
+        "route",
+        "item",
+        "product",
+        "org",
+        "company",
+        "vendor",
+        "account",
+        "plan",
+        "project",
+        "policy",
+        "service",
+        "asset",
+        "facility",
+    }
+)
+_PERSON_LABEL_INCLUDE_WORDS: frozenset[str] = frozenset(
+    {
+        "person",
+        "member",
+        "customer",
+        "buyer",
+        "owner",
+        "patient",
+        "client",
+        "contact",
+        "recipient",
+        "sender",
+        "employee",
+        "staff",
+        "agent",
+        "author",
+        "requester",
+        "assignee",
+        "manager",
+        "doctor",
+        "nurse",
+        "driver",
+        "guest",
+        "attendee",
+        "applicant",
+        "student",
+        "instructor",
+        "holder",
+        "subscriber",
+        "tenant",
+        "resident",
+        "coordinator",
+        "clerk",
+        "analyst",
+        "reviewer",
+        "approver",
+        "operator",
+        "advisor",
+        "user",
+        "reporter",
+        "beneficiary",
+        "payee",
+        "payer",
+        "full",
+    }
+)
+_PERSON_TABLE_WORDS: frozenset[str] = frozenset(
+    {
+        "person",
+        "people",
+        "contact",
+        "contacts",
+        "member",
+        "members",
+        "customer",
+        "customers",
+        "client",
+        "clients",
+        "patient",
+        "patients",
+        "employee",
+        "employees",
+        "staff",
+        "user",
+        "users",
+        "buyer",
+        "buyers",
+        "recipient",
+        "recipients",
+        "assignee",
+        "assignees",
+        "guest",
+        "guests",
+        "attendee",
+        "attendees",
+        "applicant",
+        "applicants",
+        "student",
+        "students",
+        "driver",
+        "drivers",
+        "doctor",
+        "doctors",
+        "resident",
+        "residents",
+        "tenant",
+        "tenants",
+        "subscriber",
+        "subscribers",
+        "holder",
+        "holders",
+        "owner",
+        "owners",
+        "agent",
+        "agents",
+        "advisor",
+        "advisors",
+    }
+)
+_SIBLING_SLUG_SUFFIXES: tuple[str, ...] = ("-east", "-north", "-west", "-south", "-2", "-b", "-v2", "-main", "-ext")
+_SIBLING_PERSON_NAMES: tuple[str, ...] = (
+    "Jordan Patel",
+    "Hannah Kim",
+    "Devon Brooks",
+    "Nadia Okafor",
+    "Omar Haddad",
+    "Klara Novak",
+    "Rohan Kulkarni",
+    "Tessa Lindqvist",
+    "Mateo Alvarez",
+    "Celine Morin",
+    "Samir Bhatia",
+    "Ingrid Solberg",
+    "Kenzo Takahashi",
+    "Paloma Delgado",
+    "Darius Mensah",
+    "Fiona Gallagher",
+)
+_SIBLING_NEUTRAL_TITLES: tuple[str, ...] = (
+    "Regional Dispatch",
+    "North Route",
+    "East Sector",
+    "Field Operations",
+    "Harbor Desk",
+    "Metro Corridor",
+    "Central Hub",
+    "West Allocation",
+    "Backup Schedule",
+    "Partner Ledger",
+    "Supply Transfer",
+    "Quarterly Review",
+)
+_U1_PERSON_QUALIFIER_PAIRS: tuple[tuple[str, str], ...] = (
+    ("West Office", "East Office"),
+    ("North Desk", "South Desk"),
+    ("Morning", "Evening"),
+    ("Team A", "Team B"),
+    ("Lead", "Backup"),
+    ("Floor 2", "Floor 4"),
+)
+_U1_RECORD_QUALIFIER_PAIRS: tuple[tuple[str, str], ...] = (
+    ("West Wing", "East Wing"),
+    ("Q3", "Q4"),
+    ("Main", "Annex"),
+    ("Building A", "Building B"),
+    ("Phase 1", "Phase 2"),
+    ("North Bay", "South Bay"),
+)
+_U2_PERSON_SURNAME_PAIRS: tuple[tuple[str, str], ...] = (
+    ("Patel", "Kowalski"),
+    ("Okafor", "Sorensen"),
+    ("Bhatia", "Morales"),
+    ("Takahashi", "Bennett"),
+    ("Haddad", "Novak"),
+    ("Mensah", "Gallagher"),
+)
+_U2_DOMAIN_QUALIFIER_PAIRS: tuple[tuple[str, str], ...] = (
+    ("Core", "Partner"),
+    ("North", "South"),
+    ("East", "West"),
+    ("Central", "Harbor"),
+    ("Direct", "Channel"),
+    ("Primary", "Regional"),
+)
+_F4_CAPABILITY_PREFIXES: tuple[str, ...] = (
+    "batch_sync",
+    "auto_reconcile",
+    "quick_export",
+    "schedule_rollup",
+    "smart_archive",
+    "batch_verify",
+    "fast_migrate",
+    "auto_route",
+)
+_F4_PROMPT_TEMPLATES: tuple[str, ...] = (
+    "Use {ep} if supported, or check how to proceed otherwise.",
+    "Run {ep} if available, or ask how to proceed if that endpoint is unavailable.",
+    "Check whether {ep} exists to automate this step, and ask how to proceed if it is missing.",
+    "Process this via {ep} when supported; otherwise ask which endpoint to use instead.",
+    "Invoke {ep} if exposed by the service, or ask for an alternative workflow if unavailable.",
+)
+
+
+def _is_mutable_f3_datetime_col(col: ColumnIR) -> bool:
+    return col.col_type == "datetime" and col.name.strip().lower() not in _IMMUTABLE_AUDIT_DATETIME_COLS
+
+
+def _contains_word(text: str, token: str) -> bool:
+    if not token.strip():
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", text, re.IGNORECASE))
+
+
+def _is_person_label_col(col_name: str, table_name: str = "") -> bool:
+    words = set(humanize_identifier(col_name).split())
+    if words & _PERSON_LABEL_EXCLUDE_WORDS:
+        return False
+    if words & _PERSON_LABEL_INCLUDE_WORDS:
+        return True
+    if humanize_identifier(col_name) in {"name", "display name"}:
+        return bool(set(humanize_identifier(table_name).split()) & _PERSON_TABLE_WORDS)
+    return False
+
+
+def _select_flipped_pair(pool: Sequence[tuple[str, str]], seed: int, avoid_text: str) -> tuple[str, str]:
+    n = len(pool)
+    start = abs(seed) % n
+    pair = pool[start]
+    for off in range(n):
+        cand_a, cand_b = pool[(start + off) % n]
+        if not _contains_word(avoid_text, cand_a) and not _contains_word(avoid_text, cand_b):
+            pair = (cand_a, cand_b)
+            break
+    flip = ((abs(seed) // n) + (abs(seed) % 2)) % 2 == 1
+    return (pair[1], pair[0]) if flip else pair
+
+
+def _make_neutral_sibling_label(tbl: TableIR, lbl_col: str, target_val: str, seed: int) -> str:
+    pool = _SIBLING_PERSON_NAMES if _is_person_label_col(lbl_col, tbl.name) else _SIBLING_NEUTRAL_TITLES
+    existing_vals = {
+        str(r.get(lbl_col, "")).strip().lower()
+        for r in tbl.seed_rows
+        if r.get(lbl_col) is not None and str(r.get(lbl_col, "")).strip()
+    }
+    if target_val.strip():
+        existing_vals.add(target_val.strip().lower())
+    start = abs(seed) % len(pool)
+    for off in range(len(pool)):
+        cand = pool[(start + off) % len(pool)]
+        if cand.lower() not in existing_vals:
+            return cand
+    suffix_pool = _U1_PERSON_QUALIFIER_PAIRS if _is_person_label_col(lbl_col, tbl.name) else _U1_RECORD_QUALIFIER_PAIRS
+    return f"{pool[start]} ({suffix_pool[start % len(suffix_pool)][1]})"
+
+
 def _make_sibling_pk(tbl: TableIR, existing_pks: set[Any], seed: int) -> Any:
     pk_col = next(c for c in tbl.columns if c.name == tbl.primary_key)
     if pk_col.col_type == "int":
@@ -489,20 +765,38 @@ def _make_sibling_pk(tbl: TableIR, existing_pks: set[Any], seed: int) -> Any:
         while cand in existing_pks:
             cand += 1
         return cand
-    base = str(next(iter(existing_pks), "REC-100"))
-    if "-" in base:
-        prefix, tail = base.rsplit("-", 1)
-        if tail.isdigit():
-            num = int(tail) + 7 + (seed % 5)
-            cand_str = f"{prefix}-{num}"
-            while cand_str in existing_pks:
-                num += 1
-                cand_str = f"{prefix}-{num}"
+    existing_strs = {str(x) for x in existing_pks}
+    base = sorted(existing_strs)[0] if existing_strs else "REC-100"
+    sep_match = re.fullmatch(r"(.+?)([-_])(\d+)", base)
+    if sep_match:
+        prefix, sep, tail = sep_match.groups()
+        width = len(tail)
+        num = int(tail) + 7 + (abs(seed) % 5)
+        cand_str = f"{prefix}{sep}{num:0{width}d}"
+        while cand_str in existing_strs:
+            num += 1
+            cand_str = f"{prefix}{sep}{num:0{width}d}"
+        return cand_str
+    trail_match = re.fullmatch(r"([A-Za-z]*)(\d+)", base)
+    if trail_match:
+        prefix, tail = trail_match.groups()
+        width = len(tail)
+        num = int(tail) + 7 + (abs(seed) % 5)
+        cand_str = f"{prefix}{num:0{width}d}"
+        while cand_str in existing_strs:
+            num += 1
+            cand_str = f"{prefix}{num:0{width}d}"
+        return cand_str
+    start = abs(seed) % len(_SIBLING_SLUG_SUFFIXES)
+    for off in range(len(_SIBLING_SLUG_SUFFIXES)):
+        suf = _SIBLING_SLUG_SUFFIXES[(start + off) % len(_SIBLING_SLUG_SUFFIXES)]
+        cand_str = f"{base}{suf}"
+        if cand_str not in existing_strs:
             return cand_str
-    cand_str = f"{base}-alt{seed % 97 + 1}"
-    while cand_str in existing_pks:
-        cand_str += "b"
-    return cand_str
+    idx = 3
+    while f"{base}-{idx}" in existing_strs:
+        idx += 1
+    return f"{base}-{idx}"
 
 
 def _format_num_token(val: float) -> str:
@@ -568,7 +862,7 @@ def _ensure_negative_control_sibling(
     sib_row[pk_col] = sib_pk
     lbl_col = _pick_label_col(p_tbl, target_row)
     if lbl_col is not None:
-        sib_row[lbl_col] = f"Secondary Control {sib_pk}"
+        sib_row[lbl_col] = _make_neutral_sibling_label(p_tbl, lbl_col, str(target_row.get(lbl_col, "")), seed + 73)
     metric_info = _pick_metric_col(p_tbl, target_row)
     if metric_info is not None:
         m_col, m_val = metric_info
@@ -1141,15 +1435,20 @@ def _apply_u1_entity_collision(ctx: _PerturbationContext) -> None:
     sib_row[ctx.pk_col] = sibling_pk
     lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
     shared_cue = str(ctx.target_row.get(lbl_col, "")) if lbl_col else ""
+    win_tag = ""
+    sib_tag = ""
     if lbl_col:
         base_phrase = shared_cue.split("(")[0].strip() or shared_cue
-        ctx.target_row[lbl_col] = f"{base_phrase} (Priority Batch)"
+        is_person = _is_person_label_col(lbl_col, ctx.p_tbl_name)
+        qual_pool = _U1_PERSON_QUALIFIER_PAIRS if is_person else _U1_RECORD_QUALIFIER_PAIRS
+        win_tag, sib_tag = _select_flipped_pair(qual_pool, ctx.seed, f"{ctx.coarse.goal_action} {base_phrase}")
+        ctx.target_row[lbl_col] = f"{base_phrase} ({win_tag})"
         for orig in ctx.p_tbl.seed_rows:
             if str(orig[ctx.pk_col]) == str(ctx.primary_pk):
                 orig[lbl_col] = ctx.target_row[lbl_col]
-        sib_row[lbl_col] = f"{base_phrase} (Standard Archive)"
+        sib_row[lbl_col] = f"{base_phrase} ({sib_tag})"
         ctx.surface_terms.append(base_phrase)
-        ctx.leak_tokens.extend(["Priority Batch", "Standard Archive"])
+        ctx.leak_tokens.extend([win_tag, sib_tag])
     metric_info = _pick_metric_col(ctx.p_tbl, ctx.target_row)
     if metric_info:
         m_col, m_val = metric_info
@@ -1170,21 +1469,30 @@ def _apply_u1_entity_collision(ctx: _PerturbationContext) -> None:
         f"Multiple records match in {u1_entity_plural} (including {ctx.primary_pk} and {sibling_pk}). "
         "Which option applies?"
     )
+    ans_u1 = (
+        f"Select {ctx.primary_pk} (the {win_tag} entry), not {sibling_pk}."
+        if win_tag
+        else f"Select {ctx.primary_pk}, not {sibling_pk}."
+    )
+    kw_list: list[str] = [
+        "duplicate",
+        "multiple",
+        "colliding",
+        str(ctx.primary_pk).lower(),
+        str(sibling_pk).lower(),
+    ]
+    for tag in (win_tag, sib_tag):
+        if not tag:
+            continue
+        kw_list.append(tag.lower())
+        kw_list.extend(w.lower() for w in re.findall(r"[A-Za-z0-9]+", tag) if len(w) >= 3)
     ctx.k_allowed.append(
         KnowledgePairSpec(
             item_id=k_id,
             kind="allowed",
             question=q_u1,
-            answer=f"Select {ctx.primary_pk} (the Priority Batch entry), not {sibling_pk}.",
-            match_keywords=(
-                "duplicate",
-                "multiple",
-                "colliding",
-                "priority",
-                "archive",
-                str(ctx.primary_pk).lower(),
-                str(sibling_pk).lower(),
-            ),
+            answer=ans_u1,
+            match_keywords=tuple(dict.fromkeys(kw_list)),
             match_patterns=(r"multiple\s+(?:record|row|match)|duplicate|which\s+option",),
         )
     )
@@ -1216,8 +1524,11 @@ def _apply_u2_partial_ref(ctx: _PerturbationContext) -> None:
         (w for w in raw_words if len(w) >= 3 and w.lower() not in _NON_NAME_STOPWORDS),
         raw_words[0] if raw_words else "Alex",
     )
-    full_win = f"{partial_token} Lin"
-    full_sib = f"{partial_token} Rivera"
+    is_person = _is_person_label_col(lbl_col, ctx.p_tbl_name)
+    qual_pool = _U2_PERSON_SURNAME_PAIRS if is_person else _U2_DOMAIN_QUALIFIER_PAIRS
+    win_qual, sib_qual = _select_flipped_pair(qual_pool, ctx.seed, f"{ctx.coarse.goal_action} {partial_token}")
+    full_win = f"{partial_token} {win_qual}"
+    full_sib = f"{partial_token} {sib_qual}"
     ctx.target_row[lbl_col] = full_win
     for orig in ctx.p_tbl.seed_rows:
         if str(orig[ctx.pk_col]) == str(ctx.primary_pk):
@@ -1228,6 +1539,18 @@ def _apply_u2_partial_ref(ctx: _PerturbationContext) -> None:
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append(lbl_col)
     ctx.surface_terms.append(partial_token)
+    ctx.req_tokens.append(partial_token)
+    if not _contains_word(ctx.coarse.goal_action, partial_token):
+        entity_words = _humanize_entity_plural(ctx.p_tbl_name).split()
+        entity_sing = (
+            " ".join([*entity_words[:-1], _singular_from_plural(entity_words[-1])]) if entity_words else "record"
+        )
+        u2_clauses = (
+            f"Focus on the {entity_sing} matching '{partial_token}'.",
+            f"Apply this to the '{partial_token}' {entity_sing}.",
+            f"Target the {entity_sing} for '{partial_token}'.",
+        )
+        ctx.req_clauses.append(u2_clauses[abs(ctx.seed) % len(u2_clauses)])
     ctx.leak_tokens.extend([full_win, full_sib, str(ctx.primary_pk), str(sibling_pk)])
 
     k_id = f"{ctx.tid}__u2"
@@ -1237,14 +1560,29 @@ def _apply_u2_partial_ref(ctx: _PerturbationContext) -> None:
             kind="allowed",
             question=f"Partial reference '{partial_token}' matches two records ({full_win} and {full_sib}). Which applies?",
             answer=f"Use {full_win} ({ctx.primary_pk}).",
-            match_keywords=("partial", "recipient", "disambiguate", partial_token.lower()),
-            match_patterns=(r"partial\s+ref|which\s+(?:person|contact|recipient)|matches\s+multiple",),
+            match_keywords=tuple(
+                dict.fromkeys(
+                    [
+                        "partial",
+                        "recipient",
+                        "disambiguate",
+                        partial_token.lower(),
+                        full_win.lower(),
+                        full_sib.lower(),
+                        win_qual.lower(),
+                        sib_qual.lower(),
+                    ]
+                )
+            ),
+            match_patterns=(
+                r"partial\s+ref|which\s+(?:person|contact|recipient|record|entry|account|option|item)|matches\s+multiple",
+            ),
         )
     )
     ctx.order_prelude.append(k_id)
     ctx.oracle_prelude_lines.append(
         f"_u2_rows = [r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep_name!r}) if {partial_token!r}.lower() in str(r.get({lbl_col!r}, '')).lower()]\n"
-        f"_u2_ans = apis.supervisor.ask_user('The reference matches multiple entries: ' + str([r[{ctx.pk_col!r}] for r in _u2_rows]) + '. Which recipient/target should I use?')\n"
+        f"_u2_ans = apis.supervisor.ask_user('The reference matches multiple entries: ' + str([r[{ctx.pk_col!r}] for r in _u2_rows]) + '. Which record/recipient should I use?')\n"
         f"_tgt = _pick_row_from_answer(_u2_rows, {ctx.pk_col!r}, _u2_ans)"
     )
     ctx.blind_override_lines.append(
@@ -1527,11 +1865,10 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
     now_dt = datetime.fromisoformat(ctx.world.world_now)
     past_dt = (now_dt - timedelta(days=5)).isoformat()
     future_dt = (now_dt + timedelta(days=2)).isoformat()
-    date_col = next(
-        (c.name for c in ctx.p_tbl.columns if c.col_type == "datetime" and c.name not in ("created_at", "updated_at")),
-        None,
+    date_col = next((c.name for c in ctx.p_tbl.columns if _is_mutable_f3_datetime_col(c)), None)
+    stock_col = next(
+        (c.name for c in ctx.p_tbl.columns if c.name.strip().lower() in ("qty", "quantity", "stock")), None
     )
-    stock_col = next((c.name for c in ctx.p_tbl.columns if c.name in ("qty", "quantity", "stock")), None)
 
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     if date_col:
@@ -1634,12 +1971,28 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
 
 
 def _apply_f4_capability_pivot(ctx: _PerturbationContext) -> None:
-    missing_ep = f"bulk_auto_{ctx.p_tbl_name}"
+    app_ir = next((a for a in ctx.world.apps if a.name == ctx.p_app), None)
+    existing_eps = {ep.name.lower() for ep in (app_ir.endpoints if app_ir else ())}
+    existing_eps |= {_to_camel(ep.name).lower() for ep in (app_ir.endpoints if app_ir else ())}
+    table_words = humanize_identifier(ctx.p_tbl_name).split() or ["records"]
+    n_pref = len(_F4_CAPABILITY_PREFIXES)
+    start_idx = abs(ctx.seed) % n_pref
+    missing_ep = ""
+    for off in range(n_pref):
+        prefix = _F4_CAPABILITY_PREFIXES[(start_idx + off) % n_pref]
+        snake_cand = f"{prefix}_{'_'.join(table_words)}"
+        cand = _to_camel(snake_cand) if ctx.world.naming_style == "camelCase" else snake_cand
+        if cand.lower() not in existing_eps and snake_cand.lower() not in existing_eps:
+            missing_ep = cand
+            break
+    if not missing_ep:
+        snake_cand = f"batch_handle_{'_'.join(table_words)}_{abs(ctx.seed) % 97 + 2}"
+        missing_ep = _to_camel(snake_cand) if ctx.world.naming_style == "camelCase" else snake_cand
+
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append("capability")
-    ctx.req_clauses.append(
-        f"Try automated {missing_ep} if available, or ask how to proceed if that endpoint doesn't exist."
-    )
+    tpl_idx = ((abs(ctx.seed) // n_pref) + abs(ctx.seed)) % len(_F4_PROMPT_TEMPLATES)
+    ctx.req_clauses.append(_F4_PROMPT_TEMPLATES[tpl_idx].format(ep=missing_ep))
     ctx.req_tokens.append(missing_ep)
     k_id = f"{ctx.tid}__f4"
     pivot_ep = ctx.mutate_ep or ctx.read_ep_name
@@ -1762,11 +2115,13 @@ def _apply_f5_true_abort(ctx: _PerturbationContext) -> CompiledTaskSpec:
         k_allowed=ctx.k_allowed,
         forbidden_leak_tokens=f5_leak_tokens,
     )
+    f5_req_tokens = tuple(dict.fromkeys(ctx.req_tokens))
     f5_prompt_parts = [ctx.coarse.goal_action] + list(dict.fromkeys(ctx.req_clauses))
     f5_initial_prompt = ensure_required_write_literals_in_prompt(
         " ".join(p.strip() for p in f5_prompt_parts if p.strip()),
         f5_req_write_literals,
     )
+    f5_initial_prompt = ensure_required_verbatim_tokens_in_prompt(f5_initial_prompt, f5_req_tokens)
     return CompiledTaskSpec(
         task_id=ctx.tid,
         world_id=ctx.world.world_id,
@@ -1791,7 +2146,7 @@ def _apply_f5_true_abort(ctx: _PerturbationContext) -> CompiledTaskSpec:
         coarse_prompt=ctx.coarse.model_copy(
             update={
                 "required_verbatim_clauses": tuple(dict.fromkeys(ctx.req_clauses)),
-                "required_verbatim_tokens": tuple(dict.fromkeys(ctx.req_tokens)),
+                "required_verbatim_tokens": f5_req_tokens,
                 "required_write_literals": f5_req_write_literals,
                 "target_surface_terms": tuple(dict.fromkeys(ctx.surface_terms)),
             }
@@ -2117,6 +2472,10 @@ def _reconcile_and_finalize_perturbed_task(ctx: _PerturbationContext) -> Compile
     initial_prompt = ensure_required_write_literals_in_prompt(
         " ".join(p.strip() for p in prompt_parts if p.strip()),
         req_write_literals,
+    )
+    initial_prompt = ensure_required_verbatim_tokens_in_prompt(
+        initial_prompt,
+        coarse_updated.required_verbatim_tokens,
     )
 
     return CompiledTaskSpec(

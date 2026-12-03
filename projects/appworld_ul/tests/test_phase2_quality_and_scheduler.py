@@ -1291,27 +1291,27 @@ def test_call_6a_write_literals_repair_and_softened_f3_f4_prose() -> None:
     assert "Checklist 1" in written_off
 
     # 2. If a live LLM drops write literals from 6A prose, deterministic repair restores them cleanly
+    f4_clause = f4_w6.coarse_prompt.required_verbatim_clauses[0]
+    f4_ep = f4_w6.coarse_prompt.required_verbatim_tokens[0]
+
     class _DroppingLLM:
         def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
             del system, user, json_mode
-            return json.dumps(
-                {
-                    "prompt": "Write a customs checklist into the dock vault store. Try automated bulk_auto_documents if available, or ask how to proceed if that endpoint doesn't exist."
-                }
-            )
+            return json.dumps({"prompt": f"Write a customs checklist into the dock vault store. {f4_clause}"})
 
     repaired_prompt = write_prompt_6a(f4_w6.coarse_prompt, _DroppingLLM())
     assert "/notes/customs.txt" in repaired_prompt
     assert "Checklist 1" in repaired_prompt
+    assert f4_ep in repaired_prompt
     cand_repaired = f4_w6.model_copy(update={"prompt": repaired_prompt})
     assert lint_compiled_task(cand_repaired, rerun_oracle=True).ok
 
     # 3. Verify softened F3 and F4 templates contain zero robotic boilerplate and pass ProofGate + Linter
     assert "Attempt automated" not in f4_w6.prompt
-    assert (
-        "Try automated bulk_auto_documents if available, or ask how to proceed if that endpoint doesn't exist."
-        in f4_w6.prompt
-    )
+    assert "Try automated" not in f4_w6.prompt
+    assert "bulk_auto_" not in f4_w6.prompt
+    assert f4_ep in f4_w6.prompt
+    assert f4_clause in f4_w6.prompt
     assert run_proof_gate(f4_w6).passed
     assert lint_compiled_task(f4_w6, rerun_oracle=True).ok
 

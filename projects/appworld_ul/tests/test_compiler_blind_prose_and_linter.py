@@ -103,9 +103,8 @@ def test_deterministic_leak_linter_catches_every_violation() -> None:
     assert not rep_drop.ok and any(i.code == "DROPPED_VERBATIM_TOKEN" for i in rep_drop.issues)
 
     # 4. Leaking winning-row distinguishing attribute or K answer into underspecified prompt
-    leak_prompt_task = u1_c1.model_copy(
-        update={"prompt": f"{u1_c1.prompt} Choose Priority Batch PO-401 specifically."}
-    )
+    win_tag = u1_c1.forbidden_leak_tokens[0]
+    leak_prompt_task = u1_c1.model_copy(update={"prompt": f"{u1_c1.prompt} Choose {win_tag} PO-401 specifically."})
     rep_leak = lint_compiled_task(leak_prompt_task, rerun_oracle=False)
     assert not rep_leak.ok and any(i.code == "PROMPT_LEAKS_K_OR_WINNING_ATTR" for i in rep_leak.issues)
 

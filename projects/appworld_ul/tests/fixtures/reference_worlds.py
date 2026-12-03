@@ -10,6 +10,7 @@ from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
     LLMClient,
     OfflineTemplateLLM,
+    ensure_required_verbatim_tokens_in_prompt,
     ensure_required_write_literals_in_prompt,
     hydrate_db_prose_6b,
     phrase_knowledge_6c,
@@ -1247,6 +1248,9 @@ def _finalize_with_blind_prose(
     )
     prompt_text = ensure_required_write_literals_in_prompt(
         prompt_text, candidate.coarse_prompt.required_write_literals
+    )
+    prompt_text = ensure_required_verbatim_tokens_in_prompt(
+        prompt_text, candidate.coarse_prompt.required_verbatim_tokens
     )
     # 6C K Phraser runs strictly after 6A/6B freeze
     verifier_summary = {
