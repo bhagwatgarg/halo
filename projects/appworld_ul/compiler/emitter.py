@@ -768,6 +768,7 @@ class CompiledWorld:
             "page_limit",
             "date_from",
             "date_to",
+            "sort_by",
             "record_id",
             "group_by",
             "target_table",
@@ -879,6 +880,14 @@ class CompiledWorld:
             if ep.date_column:
                 params.append(p_dict("date_from", "string", required=False, desc="Inclusive ISO start datetime."))
                 params.append(p_dict("date_to", "string", required=False, desc="Inclusive ISO end datetime."))
+            params.append(
+                p_dict(
+                    "sort_by",
+                    "string",
+                    required=False,
+                    desc="Optional sort column (prefix '-' for descending).",
+                )
+            )
             params.append(p_dict("page_index", "integer", required=False, desc="0-based page index.", default=0))
             params.append(
                 p_dict(
@@ -899,6 +908,14 @@ class CompiledWorld:
             if ep.date_column:
                 params.append(p_dict("date_from", "string", required=False, desc="Inclusive ISO start datetime."))
                 params.append(p_dict("date_to", "string", required=False, desc="Inclusive ISO end datetime."))
+            params.append(
+                p_dict(
+                    "sort_by",
+                    "string",
+                    required=False,
+                    desc="Optional sort column (prefix '-' for descending).",
+                )
+            )
             params.append(p_dict("page_index", "integer", required=False, desc="0-based page index.", default=0))
             params.append(
                 p_dict(
@@ -1109,6 +1126,30 @@ class CompiledWorld:
             if date_to is not None:
                 dt_end = _normalize_dt(date_to, end_of_day_if_date_only=True)
                 rows = [r for r in rows if r.get(ep.date_column) and _normalize_dt(r[ep.date_column]) <= dt_end]
+        raw_sort = args.get("sort_by")
+        if raw_sort is not None and str(raw_sort).strip():
+            sort_spec = str(raw_sort).strip()
+            descending = sort_spec.startswith("-")
+            sort_col_raw = sort_spec[1:] if sort_spec[0] in ("-", "+") else sort_spec
+            col_names = {c.name for c in tbl.columns}
+            sort_col = (
+                sort_col_raw
+                if sort_col_raw in col_names
+                else next((c.name for c in tbl.columns if _to_camel(c.name) == sort_col_raw), None)
+            )
+            if sort_col is not None and not (ep.hide_prose_embedded and sort_col in tbl.prose_embedded_fields):
+                rows = sorted(
+                    rows,
+                    key=lambda r: (
+                        r.get(sort_col) is None,
+                        ""
+                        if r.get(sort_col) is None
+                        else str(r.get(sort_col))
+                        if isinstance(r.get(sort_col), str)
+                        else r.get(sort_col),
+                    ),
+                    reverse=descending,
+                )
         return tbl, rows
 
     def _paginate_and_format(
@@ -1540,13 +1581,27 @@ class CompiledWorld:
         ):
             if val is None:
                 continue
-            fk_ref = override_tbl or col_map[fk_col_name].foreign_key
+            if (
+                override_tbl
+                and "." not in override_tbl
+                and (app_obj.app_name, override_tbl) not in self.table_map
+                and col_map[fk_col_name].foreign_key
+            ):
+                fk_ref = col_map[fk_col_name].foreign_key
+            elif override_tbl and "." not in override_tbl and (app_obj.app_name, override_tbl) not in self.table_map:
+                matches = [(a_n, t_n) for (a_n, t_n) in self.table_map if t_n == override_tbl]
+                fk_ref = f"{matches[0][0]}.{matches[0][1]}" if len(matches) == 1 else override_tbl
+            else:
+                fk_ref = override_tbl or col_map[fk_col_name].foreign_key
             if not fk_ref:
                 continue
             if "." in fk_ref:
                 parts = fk_ref.split(".")
                 if len(parts) == 3:
                     t_app, t_tbl, t_col = parts
+                elif (parts[0], parts[1]) in self.table_map:
+                    t_app, t_tbl = parts[0], parts[1]
+                    t_col = self._table_ir(t_app, t_tbl).primary_key
                 else:
                     t_app, t_tbl = app_obj.app_name, parts[0]
                     t_col = parts[1]
@@ -1603,8 +1658,10 @@ class CompiledWorld:
                         continue
                     if col.name in args:
                         row_data[col.name] = args[col.name]
-                    elif col.col_type == "datetime" and col.name in ("created_at", "added_at"):
+                    elif col.col_type == "datetime" and col.name in ("created_at", "added_at", "updated_at"):
                         row_data[col.name] = self.world_ir.world_now
+                    elif col.name == tbl.owner_column:
+                        row_data[col.name] = self.world_ir.owner_profile.email
                     else:
                         row_data[col.name] = col.default
                 inserted = self._insert_row(app_obj.app_name, spec.table, row_data)

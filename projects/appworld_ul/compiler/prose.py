@@ -18,6 +18,69 @@ from projects.appworld_ul.compiler.schema import CoarsePromptSpec, KnowledgePair
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 
+_PROTECTED_SPAN_RE = re.compile(
+    r"('[^'\n]*'|\"[^\"\n]*\"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)"
+)
+_CAMEL_LOWER_TOKEN_RE = re.compile(r"\b[a-z]+[A-Z][A-Za-z0-9]*\b")
+_SNAKE_ALPHA_TOKEN_RE = re.compile(r"\b[a-z]{2,}(?:_[a-z]{2,})+\b")
+
+
+def humanize_identifier(name: str) -> str:
+    """Convert ``camelCase`` or ``snake_case`` identifiers into plain English words."""
+    text = str(name or "").strip().replace("-", "_")
+    text = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", text)
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    text = re.sub(r"_+", " ", text)
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def repair_prompt_identifiers(
+    prompt: str,
+    *,
+    schema_identifiers: Sequence[str] = (),
+    preserve_tokens: Sequence[str] = (),
+) -> str:
+    """Replace unquoted camelCase/snake_case code identifiers in prose without touching literal quoted IDs/tokens."""
+    if not prompt:
+        return prompt
+    preserved = {str(t).strip() for t in preserve_tokens if str(t).strip()}
+    preserved_lower = {t.lower() for t in preserved}
+    explicit_idents = sorted(
+        {
+            str(s).strip()
+            for s in schema_identifiers
+            if str(s).strip()
+            and str(s).strip().lower() not in preserved_lower
+            and ("_" in str(s) or re.search(r"[a-z][A-Z]", str(s)))
+        },
+        key=len,
+        reverse=True,
+    )
+    explicit_pat = (
+        re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(i) for i in explicit_idents) + r")(?![A-Za-z0-9_])")
+        if explicit_idents
+        else None
+    )
+
+    def _rewrite_unprotected(segment: str) -> str:
+        out = segment
+        if explicit_pat is not None:
+            out = explicit_pat.sub(lambda m: humanize_identifier(m.group(1)), out)
+
+        def _replace_generic(match: re.Match[str]) -> str:
+            tok = match.group(0)
+            if tok in preserved or tok.lower() in preserved_lower:
+                return tok
+            return humanize_identifier(tok)
+
+        out = _CAMEL_LOWER_TOKEN_RE.sub(_replace_generic, out)
+        out = _SNAKE_ALPHA_TOKEN_RE.sub(_replace_generic, out)
+        return out
+
+    parts = _PROTECTED_SPAN_RE.split(prompt)
+    rebuilt = [part if idx % 2 == 1 else _rewrite_unprotected(part) for idx, part in enumerate(parts)]
+    return "".join(rebuilt)
+
 
 def extract_json_dict(content: str) -> dict[str, Any]:
     """Extract a JSON object dict from raw, ``<think>``-wrapped, or markdown-fenced LLM output."""
@@ -476,8 +539,12 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         raise TypeError("write_prompt_6a accepts strictly a CoarsePromptSpec instance (no K or Verifier access).")
     sys_msg = (
         "You are Call 6A, a blind task prompt writer. Turn goal_action and required_verbatim_clauses into a natural "
-        "user instruction. NEVER drop any required_verbatim_tokens, comparators (<=, >=, <, >), or numbers, and "
-        "NEVER invent distinguishing hints or mention internal schema names. "
+        "user instruction. Express domain concepts, services, and record types in plain English (e.g. 'work orders', "
+        "'grid assets') rather than raw camelCase or snake_case code identifiers, EXCEPT keep literal quoted IDs/titles "
+        "and every token in required_verbatim_tokens, comparators (<=, >=, <, >), and numbers exact. "
+        "When goal_action describes processing a batch of multiple entities, keep plural batch phrasing coherent. "
+        "NEVER invent distinguishing hints, NEVER mention internal schema names, and NEVER append abort or blocker "
+        "meta-warnings (such as 'do not force an invalid state change' or 'if the live system blocks'). "
         'Output one JSON object ONLY: {"prompt": "<instruction text>"}.'
     )
     payload = {
@@ -499,7 +566,11 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     prompt = str(parsed.get("prompt", "")).strip()
     if not prompt:
         raise ValueError("Call 6A produced an empty prompt.")
-    return prompt
+    return repair_prompt_identifiers(
+        prompt,
+        schema_identifiers=coarse_prompt.target_surface_terms,
+        preserve_tokens=coarse_prompt.required_verbatim_tokens,
+    )
 
 
 def phrase_knowledge_6c(

@@ -12,6 +12,7 @@ from projects.appworld_ul.compiler.prose import (
     OfflineTemplateLLM,
     hydrate_db_prose_6b,
     phrase_knowledge_6c,
+    repair_prompt_identifiers,
     write_prompt_6a,
 )
 from projects.appworld_ul.compiler.schema import (
@@ -1232,6 +1233,14 @@ def _finalize_with_blind_prose(
 ) -> CompiledTaskSpec:
     # 6A Prompt Writer receives ONLY CoarsePromptSpec
     prompt_text = write_prompt_6a(candidate.coarse_prompt, llm)
+    schema_idents = [a.name for a in candidate.world_ir.apps] + [
+        t.name for a in candidate.world_ir.apps for t in a.tables
+    ]
+    prompt_text = repair_prompt_identifiers(
+        prompt_text,
+        schema_identifiers=schema_idents,
+        preserve_tokens=candidate.coarse_prompt.required_verbatim_tokens,
+    )
     # 6C K Phraser runs strictly after 6A/6B freeze
     verifier_summary = {
         "expect_zero_mutations": candidate.verifier.expect_zero_mutations,

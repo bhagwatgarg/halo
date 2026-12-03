@@ -1,8 +1,11 @@
 """Live-LLM WorldIR / TaskPlanIR generation orchestrator with iterative compiler repair loops."""
 
 import json
+import random
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pydantic import ValidationError
@@ -11,6 +14,7 @@ from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, validate
 from projects.appworld_ul.compiler.linter import lint_compiled_task
 from projects.appworld_ul.compiler.perturbations import (
     PerturbationConflictError,
+    _is_identifier_column,
     apply_perturbations,
     build_counterfactual_twins,
 )
@@ -21,6 +25,7 @@ from projects.appworld_ul.compiler.prose import (
     extract_json_dict,
     hydrate_db_prose_6b,
     phrase_knowledge_6c,
+    repair_prompt_identifiers,
     write_prompt_6a,
 )
 from projects.appworld_ul.compiler.providers import BudgetExceededError
@@ -107,8 +112,14 @@ def _summarize_world_for_planner(world_ir: WorldIR) -> dict[str, Any]:
                         }
                         for c in tbl.columns
                     ],
+                    "numeric_metric_columns": [
+                        c.name
+                        for c in tbl.columns
+                        if not _is_identifier_column(c, tbl) and c.col_type in ("int", "float")
+                    ],
                     "prose_columns": list(tbl.prose_columns),
                     "prose_embedded_fields": list(tbl.prose_embedded_fields),
+                    "prose_target_column": tbl.prose_target_column,
                     "sample_pks": [r.get(tbl.primary_key) for r in tbl.seed_rows[:5]],
                     "sample_rows": [dict(r) for r in tbl.seed_rows[:4]],
                     "row_count": len(tbl.seed_rows),
@@ -133,10 +144,15 @@ def _summarize_world_for_planner(world_ir: WorldIR) -> dict[str, Any]:
                 "kind": ep.kind,
                 "table": ep.table,
                 "action_name": ep.action_name,
+                "date_column": ep.date_column,
                 "filterable_columns": list(ep.filterable_columns),
                 "search_columns": list(ep.search_columns),
                 "required_fields": list(ep.required_fields),
                 "writable_fields": list(ep.writable_fields),
+                "validators": [v.model_dump() for v in ep.validators],
+                "membership_spec": ep.membership_spec.model_dump() if ep.membership_spec else None,
+                "blob_spec": ep.blob_spec.model_dump() if ep.blob_spec else None,
+                "batch_spec": ep.batch_spec.model_dump() if ep.batch_spec else None,
             }
             for ep in app.endpoints
         ]
@@ -162,6 +178,153 @@ def _summarize_world_for_planner(world_ir: WorldIR) -> dict[str, Any]:
     }
 
 
+_PERSONA_FIRST_NAMES: tuple[str, ...] = (
+    "Amina",
+    "Mateo",
+    "Sora",
+    "Lydia",
+    "Rohan",
+    "Tessa",
+    "Henrik",
+    "Celine",
+    "Tariq",
+    "Noor",
+    "Gideon",
+    "Mei",
+    "Rafael",
+    "Ingrid",
+    "Darius",
+    "Klara",
+    "Samir",
+    "Fiona",
+    "Kenzo",
+    "Paloma",
+    "Bram",
+    "Yuna",
+    "Caleb",
+    "Zara",
+    "Jonas",
+    "Leila",
+    "Victor",
+    "Hana",
+    "Elias",
+    "Maren",
+    "Idris",
+    "Nadia",
+)
+_PERSONA_LAST_NAMES: tuple[str, ...] = (
+    "Alvarez",
+    "Okafor",
+    "Lindqvist",
+    "Kulkarni",
+    "Takahashi",
+    "Mercer",
+    "Haddad",
+    "Sorensen",
+    "Castellanos",
+    "Bhatia",
+    "Morin",
+    "Delgado",
+    "Kowalski",
+    "Mensah",
+    "Nakashima",
+    "Ferraro",
+    "Petrov",
+    "Subramanian",
+    "Vandenberg",
+    "Cardenas",
+    "Albrecht",
+    "Choudhary",
+    "Solberg",
+    "Ribeiro",
+    "Keller",
+    "Barakat",
+    "Fujimoto",
+    "Gallagher",
+    "Novak",
+    "Osei",
+    "Montoya",
+    "Bauer",
+)
+_ORG_ROOTS: tuple[str, ...] = (
+    "harbor",
+    "cedar",
+    "meridian",
+    "cobalt",
+    "linden",
+    "solstice",
+    "granite",
+    "meadow",
+    "kestrel",
+    "vernal",
+    "beacon",
+    "redwood",
+    "cypress",
+    "canopy",
+    "summit",
+    "quarry",
+    "alder",
+    "mosaic",
+    "cascade",
+    "terrace",
+    "horizon",
+    "bridgeway",
+    "riverbend",
+    "crestline",
+)
+_ORG_SUFFIXES: tuple[str, ...] = ("ops", "works", "hub", "co", "labs", "services", "group", "network")
+_ORG_TLDS: tuple[str, ...] = ("org", "io", "net", "co")
+_TZ_CHOICES: tuple[tuple[str, int], ...] = (
+    ("America/Chicago", -5),
+    ("America/Denver", -6),
+    ("America/Los_Angeles", -7),
+    ("America/Toronto", -4),
+    ("Europe/London", 1),
+    ("Europe/Berlin", 2),
+    ("Europe/Madrid", 2),
+    ("Asia/Tokyo", 9),
+    ("Asia/Singapore", 8),
+    ("Australia/Sydney", 10),
+)
+
+
+def generate_world_persona(seed: int, domain_hint: str = "") -> dict[str, Any]:
+    """Generate a deterministic, non-cliché owner persona, organization domain, and world_now clock."""
+    rng = random.Random(seed * 7919 + sum(ord(c) for c in domain_hint))
+    first = rng.choice(_PERSONA_FIRST_NAMES)
+    last = rng.choice(_PERSONA_LAST_NAMES)
+    org_root = rng.choice(_ORG_ROOTS)
+    org_suffix = rng.choice(_ORG_SUFFIXES)
+    tld = rng.choice(_ORG_TLDS)
+    tz_name, tz_hours = rng.choice(_TZ_CHOICES)
+
+    org_slug = f"{org_root}{org_suffix}"
+    org_display = f"{org_root.capitalize()} {org_suffix.capitalize()}"
+    domain_clean = re.sub(r"[^a-z0-9]+", "_", domain_hint.lower()).strip("_") or "operations"
+    role_words = [w for w in domain_clean.split("_") if w]
+    role_stem = " ".join(w.capitalize() for w in role_words[:3]) if role_words else "Operations"
+
+    base_dt = datetime(2024, 3, 1, 8, 0, tzinfo=timezone(timedelta(hours=tz_hours)))
+    offset_days = rng.randint(1, 820)
+    offset_mins = rng.randint(0, 10) * 35 + rng.randint(0, 29)
+    world_now = (base_dt + timedelta(days=offset_days, minutes=offset_mins)).isoformat()
+
+    handle = re.sub(r"[^a-z0-9]", "", f"{first[0]}{last}".lower())
+    email = f"{first.lower()}.{last.lower()}@{org_slug}.{tld}"
+    return {
+        "organization": org_display,
+        "email_domain": f"{org_slug}.{tld}",
+        "world_now": world_now,
+        "owner_profile": {
+            "name": f"{first} {last}",
+            "email": email,
+            "handle": handle,
+            "role": f"{role_stem} Coordinator",
+            "timezone": tz_name,
+        },
+    }
+
+
 def _default_axes(seed: int) -> dict[str, Any]:
     return {
         "response_dialect": ALL_RESPONSE_DIALECTS[seed % len(ALL_RESPONSE_DIALECTS)],
@@ -177,30 +340,35 @@ _WORLD_IR_SYSTEM_MSG = (
     "You are Call #1 of the AppWorld-UL v2 World Compiler. Output ONE COMPACT single-line minified JSON object "
     "(NO pretty-printing newlines/indentation) matching WorldIR (schema_version='v2', extra keys FORBIDDEN).\n"
     "Exact WorldIR fields:\n"
-    "  schema_version='v2', world_id, domain, domain_tags (list[str]), world_now (ISO-8601 with tz offset e.g. '2025-07-14T16:20:00-04:00'), "
-    "owner_profile {name, email, handle, role, timezone}, response_dialect, error_dialect, api_messiness, page_size (int in [3,5,8,10]), "
+    "  schema_version='v2', world_id, domain, domain_tags (list[str]), world_now (ISO-8601 with tz offset matching world_persona.world_now), "
+    "owner_profile (copy world_persona.owner_profile {name, email, handle, role, timezone}), response_dialect, error_dialect, api_messiness, page_size (int in [3,5,8,10]), "
     "naming_style ('snake_case'|'camelCase'), id_style ('prefixed'|'numeric'|'slug'), apps (3 compact AppIR items).\n"
-    "Exact AppIR fields: {name, description, domain_tags, requires_login (bool), tables (1-2 concise tables/app), state_machines, endpoints}.\n"
+    "Exact AppIR fields: {name, description, domain_tags, requires_login (bool), tables (1-2 concise tables/app), state_machines, endpoints (<= 6 if 1 table, <= 8 if 2 tables)}.\n"
     "Exact ColumnIR: {name, col_type ('str'|'int'|'float'|'bool'|'datetime'|'enum'), nullable (bool), enum_values ([] unless enum; NEVER null), foreign_key (null or 'table.col'|'app.table.col'), default}.\n"
-    "Exact TableIR: {name, primary_key, columns (5-7 concise columns), owner_column ('owner_email' or null), prose_columns ([] on normal tables, or ['description'] on AT MOST 1 table across all apps), prose_embedded_fields ([] unless needed on that 1 prose table), prose_target_column (null unless prose_columns is non-empty), seed_rows (3 compact rows)}.\n"
+    "Exact TableIR: {name, primary_key, columns (5-7 concise columns), owner_column ('owner_email' MUST be in columns, or null), prose_columns ([] unless world_features.require_prose_embedded), prose_embedded_fields ([] unless world_features.require_prose_embedded), prose_target_column (null unless prose_columns non-empty), seed_rows (3 compact rows)}.\n"
     "Exact StateMachineIR: {name, table, status_column (must match enum column), states, initial_states, terminal_states, "
     "transitions: [{from_state, to_state, action_name, allow_self_loop: false, guards: [], delta: [], also_update: [], emit_row: [], idempotent: false}]}.\n"
-    "CRITICAL TYPE RULES: NEVER output null for list/str fields unless nullable (table='', enum_values=[], filterable_columns=[], required_fields=[], optional_fields=[], writable_fields=[]). "
-    "TransitionRule.guards, delta, also_update, emit_row MUST be JSON lists [] (NEVER strings like ['amount > 0'], NEVER dicts {}, NEVER bools, NEVER null).\n"
-    "Exact EndpointIR: {name, kind ('login'|'list_paginated'|'search'|'get_by_id'|'aggregate_compute'|'create'|'update'|'delete'|'state_transition'), "
-    "description, table ('' for login), requires_auth, filterable_columns, search_columns, required_fields, optional_fields, writable_fields, state_machine, action_name}.\n"
-    "Keep endpoints compact: include ONLY login, list_paginated, get_by_id (and search/create/state_transition where needed).\n"
+    "Exact ValidatorRule (only if needed; ALWAYS prefer validators: [] unless strictly needed; NEVER invent validator kinds like positive_amount/non_negative_amount/date_order): "
+    "{kind ('fk_exists'|'datetime_must_be_future'|'lte_field'|'budget_lte_limit'|'qty_lte_stock'|'unique_key'|'status_in'|'immutable_if_status_in'), field, target_table: null, target_column: null, compare_field: null, lookup_field: null, allowed_values: [], message: ''}. "
+    "NEVER use 'allowed', 'values', 'rule', or 'params' keys — use 'kind' and 'allowed_values'. For ANY cross-app target_table in ValidatorRule or membership_spec, ALWAYS qualify as 'app.table' (e.g. 'card_registry.member_cards').\n"
+    "CRITICAL TYPE RULES: NEVER output null for list/str fields unless nullable (table='', enum_values=[], filterable_columns=[], required_fields=[], optional_fields=[], writable_fields=[], validators=[]). "
+    "TransitionRule.guards, delta, also_update, emit_row MUST be JSON lists [] (NEVER strings, dicts, bools, or null).\n"
+    "Exact EndpointIR: {name, kind ('login'|'list_paginated'|'search'|'get_by_id'|'aggregate_compute'|'create'|'update'|'delete'|'state_transition'|'collection_membership'|'blob_store'), "
+    "description, table ('' ONLY for login; NON-EMPTY table name for all others), requires_auth, date_column (null or datetime column name), filterable_columns, search_columns, required_fields, optional_fields, writable_fields, validators, state_machine, action_name, membership_spec, blob_spec}.\n"
+    "COMPACTNESS RULE (2000-3500 tokens total): Keep 1 primary table per app (add a 2nd table ONLY when needed for prose_embedded_fields, collection_membership join table, or blob_store). "
+    "For each StateMachineIR, emit ONE generic 'state_transition' endpoint with action_name=null, state_machine='<sm_name>', table='<tbl>', and empty validators: [] — DO NOT emit 4 separate transition endpoints per action.\n"
+    "Optional container endpoints when world_features.require_container_endpoint is true (prefer Pattern A, or Pattern B): \n"
+    "  - Pattern A (blob_store, preferred): dedicated table [blob_id, path, content, owner_email, updated_at] (all extra cols nullable/defaulted) with 3 endpoints: action='list_path', 'read', 'write', blob_spec={table, action, path_column:'path', content_column:'content'}.\n"
+    "  - Pattern B (collection_membership): dedicated 2-FK join table [mem_id, container_id, member_id, owner_email, added_at] (ZERO extra required non-null columns without defaults) where container_target_table and member_target_table reference OTHER existing tables using 'app.table' for cross-app refs (NEVER the join table itself), with a 'list_paginated' endpoint on the join table PLUS 'add' and 'remove' (and optionally 'list') collection_membership endpoints with membership_spec={table, action, container_fk, member_fk, container_target_table, member_target_table, extra_fields:[]}.\n"
     "Mandatory consistency invariants:\n"
-    "1. NEVER use any name in banned_names. Include 3 realistic enterprise apps (or min..max in app_count_range).\n"
-    "2. Every table has >= 3 seed_rows; every StateMachine table MUST have >= 2 seed_rows in an initial (non-terminal) state as negative-control siblings; primary actionable tables MUST have a string label column (title/subject/name) AND a non-negative numeric metric column (amount/total/price/fee/stock/qty).\n"
-    "3. All historical dates (created_at, updated_at, sent_at) <= world_now, and created_at <= updated_at <= scheduled_at.\n"
-    "4. All foreign_key values must exist in target seed_rows, with matching owner_email. Cross-app foreign keys MUST use 'app.table.col' (never omit 'app.' when referencing another app's table).\n"
-    "5. Every AppIR MUST have a 'login' endpoint, plus list_paginated/get_by_id read endpoints for every table so all columns are read-visible.\n"
-    "6. Every non-self transition in StateMachineIR MUST be wired to a 'state_transition' endpoint with matching state_machine, table, and action_name. "
-    "Every non-terminal state MUST have an outgoing non-self transition reaching a terminal state; terminal states MUST have NO outgoing non-self transitions. "
-    "Include ALL final/end states (e.g. 'paid', 'closed', 'completed', 'resolved', 'void', 'cancelled') in terminal_states so no final state triggers DEADLOCK_STATE.\n"
-    "7. NEVER create an 'update' endpoint that exposes status_column or omits writable_fields on a StateMachine table, and NEVER expose status_column in 'create' without a status_in validator restricting to initial_states.\n"
-    "8. Leave prose_columns=[] and prose_embedded_fields=[] on normal tables; ONLY set prose_columns=['description'] on AT MOST 1 table across the entire world (putting '<FILL_PROSE>' on 1 row, and ensuring any prose_embedded_fields also exist in columns)."
+    "1. NEVER use any name in banned_names. Include 3 domain-authentic apps (or min..max in app_count_range). Copy world_persona.owner_profile and world_persona.world_now verbatim.\n"
+    "2. Every table has >= 3 seed_rows; every StateMachine table MUST have >= 2 seed_rows in an initial (non-terminal) state as negative-control siblings; every domain entity/actionable table (except minimal 2-FK join/blob tables) MUST have a string label column (title/subject/name) AND a non-negative domain numeric metric column (amount/total/price/fee/hours/points/stock/qty — NEVER just an ID/FK column).\n"
+    "3. All historical dates (created_at, updated_at, sent_at) <= world_now, and created_at <= updated_at <= scheduled_at. When world_features.require_temporal_columns is true, include a non-historical datetime column (e.g. scheduled_at or due_at) with >= 1 future seed row (> world_now) and an update endpoint with writable_fields including ONLY mutable non-status columns.\n"
+    "4. All foreign_key values must exist in target seed_rows, with matching owner_email (and if owner_column='owner_email', 'owner_email' MUST appear in columns). Cross-app foreign keys MUST use 'app.table.col'.\n"
+    "5. Every AppIR MUST have 'login' plus 'list_paginated'/'get_by_id' covering all tables. If world_features.require_search_and_date is true, include at least one 'search' endpoint and set date_column on a list/search endpoint.\n"
+    "6. Use ONE generic state_transition endpoint (action_name=null) per StateMachineIR so every non-self transition is callable. Every non-terminal state MUST reach a terminal state; terminal states MUST have NO outgoing non-self transitions. Every final state with NO outgoing transitions (e.g. 'paid', 'approved', 'completed', 'void', 'rejected') MUST be listed in terminal_states so DEADLOCK_STATE never fires.\n"
+    "7. NEVER expose status_column in 'update' (always specify non-empty writable_fields omitting status_column), and OMIT status_column from 'create' required_fields/optional_fields/writable_fields so it auto-defaults cleanly to initial_states[0] without validators.\n"
+    "8. If world_features.require_prose_embedded is true, pick 1 communication/note table, include 'list_paginated', 'get_by_id', AND an 'update' (or 'state_transition') endpoint on that table (NOT create-only), set prose_columns=['body'], prose_target_column='body', prose_embedded_fields=[1-2 hidden field names present in columns], and put '<FILL_PROSE>' on >= 2 rows (while keeping valid values in those hidden columns). Otherwise leave prose_columns=[] and prose_embedded_fields=[]."
 )
 
 _TASK_PLAN_SYSTEM_MSG = (
@@ -208,24 +376,153 @@ _TASK_PLAN_SYSTEM_MSG = (
     "(extra keys are FORBIDDEN).\n"
     "Exact TaskPlanIR fields:\n"
     "  plan_id (str), archetype (exact requested string), primary_apps (list[str]), target_table (str), target_pk (str PK value of the target row e.g. '1' or 'INV-101', NOT column name), "
-    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence base goal without UL hints), steps (list[PlanStepIR]).\n"
+    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers, without UL hints), steps (list[PlanStepIR]).\n"
     "Exact PlanStepIR fields: {step_id, op, app, endpoint, table, params, depends_on}.\n"
     "Closed DSL step ops & exact params:\n"
     "  - login: app='<app>', params={}\n"
     "  - scan_all: app='<app>', endpoint='<list_paginated|search ep>', params={'out_var': 'rows_v', 'filter': {}}\n"
-    "  - filter: params={'in_var': 'rows_v', 'out_var': 'picked', 'where': {'<pk_or_col>': '<exact_val_from_sample_rows>'}}\n"
+    "  - filter: params={'in_var': 'rows_v', 'out_var': 'picked', 'where': {'<pk_or_col>': '<exact_val_from_sample_rows>'}, optional 'after_now_col': '<dt_col>', optional 'before_now_col': '<dt_col>'}\n"
     "  - set_diff: params={'out_var': 'diff_v', 'left_var': '...', 'right_var': '...', 'left_key': '...', 'right_key': '...'}\n"
     "  - aggregate: params={'out_var': 'agg_v', 'in_var': '...', 'mode': 'count'|'sum'|'reconcile_diff', 'field': '...', 'other_var': '...' (required for reconcile_diff), 'other_field': '...'}\n"
     "  - parse_prose: params={'in_var': '...', 'out_var': 'parsed_v', 'prose_column': 'body', 'patterns': {'field': 'regex_with_1_group'}}\n"
-    "  - mutate: app='<app>', endpoint='<state_transition|create|update|delete ep>', params={'in_var': 'picked', 'row_arg_map': {'<pk_col>': '<pk_col>'}, 'static_args': {}, 'out_var': 'mut_res'}\n"
+    "  - mutate: app='<app>', endpoint='<state_transition|create|update|delete|collection_membership|blob_store ep>', params={'in_var': 'picked', 'row_arg_map': {'<pk_col>': '<pk_col>'}, 'static_args': {}, 'out_var': 'mut_res'}\n"
     "  - complete: params={'answer': null | '$var:agg_v' | '$len:picked', 'status': 'success'}\n"
+    "Archetype-specific guidance:\n"
+    "  - W5_temporal_arithmetic: check sample_rows datetimes vs world_summary.world_now — use after_now_col ONLY if >= 1 row has dt > world_now (otherwise before_now_col), filter to 1 row, and mutate a DIFFERENT value/state so DB diff is non-empty.\n"
+    "  - W6_container_lifecycle: use a mutating blob_store (action='write'|'move'|'delete'|'attach_to_record') or collection_membership (action='add'|'remove') or batch_from_collection endpoint. NEVER call scan_all on a collection_membership(action='list') endpoint without filter[container_fk]; scan a list_paginated endpoint (e.g. on parent/container/member table) or omit in_var when passing complete static_args. For collection_membership 'add', pass a NEW (container_fk, member_fk) pair NOT already present in sample_rows; for 'remove', pass an EXISTING pair from sample_rows.\n"
+    "  - W7_prose_extraction_action: scan_all the table with prose_target_column, run parse_prose (e.g. patterns={'val': '([A-Za-z0-9-]+)'}) on prose_target_column to find/identify the row, filter to 1 row, and mutate a DIFFERENT column (to a NEW value) or run state_transition with an 'update' or 'state_transition' endpoint (NEVER call 'create' on an existing seeded row, NEVER update a column back to its already-seeded value, and NEVER put '$var:...' inside static_args).\n"
     "Critical rules:\n"
     "1. Use ONLY real apps, tables, columns, endpoints, and sample_rows values from world_summary.\n"
     "2. Do NOT add ask_user steps or UL constraint text in TaskPlanIR (the perturbation engine injects those automatically).\n"
-    "3. For mutating archetypes (W1-W7): filter down to a STRICT SUBSET (typically 1 target row via target_pk in an initial/valid state using matching JSON types from sample_rows, e.g. int 1 not '1' when col_type='int') and mutate ONLY that target so untouched rows remain as negative controls.\n"
-    "4. For state_transition mutate steps: check state_machines[].transitions (action -> from) and filter ONLY rows whose status equals the transition's 'from' state (NEVER pick a row already in open/paid/terminal state if transition starts from draft).\n"
-    "5. For W8_readonly_analytical_qa: include ZERO mutate steps and set complete.params.answer to '$var:agg_v' or '$len:picked' (non-null computed answer)."
+    "3. For mutating archetypes (W1-W7): filter down to a STRICT SUBSET (1 target row via target_pk using matching JSON types from sample_rows) and mutate ONLY that target. Set complete.params.answer to null (or a scalar '$len:picked'/'$var:agg_v', NOT '$var:mut_res').\n"
+    "4. For state_transition mutate steps: check state_machines[].transitions (action -> from) and filter ONLY rows whose status equals the transition's 'from' state.\n"
+    "5. For W8_readonly_analytical_qa: include ZERO mutate steps and set complete.params.answer to '$var:agg_v' or '$len:picked' (non-null computed answer). reconcile_diff accepts both row-list vars and prior scalar sum vars."
 )
+
+
+def _check_world_features_and_persona(
+    world_ir: WorldIR,
+    world_features: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    errs: list[dict[str, Any]] = []
+    owner_name_l = world_ir.owner_profile.name.strip().lower()
+    owner_email_l = world_ir.owner_profile.email.strip().lower()
+    if owner_name_l == "dana whitfield" or "northgate" in owner_email_l or "northgate" in world_ir.world_id.lower():
+        errs.append(
+            {
+                "code": "STALE_DEFAULT_PERSONA",
+                "path": "owner_profile",
+                "message": "Do not recycle static placeholder persona/org names; use world_persona verbatim.",
+            }
+        )
+    if not world_features:
+        return errs
+    if world_features.get("require_prose_embedded"):
+        prose_tables = [
+            (a, t) for a in world_ir.apps for t in a.tables if t.prose_embedded_fields and t.prose_target_column
+        ]
+        if not prose_tables:
+            errs.append(
+                {
+                    "code": "MISSING_PROSE_EMBEDDED_TABLE",
+                    "path": "apps.tables",
+                    "message": "world_features.require_prose_embedded=true requires 1 table with prose_columns=['body'], prose_target_column='body', and non-empty prose_embedded_fields.",
+                }
+            )
+        else:
+            has_prose_mutate = any(
+                ep.table == t.name and ep.kind in ("update", "delete", "state_transition")
+                for a, t in prose_tables
+                for ep in a.endpoints
+            )
+            if not has_prose_mutate:
+                errs.append(
+                    {
+                        "code": "MISSING_PROSE_MUTATE_ENDPOINT",
+                        "path": "apps.endpoints",
+                        "message": "The prose_embedded table must include an 'update' or 'state_transition' endpoint (not create-only).",
+                    }
+                )
+    if world_features.get("require_temporal_columns"):
+        has_dt = any(
+            c.col_type == "datetime" and c.name not in ("created_at", "updated_at", "sent_at")
+            for a in world_ir.apps
+            for t in a.tables
+            for c in t.columns
+        )
+        if not has_dt:
+            errs.append(
+                {
+                    "code": "MISSING_TEMPORAL_COLUMN",
+                    "path": "apps.tables",
+                    "message": "world_features.require_temporal_columns=true requires a datetime column such as scheduled_at or due_at with future rows.",
+                }
+            )
+    if world_features.get("require_container_endpoint"):
+        mutating_containers = [
+            (a, ep)
+            for a in world_ir.apps
+            for ep in a.endpoints
+            if (
+                (
+                    ep.kind == "blob_store"
+                    and ep.blob_spec
+                    and ep.blob_spec.action in ("write", "move", "delete", "attach_to_record")
+                )
+                or (
+                    ep.kind == "collection_membership"
+                    and ep.membership_spec
+                    and ep.membership_spec.action in ("add", "remove")
+                )
+                or ep.kind == "batch_from_collection"
+            )
+        ]
+        if not mutating_containers:
+            errs.append(
+                {
+                    "code": "MISSING_MUTATING_CONTAINER_ENDPOINT",
+                    "path": "apps.endpoints",
+                    "message": "world_features.require_container_endpoint=true requires a mutating blob_store (write/move/delete) or collection_membership (add/remove) endpoint.",
+                }
+            )
+        else:
+            has_uncond_read = any(
+                (
+                    ep.kind in ("list_paginated", "search")
+                    and ep.table
+                    == (
+                        c_ep.table
+                        or (
+                            c_ep.blob_spec.table
+                            if c_ep.blob_spec
+                            else (c_ep.membership_spec.table if c_ep.membership_spec else "")
+                        )
+                    )
+                )
+                or (ep.kind == "blob_store" and ep.blob_spec and ep.blob_spec.action == "list_path")
+                for c_app, c_ep in mutating_containers
+                for ep in c_app.endpoints
+            )
+            if not has_uncond_read:
+                errs.append(
+                    {
+                        "code": "MISSING_CONTAINER_LIST_PAGINATED",
+                        "path": "apps.endpoints",
+                        "message": "Container/blob table must also include a list_paginated, search, or blob_store(list_path) read endpoint.",
+                    }
+                )
+    if world_features.get("require_search_and_date"):
+        has_search = any(ep.kind == "search" for a in world_ir.apps for ep in a.endpoints)
+        has_date_ep = any(bool(ep.date_column) for a in world_ir.apps for ep in a.endpoints)
+        if not has_search or not has_date_ep:
+            errs.append(
+                {
+                    "code": "MISSING_SEARCH_OR_DATE_PARAM",
+                    "path": "apps.endpoints",
+                    "message": "world_features.require_search_and_date=true requires a 'search' endpoint and date_column on a read endpoint.",
+                }
+            )
+    return errs
 
 
 def generate_world_ir(
@@ -242,11 +539,15 @@ def generate_world_ir(
     max_attempts: int = 3,
     blueprint: dict[str, Any] | None = None,
     funnel: PipelineFunnelMetrics | None = None,
+    seed: int = 0,
+    persona: dict[str, Any] | None = None,
+    world_features: dict[str, Any] | None = None,
 ) -> WorldIR:
     """Prompt an ``LLMClient`` for a ``WorldIR`` JSON and iteratively repair against ``validate_world_ir``."""
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1.")
-    target_axes = dict(axes) if axes is not None else _default_axes(0)
+    target_axes = dict(axes) if axes is not None else _default_axes(seed)
+    world_persona = dict(persona) if persona is not None else generate_world_persona(seed, domain_hint)
     if funnel is not None:
         funnel.worlds_attempted += 1
 
@@ -258,16 +559,21 @@ def generate_world_ir(
             "attempt": attempt,
             "max_attempts": max_attempts,
             "domain_hint": domain_hint,
+            "world_persona": world_persona,
             "axes": target_axes,
             "app_count_range": [min_apps, max_apps] if enforce_app_count else None,
             "banned_names": sorted(set(APPWORLD_BANLIST) | set(avoid_names)),
             "avoid_endpoints": list(avoid_endpoints),
             "previous_errors": previous_errors,
         }
+        if world_features:
+            req_payload["world_features"] = dict(world_features)
         if blueprint is not None:
             req_payload["domain_blueprint"] = blueprint
         if previous_draft is not None:
-            req_payload["previous_draft"] = previous_draft
+            draft_json = json.dumps(previous_draft, ensure_ascii=False)
+            if len(draft_json) <= 10000:
+                req_payload["previous_draft"] = previous_draft
 
         try:
             raw_text = llm.complete(
@@ -282,12 +588,16 @@ def generate_world_ir(
         except (BudgetExceededError, SecretNotFoundError):
             raise
         except (ValueError, ValidationError) as exc:
-            err = {"code": "SCHEMA_OR_JSON_ERROR", "path": "world", "message": str(exc)[:1200]}
+            if isinstance(exc, ValidationError):
+                concise_msg = "; ".join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors()[:10])
+            else:
+                concise_msg = str(exc)[:1000]
+            err = {"code": "SCHEMA_OR_JSON_ERROR", "path": "world", "message": concise_msg}
             previous_errors = [err]
             if funnel is not None:
                 funnel.record_failure(
                     "1_WORLD_IR_GEN",
-                    str(exc),
+                    concise_msg,
                     context=f"{domain_hint}:attempt={attempt}",
                 )
             continue
@@ -302,21 +612,52 @@ def generate_world_ir(
             max_apps=max_apps,
             run_runtime_smoke=run_runtime_smoke,
         )
-        if report.ok:
+        feature_errs = _check_world_features_and_persona(world_ir, world_features)
+        if report.ok and not feature_errs:
             if funnel is not None:
                 funnel.worlds_consistency_passed += 1
             return world_ir
-        previous_errors = [{"code": i.code, "path": i.path, "message": i.message} for i in report.issues]
+        previous_errors = [
+            *({"code": i.code, "path": i.path, "message": i.message} for i in report.issues),
+            *feature_errs,
+        ]
         if funnel is not None:
+            err_msg = "; ".join(f"{e['code']}@{e['path']}: {e['message']}" for e in previous_errors[:6])
             funnel.record_failure(
                 "CONSISTENCY_VERIFIER",
-                "; ".join(f"{i.code}@{i.path}: {i.message}" for i in report.issues[:6]),
+                err_msg,
                 context=f"{world_ir.world_id}:attempt={attempt}",
             )
 
     raise RuntimeError(
         f"generate_world_ir failed after {max_attempts} attempts for domain_hint={domain_hint!r}: {previous_errors}"
     )
+
+
+def _check_archetype_plan_contract(world_ir: WorldIR, plan: TaskPlanIR, archetype: WorkflowArchetype) -> str | None:
+    if archetype == "W7_prose_extraction_action" and not any(s.op == "parse_prose" for s in plan.steps):
+        return "W7_prose_extraction_action requires a parse_prose step over a prose_target_column."
+    if archetype == "W5_temporal_arithmetic" and not any(
+        s.op == "filter" and (s.params.get("after_now_col") or s.params.get("before_now_col")) for s in plan.steps
+    ):
+        return "W5_temporal_arithmetic requires a filter step with after_now_col or before_now_col."
+    if archetype == "W6_container_lifecycle":
+        has_container_eps = any(
+            ep.kind in ("collection_membership", "blob_store", "batch_from_collection")
+            for a in world_ir.apps
+            for ep in a.endpoints
+        )
+        if has_container_eps:
+            ep_kinds = {(a.name, ep.name): ep.kind for a in world_ir.apps for ep in a.endpoints}
+            used_container = any(
+                s.op == "mutate"
+                and ep_kinds.get((s.app, s.endpoint))
+                in ("collection_membership", "blob_store", "batch_from_collection")
+                for s in plan.steps
+            )
+            if not used_container:
+                return "W6_container_lifecycle must mutate a collection_membership, blob_store, or batch_from_collection endpoint when available."
+    return None
 
 
 def generate_task_plan_ir(
@@ -349,7 +690,13 @@ def generate_task_plan_ir(
             "world_summary": world_summary,
             "previous_errors": previous_errors,
         }
-        if previous_draft is not None:
+        if set(ul_slots) & {
+            "U3_missing_implicit_constraint",
+            "C1_conditional_trigger_positive",
+            "C0_negative_control",
+        }:
+            req_payload["constraints"] = ["target_table MUST have non-empty numeric_metric_columns in world_summary"]
+        if previous_draft is not None and len(json.dumps(previous_draft, ensure_ascii=False)) <= 8000:
             req_payload["previous_draft"] = previous_draft
 
         try:
@@ -361,6 +708,16 @@ def generate_task_plan_ir(
             raw_dict = extract_json_dict(raw_text)
             previous_draft = raw_dict
             plan = TaskPlanIR.model_validate(raw_dict)
+            arch_err = _check_archetype_plan_contract(world_ir, plan, archetype)
+            if arch_err is not None:
+                previous_errors = [{"code": "ARCHETYPE_CONTRACT_ERROR", "path": "task_plan", "message": arch_err}]
+                if funnel is not None:
+                    funnel.record_failure(
+                        "2_TASK_PLAN_IR_GEN",
+                        arch_err,
+                        context=f"{world_ir.world_id}:{archetype}:attempt={attempt}",
+                    )
+                continue
             base = compile_task_plan(world_ir, plan)
             if funnel is not None:
                 funnel.plans_compiled += 1
@@ -435,6 +792,13 @@ def _finalize_with_prose_and_lint(
         if prompt_cache is not None:
             prompt_cache[sig] = prompt_text
 
+    schema_idents = [a.name for a in cand.world_ir.apps] + [t.name for a in cand.world_ir.apps for t in a.tables]
+    prompt_text = repair_prompt_identifiers(
+        prompt_text,
+        schema_identifiers=schema_idents,
+        preserve_tokens=cand.coarse_prompt.required_verbatim_tokens,
+    )
+
     verifier_summary = {
         "expect_zero_mutations": cand.verifier.expect_zero_mutations,
         "expect_infeasible_report": cand.verifier.expect_infeasible_report,
@@ -498,6 +862,7 @@ def compile_world_and_tasks_pipeline(
     funnel: PipelineFunnelMetrics | None = None,
     twin_task_indices: Sequence[int] = (),
     extra_variants_by_index: dict[int, Sequence[Sequence[PerturbationOp]]] | None = None,
+    world_features_list: Sequence[dict[str, Any] | None] | None = None,
 ) -> list[CompiledTaskSpec]:
     """Run the end-to-end v2 LLM compiler pipeline from domain hints/blueprints through Proof Gate, 6A/6B/6C, and Linter."""
     active_prose_llm = prose_llm if prose_llm is not None else llm
@@ -515,6 +880,7 @@ def compile_world_and_tasks_pipeline(
             else domain_hints[w_idx % len(domain_hints)]
         )
         axes = dict(axes_list[w_idx % len(axes_list)]) if axes_list else _default_axes(seed + w_idx)
+        w_feat = world_features_list[w_idx % len(world_features_list)] if world_features_list else None
         world_ir = generate_world_ir(
             llm,
             domain_hint=domain_hint,
@@ -525,6 +891,8 @@ def compile_world_and_tasks_pipeline(
             max_attempts=max_attempts,
             blueprint=bp,
             funnel=funnel,
+            seed=seed + w_idx * 97 + 13,
+            world_features=w_feat,
         )
         pre_6b = world_ir.model_copy(deep=True)
         if funnel is not None:
@@ -575,6 +943,14 @@ def compile_world_and_tasks_pipeline(
                             funnel.record_failure("PROOF_GATE_TWIN", detail, context=twin_cand.task_id)
                         raise RuntimeError(f"Proof gate failed on twin {twin_cand.task_id}: {gate.failures}")
                 shared_prompt = write_prompt_6a(c1_raw.coarse_prompt, active_prose_llm)
+                schema_idents_twin = [a.name for a in c1_raw.world_ir.apps] + [
+                    t.name for a in c1_raw.world_ir.apps for t in a.tables
+                ]
+                shared_prompt = repair_prompt_identifiers(
+                    shared_prompt,
+                    schema_identifiers=schema_idents_twin,
+                    preserve_tokens=c1_raw.coarse_prompt.required_verbatim_tokens,
+                )
                 if funnel is not None:
                     funnel.prose_6a_attempted += 1
                     funnel.prose_6a_passed += 1

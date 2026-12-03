@@ -41,7 +41,7 @@ _FORBIDDEN_PROD_MODEL_OR_HOST_RE = re.compile(
     r"api\.openai\.com|api\.mistral\.ai|api\.meta\.ai|us\.whitecircle\.com|127\.0\.0\.1)",
     re.IGNORECASE,
 )
-_PERSONAL_PATH_RE = re.compile(r"(?:/" + r"home/bhagwat|/" + r"Users/bhagwat)")
+_PERSONAL_PATH_RE = re.compile(r"(?:/home/|/Users/)[A-Za-z0-9._-]+/")
 
 
 def test_zero_hardcoded_urls_models_and_personal_paths_in_project() -> None:

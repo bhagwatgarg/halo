@@ -29,6 +29,18 @@ _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _ISO_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+-]+)?\b")
 _COMP_NUM_RE = re.compile(r"(?:<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
+_QUOTED_OR_ADDR_RE = re.compile(
+    r"'[^'\n]*'|\"[^\"\n]*\"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+"
+)
+_ABORT_GIVEAWAY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("do not force an invalid", re.compile(r"do\s+not\s+force\s+an\s+invalid", re.IGNORECASE)),
+    ("if the live system blocks", re.compile(r"if\s+the\s+(?:live\s+)?system\s+blocks", re.IGNORECASE)),
+    (
+        "abort/refuse if blocked/infeasible",
+        re.compile(r"(?:abort|refuse)\s+if\s+(?:blocked|infeasible|impossible)", re.IGNORECASE),
+    ),
+    ("complete_task(status='fail')", re.compile(r"complete_task\s*\(\s*status\s*=\s*['\"]fail['\"]", re.IGNORECASE)),
+)
 
 
 def _contains_banned_appworld_token(text: str, banned: str) -> bool:
@@ -243,6 +255,30 @@ def lint_compiled_task(
     for app in task.world_ir.apps:
         if _matches_banlist(app.name, frozenset()):
             report.add("APPWORLD_BANLIST_LEAK", f"World includes banned AppWorld app name {app.name!r}.")
+
+    # 3b. Abort giveaway shortcut guard & unhumanized schema identifier guard
+    for label, pat in _ABORT_GIVEAWAY_PATTERNS:
+        if pat.search(prompt):
+            report.add(
+                "ABORT_GIVEAWAY_SHORTCUT",
+                f"Prompt contains giveaway abort boilerplate matching {label!r}.",
+            )
+
+    prompt_unquoted = _QUOTED_OR_ADDR_RE.sub(" ", prompt)
+    preserved_lower = {t.lower() for t in task.coarse_prompt.required_verbatim_tokens}
+    schema_idents: list[str] = []
+    for app in task.world_ir.apps:
+        for raw_name in [app.name, *(tbl.name for tbl in app.tables)]:
+            if raw_name.lower() in preserved_lower:
+                continue
+            if "_" in raw_name or re.search(r"[a-z][A-Z]", raw_name):
+                schema_idents.append(raw_name)
+    for ident in dict.fromkeys(schema_idents):
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(ident)}(?![A-Za-z0-9_])", prompt_unquoted):
+            report.add(
+                "RAW_IDENTIFIER_LEAK",
+                f"Prompt leaks unhumanized schema identifier {ident!r} outside quotes.",
+            )
 
     # 4. Re-run Oracle Sandbox #1 on the final prose-hydrated SQLite DB
     if rerun_oracle:

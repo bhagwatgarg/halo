@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
+from projects.appworld_ul.compiler.emitter import CompiledApiError, _to_camel, compile_world, is_api_error_result
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
     EndpointIR,
@@ -100,9 +100,9 @@ def _repl_preamble(world_ir: WorldIR, apps_to_login: list[str]) -> str:
                 " _txt, maxsplit=1, flags=_re.IGNORECASE)[0]"
             ),
             "    for _seg in (_pos, _txt):",
-            "        _best = None",
-            "        for _r in rows:",
-            "            for _col in cols:",
+            "        for _col in cols:",
+            "            _best = None",
+            "            for _r in rows:",
             "                _val_s = str(_r.get(_col, '') or '')",
             "                if not _val_s:",
             "                    continue",
@@ -114,8 +114,8 @@ def _repl_preamble(world_ir: WorldIR, apps_to_login: list[str]) -> str:
             "                    _score = (_m.start(), -len(_val_s))",
             "                    if _best is None or _score < _best[0]:",
             "                        _best = (_score, _r)",
-            "        if _best is not None:",
-            "            return _best[1]",
+            "            if _best is not None:",
+            "                return _best[1]",
             "    raise StopIteration('No matching record in answer: ' + _txt)",
             "def _pick_row_from_answer(rows, pk_col, ans_text):",
             "    return _pick_row_from_cols(rows, (pk_col,), ans_text)",
@@ -153,6 +153,18 @@ def _compile_step_lines(world_ir: WorldIR, step: Any) -> list[str]:
             )
         else:
             fkw: dict[str, Any] = dict(p.get("filter", {}))
+            if (
+                ep.kind == "collection_membership"
+                and ep.membership_spec is not None
+                and ep.membership_spec.action == "list"
+                and ep.membership_spec.container_fk not in fkw
+                and _to_camel(ep.membership_spec.container_fk) not in fkw
+            ):
+                raise WorkflowCompileError(
+                    f"scan_all on collection_membership 'list' endpoint {ep.name!r} requires "
+                    f"filter={{{ep.membership_spec.container_fk!r}: <id>}}; "
+                    "scan a list_paginated endpoint or the parent/member table instead."
+                )
             if "query" in p:
                 fkw["query"] = p["query"]
             if "tag" in p:
@@ -257,8 +269,10 @@ def _compile_step_lines(world_ir: WorldIR, step: Any) -> list[str]:
                 other_var = p["other_var"]
                 other_fld = p.get("other_field", fld)
                 lines.append(
-                    f"_s1 = round(sum(float(r[{fld!r}]) for r in vars_[{in_var!r}]), 6)\n"
-                    f"_s2 = round(sum(float(r[{other_fld!r}]) for r in vars_[{other_var!r}]), 6)\n"
+                    f"_s1 = float(vars_[{in_var!r}]) if isinstance(vars_[{in_var!r}], (int, float)) "
+                    f"else round(sum(float(r[{fld!r}]) for r in vars_[{in_var!r}]), 6)\n"
+                    f"_s2 = float(vars_[{other_var!r}]) if isinstance(vars_[{other_var!r}], (int, float)) "
+                    f"else round(sum(float(r[{other_fld!r}]) for r in vars_[{other_var!r}]), 6)\n"
                     f"vars_[{out_var!r}] = round(_s1 - _s2, 6)"
                 )
         return lines
@@ -346,7 +360,7 @@ def _build_blanket_turns(world_ir: WorldIR, plan: TaskPlanIR, base_ctx: dict[str
         (e for e in app_ir.endpoints if e.kind in ("list_paginated", "search") and e.table == target_tbl), None
     )
     preamble = _repl_preamble(world_ir, [read_app])
-    if list_ep is None or ep.kind in ("batch_from_collection", "blob_store"):
+    if list_ep is None or ep.kind in ("batch_from_collection", "blob_store", "collection_membership"):
         return (f"```python\n{preamble}\napis.supervisor.complete_task(status='success')\n```",)
     tbl_ir = next(t for t in app_ir.tables if t.name == target_tbl)
     static_args = dict(ms.params.get("static_args", {}))
@@ -513,6 +527,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     step_lines: list[str] = [preamble]
     pre_mutate_lines: list[str] = []
     earlier_mutate_lines: list[str] = []
+    post_mutate_lines: list[str] = []
     mutate_indices = [i for i, s in enumerate(plan.steps) if s.op == "mutate"]
     first_mutate_idx = mutate_indices[0] if mutate_indices else len(plan.steps)
     last_mutate_idx = mutate_indices[-1] if mutate_indices else len(plan.steps)
@@ -525,6 +540,8 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
             pre_mutate_lines.extend(compiled_lines)
         elif idx < last_mutate_idx:
             earlier_mutate_lines.extend(compiled_lines)
+        elif idx > last_mutate_idx:
+            post_mutate_lines.extend(compiled_lines)
     if not any(s.op == "complete" for s in plan.steps):
         step_lines.append("apis.supervisor.complete_task(status='success')")
 
@@ -590,6 +607,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
                 target_rows = [dict(tbl_ir.seed_rows[0])]
                 target_pks = [tbl_ir.seed_rows[0][tbl_ir.primary_key]]
 
+    complete_steps = [s for s in plan.steps if s.op == "complete"]
     base_ctx: dict[str, Any] = {
         "primary_app": primary_app,
         "primary_table": primary_table,
@@ -601,6 +619,8 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         "mutate_steps": [s.model_dump() for s in mutate_steps],
         "pre_mutate_lines": pre_mutate_lines,
         "earlier_mutate_lines": earlier_mutate_lines,
+        "post_mutate_lines": post_mutate_lines,
+        "complete_step": complete_steps[-1].model_dump() if complete_steps else None,
         "scan_steps": [s.model_dump() for s in scan_steps],
     }
 

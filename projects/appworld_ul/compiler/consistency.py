@@ -16,6 +16,7 @@ from projects.appworld_ul.compiler.emitter import (
 )
 from projects.appworld_ul.compiler.schema import (
     AppIR,
+    ColumnIR,
     EndpointIR,
     StateMachineIR,
     TableIR,
@@ -715,6 +716,33 @@ def _verify_state_machine_static(world_ir: WorldIR, app: AppIR, sm: StateMachine
         )
 
 
+def _resolve_membership_target_table(
+    world_ir: WorldIR,
+    app: AppIR,
+    ref: str,
+) -> tuple[str, str] | None:
+    app_tables = {(a.name, t.name) for a in world_ir.apps for t in a.tables}
+    parts = [p.strip() for p in ref.split(".") if p.strip()]
+    if len(parts) == 1:
+        if (app.name, parts[0]) in app_tables:
+            return (app.name, parts[0])
+        matches = [(a.name, t.name) for a in world_ir.apps for t in a.tables if t.name == parts[0]]
+        return matches[0] if len(matches) == 1 else None
+    if len(parts) == 2:
+        if (parts[0], parts[1]) in app_tables:
+            return (parts[0], parts[1])
+        if (app.name, parts[0]) in app_tables:
+            t_ir = next(t for t in app.tables if t.name == parts[0])
+            if any(c.name == parts[1] for c in t_ir.columns):
+                return (app.name, parts[0])
+        return None
+    if len(parts) == 3 and (parts[0], parts[1]) in app_tables:
+        t_ir = next(t for a in world_ir.apps if a.name == parts[0] for t in a.tables if t.name == parts[1])
+        if any(c.name == parts[2] for c in t_ir.columns):
+            return (parts[0], parts[1])
+    return None
+
+
 def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationReport) -> None:
     sm_by_name = {sm.name: sm for sm in app.state_machines}
     sm_by_table = {sm.table: sm for sm in app.state_machines}
@@ -723,16 +751,138 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
         sms_by_table[sm.table].append(sm)
     tables_by_name = {t.name: t for t in app.tables}
     eps_seen: set[str] = set()
+    table_backed_kinds = {
+        "list_paginated",
+        "search",
+        "get_by_id",
+        "create",
+        "update",
+        "delete",
+        "state_transition",
+    }
     for ep in app.endpoints:
         path = f"apps.{app.name}.endpoints.{ep.name}"
         if ep.name in eps_seen:
             report.add("DUPLICATE_ENDPOINT_NAME", path, f"Duplicate endpoint name {ep.name!r}.")
         eps_seen.add(ep.name)
+        if ep.kind in table_backed_kinds and not ep.table:
+            report.add(
+                "ENDPOINT_MISSING_TABLE",
+                path,
+                f"Endpoint {ep.name!r} of kind {ep.kind!r} must specify a non-empty table.",
+            )
         if ep.table and ep.table not in tables_by_name:
             report.add("ENDPOINT_MISSING_TABLE", path, f"Endpoint {ep.name!r} references missing table {ep.table!r}.")
         if ep.table:
             _check_validators_integrity(world_ir, app, ep.table, ep.validators, path, report)
             _check_side_effect_integrity(world_ir, app, ep.table, ep.delta, ep.also_update, ep.emit_row, path, report)
+        if ep.kind == "collection_membership":
+            if ep.membership_spec is None:
+                report.add(
+                    "MISSING_MEMBERSHIP_SPEC",
+                    path,
+                    f"Endpoint {ep.name!r} of kind 'collection_membership' requires membership_spec.",
+                )
+            else:
+                ms = ep.membership_spec
+                if ms.table not in tables_by_name:
+                    report.add(
+                        "ENDPOINT_MISSING_TABLE",
+                        f"{path}.membership_spec",
+                        f"membership_spec references missing table {ms.table!r}.",
+                    )
+                else:
+                    tbl = tables_by_name[ms.table]
+                    col_map = {c.name: c for c in tbl.columns}
+                    if ms.container_fk not in col_map or ms.member_fk not in col_map:
+                        report.add(
+                            "INVALID_MEMBERSHIP_SPEC",
+                            f"{path}.membership_spec",
+                            f"membership_spec FKs ({ms.container_fk!r}, {ms.member_fk!r}) must exist in {ms.table!r}.",
+                        )
+                    elif (
+                        ms.container_fk == ms.member_fk
+                        or ms.container_fk == tbl.primary_key
+                        or ms.member_fk == tbl.primary_key
+                    ):
+                        report.add(
+                            "INVALID_MEMBERSHIP_SPEC",
+                            f"{path}.membership_spec",
+                            f"membership_spec container_fk={ms.container_fk!r} and member_fk={ms.member_fk!r} must be distinct non-PK columns.",
+                        )
+                    for target_ref in (ms.container_target_table, ms.member_target_table):
+                        if target_ref:
+                            resolved = _resolve_membership_target_table(world_ir, app, target_ref)
+                            if resolved is None or resolved == (app.name, ms.table):
+                                report.add(
+                                    "INVALID_MEMBERSHIP_SPEC",
+                                    f"{path}.membership_spec",
+                                    f"membership_spec target table {target_ref!r} must resolve to another existing table (not {ms.table!r}).",
+                                )
+                    if ms.action == "add":
+                        auto_filled = {
+                            tbl.primary_key,
+                            ms.container_fk,
+                            ms.member_fk,
+                            tbl.owner_column,
+                            "created_at",
+                            "added_at",
+                            "updated_at",
+                            *ms.extra_fields,
+                        }
+                        for c in tbl.columns:
+                            if c.name not in auto_filled and not c.nullable and c.default is None:
+                                report.add(
+                                    "MEMBERSHIP_UNFILLED_REQUIRED_COLUMN",
+                                    f"{path}.membership_spec",
+                                    f"collection_membership add on {ms.table!r} leaves required non-null column {c.name!r} unfilled.",
+                                )
+        if ep.kind == "blob_store":
+            if ep.blob_spec is None:
+                report.add(
+                    "MISSING_BLOB_SPEC",
+                    path,
+                    f"Endpoint {ep.name!r} of kind 'blob_store' requires blob_spec.",
+                )
+            else:
+                bs = ep.blob_spec
+                if bs.table not in tables_by_name:
+                    report.add(
+                        "ENDPOINT_MISSING_TABLE",
+                        f"{path}.blob_spec",
+                        f"blob_spec references missing table {bs.table!r}.",
+                    )
+                else:
+                    tbl = tables_by_name[bs.table]
+                    col_map = {c.name: c for c in tbl.columns}
+                    if bs.path_column not in col_map or bs.content_column not in col_map:
+                        report.add(
+                            "INVALID_BLOB_SPEC",
+                            f"{path}.blob_spec",
+                            f"blob_spec columns ({bs.path_column!r}, {bs.content_column!r}) must exist in {bs.table!r}.",
+                        )
+                    if bs.attachment_table and bs.attachment_table not in tables_by_name:
+                        report.add(
+                            "INVALID_BLOB_SPEC",
+                            f"{path}.blob_spec",
+                            f"blob_spec attachment_table {bs.attachment_table!r} missing from {app.name!r}.",
+                        )
+                    if bs.action == "write":
+                        auto_filled = {
+                            tbl.primary_key,
+                            bs.path_column,
+                            bs.content_column,
+                            tbl.owner_column,
+                            "created_at",
+                            "updated_at",
+                        }
+                        for c in tbl.columns:
+                            if c.name not in auto_filled and not c.nullable and c.default is None:
+                                report.add(
+                                    "BLOB_UNFILLED_REQUIRED_COLUMN",
+                                    f"{path}.blob_spec",
+                                    f"blob_store write on {bs.table!r} leaves required non-null column {c.name!r} unfilled.",
+                                )
         if ep.batch_spec is not None:
             bs = ep.batch_spec
             _check_validators_integrity(
@@ -893,6 +1043,15 @@ def _prepare_smoke_transition_preconditions(
                 if float(hits[0].get(cap_col, 0.0)) < needed:
                     cw._update_row(t_app, t_tbl, hits[0][t_ir.primary_key], {cap_col: needed + 100.0})
     return row
+
+
+def _missing_fk_sentinel(col: ColumnIR | None, default_str: str) -> Any:
+    if col is not None:
+        if col.col_type == "int":
+            return -999999
+        if col.col_type == "float":
+            return -999999.0
+    return default_str
 
 
 def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationReport) -> None:
@@ -1087,13 +1246,20 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                         bad_args["path"] = "/docs/../secret"
                         bad_args["content"] = "bad"
                     elif action == "attach_to_record":
-                        bad_args["path"] = "/docs/../secret"
-                        bad_args["target_table"] = (
+                        tgt_tbl_trav = (
                             ep.blob_spec.allowed_target_tables[0]
                             if ep.blob_spec.allowed_target_tables
                             else ep.blob_spec.table
                         )
-                        bad_args["target_id"] = "__missing__"
+                        tgt_ir_trav = next((t for t in app.tables if t.name == tgt_tbl_trav), None)
+                        pk_ir_trav = (
+                            next((c for c in tgt_ir_trav.columns if c.name == tgt_ir_trav.primary_key), None)
+                            if tgt_ir_trav is not None
+                            else None
+                        )
+                        bad_args["path"] = "/docs/../secret"
+                        bad_args["target_table"] = tgt_tbl_trav
+                        bad_args["target_id"] = _missing_fk_sentinel(pk_ir_trav, "__missing__")
                     else:
                         bad_args["path"] = "/docs/../secret"
                     trav_blocked, unchanged = _call_expect_error_and_rollback(cw, app.name, ep.name, bad_args)
@@ -1111,6 +1277,12 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                                 if ep.blob_spec.allowed_target_tables
                                 else ep.blob_spec.table
                             )
+                            tgt_ir = next((t for t in app.tables if t.name == tgt_tbl), None)
+                            pk_ir = (
+                                next((c for c in tgt_ir.columns if c.name == tgt_ir.primary_key), None)
+                                if tgt_ir is not None
+                                else None
+                            )
                             errored_fk, unchanged_fk = _call_expect_error_and_rollback(
                                 cw,
                                 app.name,
@@ -1119,7 +1291,7 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                                     **auth,
                                     "path": blob_rows[0][ep.blob_spec.path_column],
                                     "target_table": tgt_tbl,
-                                    "target_id": "__nonexistent_fk_target__",
+                                    "target_id": _missing_fk_sentinel(pk_ir, "__nonexistent_fk_target__"),
                                 },
                             )
                             if not errored_fk or not unchanged_fk:
@@ -1131,7 +1303,9 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                 finally:
                     cw.close()
 
-        for _m_tbl, eps_by_act in membership_groups.items():
+        for m_tbl_name, eps_by_act in membership_groups.items():
+            m_tbl_ir = next((t for t in app.tables if t.name == m_tbl_name), None)
+            m_col_map = {c.name: c for c in m_tbl_ir.columns} if m_tbl_ir is not None else {}
             cw = compile_world(world_ir.model_copy(deep=True))
             try:
                 auth = _login_app_if_needed(cw, app.name)
@@ -1139,11 +1313,13 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                     add_ep = eps_by_act["add"]
                     ms = add_ep.membership_spec
                     assert ms is not None
+                    c_miss = _missing_fk_sentinel(m_col_map.get(ms.container_fk), "__missing_c__")
+                    m_miss = _missing_fk_sentinel(m_col_map.get(ms.member_fk), "__missing_m__")
                     errored, unchanged = _call_expect_error_and_rollback(
                         cw,
                         app.name,
                         add_ep.name,
-                        {**auth, ms.container_fk: "__missing_c__", ms.member_fk: "__missing_m__"},
+                        {**auth, ms.container_fk: c_miss, ms.member_fk: m_miss},
                     )
                     if not errored or not unchanged:
                         report.add(
@@ -1174,11 +1350,13 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                     rm_ep = eps_by_act["remove"]
                     ms = rm_ep.membership_spec
                     assert ms is not None
+                    c_miss_rm = _missing_fk_sentinel(m_col_map.get(ms.container_fk), "__missing_c__")
+                    m_miss_rm = _missing_fk_sentinel(m_col_map.get(ms.member_fk), "__missing_m__")
                     errored, unchanged = _call_expect_error_and_rollback(
                         cw,
                         app.name,
                         rm_ep.name,
-                        {**auth, ms.container_fk: "__missing_c__", ms.member_fk: "__missing_m__"},
+                        {**auth, ms.container_fk: c_miss_rm, ms.member_fk: m_miss_rm},
                     )
                     if not errored or not unchanged:
                         report.add(

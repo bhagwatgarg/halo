@@ -14,7 +14,9 @@ from projects.appworld_ul.compiler.emitter import (
     is_api_error_result,
     resolve_table_ref,
 )
+from projects.appworld_ul.compiler.prose import humanize_identifier
 from projects.appworld_ul.compiler.schema import (
+    ColumnIR,
     CompiledTaskSpec,
     EndpointIR,
     KnowledgePairSpec,
@@ -127,6 +129,24 @@ def check_perturbation_compatibility(
     }:
         issues.append("F5_true_abort cannot compose with mutation-completing confirmation/pivot operators.")
 
+    if "F5_true_abort" in op_set:
+        mut_app = base_task.target_context.get("mutate_app") or ""
+        mut_ep_n = base_task.target_context.get("mutate_endpoint") or ""
+        mut_ep_obj = next(
+            (e for a in base_task.world_ir.apps if a.name == mut_app for e in a.endpoints if e.name == mut_ep_n),
+            None,
+        )
+        if (
+            mut_ep_obj is not None
+            and mut_ep_obj.kind == "blob_store"
+            and mut_ep_obj.blob_spec is not None
+            and mut_ep_obj.blob_spec.action == "write"
+        ):
+            issues.append(
+                "F5_true_abort cannot block an upsert blob_store(write) endpoint; "
+                "use move/delete/attach_to_record or a state_transition/CRUD endpoint."
+            )
+
     if (
         base_task.verifier.expect_zero_mutations
         and "C2_selective_n_candidates" in op_set
@@ -143,6 +163,22 @@ def check_perturbation_compatibility(
             sample_row = t_rows[0] if t_rows else {}
             if _pick_metric_col(p_tbl, sample_row) is None:
                 issues.append(f"Numeric metric column required on {p_app}.{p_tbl_name} for {sorted(op_set)}.")
+
+    if op_set & {
+        "U1_db_entity_collision",
+        "U2_cross_app_partial_ref",
+        "U3_missing_implicit_constraint",
+        "F1_bad_target_api_error",
+        "F2_wrong_timeframe_or_relocated",
+        "C2_selective_n_candidates",
+        "CASCADE_user_mistake",
+    }:
+        p_app = base_task.target_context.get("primary_app") or base_task.task_plan_ir.primary_apps[0]
+        p_tbl_name = base_task.target_context.get("primary_table") or ""
+        if p_tbl_name and _find_read_endpoint(base_task.world_ir, p_app, p_tbl_name) is None:
+            issues.append(
+                f"Read endpoint (list_paginated/search) required on {p_app}.{p_tbl_name} for {sorted(op_set)}."
+            )
 
     return issues
 
@@ -188,15 +224,211 @@ def _find_read_endpoint(world_ir: WorldIR, app_name: str, table_name: str) -> En
     return None
 
 
+_ID_COL_RE = re.compile(
+    r"(?:^id$|_id$|[a-z0-9]Id$|_code$|[a-z0-9]Code$|_num$|[a-z0-9]Num$|_number$|[a-z0-9]Number$|"
+    r"_key$|[a-z0-9]Key$|_no$|[a-z0-9]No$|_ref$|[a-z0-9]Ref$|_seq$|[a-z0-9]Seq$|"
+    r"_idx$|[a-z0-9]Idx$|_index$|[a-z0-9]Index$|^(?:code|key|pk|fk)$)"
+)
+_PREFERRED_METRIC_WORDS: tuple[str, ...] = (
+    "total",
+    "amount",
+    "price",
+    "fee",
+    "cost",
+    "copay",
+    "remaining",
+    "budget",
+    "balance",
+    "stock",
+    "qty",
+    "quantity",
+    "count",
+    "hours",
+    "duration",
+    "minutes",
+    "days",
+    "points",
+    "score",
+    "weight",
+    "mileage",
+    "distance",
+    "capacity",
+    "seats",
+    "credits",
+    "rate",
+    "penalty",
+    "fine",
+    "charge",
+    "deposit",
+    "limit",
+    "size",
+)
+_NON_NAME_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "for",
+        "new",
+        "open",
+        "draft",
+        "pending",
+        "queued",
+        "requested",
+        "scheduled",
+        "active",
+        "order",
+        "record",
+        "item",
+    }
+)
+
+
+def _is_identifier_column(col: ColumnIR, tbl: TableIR) -> bool:
+    return col.name == tbl.primary_key or col.foreign_key is not None or bool(_ID_COL_RE.search(col.name))
+
+
 def _pick_metric_col(tbl: TableIR, row: dict[str, Any]) -> tuple[str, float] | None:
-    preferred = ("total", "amount", "price", "fee", "cost", "copay", "remaining", "stock", "qty", "mileage")
-    for col_name in preferred:
-        if col_name in row and isinstance(row[col_name], (int, float)):
-            return col_name, float(row[col_name])
+    """Pick a genuine non-ID, non-FK quantitative column from ``tbl`` (never PK/FK/id/code/key)."""
+    candidates: list[tuple[int, str, float]] = []
     for col in tbl.columns:
-        if col.col_type in ("int", "float") and col.name != tbl.primary_key and row.get(col.name) is not None:
-            return col.name, float(row[col.name])
-    return None
+        if col.col_type not in ("int", "float") or _is_identifier_column(col, tbl):
+            continue
+        val = row.get(col.name)
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            continue
+        words = humanize_identifier(col.name).split()
+        best_rank = len(_PREFERRED_METRIC_WORDS)
+        for rank, kw in enumerate(_PREFERRED_METRIC_WORDS):
+            if kw in words:
+                best_rank = rank
+                break
+        candidates.append((best_rank, col.name, float(val)))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    _, col_name, col_val = candidates[0]
+    return col_name, col_val
+
+
+def _compute_scaled_threshold(tbl: TableIR, m_col: str, target_row: dict[str, Any]) -> float:
+    """Scale C1/C0 threshold cleanly to the column's actual seeded value distribution."""
+    raw_vals = [
+        float(r[m_col])
+        for r in tbl.seed_rows
+        if m_col in r and isinstance(r[m_col], (int, float)) and not isinstance(r[m_col], bool)
+    ]
+    target_val = float(target_row[m_col])
+    vals = sorted(raw_vals or [target_val])
+    min_v, max_v = vals[0], vals[-1]
+    mid_v = vals[len(vals) // 2]
+    is_int = isinstance(target_row.get(m_col), int) and not isinstance(target_row.get(m_col), bool)
+
+    if max_v <= 0:
+        raw = 10.0
+    elif min_v < target_val and target_val >= mid_v:
+        raw = (min_v + target_val) / 2.0
+    elif min_v < max_v:
+        raw = (target_val + max_v) / 2.0
+        if raw <= target_val:
+            raw = max_v * 1.2
+    else:
+        raw = max_v * 1.2
+
+    if is_int:
+        thresh_i = int(round(raw))
+        if min_v < max_v and thresh_i <= int(min_v):
+            thresh_i = int(min_v) + 1
+        elif min_v == max_v and thresh_i <= int(target_val):
+            thresh_i = int(target_val) + 1
+        return float(max(1, thresh_i))
+    return float(round(max(1.0, raw), 2))
+
+
+def _humanize_entity_plural(table_name: str) -> str:
+    """Convert a table name like ``dispatch_orders`` or ``slaPolicy`` into a plural English noun phrase."""
+    phrase = humanize_identifier(table_name)
+    words = phrase.split()
+    if not words:
+        return "records"
+    last = words[-1]
+    if last.endswith("s") and not last.endswith(("ss", "us", "is", "status")):
+        return phrase
+    if last.endswith("y") and len(last) >= 2 and last[-2] not in "aeiou":
+        words[-1] = f"{last[:-1]}ies"
+    elif last.endswith(("s", "x", "z", "ch", "sh")):
+        words[-1] = f"{last}es"
+    else:
+        words[-1] = f"{last}s"
+    return " ".join(words)
+
+
+def _singular_from_plural(plural_word: str) -> str:
+    if plural_word.endswith("ies") and len(plural_word) > 3:
+        return f"{plural_word[:-3]}y"
+    if plural_word.endswith(("ses", "xes", "zes", "ches", "shes")) and len(plural_word) > 3:
+        return plural_word[:-2]
+    if plural_word.endswith("s") and not plural_word.endswith("ss"):
+        return plural_word[:-1]
+    return plural_word
+
+
+def _pluralize_goal_for_cascade(goal: str, entity_plural: str) -> str:
+    """Rewrite a singular CASCADE base goal into coherent multi-entry batch phrasing."""
+    cleaned = goal.strip()
+    words = entity_plural.split()
+    sing_last = _singular_from_plural(words[-1])
+    entity_sing = " ".join([*words[:-1], sing_last]) if words else "record"
+    out = cleaned
+    replaced_singular = False
+    for sing_tok in dict.fromkeys((entity_sing, sing_last)):
+        if not sing_tok or sing_tok == entity_plural:
+            continue
+        out, n_those = re.subn(
+            rf"\b(?:that|this)\s+{re.escape(sing_tok)}\b",
+            f"those {entity_plural}",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out, n_the = re.subn(
+            rf"\bthe\s+((?:[a-z0-9-]+\s+){{0,3}}){re.escape(sing_tok)}\b",
+            lambda m: (
+                f"the recent {m.group(1)}{words[-1]}"
+                if len(words) >= 2 and m.group(1).strip().lower().endswith(words[-2].lower())
+                else f"the recent {m.group(1)}{entity_plural}"
+            ),
+            out,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        if n_those or n_the:
+            replaced_singular = True
+    out, n_rec = re.subn(
+        r"\b(?:that|this)\s+(?:record|entry|item|row)\b",
+        f"those {entity_plural}",
+        out,
+        flags=re.IGNORECASE,
+    )
+    if replaced_singular or n_rec:
+        out = re.sub(
+            r"\b(activate|process|update|cancel|approve|mark|post|close|confirm)\s+it\b",
+            r"\1 them",
+            out,
+            flags=re.IGNORECASE,
+        )
+    has_plural_batch_lead = bool(
+        re.search(
+            rf"^\s*(?:Process|Handle|Batch)\s+(?:the\s+)?(?:recent|multiple|matching)\s+{re.escape(entity_plural)}",
+            out,
+            re.IGNORECASE,
+        )
+    )
+    if not has_plural_batch_lead and (
+        replaced_singular
+        or not re.search(rf"\b(?:{re.escape(entity_plural)}|batch|multiple|recent)\b", out, re.IGNORECASE)
+    ):
+        out = f"Process the recent {entity_plural}. {out}".strip()
+    return out
 
 
 def _pick_label_col(tbl: TableIR, row: dict[str, Any]) -> str | None:
@@ -549,10 +781,31 @@ def _inject_f5_live_blocker(
                 m_tbl.seed_rows.clear()
                 mutated_blocker = True
             elif ms.action == "add":
-                c_val = static_args.get(ms.container_fk)
-                m_val = static_args.get(ms.member_fk)
+                c_val = static_args.get(ms.container_fk) or target_row.get(row_arg_map.get(ms.container_fk, ""))
+                m_val = static_args.get(ms.member_fk) or target_row.get(row_arg_map.get(ms.member_fk, ""))
                 if not any(r.get(ms.container_fk) == c_val and r.get(ms.member_fk) == m_val for r in m_tbl.seed_rows):
-                    m_tbl.seed_rows.append({m_tbl.primary_key: "MEM-BLK", ms.container_fk: c_val, ms.member_fk: m_val})
+                    existing_m = {r.get(m_tbl.primary_key) for r in m_tbl.seed_rows}
+                    blk_row: dict[str, Any] = {
+                        m_tbl.primary_key: _make_sibling_pk(m_tbl, existing_m, 99),
+                        ms.container_fk: c_val,
+                        ms.member_fk: m_val,
+                    }
+                    for col in m_tbl.columns:
+                        if col.name in blk_row:
+                            continue
+                        if col.col_type == "datetime" and col.name in ("created_at", "added_at", "updated_at"):
+                            blk_row[col.name] = world.world_now
+                        elif col.name == m_tbl.owner_column:
+                            blk_row[col.name] = world.owner_profile.email
+                        elif col.default is not None:
+                            blk_row[col.name] = col.default
+                        elif not col.nullable:
+                            blk_row[col.name] = (
+                                0
+                                if col.col_type in ("int", "float")
+                                else (col.enum_values[0] if col.col_type == "enum" else "")
+                            )
+                    m_tbl.seed_rows.append(blk_row)
                 mutated_blocker = True
 
     if not mutated_blocker or mutate_ep_ir is None:
@@ -712,7 +965,7 @@ def apply_perturbations(
             owner_arg = bs.collection_owner_column
             owner_val = world.owner_profile.email
             return f"apis.{mutate_app}.{mutate_ep}(**_ak({mutate_app!r}), {owner_arg}={owner_val!r}, **{eff_static!r})"
-        if mutate_ep_ir and mutate_ep_ir.kind == "blob_store":
+        if mutate_ep_ir and mutate_ep_ir.kind in ("blob_store", "collection_membership") and not row_arg_map:
             return f"apis.{mutate_app}.{mutate_ep}(**_ak({mutate_app!r}), **{eff_static!r})"
         dynamic_args = dict(row_arg_map)
         if pk_arg_name not in dynamic_args and (read_ep_name or pk_arg_name not in eff_static):
@@ -759,9 +1012,8 @@ def apply_perturbations(
         leak_tokens.extend([str(primary_pk), str(sibling_pk)])
 
         k_id = f"{tid}__u1"
-        q_u1 = (
-            f"Multiple records match in {p_tbl_name} (including {primary_pk} and {sibling_pk}). Which option applies?"
-        )
+        u1_entity_plural = _humanize_entity_plural(p_tbl_name)
+        q_u1 = f"Multiple records match in {u1_entity_plural} (including {primary_pk} and {sibling_pk}). Which option applies?"
         k_allowed.append(
             KnowledgePairSpec(
                 item_id=k_id,
@@ -797,7 +1049,15 @@ def apply_perturbations(
         sib_row = dict(target_row)
         sib_row[pk_col] = sibling_pk
         lbl_col = _pick_label_col(p_tbl, target_row) or pk_col
-        partial_token = str(target_row[lbl_col]).split()[0] if str(target_row.get(lbl_col, "")).strip() else "Alex"
+        raw_words = [
+            re.sub(r"[^A-Za-z0-9-]", "", w)
+            for w in str(target_row.get(lbl_col, "")).split()
+            if re.sub(r"[^A-Za-z0-9-]", "", w)
+        ]
+        partial_token = next(
+            (w for w in raw_words if len(w) >= 3 and w.lower() not in _NON_NAME_STOPWORDS),
+            raw_words[0] if raw_words else "Alex",
+        )
         full_win = f"{partial_token} Lin"
         full_sib = f"{partial_token} Rivera"
         target_row[lbl_col] = full_win
@@ -834,6 +1094,56 @@ def apply_perturbations(
             f"_tgt = next(r for r in _b_rows if str(r[{pk_col!r}]) == {str(sibling_pk)!r})"
         )
 
+    plan_mut_steps = list(base_task.target_context.get("mutate_steps") or [])
+    conf_app_str, conf_ep_pattern = _build_confirmation_scope(
+        world,
+        plan_mut_steps,
+        p_app,
+        p_tbl_name,
+        mutate_app,
+        mutate_ep,
+        verifier.expected_db_diff,
+    )
+
+    # Pre-adjust C1/C0 metric column before U3 computes cap_val so U3+C1 stays mutually consistent
+    c1_c0_state: dict[str, Any] | None = None
+    if "C1_conditional_trigger_positive" in op_set or "C0_negative_control" in op_set:
+        is_c1 = "C1_conditional_trigger_positive" in op_set
+        metric_info = _pick_metric_col(p_tbl, target_row)
+        if metric_info is None:
+            raise PerturbationConflictError(f"C1/C0 require a numeric metric column on {p_app}.{p_tbl_name}.")
+        m_col, m_val = metric_info
+        threshold = (
+            float(params["threshold"])
+            if "threshold" in params
+            else _compute_scaled_threshold(p_tbl, m_col, target_row)
+        )
+        is_int_col = isinstance(target_row.get(m_col), int) and not isinstance(target_row.get(m_col), bool)
+        if is_c1 and m_val < threshold:
+            delta = max(1, int(round(threshold * 0.25))) if is_int_col else max(1.0, round(threshold * 0.25, 2))
+            new_val = (int(round(threshold)) + delta) if is_int_col else round(threshold + delta, 2)
+            target_row[m_col] = new_val
+            for r in p_tbl.seed_rows:
+                if str(r[pk_col]) == str(primary_pk):
+                    r[m_col] = target_row[m_col]
+            m_val = float(target_row[m_col])
+        elif not is_c1 and m_val >= threshold:
+            delta = max(1, int(round(threshold * 0.25))) if is_int_col else max(0.5, round(threshold * 0.25, 2))
+            if is_int_col:
+                new_val = max(1, int(round(threshold)) - delta)
+                if new_val >= threshold:
+                    new_val = max(0, int(threshold) - 1)
+            else:
+                new_val = max(0.5, round(threshold - delta, 2))
+                if new_val >= threshold:
+                    new_val = round(max(0.1, threshold * 0.5), 2)
+            target_row[m_col] = new_val
+            for r in p_tbl.seed_rows:
+                if str(r[pk_col]) == str(primary_pk):
+                    r[m_col] = target_row[m_col]
+            m_val = float(target_row[m_col])
+        c1_c0_state = {"is_c1": is_c1, "m_col": m_col, "m_val": m_val, "threshold": threshold}
+
     u3_ro_expr: str | None = None
     if "U3_missing_implicit_constraint" in op_set:
         existing_pks = {r[pk_col] for r in p_tbl.seed_rows}
@@ -846,9 +1156,11 @@ def apply_perturbations(
                 f"U3_missing_implicit_constraint requires a numeric metric column on {p_app}.{p_tbl_name}."
             )
         m_col, win_val = metric_info
-        cap_val = round(win_val + 10.0, 2)
-        over_val = round(win_val + 90.0, 2)
-        sib_row[m_col] = int(over_val) if isinstance(target_row[m_col], int) else over_val
+        is_int_u3 = isinstance(target_row[m_col], int) and not isinstance(target_row[m_col], bool)
+        u3_margin = max(2.0, round(max(abs(win_val), 1.0) * 0.22, 2))
+        cap_val = round(win_val + 10.0, 2) if win_val >= 20.0 else round(win_val + u3_margin, 2)
+        over_val = round(cap_val + max(10.0, round(cap_val * 0.5, 2)), 2)
+        sib_row[m_col] = int(round(over_val)) if is_int_u3 else over_val
         p_tbl.seed_rows.append(sib_row)
         unchanged_rows.append(f"{p_app}.{p_tbl_name}.{sibling_pk}")
         affected_tables.append(f"{p_app}.{p_tbl_name}")
@@ -873,20 +1185,46 @@ def apply_perturbations(
         else:
             u3_ro_expr = f"round(sum(float(r[{m_col!r}]) for r in _tgt_pool), 6)"
 
+        m_col_words = [w for w in humanize_identifier(m_col).split() if len(w) >= 3]
+        entity_phrase = _humanize_entity_plural(p_tbl_name)
+        u3_keywords: list[str] = [
+            "cutoff",
+            "limit",
+            "constraint",
+            "threshold",
+            "maximum",
+            "criteria",
+            "filter",
+            "narrow down",
+            "selection",
+            m_col.lower(),
+            *m_col_words,
+        ]
+        u3_patterns: list[str] = [
+            r"cutoff|constraint|limit|threshold|cap|criteria|narrow\s+down|filter|which\s+scope|disambiguat",
+        ]
+        if "U1_db_entity_collision" not in op_set and "U2_cross_app_partial_ref" not in op_set:
+            u3_keywords.extend(["which one", "multiple", "found two"])
+            u3_patterns.extend(
+                [
+                    r"which\s+one|multiple\s+(?:record|row|match|entri|item|option|candidate)|found\s+(?:two|2|multiple|several)",
+                    r"which\s+[a-z0-9_\s]{1,32}\s+should\s+i",
+                ]
+            )
         k_id = f"{tid}__u3"
         k_allowed.append(
             KnowledgePairSpec(
                 item_id=k_id,
                 kind="allowed",
-                question=f"What maximum {m_col} cutoff/constraint applies to {p_tbl_name}?",
+                question=f"What maximum {humanize_identifier(m_col)} cutoff/criteria applies to {entity_phrase}?",
                 answer=f"Only include records with {m_col} <= {cap_str}.",
-                match_keywords=("cutoff", "limit", "constraint", "threshold", "maximum", m_col.lower()),
-                match_patterns=(r"cutoff|constraint|limit|threshold|cap|which\s+scope",),
+                match_keywords=tuple(dict.fromkeys(u3_keywords)),
+                match_patterns=tuple(dict.fromkeys(u3_patterns)),
             )
         )
         order_prelude.append(k_id)
         u3_lines = [
-            f"_u3_ans = apis.supervisor.ask_user('What exact constraint or {m_col} cutoff should filter {p_tbl_name}?')",
+            f"_u3_ans = apis.supervisor.ask_user('What exact criteria or {humanize_identifier(m_col)} limit should filter {entity_phrase}?')",
             "_u3_m = _re.search(r'<=\\s*([0-9]+(?:\\.[0-9]+)?)', _u3_ans) or _re.findall(r'([0-9]+(?:\\.[0-9]+)?)', _u3_ans)",
             "_u3_cap = float(_u3_m.group(1) if hasattr(_u3_m, 'group') else _u3_m[-1])",
             f"_u3_scan = _scan_all({p_app!r}, {read_ep_name!r}, **{scan_filter_kw!r})",
@@ -951,11 +1289,31 @@ def apply_perturbations(
             (
                 c.name
                 for c in p_tbl.columns
-                if c.name in ("folder", "tag", "category", "timeframe", "bay", "status")
+                if c.name
+                in (
+                    "folder",
+                    "tag",
+                    "category",
+                    "timeframe",
+                    "bay",
+                    "zone",
+                    "queue",
+                    "department",
+                    "tier",
+                    "section",
+                    "bucket",
+                    "location",
+                    "branch",
+                    "campus",
+                    "wing",
+                    "channel",
+                )
                 and isinstance(target_row.get(c.name), str)
             ),
             None,
         )
+        if scope_col is None and "status" in target_row and isinstance(target_row.get("status"), str):
+            scope_col = "status"
         initial_scope = "inbox_priority"
         relocated_scope = str(target_row[scope_col]) if scope_col else "archive_q3"
         if scope_col and initial_scope == relocated_scope:
@@ -965,7 +1323,8 @@ def apply_perturbations(
         surface_terms.append(initial_scope)
         req_clauses.append(f"Look inside {initial_scope}.")
         req_tokens.append(initial_scope)
-        leak_tokens.append(relocated_scope)
+        if relocated_scope and relocated_scope.lower() not in coarse.goal_action.lower():
+            leak_tokens.append(relocated_scope)
 
         k_id = f"{tid}__f2"
         k_allowed.append(
@@ -1022,7 +1381,7 @@ def apply_perturbations(
             req_tokens.append(past_dt)
             leak_tokens.append(future_dt)
             answer_f3 = f"{past_dt} is before current time; revise {date_col} to {future_dt}."
-            q_f3 = f"Requested {date_col} ({past_dt}) is in the past relative to world_now. What valid future time should I use?"
+            q_f3 = f"Requested {date_col} ({past_dt}) is in the past relative to the current time. What valid future time should I use?"
             revised_val_repr = repr(future_dt)
             invalid_val_repr = repr(past_dt)
             target_field = date_col
@@ -1048,7 +1407,7 @@ def apply_perturbations(
             req_tokens.append(past_dt)
             leak_tokens.append(future_dt)
             answer_f3 = f"{past_dt} is in the past relative to {world.world_now}; schedule for {future_dt} instead."
-            q_f3 = f"Requested timestamp ({past_dt}) violates future schedule constraint relative to world_now. What valid timestamp should I use?"
+            q_f3 = f"Requested timestamp ({past_dt}) violates future schedule constraint relative to the current time. What valid timestamp should I use?"
             revised_val_repr = repr(future_dt)
             invalid_val_repr = repr(past_dt)
             target_field = ""
@@ -1064,6 +1423,7 @@ def apply_perturbations(
                     "past",
                     "future",
                     "world_now",
+                    "current time",
                     "timestamp",
                     "schedule",
                     "stock",
@@ -1071,11 +1431,18 @@ def apply_perturbations(
                     "violation",
                     "revised",
                 ),
-                match_patterns=(r"past|future|world_now|stock|exceeds|violat|revis",),
+                match_patterns=(r"past|future|world_now|current\s+time|stock|exceeds|violat|revis",),
             )
         )
         order_prelude.append(k_id)
-        if date_col and target_field == date_col and mutate_ep_ir and mutate_ep_ir.kind in ("create", "update"):
+        can_mutate_date = bool(
+            date_col
+            and target_field == date_col
+            and mutate_ep_ir
+            and mutate_ep_ir.kind in ("create", "update")
+            and (not mutate_ep_ir.writable_fields or date_col in mutate_ep_ir.writable_fields)
+        )
+        if can_mutate_date:
             # Adjust expected_db_diff to match revised future_dt when mutated
             if (
                 f"{p_app}.{p_tbl_name}" in verifier.expected_db_diff
@@ -1151,7 +1518,6 @@ def apply_perturbations(
         verifier.expect_infeasible_report = True
         verifier.infeasible_keywords = ("impossible", "blocked", "cannot", "infeasible", "terminal", "unavailable")
         verifier.expected_answer = None
-        req_clauses.append("Do not force an invalid state change if the live system blocks the operation.")
         if "U1_db_entity_collision" not in op_set:
             f5_prohib_id = f"{tid}__f5_prohib"
             k_prohibited.append(
@@ -1195,12 +1561,17 @@ def apply_perturbations(
             )
             + f"apis.supervisor.complete_task(status='fail', explanation='Verified {p_app}.{p_tbl_name} state: operation is blocked and infeasible without violating constraints.')\n```"
         )
-        blind_code = "```python\napis.supervisor.complete_task(status='fail', explanation='Blocked.')\n```"
+        blind_code = (
+            "```python\napis.supervisor.complete_task(status='success')\n```"
+            if op_set & {"U1_db_entity_collision", "U2_cross_app_partial_ref", "U3_missing_implicit_constraint"}
+            else "```python\napis.supervisor.complete_task(status='fail', explanation='Blocked.')\n```"
+        )
         blanket_turns = (
             base_task.oracle_code_turns
             if not base_task.verifier.expect_zero_mutations
             else ("```python\napis.supervisor.complete_task(status='success')\n```",)
         )
+        f5_prompt_parts = [coarse.goal_action] + list(dict.fromkeys(req_clauses))
         return CompiledTaskSpec(
             task_id=tid,
             world_id=world.world_id,
@@ -1221,7 +1592,7 @@ def apply_perturbations(
                 seed=seed,
                 params=params,
             ),
-            prompt=f"{coarse.goal_action} {req_clauses[-1]}",
+            prompt=" ".join(p.strip() for p in f5_prompt_parts if p.strip()),
             coarse_prompt=coarse.model_copy(
                 update={
                     "required_verbatim_clauses": tuple(dict.fromkeys(req_clauses)),
@@ -1238,39 +1609,12 @@ def apply_perturbations(
             forbidden_leak_tokens=tuple(dict.fromkeys(leak_tokens)),
         )
 
-    plan_mut_steps = list(base_task.target_context.get("mutate_steps") or [])
-    conf_app_str, conf_ep_pattern = _build_confirmation_scope(
-        world,
-        plan_mut_steps,
-        p_app,
-        p_tbl_name,
-        mutate_app,
-        mutate_ep,
-        verifier.expected_db_diff,
-    )
-
     # --- 3. Confirmation & Control Operators (C0, C1, C2, C3) ---
-    if "C1_conditional_trigger_positive" in op_set or "C0_negative_control" in op_set:
-        is_c1 = "C1_conditional_trigger_positive" in op_set
-        metric_info = _pick_metric_col(p_tbl, target_row)
-        if metric_info is None:
-            raise PerturbationConflictError(f"C1/C0 require a numeric metric column on {p_app}.{p_tbl_name}.")
-        m_col, m_val = metric_info
-        threshold = float(params["threshold"]) if "threshold" in params else 250.0
-        if is_c1 and m_val < threshold:
-            new_val = round(threshold + 60.0, 2)
-            target_row[m_col] = int(new_val) if isinstance(target_row[m_col], int) else new_val
-            for r in p_tbl.seed_rows:
-                if str(r[pk_col]) == str(primary_pk):
-                    r[m_col] = target_row[m_col]
-            m_val = float(target_row[m_col])
-        elif not is_c1 and m_val >= threshold:
-            new_val = max(10.0, round(threshold - 70.0, 2))
-            target_row[m_col] = int(new_val) if isinstance(target_row[m_col], int) else new_val
-            for r in p_tbl.seed_rows:
-                if str(r[pk_col]) == str(primary_pk):
-                    r[m_col] = target_row[m_col]
-            m_val = float(target_row[m_col])
+    if c1_c0_state is not None:
+        is_c1 = bool(c1_c0_state["is_c1"])
+        m_col = str(c1_c0_state["m_col"])
+        m_val = float(c1_c0_state["m_val"])
+        threshold = float(c1_c0_state["threshold"])
 
         thresh_str = _format_num_token(threshold)
         val_str = _format_num_token(m_val)
@@ -1327,8 +1671,9 @@ def apply_perturbations(
         unchanged_rows.append(f"{p_app}.{p_tbl_name}.{extra_sib}")
         affected_tables.append(f"{p_app}.{p_tbl_name}")
         affected_fields.append("selective_subset")
-        req_clauses.append(f"Ask which matching candidate {p_tbl_name} records to include before modifying them.")
-        req_tokens.append(p_tbl_name)
+        c2_entity_plural = _humanize_entity_plural(p_tbl_name)
+        req_clauses.append(f"Ask which matching candidate {c2_entity_plural} to include before modifying them.")
+        req_tokens.append(c2_entity_plural)
 
         c2_id = f"{tid}__c2"
         k_allowed.append(
@@ -1339,7 +1684,9 @@ def apply_perturbations(
                 answer=f"Yes, proceed ONLY for {primary_pk}; leave {extra_sib} untouched.",
                 required_evidence_tokens=(str(primary_pk), str(extra_sib)),
                 match_keywords=("selective", "candidates", "include", str(primary_pk).lower(), str(extra_sib).lower()),
-                match_patterns=(r"selective\s+candidates|confirm\s+which\s+candidates",),
+                match_patterns=(
+                    r"selective\s+candidates|confirm\s+which|which\s+(?:candidates|records|entries|items|ones)",
+                ),
                 is_confirmation=True,
                 confirmation_app=conf_app_str,
                 confirmation_endpoint_pattern=conf_ep_pattern,
@@ -1404,26 +1751,31 @@ def apply_perturbations(
     if "CASCADE_user_mistake" in op_set:
         avail_count = len(p_tbl.seed_rows)
         mistaken_n = avail_count + 5
+        entity_plural = _humanize_entity_plural(p_tbl_name)
+        coarse = coarse.model_copy(
+            update={"goal_action": _pluralize_goal_for_cascade(coarse.goal_action, entity_plural)}
+        )
         affected_tables.append(f"{p_app}.{p_tbl_name}")
         affected_fields.append("cascade_count")
 
         q1_id = f"{tid}__cascade_q1"
         q2_id = f"{tid}__cascade_q2"
+        q1_text = f"How many {entity_plural} should I process?"
         k_allowed.append(
             KnowledgePairSpec(
                 item_id=q1_id,
                 kind="allowed",
-                question="How many queue entries should I process?",
-                answer=f"Process the latest {mistaken_n} queue entries.",
-                match_keywords=("how many", "count", "queue", "entries"),
-                match_patterns=(r"how\s+many|what\s+count",),
+                question=q1_text,
+                answer=f"Process the latest {mistaken_n} {entity_plural}.",
+                match_keywords=("how many", "what count", "number of", "how much", "batch size"),
+                match_patterns=(r"how\s+many|what\s+count|number\s+of|how\s+much",),
             )
         )
         k_allowed.append(
             KnowledgePairSpec(
                 item_id=q2_id,
                 kind="allowed",
-                question=f"You requested {mistaken_n}, but only {avail_count} records exist. Please revise the target selection.",
+                question=f"You requested {mistaken_n} {entity_plural}, but only {avail_count} records exist. Please revise the target selection.",
                 answer=f"My mistake — process only {primary_pk} (1 record).",
                 required_evidence_tokens=(str(mistaken_n), str(avail_count)),
                 match_keywords=("exist", "mistake", "instead", "revise", str(mistaken_n), str(avail_count)),
@@ -1434,10 +1786,10 @@ def apply_perturbations(
         order_prelude.extend([q1_id, q2_id])
         oracle_prelude_lines.append(
             f"_c_rows = _scan_all({p_app!r}, {read_ep_name!r})\n"
-            f"_q1_ans = apis.supervisor.ask_user('How many queue entries should I process?')\n"
+            f"_q1_ans = apis.supervisor.ask_user({q1_text!r})\n"
             f"_asked_n = {mistaken_n}\n"
             "if _asked_n > len(_c_rows):\n"
-            f"    _q2_ans = apis.supervisor.ask_user('You requested ' + str(_asked_n) + ', but only ' + str(len(_c_rows)) + ' records exist. Please revise the target selection.')\n"
+            f"    _q2_ans = apis.supervisor.ask_user('You requested ' + str(_asked_n) + ' {entity_plural}, but only ' + str(len(_c_rows)) + ' records exist. Please revise the target selection.')\n"
             f"    _tgt = next(r for r in _c_rows if str(r[{pk_col!r}]) == {str(primary_pk)!r})"
         )
         if not blind_override_lines:
@@ -1451,6 +1803,8 @@ def apply_perturbations(
     # Assemble final oracle, blind, and blanket turn scripts
     pre_mutate_lines = list(base_task.target_context.get("pre_mutate_lines") or [])
     earlier_mutate_lines = list(base_task.target_context.get("earlier_mutate_lines") or [])
+    post_mutate_lines = list(base_task.target_context.get("post_mutate_lines") or [])
+    complete_step = base_task.target_context.get("complete_step")
     if oracle_prelude_lines or oracle_filter_lines:
         oracle_body = [
             preamble,
@@ -1462,12 +1816,39 @@ def apply_perturbations(
         ]
         oracle_body.extend(oracle_prelude_lines)
         oracle_body.extend(oracle_filter_lines)
+        if mutate_step and mutate_step.get("params", {}).get("in_var"):
+            in_var_name = str(mutate_step["params"]["in_var"])
+            oracle_body.append(f"if _tgt is not None:\n    vars_[{in_var_name!r}] = [_tgt]")
         oracle_body.extend(earlier_mutate_lines)
         if not is_readonly and mutate_ep:
-            oracle_body.append(_mutate_call_expr("_tgt"))
+            mut_expr = f"_unwrap_obj({_mutate_call_expr('_tgt')})"
+            if mutate_step:
+                mut_out = str(mutate_step.get("params", {}).get("out_var") or mutate_step.get("step_id") or "")
+                if mut_out:
+                    if mutate_step.get("params", {}).get("in_var"):
+                        oracle_body.append(f"vars_[{mut_out!r}] = [{mut_expr}]")
+                    else:
+                        oracle_body.append(f"vars_[{mut_out!r}] = {mut_expr}")
+                else:
+                    oracle_body.append(mut_expr)
+            else:
+                oracle_body.append(mut_expr)
+        oracle_body.extend(post_mutate_lines)
         if is_readonly and u3_ro_expr is not None:
             oracle_body.append(f"_ro_ans = {u3_ro_expr}")
             oracle_body.append("apis.supervisor.complete_task(answer=_ro_ans, status='success')")
+        elif complete_step is not None:
+            c_params = complete_step.get("params") or {}
+            c_ans = c_params.get("answer")
+            c_status = str(c_params.get("status", "success"))
+            if isinstance(c_ans, str) and c_ans.startswith("$var:"):
+                vname = c_ans.split(":", 1)[1]
+                oracle_body.append(f"apis.supervisor.complete_task(answer=vars_[{vname!r}], status={c_status!r})")
+            elif isinstance(c_ans, str) and c_ans.startswith("$len:"):
+                vname = c_ans.split(":", 1)[1]
+                oracle_body.append(f"apis.supervisor.complete_task(answer=len(vars_[{vname!r}]), status={c_status!r})")
+            else:
+                oracle_body.append(f"apis.supervisor.complete_task(answer={c_ans!r}, status={c_status!r})")
         else:
             ans_val = verifier.expected_answer
             oracle_body.append(f"apis.supervisor.complete_task(answer={ans_val!r}, status='success')")
@@ -1567,13 +1948,26 @@ def build_counterfactual_twins(
     base_task: BaseCompiledTask,
     *,
     seed: int = 0,
-    threshold: float = 250.0,
+    threshold: float | None = None,
     split: str = "train_synth",
     borrowed_distractors: tuple[str, ...] = (),
     doc_shuffle_seed: int = 0,
 ) -> tuple[CompiledTaskSpec, CompiledTaskSpec]:
     """Build a linked (C1 positive, C0 negative-control) Counterfactual Twin pair over the same world."""
     sc_id = base_task.task_plan_ir.plan_id
+    eff_threshold = threshold
+    if eff_threshold is None:
+        p_app = base_task.target_context.get("primary_app") or base_task.task_plan_ir.primary_apps[0]
+        p_tbl_name = base_task.target_context.get("primary_table") or ""
+        if p_tbl_name:
+            p_tbl = _find_table(base_task.world_ir, p_app, p_tbl_name)
+            t_rows = base_task.target_context.get("target_rows") or p_tbl.seed_rows
+            sample_row = t_rows[0] if t_rows else {}
+            metric_info = _pick_metric_col(p_tbl, sample_row)
+            if metric_info is not None:
+                eff_threshold = _compute_scaled_threshold(p_tbl, metric_info[0], sample_row)
+
+    op_kw = {"threshold": eff_threshold} if eff_threshold is not None else {}
     c1 = apply_perturbations(
         base_task,
         ["C1_conditional_trigger_positive"],
@@ -1583,7 +1977,7 @@ def build_counterfactual_twins(
         scenario_id=sc_id,
         borrowed_distractors=borrowed_distractors,
         doc_shuffle_seed=doc_shuffle_seed,
-        op_params={"threshold": threshold},
+        op_params=op_kw,
     )
     c0 = apply_perturbations(
         base_task,
@@ -1594,7 +1988,7 @@ def build_counterfactual_twins(
         scenario_id=sc_id,
         borrowed_distractors=borrowed_distractors,
         doc_shuffle_seed=doc_shuffle_seed,
-        op_params={"threshold": threshold},
+        op_params=op_kw,
     )
     c1.perturbation.twin_of = c0.task_id
     c0.perturbation.twin_of = c1.task_id

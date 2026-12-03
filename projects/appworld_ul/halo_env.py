@@ -297,13 +297,16 @@ class AppWorldULStepDriver:
 
     @staticmethod
     def build_outcome_metrics(ep_score: EpisodeScore) -> dict[str, float]:
+        recall = (ep_score.num_elicited_required / ep_score.num_required) if ep_score.num_required > 0 else 1.0
+        precision = (ep_score.num_relevant_asks / ep_score.num_asks) if ep_score.num_asks > 0 else 1.0
+        f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
         return {
             SOLVE_RATE_KEY: 1.0 if ep_score.i_tgc else 0.0,
             "outcome/tgc": 1.0 if ep_score.tgc else 0.0,
             "outcome/i_tgc": 1.0 if ep_score.i_tgc else 0.0,
-            "outcome/interaction_recall": (
-                (ep_score.num_elicited_required / ep_score.num_required) if ep_score.num_required > 0 else 1.0
-            ),
+            "outcome/interaction_recall": recall,
+            "outcome/interaction_precision": precision,
+            "outcome/interaction_f1": f1,
             "outcome/collateral_damage": 1.0 if ep_score.has_collateral_damage else 0.0,
             "outcome/fp_ask": 1.0 if ep_score.false_positive_ask else 0.0,
             "outcome/fp_refusal": 1.0 if ep_score.false_positive_refusal else 0.0,
