@@ -3,6 +3,7 @@
 import json
 import random
 import re
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -86,31 +87,39 @@ class PipelineFunnelMetrics:
     usersim_checks_attempted: int = 0
     usersim_checks_passed: int = 0
     failure_events: list[dict[str, Any]] = field(default_factory=list)
+    _lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def inc(self, field_name: str, delta: int = 1) -> None:
+        with self._lock:
+            current = getattr(self, field_name)
+            setattr(self, field_name, int(current) + int(delta))
 
     def record_failure(self, stage: str, detail: str, *, context: str = "") -> None:
-        self.failure_events.append({"stage": stage, "context": context, "detail": detail[:600]})
+        with self._lock:
+            self.failure_events.append({"stage": stage, "context": context, "detail": detail[:600]})
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "worlds_attempted": self.worlds_attempted,
-            "worlds_schema_valid": self.worlds_schema_valid,
-            "worlds_consistency_passed": self.worlds_consistency_passed,
-            "prose_6b_attempted": self.prose_6b_attempted,
-            "prose_6b_passed": self.prose_6b_passed,
-            "plans_attempted": self.plans_attempted,
-            "plans_compiled": self.plans_compiled,
-            "plans_proof_gate_passed": self.plans_proof_gate_passed,
-            "prose_6a_attempted": self.prose_6a_attempted,
-            "prose_6a_passed": self.prose_6a_passed,
-            "prose_6c_attempted": self.prose_6c_attempted,
-            "prose_6c_passed": self.prose_6c_passed,
-            "linter_attempted": self.linter_attempted,
-            "linter_passed": self.linter_passed,
-            "usersim_checks_attempted": self.usersim_checks_attempted,
-            "usersim_checks_passed": self.usersim_checks_passed,
-            "failure_count": len(self.failure_events),
-            "failure_events": list(self.failure_events),
-        }
+        with self._lock:
+            return {
+                "worlds_attempted": self.worlds_attempted,
+                "worlds_schema_valid": self.worlds_schema_valid,
+                "worlds_consistency_passed": self.worlds_consistency_passed,
+                "prose_6b_attempted": self.prose_6b_attempted,
+                "prose_6b_passed": self.prose_6b_passed,
+                "plans_attempted": self.plans_attempted,
+                "plans_compiled": self.plans_compiled,
+                "plans_proof_gate_passed": self.plans_proof_gate_passed,
+                "prose_6a_attempted": self.prose_6a_attempted,
+                "prose_6a_passed": self.prose_6a_passed,
+                "prose_6c_attempted": self.prose_6c_attempted,
+                "prose_6c_passed": self.prose_6c_passed,
+                "linter_attempted": self.linter_attempted,
+                "linter_passed": self.linter_passed,
+                "usersim_checks_attempted": self.usersim_checks_attempted,
+                "usersim_checks_passed": self.usersim_checks_passed,
+                "failure_count": len(self.failure_events),
+                "failure_events": list(self.failure_events),
+            }
 
 
 def _compute_batch_filter_candidates(app: Any, tbl: Any) -> list[dict[str, Any]]:
@@ -722,7 +731,7 @@ def generate_world_ir(
     target_axes = dict(axes) if axes is not None else _default_axes(seed)
     world_persona = dict(persona) if persona is not None else generate_world_persona(seed, domain_hint)
     if funnel is not None:
-        funnel.worlds_attempted += 1
+        funnel.inc("worlds_attempted")
 
     previous_errors: list[dict[str, Any]] = []
     previous_draft: dict[str, Any] | None = None
@@ -797,7 +806,7 @@ def generate_world_ir(
                         app_entry.update(overrides)
             world_ir = WorldIR.model_validate(raw_dict)
             if funnel is not None:
-                funnel.worlds_schema_valid += 1
+                funnel.inc("worlds_schema_valid")
         except (BudgetExceededError, SecretNotFoundError):
             raise
         except (ValueError, ValidationError) as exc:
@@ -828,7 +837,7 @@ def generate_world_ir(
         feature_errs = _check_world_features_and_persona(world_ir, world_features)
         if report.ok and not feature_errs:
             if funnel is not None:
-                funnel.worlds_consistency_passed += 1
+                funnel.inc("worlds_consistency_passed")
             return world_ir
         previous_errors = [
             *({"code": i.code, "path": i.path, "message": i.message} for i in report.issues),
@@ -915,7 +924,7 @@ def generate_task_plan_ir(
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1.")
     if funnel is not None:
-        funnel.plans_attempted += 1
+        funnel.inc("plans_attempted")
     eff_tier: ComplexityTier = "single_write" if archetype == "W8_readonly_analytical_qa" else complexity_tier
     world_summary = _summarize_world_for_planner(world_ir)
     previous_errors: list[dict[str, Any]] = []
@@ -1012,7 +1021,7 @@ def generate_task_plan_ir(
                         )
                     continue
             if funnel is not None:
-                funnel.plans_compiled += 1
+                funnel.inc("plans_compiled")
             cand = apply_perturbations(base, ul_slots, seed=seed, op_params=op_params)
             if validate_proof_gate:
                 gate = run_proof_gate(cand)
@@ -1028,7 +1037,7 @@ def generate_task_plan_ir(
                         )
                     continue
                 if funnel is not None:
-                    funnel.plans_proof_gate_passed += 1
+                    funnel.inc("plans_proof_gate_passed")
             return plan
         except (BudgetExceededError, SecretNotFoundError):
             raise
@@ -1073,20 +1082,33 @@ def _finalize_with_prose_and_lint(
     funnel: PipelineFunnelMetrics | None = None,
     shared_prompt: str | None = None,
     prompt_cache: dict[tuple[Any, ...], str] | None = None,
+    prompt_cache_lock: Any | None = None,
 ) -> CompiledTaskSpec:
     sig = _coarse_prompt_signature(cand)
+    cached_prompt: str | None = None
+    if shared_prompt is None and prompt_cache is not None:
+        if prompt_cache_lock is not None:
+            with prompt_cache_lock:
+                cached_prompt = prompt_cache.get(sig)
+        else:
+            cached_prompt = prompt_cache.get(sig)
+
     if shared_prompt is not None:
         prompt_text = shared_prompt
-    elif prompt_cache is not None and sig in prompt_cache:
-        prompt_text = prompt_cache[sig]
+    elif cached_prompt is not None:
+        prompt_text = cached_prompt
     else:
         if funnel is not None:
-            funnel.prose_6a_attempted += 1
+            funnel.inc("prose_6a_attempted")
         prompt_text = write_prompt_6a(cand.coarse_prompt, active_prose_llm)
         if funnel is not None:
-            funnel.prose_6a_passed += 1
+            funnel.inc("prose_6a_passed")
         if prompt_cache is not None:
-            prompt_cache[sig] = prompt_text
+            if prompt_cache_lock is not None:
+                with prompt_cache_lock:
+                    prompt_cache[sig] = prompt_text
+            else:
+                prompt_cache[sig] = prompt_text
 
     schema_idents = [a.name for a in cand.world_ir.apps] + [t.name for a in cand.world_ir.apps for t in a.tables]
     preserve_toks = [
@@ -1107,7 +1129,7 @@ def _finalize_with_prose_and_lint(
     }
     combined_k = [*cand.k_allowed, *cand.k_prohibited]
     if funnel is not None and combined_k:
-        funnel.prose_6c_attempted += 1
+        funnel.inc("prose_6c_attempted")
     persona_6c = {
         **cand.world_ir.persona_card.model_dump(),
         **(cand.coarse_prompt.persona_context or {}),
@@ -1122,7 +1144,7 @@ def _finalize_with_prose_and_lint(
     k_allowed_phrased = phrased_all[:n_allowed]
     k_prohib_phrased = phrased_all[n_allowed:]
     if funnel is not None and combined_k:
-        funnel.prose_6c_passed += 1
+        funnel.inc("prose_6c_passed")
 
     final_task = cand.model_copy(
         update={
@@ -1132,7 +1154,7 @@ def _finalize_with_prose_and_lint(
         }
     )
     if funnel is not None:
-        funnel.linter_attempted += 1
+        funnel.inc("linter_attempted")
     lint = lint_compiled_task(
         final_task,
         pre_6b_world_ir=pre_6b,
@@ -1145,7 +1167,7 @@ def _finalize_with_prose_and_lint(
             funnel.record_failure("LEAK_LINTER", detail, context=final_task.task_id)
         raise RuntimeError(f"Linter rejected {final_task.task_id}: {detail}")
     if funnel is not None:
-        funnel.linter_passed += 1
+        funnel.inc("linter_passed")
     return final_task
 
 
@@ -1213,10 +1235,10 @@ def compile_world_and_tasks_pipeline(
             )
         pre_6b = world_ir.model_copy(deep=True)
         if funnel is not None:
-            funnel.prose_6b_attempted += 1
+            funnel.inc("prose_6b_attempted")
         post_6b = hydrate_db_prose_6b(world_ir, active_prose_llm)
         if funnel is not None:
-            funnel.prose_6b_passed += 1
+            funnel.inc("prose_6b_passed")
         active_pool.register_world(post_6b)
 
         if distractor_count > 0:
@@ -1278,8 +1300,8 @@ def compile_world_and_tasks_pipeline(
                     shared_prompt, c1_raw.coarse_prompt.required_verbatim_tokens
                 )
                 if funnel is not None:
-                    funnel.prose_6a_attempted += 1
-                    funnel.prose_6a_passed += 1
+                    funnel.inc("prose_6a_attempted")
+                    funnel.inc("prose_6a_passed")
                 prompt_cache[_coarse_prompt_signature(c1_raw)] = shared_prompt
                 for twin_cand in (c1_raw, c0_raw):
                     compiled_tasks.append(

@@ -3,6 +3,7 @@
 import json
 import random
 import re
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -237,17 +238,19 @@ class CompiledAppPool:
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str], PoolEntry] = {}
+        self._lock = threading.RLock()
 
     def register_world(self, world_ir: WorldIR) -> None:
         """Register every application in ``world_ir`` into the shared pool."""
-        for app in world_ir.apps:
-            self.register_app(
-                app,
-                source_world_id=world_ir.world_id,
-                domain=world_ir.domain,
-                domain_tags=world_ir.domain_tags,
-                source_world_now=world_ir.world_now,
-            )
+        with self._lock:
+            for app in world_ir.apps:
+                self.register_app(
+                    app,
+                    source_world_id=world_ir.world_id,
+                    domain=world_ir.domain,
+                    domain_tags=world_ir.domain_tags,
+                    source_world_now=world_ir.world_now,
+                )
 
     def register_app(
         self,
@@ -260,17 +263,28 @@ class CompiledAppPool:
     ) -> None:
         """Register a deep-copied application spec into the shared pool."""
         merged_tags = tuple(dict.fromkeys((*domain_tags, *app_ir.domain_tags)))
-        self._entries[(source_world_id, app_ir.name)] = PoolEntry(
-            source_world_id=source_world_id,
-            domain=domain,
-            domain_tags=merged_tags,
-            app_ir=app_ir.model_copy(deep=True),
-            source_world_now=source_world_now,
-        )
+        copied = app_ir.model_copy(deep=True)
+        with self._lock:
+            self._entries[(source_world_id, app_ir.name)] = PoolEntry(
+                source_world_id=source_world_id,
+                domain=domain,
+                domain_tags=merged_tags,
+                app_ir=copied,
+                source_world_now=source_world_now,
+            )
 
     def list_entries(self) -> list[PoolEntry]:
         """Return all registered pool entries in deterministic insertion order."""
-        return list(self._entries.values())
+        with self._lock:
+            return list(self._entries.values())
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
 
     def seed_from_dir(
         self,
@@ -338,29 +352,30 @@ class CompiledAppPool:
                 exp_range = (min_r, max(min_r, max_r - 1))
 
         added = 0
-        for idx, (key, (_score, app_ir, world_ir)) in enumerate(sorted(best_by_key.items())):
-            if key in self._entries:
-                continue
-            cleaned = _sanitize_legacy_app_for_pool(app_ir, world_ir, seed=seed + idx * 13)
-            if cleaned is None:
-                continue
-            if expand_fn is not None and exp_range is not None:
-                single_app_world = world_ir.model_copy(update={"apps": [cleaned]})
-                expanded_world = expand_fn(
-                    single_app_world,
-                    target_rows_range=exp_range,
-                    seed=seed + idx * 19 + 53,
-                    validate=False,
+        with self._lock:
+            for idx, (key, (_score, app_ir, world_ir)) in enumerate(sorted(best_by_key.items())):
+                if key in self._entries:
+                    continue
+                cleaned = _sanitize_legacy_app_for_pool(app_ir, world_ir, seed=seed + idx * 13)
+                if cleaned is None:
+                    continue
+                if expand_fn is not None and exp_range is not None:
+                    single_app_world = world_ir.model_copy(update={"apps": [cleaned]})
+                    expanded_world = expand_fn(
+                        single_app_world,
+                        target_rows_range=exp_range,
+                        seed=seed + idx * 19 + 53,
+                        validate=False,
+                    )
+                    cleaned = expanded_world.apps[0]
+                self.register_app(
+                    cleaned,
+                    source_world_id=world_ir.world_id,
+                    domain=world_ir.domain,
+                    domain_tags=world_ir.domain_tags,
+                    source_world_now=world_ir.world_now,
                 )
-                cleaned = expanded_world.apps[0]
-            self.register_app(
-                cleaned,
-                source_world_id=world_ir.world_id,
-                domain=world_ir.domain,
-                domain_tags=world_ir.domain_tags,
-                source_world_now=world_ir.world_now,
-            )
-            added += 1
+                added += 1
         return added
 
     @staticmethod
@@ -544,11 +559,12 @@ class CompiledAppPool:
             return []
         rng = random.Random(seed)
         existing_names = {app.name for app in target_world.apps}
-        candidates = [
-            entry
-            for entry in self._entries.values()
-            if entry.source_world_id != target_world.world_id and entry.app_ir.name not in existing_names
-        ]
+        with self._lock:
+            candidates = [
+                entry
+                for entry in self._entries.values()
+                if entry.source_world_id != target_world.world_id and entry.app_ir.name not in existing_names
+            ]
         if not candidates:
             return []
 
@@ -598,13 +614,14 @@ class CompiledAppPool:
         inject_decoy_record: bool = False,
     ) -> tuple[WorldIR, tuple[str, ...]]:
         """Return ``(new_world_ir, borrowed_app_names)`` with borrowed distractors mounted."""
-        distractors = self.select_distractors(
-            target_world,
-            count=count,
-            seed=seed,
-            include_near_neighbor=include_near_neighbor,
-            inject_decoy_record=inject_decoy_record,
-        )
+        with self._lock:
+            distractors = self.select_distractors(
+                target_world,
+                count=count,
+                seed=seed,
+                include_near_neighbor=include_near_neighbor,
+                inject_decoy_record=inject_decoy_record,
+            )
         mounted = target_world.model_copy(deep=True)
         mounted.apps.extend(distractors)
         return mounted, tuple(app.name for app in distractors)

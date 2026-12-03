@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -607,6 +608,21 @@ class OfflineTemplateLLM:
         raise ValueError(f"Unsupported OfflineTemplateLLM stage payload: {stage!r}")
 
 
+_TRACE_FILE_LOCKS_GUARD = threading.Lock()
+_TRACE_FILE_LOCKS: dict[Path, Any] = {}
+
+
+def _get_trace_file_lock(path: Path) -> Any:
+    """Return a shared per-path lock serializing JSONL appends across concurrent clients."""
+    resolved = path.resolve()
+    with _TRACE_FILE_LOCKS_GUARD:
+        lock = _TRACE_FILE_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _TRACE_FILE_LOCKS[resolved] = lock
+        return lock
+
+
 class OpenAICompatibleLLM:
     """Config-driven OpenAI-compatible HTTP adapter implementing ``LLMClient`` with budget & usage telemetry."""
 
@@ -630,6 +646,7 @@ class OpenAICompatibleLLM:
         trace_path: Path | str | None = None,
         fallback_provider: str | None = None,
         fallback_model: str | None = None,
+        concurrency_semaphore: threading.Semaphore | None = None,
     ) -> None:
         resolved = resolve_provider_config(
             role,
@@ -675,47 +692,51 @@ class OpenAICompatibleLLM:
         self.failover_events: list[dict[str, str]] = []
         self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self.call_history: list[dict[str, Any]] = []
+        self._state_lock = threading.Lock()
+        self._concurrency_semaphore = concurrency_semaphore
 
     def _activate_fallback(self, *, reason: str) -> bool:
-        if self._fallback_used or not self.fallback_provider or self.fallback_provider == self.provider:
-            return False
-        fb = resolve_provider_config(
-            self.role,
-            provider=self.fallback_provider,
-            model=self.fallback_model,
-            config_path=self.config_path,
-            secrets_dir=self.secrets_dir,
-            require_api_key=False,
-        )
-        if not fb.keyless and not fb.api_key:
-            return False
-        old_provider = self.provider
-        old_key = self.api_key
-        self.provider = fb.provider
-        self.base_url = fb.base_url.rstrip("/")
-        self.model = fb.model
-        self.api_key_env = fb.api_key_env
-        self.api_key = fb.api_key if fb.api_key else ("EMPTY" if fb.keyless else "")
-        self.pricing = fb.pricing
-        self.request_extra = dict(fb.request_extra)
-        self._keyless = fb.keyless
-        self._fallback_used = True
-        self.failover_events.append(
-            {
-                "from_provider": old_provider,
-                "to_provider": self.provider,
-                "to_model": self.model,
-                "reason": redact_secrets(reason[:300], [old_key, self.api_key]),
-            }
-        )
-        return True
+        with self._state_lock:
+            if self._fallback_used or not self.fallback_provider or self.fallback_provider == self.provider:
+                return False
+            fb = resolve_provider_config(
+                self.role,
+                provider=self.fallback_provider,
+                model=self.fallback_model,
+                config_path=self.config_path,
+                secrets_dir=self.secrets_dir,
+                require_api_key=False,
+            )
+            if not fb.keyless and not fb.api_key:
+                return False
+            old_provider = self.provider
+            old_key = self.api_key
+            self.provider = fb.provider
+            self.base_url = fb.base_url.rstrip("/")
+            self.model = fb.model
+            self.api_key_env = fb.api_key_env
+            self.api_key = fb.api_key if fb.api_key else ("EMPTY" if fb.keyless else "")
+            self.pricing = fb.pricing
+            self.request_extra = dict(fb.request_extra)
+            self._keyless = fb.keyless
+            self._fallback_used = True
+            self.failover_events.append(
+                {
+                    "from_provider": old_provider,
+                    "to_provider": self.provider,
+                    "to_model": self.model,
+                    "reason": redact_secrets(reason[:300], [old_key, self.api_key]),
+                }
+            )
+            return True
 
     def _append_trace(self, entry: dict[str, Any]) -> None:
         if self.trace_path is None:
             return
-        self.trace_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.trace_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with _get_trace_file_lock(self.trace_path):
+            self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.trace_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def _infer_stage(self, user: str) -> str:
         if self._explicit_stage_name:
@@ -729,33 +750,46 @@ class OpenAICompatibleLLM:
         return self.stage_name
 
     def _post_chat_completions(self, payload: dict[str, Any]) -> dict[str, Any]:
-        endpoint = (
-            self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
-        )
+        with self._state_lock:
+            base_url = self.base_url
+            api_key = self.api_key
+        endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key or 'EMPTY'}",
+                "Authorization": f"Bearer {api_key or 'EMPTY'}",
             },
             method="POST",
         )
+        if self._concurrency_semaphore is not None:
+            with self._concurrency_semaphore, urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
-        if not self._keyless and not self.api_key:
-            env_hint = self.api_key_env or "provider API key"
+        with self._state_lock:
+            provider = self.provider
+            model = self.model
+            api_key = self.api_key
+            api_key_env = self.api_key_env
+            keyless = self._keyless
+            pricing = self.pricing
+            request_extra = dict(self.request_extra)
+
+        if not keyless and not api_key:
+            env_hint = api_key_env or "provider API key"
             raise SecretNotFoundError(
-                f"Missing credential for provider {self.provider!r} ({env_hint}); pass --secrets-dir or set env."
+                f"Missing credential for provider {provider!r} ({env_hint}); pass --secrets-dir or set env."
             )
         stage = self._infer_stage(user)
         if self.budget is not None:
-            self.budget.check_before_call(stage=stage, model=self.model)
+            self.budget.check_before_call(stage=stage, model=model)
 
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -765,7 +799,7 @@ class OpenAICompatibleLLM:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
-        for k, v in self.request_extra.items():
+        for k, v in request_extra.items():
             payload.setdefault(k, v)
 
         data: dict[str, Any] | None = None
@@ -776,12 +810,12 @@ class OpenAICompatibleLLM:
                 break
             except urllib.error.HTTPError as exc:
                 raw_detail = exc.read().decode("utf-8", errors="replace")
-                safe_detail = redact_secrets(raw_detail, [self.api_key])
+                safe_detail = redact_secrets(raw_detail, [api_key])
                 # Some OpenAI-compatible servers reject response_format or provider request_extra keys; strip and retry.
                 stripped_any = False
                 if exc.code in (400, 422):
                     new_payload = dict(payload)
-                    for extra_k in list(self.request_extra.keys()):
+                    for extra_k in list(request_extra.keys()):
                         if extra_k in new_payload:
                             new_payload.pop(extra_k, None)
                             stripped_any = True
@@ -796,11 +830,17 @@ class OpenAICompatibleLLM:
                 if (
                     exc.code in (401, 402, 403) or (should_fb and attempt >= self.max_retries)
                 ) and self._activate_fallback(reason=f"HTTP {exc.code}: {safe_detail}"):
+                    with self._state_lock:
+                        provider = self.provider
+                        model = self.model
+                        api_key = self.api_key
+                        pricing = self.pricing
+                        request_extra = dict(self.request_extra)
                     for k in list(payload.keys()):
                         if k not in {"model", "messages", "temperature", "max_tokens", "response_format"}:
                             payload.pop(k, None)
-                    payload["model"] = self.model
-                    for k, v in self.request_extra.items():
+                    payload["model"] = model
+                    for k, v in request_extra.items():
                         payload.setdefault(k, v)
                     last_exc = RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}")
                     continue
@@ -811,15 +851,15 @@ class OpenAICompatibleLLM:
                 if self.budget is not None:
                     self.budget.record_usage(
                         stage=stage,
-                        model=self.model,
+                        model=model,
                         prompt_tokens=0,
                         completion_tokens=0,
-                        pricing=self.pricing,
+                        pricing=pricing,
                         succeeded=False,
                     )
                 raise RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}") from exc
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-                safe_err = redact_secrets(str(exc), [self.api_key])
+                safe_err = redact_secrets(str(exc), [api_key])
                 last_exc = RuntimeError(f"OpenAICompatibleLLM request failed: {safe_err}")
                 if attempt < self.max_retries:
                     time.sleep(min(1.5 * (attempt + 1), 4.0))
@@ -827,10 +867,10 @@ class OpenAICompatibleLLM:
                 if self.budget is not None:
                     self.budget.record_usage(
                         stage=stage,
-                        model=self.model,
+                        model=model,
                         prompt_tokens=0,
                         completion_tokens=0,
-                        pricing=self.pricing,
+                        pricing=pricing,
                         succeeded=False,
                     )
                 raise last_exc from exc
@@ -841,27 +881,28 @@ class OpenAICompatibleLLM:
         usage = data.get("usage") or {}
         prompt_tokens = int(usage.get("prompt_tokens") or 0)
         completion_tokens = int(usage.get("completion_tokens") or 0)
-        self.last_usage = {
+        call_usage = {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }
+        with self._state_lock:
+            self.last_usage = dict(call_usage)
         if self.budget is not None:
             rec = self.budget.record_usage(
                 stage=stage,
-                model=self.model,
+                model=model,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                pricing=self.pricing,
+                pricing=pricing,
                 succeeded=True,
             )
-            self.call_history.append(rec)
+            with self._state_lock:
+                self.call_history.append(rec)
 
         choices = data.get("choices") or []
         if not choices:
-            raise RuntimeError(
-                f"OpenAICompatibleLLM returned no choices: {redact_secrets(repr(data), [self.api_key])}"
-            )
+            raise RuntimeError(f"OpenAICompatibleLLM returned no choices: {redact_secrets(repr(data), [api_key])}")
         msg = choices[0].get("message") or {}
         finish_reason = choices[0].get("finish_reason")
         content = str(msg.get("content") or "")
@@ -872,11 +913,11 @@ class OpenAICompatibleLLM:
         self._append_trace(
             {
                 "stage": stage,
-                "model": self.model,
+                "model": model,
                 "finish_reason": finish_reason,
-                "usage": dict(self.last_usage),
-                "user_preview": redact_secrets(user[:600], [self.api_key]),
-                "response_text": redact_secrets(content, [self.api_key]),
+                "usage": call_usage,
+                "user_preview": redact_secrets(user[:600], [api_key]),
+                "response_text": redact_secrets(content, [api_key]),
             }
         )
         if finish_reason == "length":
