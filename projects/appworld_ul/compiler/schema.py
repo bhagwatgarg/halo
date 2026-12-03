@@ -508,6 +508,7 @@ class CoarsePromptSpec(_StrictModel):
     target_surface_terms: tuple[str, ...] = ()
     required_verbatim_clauses: tuple[str, ...] = ()
     required_verbatim_tokens: tuple[str, ...] = ()
+    required_write_literals: tuple[tuple[str, str], ...] = ()
     style_persona: str = "concise_operator"
     style_clarity: str = "direct"
     style_noise: str = "clean"

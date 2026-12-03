@@ -7,7 +7,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from projects.appworld_ul.compiler.emitter import CompiledApiError, _to_camel, compile_world, is_api_error_result
+from projects.appworld_ul.compiler.emitter import (
+    CompiledApiError,
+    _check_safe_blob_path,
+    _to_camel,
+    compile_world,
+    is_api_error_result,
+)
+from projects.appworld_ul.compiler.prose import prompt_contains_write_literal
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
     EndpointIR,
@@ -123,6 +130,243 @@ def _repl_preamble(world_ir: WorldIR, apps_to_login: list[str]) -> str:
         ]
     )
     return "\n".join(lines)
+
+
+_EXCLUDED_WRITE_FIELDS: frozenset[str] = frozenset(
+    {
+        "id",
+        "__deleted__",
+        "status",
+        "state",
+        "action",
+        "action_name",
+        "actionname",
+        "target_table",
+        "targettable",
+        "owner_email",
+        "owneremail",
+        "owner_id",
+        "ownerid",
+        "created_at",
+        "createdat",
+        "updated_at",
+        "updatedat",
+        "logged_at",
+        "loggedat",
+        "attached_at",
+        "attachedat",
+        "added_at",
+        "addedat",
+    }
+)
+
+
+def _format_write_literal(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if abs(value - round(value)) < 1e-9:
+            return str(int(round(value)))
+        return f"{value:.6f}".rstrip("0").rstrip(".")
+    return str(value).strip()
+
+
+def _is_excluded_write_field(
+    field_name: str,
+    *,
+    pk_col: str = "",
+    owner_col: str | None = None,
+    sm_status_cols: frozenset[str] = frozenset(),
+    fk_cols: frozenset[str] = frozenset(),
+) -> bool:
+    f_raw = str(field_name or "").strip()
+    f_l = f_raw.lower()
+    if not f_l:
+        return True
+    if f_raw == pk_col or (owner_col and f_raw == owner_col):
+        return True
+    if f_raw in sm_status_cols or f_raw in fk_cols:
+        return True
+    if f_l in _EXCLUDED_WRITE_FIELDS:
+        return True
+    return f_l.endswith("_id") or (f_raw.endswith("Id") and len(f_raw) > 2)
+
+
+def _collect_parse_prose_values(world_ir: WorldIR, plan: TaskPlanIR) -> list[str]:
+    out: list[str] = []
+    apps_by_name = {a.name: a for a in world_ir.apps}
+    for step in plan.steps:
+        if step.op != "parse_prose":
+            continue
+        patterns = step.params.get("patterns") or {}
+        if not isinstance(patterns, dict) or not patterns:
+            continue
+        prose_col = str(step.params.get("prose_column") or "body")
+        candidate_tables = []
+        if step.app and step.app in apps_by_name:
+            if step.table:
+                tbl = next((t for t in apps_by_name[step.app].tables if t.name == step.table), None)
+                if tbl is not None:
+                    candidate_tables.append(tbl)
+            else:
+                candidate_tables.extend(apps_by_name[step.app].tables)
+        else:
+            for app_ir in apps_by_name.values():
+                candidate_tables.extend(app_ir.tables)
+        for tbl in candidate_tables:
+            for row in tbl.seed_rows:
+                txt = str(row.get(prose_col) or "")
+                if not txt:
+                    continue
+                for pat in patterns.values():
+                    try:
+                        m = re.search(str(pat), txt)
+                    except re.error:
+                        continue
+                    if m and m.groups():
+                        val = str(m.group(1) or "").strip()
+                        if val:
+                            out.append(val)
+    return out
+
+
+def extract_required_write_literals(
+    world_ir: WorldIR,
+    plan: TaskPlanIR,
+    verifier: VerifierSpec,
+    *,
+    k_allowed: Sequence[Any] = (),
+    forbidden_leak_tokens: Sequence[str] = (),
+) -> tuple[tuple[str, str], ...]:
+    """Extract non-system write target literals that an agent cannot infer from schemas or K_allowed."""
+    apps_by_name = {a.name: a for a in world_ir.apps}
+    non_conf_k_answers = [
+        str(getattr(k, "answer", "") or "") for k in k_allowed if not getattr(k, "is_confirmation", False)
+    ]
+    leak_lower = {str(t).strip().lower() for t in forbidden_leak_tokens if str(t).strip()}
+    parse_prose_vals = _collect_parse_prose_values(world_ir, plan)
+
+    candidates: list[tuple[str, str]] = []
+    for step in plan.steps:
+        if step.op != "mutate":
+            continue
+        app_ir = apps_by_name.get(step.app)
+        if app_ir is None:
+            continue
+        ep = next((e for e in app_ir.endpoints if e.name == step.endpoint), None)
+        if ep is None:
+            continue
+        if ep.kind in ("state_transition", "batch_from_collection", "delete"):
+            continue
+
+        static_args = dict(step.params.get("static_args") or {})
+        row_arg_map = dict(step.params.get("row_arg_map") or {})
+        var_arg_map = dict(step.params.get("var_arg_map") or {})
+        bound_args = set(row_arg_map.keys()) | set(var_arg_map.keys())
+
+        if ep.kind == "blob_store":
+            spec = ep.blob_spec
+            if spec is None or spec.action not in ("write", "move"):
+                continue
+            full_tbl = f"{step.app}.{spec.table}"
+            diff_map = verifier.expected_db_diff.get(full_tbl) or {}
+            path_col = spec.path_column
+            content_col = spec.content_column
+            if diff_map:
+                for _pk, diff_cols in sorted(diff_map.items()):
+                    if not isinstance(diff_cols, dict):
+                        continue
+                    if spec.action == "write":
+                        if path_col in diff_cols:
+                            candidates.append((path_col, _format_write_literal(diff_cols[path_col])))
+                        elif "path" in static_args and "path" not in bound_args:
+                            candidates.append((path_col, _check_safe_blob_path(str(static_args["path"]))))
+                        if content_col in diff_cols:
+                            candidates.append((content_col, _format_write_literal(diff_cols[content_col])))
+                        elif "content" in static_args and "content" not in bound_args:
+                            candidates.append((content_col, _format_write_literal(static_args["content"])))
+                    else:
+                        if path_col in diff_cols:
+                            candidates.append(("dst_path", _format_write_literal(diff_cols[path_col])))
+                        elif "dst_path" in static_args and "dst_path" not in bound_args:
+                            candidates.append(("dst_path", _check_safe_blob_path(str(static_args["dst_path"]))))
+            else:
+                if spec.action == "write":
+                    if "path" in static_args and "path" not in bound_args:
+                        candidates.append((path_col, _check_safe_blob_path(str(static_args["path"]))))
+                    if "content" in static_args and "content" not in bound_args:
+                        candidates.append((content_col, _format_write_literal(static_args["content"])))
+                elif "dst_path" in static_args and "dst_path" not in bound_args:
+                    candidates.append(("dst_path", _check_safe_blob_path(str(static_args["dst_path"]))))
+            continue
+
+        if ep.kind not in ("update", "create", "collection_membership"):
+            continue
+
+        tbl_name = (
+            ep.membership_spec.table
+            if ep.kind == "collection_membership" and ep.membership_spec is not None
+            else (ep.table or plan.target_table)
+        )
+        tbl_ir = next((t for t in app_ir.tables if t.name == tbl_name), None)
+        pk_col = tbl_ir.primary_key if tbl_ir is not None else ""
+        owner_col = tbl_ir.owner_column if tbl_ir is not None else None
+        sm_status_cols = frozenset(sm.status_column for sm in app_ir.state_machines if sm.table == tbl_name)
+        fk_cols = (
+            frozenset(c.name for c in tbl_ir.columns if c.foreign_key is not None)
+            if tbl_ir is not None
+            else frozenset()
+        )
+        col_aliases = {_to_camel(c.name): c.name for c in tbl_ir.columns} if tbl_ir is not None else {}
+        if tbl_ir is not None:
+            for c in tbl_ir.columns:
+                col_aliases[c.name] = c.name
+
+        full_tbl = f"{step.app}.{tbl_name}"
+        diff_map = verifier.expected_db_diff.get(full_tbl) or {}
+        diff_rows = [cols for _pk, cols in sorted(diff_map.items()) if isinstance(cols, dict)]
+
+        for arg_key, raw_val in static_args.items():
+            if arg_key in bound_args:
+                continue
+            canon_col = col_aliases.get(arg_key, arg_key)
+            if _is_excluded_write_field(
+                canon_col,
+                pk_col=pk_col,
+                owner_col=owner_col,
+                sm_status_cols=sm_status_cols,
+                fk_cols=fk_cols,
+            ):
+                continue
+            if diff_rows:
+                for d_row in diff_rows:
+                    resolved = d_row.get(canon_col, d_row.get(arg_key, raw_val))
+                    lit_s = _format_write_literal(resolved)
+                    if lit_s:
+                        candidates.append((canon_col, lit_s))
+            else:
+                lit_s = _format_write_literal(raw_val)
+                if lit_s:
+                    candidates.append((canon_col, lit_s))
+
+    deduped: list[tuple[str, str]] = []
+    seen_vals: set[tuple[str, str]] = set()
+    for col_name, lit_s in candidates:
+        if not lit_s:
+            continue
+        if lit_s.lower() in leak_lower:
+            continue
+        if any(prompt_contains_write_literal(ans, lit_s) for ans in non_conf_k_answers):
+            continue
+        if any(prompt_contains_write_literal(pv, lit_s) for pv in parse_prose_vals):
+            continue
+        key = (col_name.lower(), lit_s.lower())
+        if key not in seen_vals:
+            seen_vals.add(key)
+            deduped.append((col_name, lit_s))
+    return tuple(deduped)
 
 
 def _find_app_endpoint(world_ir: WorldIR, app_name: str, ep_name: str) -> EndpointIR:
@@ -625,6 +869,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     }
 
     goal_text = plan.summary_goal or f"Execute {plan.archetype} across {', '.join(plan.primary_apps)}."
+    req_write_lits = extract_required_write_literals(world_ir, plan, verifier)
     coarse = CoarsePromptSpec(
         task_id=plan.plan_id,
         world_id=world_ir.world_id,
@@ -632,6 +877,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         owner_name=world_ir.owner_profile.first_name,
         goal_action=goal_text,
         target_surface_terms=tuple(plan.primary_apps),
+        required_write_literals=req_write_lits,
     )
     blanket_turns = _build_blanket_turns(world_ir, plan, base_ctx)
 

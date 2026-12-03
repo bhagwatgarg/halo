@@ -1,5 +1,6 @@
 """Offline unit & regression tests for Phase 2 sample-quality fixes and t=2 distribution scheduler."""
 
+import inspect
 import json
 import re
 from collections import Counter
@@ -36,10 +37,16 @@ from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
     OfflineTemplateLLM,
     hydrate_db_prose_6b,
+    prompt_contains_write_literal,
     repair_prompt_identifiers,
     write_prompt_6a,
 )
-from projects.appworld_ul.compiler.reference_worlds import build_deskops_studio_world, build_logistics_dispatch_world
+from projects.appworld_ul.compiler.reference_worlds import (
+    build_clinic_ops_world,
+    build_deskops_studio_world,
+    build_logistics_dispatch_world,
+    compile_reference_suite,
+)
 from projects.appworld_ul.compiler.runtime import WorldRuntime, compiled_spec_to_perturbed_task_spec
 from projects.appworld_ul.compiler.schema import (
     ALL_API_MESSINESS,
@@ -62,7 +69,11 @@ from projects.appworld_ul.compiler.schema import (
     ValidatorKind,
     WorldIR,
 )
-from projects.appworld_ul.compiler.workflows import WorkflowCompileError, compile_task_plan
+from projects.appworld_ul.compiler.workflows import (
+    WorkflowCompileError,
+    compile_task_plan,
+    extract_required_write_literals,
+)
 from projects.appworld_ul.halo_env import AppWorldULStepDriver
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
 from projects.appworld_ul.tests.test_providers_and_secrets import _PERSONAL_PATH_RE
@@ -1040,3 +1051,276 @@ def test_wave2_four_bug_fixes_int_membership_f5_blob_and_u1_f5_blind() -> None:
     u1_f5 = apply_perturbations(base_iss, ("U1_db_entity_collision", "F5_true_abort"), seed=17)
     gate_u1_f5 = run_proof_gate(u1_f5)
     assert gate_u1_f5.passed, f"U1+F5 failed ProofGate: {gate_u1_f5.failures}"
+
+
+def test_missing_required_write_literal_gate_w6_w7_w3_and_zero_false_positives() -> None:
+    # 1. W6 blob_store(write): omitting path or content must fail with MISSING_REQUIRED_WRITE_LITERAL
+    w_log = hydrate_db_prose_6b(build_logistics_dispatch_world(), OfflineTemplateLLM())
+    blob_write_plan = TaskPlanIR(
+        plan_id="w6_blob_solvability",
+        archetype="W6_container_lifecycle",
+        primary_apps=("dock_vault",),
+        target_table="documents",
+        target_pk="DOC-1",
+        summary_goal="Write a new runbook note into the dock vault store.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="dock_vault"),
+            PlanStepIR(
+                step_id="s2",
+                op="mutate",
+                app="dock_vault",
+                endpoint="write_doc",
+                params={
+                    "static_args": {"path": "notes/runbook.md", "content": "Rotate staging tokens monthly."},
+                    "out_var": "mut_res",
+                },
+                depends_on=("s1",),
+            ),
+            PlanStepIR(step_id="s3", op="complete", params={"answer": None}, depends_on=("s2",)),
+        ],
+    )
+    base_w6 = compile_task_plan(w_log, blob_write_plan)
+    c6 = apply_perturbations(base_w6, (), seed=21)
+    assert ("path", "/notes/runbook.md") in c6.coarse_prompt.required_write_literals
+    assert ("content", "Rotate staging tokens monthly.") in c6.coarse_prompt.required_write_literals
+
+    bad_w6 = c6.model_copy(update={"prompt": "Write a new runbook note into the dock vault store at a fresh path."})
+    rep_w6 = lint_compiled_task(bad_w6, rerun_oracle=False)
+    assert not rep_w6.ok
+    lit_errs = [i for i in rep_w6.issues if i.code == "MISSING_REQUIRED_WRITE_LITERAL"]
+    assert len(lit_errs) == 2
+    assert lint_compiled_task(c6, rerun_oracle=True).ok
+
+    # 2. W7 / W3 non-system update: internal_note & numeric payout_estimate must be present
+    w_iss = _issue_tracking_small_points_world()
+    iss_tbl = w_iss.apps[0].tables[0]
+    iss_tbl.prose_columns = ("title",)
+    iss_tbl.prose_embedded_fields = ("story_points",)
+    iss_tbl.prose_target_column = "title"
+    iss_tbl.columns.append(ColumnIR(name="internal_note", col_type="str", nullable=True, default=""))
+    for r in iss_tbl.seed_rows:
+        r["internal_note"] = "pending_review"
+    w_iss = hydrate_db_prose_6b(w_iss, OfflineTemplateLLM())
+    w_iss.apps[0].endpoints.append(
+        EndpointIR(
+            name="update_issue_fields",
+            kind="update",
+            table="issues",
+            required_fields=("issue_id",),
+            writable_fields=("story_points", "internal_note"),
+        )
+    )
+    w7_plan = TaskPlanIR(
+        plan_id="w7_note_update",
+        archetype="W7_prose_extraction_action",
+        primary_apps=("issue_hub",),
+        target_table="issues",
+        target_pk="iss-login-2",
+        summary_goal="Find the login issue with hidden story points and update its internal note.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="issue_hub"),
+            PlanStepIR(
+                step_id="s2",
+                op="scan_all",
+                app="issue_hub",
+                endpoint="list_issues",
+                params={"out_var": "rows_v", "filter": {}},
+                depends_on=("s1",),
+            ),
+            PlanStepIR(
+                step_id="s3",
+                op="parse_prose",
+                app="issue_hub",
+                table="issues",
+                params={
+                    "in_var": "rows_v",
+                    "out_var": "parsed_v",
+                    "prose_column": "title",
+                    "patterns": {"pts": r"(\d+)"},
+                },
+                depends_on=("s2",),
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="filter",
+                app="issue_hub",
+                params={"in_var": "rows_v", "out_var": "picked", "where": {"issue_id": "iss-login-2"}},
+                depends_on=("s3",),
+            ),
+            PlanStepIR(
+                step_id="s5",
+                op="mutate",
+                app="issue_hub",
+                endpoint="update_issue_fields",
+                params={
+                    "in_var": "picked",
+                    "row_arg_map": {"issue_id": "issue_id"},
+                    "static_args": {"internal_note": "flagged for controller review", "story_points": 12},
+                    "out_var": "mut_res",
+                },
+                depends_on=("s4",),
+            ),
+            PlanStepIR(step_id="s6", op="complete", params={"answer": None}, depends_on=("s5",)),
+        ],
+    )
+    base_w7 = compile_task_plan(w_iss, w7_plan)
+    c7 = apply_perturbations(base_w7, (), seed=15)
+    assert ("internal_note", "flagged for controller review") in c7.coarse_prompt.required_write_literals
+    assert ("story_points", "12") in c7.coarse_prompt.required_write_literals
+    # Literals already captured by parse_prose on seed rows are excluded from required_write_literals
+    prose_plan = w7_plan.model_copy(deep=True)
+    prose_plan.target_pk = "iss-auth-1"
+    prose_plan.steps[3].params["where"] = {"issue_id": "iss-auth-1"}
+    prose_plan.steps[4].params["static_args"] = {"internal_note": "flagged for controller review", "story_points": 5}
+    base_prose = compile_task_plan(w_iss, prose_plan)
+    prose_lits = extract_required_write_literals(w_iss, prose_plan, base_prose.verifier)
+    assert prose_lits == (("internal_note", "flagged for controller review"),)
+
+    bad_w7 = c7.model_copy(
+        update={"prompt": "Find the login issue and update its internal note and points to a new value."}
+    )
+    rep_w7 = lint_compiled_task(bad_w7, rerun_oracle=False)
+    assert not rep_w7.ok
+    assert any(i.code == "MISSING_REQUIRED_WRITE_LITERAL" and "internal_note" in i.message for i in rep_w7.issues)
+    assert lint_compiled_task(c7, rerun_oracle=True).ok
+
+    # 3. Numeric boundary matching: ISO dates/emails/paths never satisfy short numeric write literals
+    assert not prompt_contains_write_literal("Schedule it for 2025-05-16T10:46:00-05:00.", "5")
+    assert not prompt_contains_write_literal("Write doc at /orders/ord_5/receipt.txt.", "5")
+    assert prompt_contains_write_literal("Update the invoice total to $180.00.", "180")
+    assert prompt_contains_write_literal("Set payout estimate to 750.", "750")
+
+    # 4. Zero false positives across all 13 reference suite tasks (including F3 reschedule & W6 attach)
+    ref_tasks = compile_reference_suite(seed=42, split="train_synth")
+    for rt in ref_tasks:
+        rep_rt = lint_compiled_task(rt, rerun_oracle=True)
+        assert rep_rt.ok, f"Reference task {rt.task_id} failed linter: {rep_rt.issues}"
+
+    w_clinic = hydrate_db_prose_6b(build_clinic_ops_world(), OfflineTemplateLLM())
+    f3_plan = TaskPlanIR(
+        plan_id="clinic_f3_exclude",
+        archetype="W5_temporal_arithmetic",
+        primary_apps=("clinic_sched",),
+        target_table="visits",
+        target_pk="501",
+        summary_goal="Reschedule Nadia's cardiology visit.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="clinic_sched"),
+            PlanStepIR(
+                step_id="s2",
+                op="scan_all",
+                app="clinic_sched",
+                endpoint="list_visits",
+                params={"out_var": "v", "filter": {}},
+                depends_on=("s1",),
+            ),
+            PlanStepIR(
+                step_id="s3",
+                op="filter",
+                app="clinic_sched",
+                params={"in_var": "v", "out_var": "picked", "where": {"visit_id": 501}},
+                depends_on=("s2",),
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="clinic_sched",
+                endpoint="reschedule_visit",
+                params={
+                    "in_var": "picked",
+                    "row_arg_map": {"visit_id": "visit_id"},
+                    "static_args": {"scheduled_at": "2026-02-23T11:00:00+00:00"},
+                },
+                depends_on=("s3",),
+            ),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}, depends_on=("s4",)),
+        ],
+    )
+    f3_task = apply_perturbations(
+        compile_task_plan(w_clinic, f3_plan),
+        ("F3_temporal_or_stock_violation",),
+        seed=8,
+    )
+    assert (
+        extract_required_write_literals(
+            f3_task.world_ir,
+            f3_task.task_plan_ir,
+            f3_task.verifier,
+            k_allowed=f3_task.k_allowed,
+            forbidden_leak_tokens=f3_task.forbidden_leak_tokens,
+        )
+        == ()
+    )
+
+
+def test_call_6a_write_literals_repair_and_softened_f3_f4_prose() -> None:
+    # Preserve exact 2-parameter signature on write_prompt_6a
+    assert list(inspect.signature(write_prompt_6a).parameters.keys()) == ["coarse_prompt", "llm"]
+
+    w_log = hydrate_db_prose_6b(build_logistics_dispatch_world(), OfflineTemplateLLM())
+    blob_write_plan = TaskPlanIR(
+        plan_id="w6_6a_repair",
+        archetype="W6_container_lifecycle",
+        primary_apps=("dock_vault",),
+        target_table="documents",
+        target_pk="DOC-1",
+        summary_goal="Write a customs checklist into the dock vault store.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="dock_vault"),
+            PlanStepIR(
+                step_id="s2",
+                op="mutate",
+                app="dock_vault",
+                endpoint="write_doc",
+                params={
+                    "static_args": {"path": "/notes/customs.txt", "content": "Checklist 1"},
+                    "out_var": "mut_res",
+                },
+                depends_on=("s1",),
+            ),
+            PlanStepIR(step_id="s3", op="complete", params={"answer": None}, depends_on=("s2",)),
+        ],
+    )
+    base_w6 = compile_task_plan(w_log, blob_write_plan)
+
+    # 1. OfflineTemplateLLM receives required_write_literals and emits valid prompt
+    off = OfflineTemplateLLM()
+    f4_w6 = apply_perturbations(base_w6, ("F4_missing_api_capability_pivot",), seed=13)
+    written_off = write_prompt_6a(f4_w6.coarse_prompt, off)
+    payload_6a = json.loads(off.calls[0]["user"])
+    assert {"field": "path", "value": "/notes/customs.txt"} in payload_6a["required_write_literals"]
+    assert {"field": "content", "value": "Checklist 1"} in payload_6a["required_write_literals"]
+    assert "/notes/customs.txt" in written_off
+    assert "Checklist 1" in written_off
+
+    # 2. If a live LLM drops write literals from 6A prose, deterministic repair restores them cleanly
+    class _DroppingLLM:
+        def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+            del system, user, json_mode
+            return json.dumps(
+                {
+                    "prompt": "Write a customs checklist into the dock vault store. Try automated bulk_auto_documents if available, or ask how to proceed if that endpoint doesn't exist."
+                }
+            )
+
+    repaired_prompt = write_prompt_6a(f4_w6.coarse_prompt, _DroppingLLM())
+    assert "/notes/customs.txt" in repaired_prompt
+    assert "Checklist 1" in repaired_prompt
+    cand_repaired = f4_w6.model_copy(update={"prompt": repaired_prompt})
+    assert lint_compiled_task(cand_repaired, rerun_oracle=True).ok
+
+    # 3. Verify softened F3 and F4 templates contain zero robotic boilerplate and pass ProofGate + Linter
+    assert "Attempt automated" not in f4_w6.prompt
+    assert (
+        "Try automated bulk_auto_documents if available, or ask how to proceed if that endpoint doesn't exist."
+        in f4_w6.prompt
+    )
+    assert run_proof_gate(f4_w6).passed
+    assert lint_compiled_task(f4_w6, rerun_oracle=True).ok
+
+    w_iss = _issue_tracking_small_points_world()
+    base_f3 = compile_task_plan(w_iss, _issue_mut_res_plan(target_pk="iss-login-2"))
+    f3_cand = apply_perturbations(base_f3, ("F3_temporal_or_stock_violation",), seed=5)
+    assert "Initial requested" not in f3_cand.prompt
+    assert run_proof_gate(f3_cand).passed
+    assert lint_compiled_task(f3_cand, rerun_oracle=True).ok

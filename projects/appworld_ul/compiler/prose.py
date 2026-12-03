@@ -23,6 +23,11 @@ _PROTECTED_SPAN_RE = re.compile(
 )
 _CAMEL_LOWER_TOKEN_RE = re.compile(r"\b[a-z]+[A-Z][A-Za-z0-9]*\b")
 _SNAKE_ALPHA_TOKEN_RE = re.compile(r"\b[a-z]{2,}(?:_[a-z]{2,})+\b")
+_ISO_DT_STRIP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+.-]+)?\b")
+_EMAIL_STRIP_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PATH_STRIP_RE = re.compile(r"/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+")
+_NUM_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)")
 
 
 def humanize_identifier(name: str) -> str:
@@ -80,6 +85,95 @@ def repair_prompt_identifiers(
     parts = _PROTECTED_SPAN_RE.split(prompt)
     rebuilt = [part if idx % 2 == 1 else _rewrite_unprotected(part) for idx, part in enumerate(parts)]
     return "".join(rebuilt)
+
+
+def prompt_contains_write_literal(prompt: str, literal: str) -> bool:
+    """Return True if ``prompt`` includes ``literal`` verbatim (case-insensitive) or as an equivalent number."""
+    text = str(prompt or "")
+    lit = str(literal or "").strip()
+    if not lit:
+        return True
+    if _NUM_LITERAL_RE.fullmatch(lit):
+        cleaned = _ISO_DT_STRIP_RE.sub(" ", text)
+        cleaned = _EMAIL_STRIP_RE.sub(" ", cleaned)
+        cleaned = _PATH_STRIP_RE.sub(" ", cleaned)
+        target_val = float(lit)
+        for match in _NUM_TOKEN_RE.finditer(cleaned):
+            try:
+                if abs(float(match.group(1)) - target_val) <= 1e-6:
+                    return True
+            except ValueError:
+                continue
+        return False
+    prompt_ws = re.sub(r"\s+", " ", text).strip().lower()
+    lit_ws = re.sub(r"\s+", " ", lit).strip().lower()
+    if "/" not in lit_ws and " " not in lit_ws and re.fullmatch(r"[a-z0-9_-]+", lit_ws):
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(lit_ws)}(?![A-Za-z0-9_])", prompt_ws))
+    return lit_ws in prompt_ws
+
+
+def format_missing_write_literals_clause(missing: Sequence[tuple[str, str]]) -> str:
+    """Format omitted write literals into one concise plain-English fallback sentence."""
+    if not missing:
+        return ""
+    by_field = {str(fld).strip().lower(): str(val).strip() for fld, val in missing if str(val).strip()}
+    parts: list[str] = []
+    used: set[int] = set()
+    if "path" in by_field and "content" in by_field:
+        parts.append(f"Use path '{by_field['path']}' with content '{by_field['content']}'")
+        for idx, (fld, _) in enumerate(missing):
+            if str(fld).strip().lower() in ("path", "content"):
+                used.add(idx)
+    elif "dst_path" in by_field:
+        parts.append(f"Move it to '{by_field['dst_path']}'")
+        for idx, (fld, _) in enumerate(missing):
+            if str(fld).strip().lower() == "dst_path":
+                used.add(idx)
+    for idx, (fld, val) in enumerate(missing):
+        if idx in used:
+            continue
+        val_s = str(val).strip()
+        if not val_s:
+            continue
+        f_key = str(fld).strip().lower()
+        fld_h = humanize_identifier(str(fld)) or "value"
+        if f_key == "path":
+            parts.append(f"use path '{val_s}'")
+        elif f_key == "content":
+            parts.append(f"use content '{val_s}'")
+        elif _NUM_LITERAL_RE.fullmatch(val_s):
+            parts.append(f"set {fld_h} to {val_s}")
+        else:
+            parts.append(f"set {fld_h} to '{val_s}'")
+    if not parts:
+        return ""
+    sentence = "; ".join(parts)
+    sentence = sentence[0].upper() + sentence[1:]
+    if not sentence.endswith((".", "!", "?")):
+        sentence += "."
+    return sentence
+
+
+def ensure_required_write_literals_in_prompt(
+    prompt: str,
+    required_write_literals: Sequence[tuple[str, str]],
+) -> str:
+    """Append a concise verbatim clause only for required write literals omitted from ``prompt``."""
+    text = str(prompt or "").strip()
+    missing = [
+        (str(fld), str(val).strip())
+        for fld, val in required_write_literals
+        if str(val).strip() and not prompt_contains_write_literal(text, str(val))
+    ]
+    if not missing:
+        return text
+    clause = format_missing_write_literals_clause(missing)
+    if not clause:
+        return text
+    if not text:
+        return clause
+    sep = " " if text.endswith((".", "!", "?")) else ". "
+    return f"{text}{sep}{clause}".strip()
 
 
 def extract_json_dict(content: str) -> dict[str, Any]:
@@ -176,6 +270,11 @@ class OfflineTemplateLLM:
             goal = str(payload.get("goal_action", "")).strip()
             clauses = [str(c).strip() for c in payload.get("required_verbatim_clauses", []) if str(c).strip()]
             tokens = [str(t).strip() for t in payload.get("required_verbatim_tokens", []) if str(t).strip()]
+            req_write = [
+                (str(item["field"]), str(item["value"]))
+                for item in payload.get("required_write_literals", [])
+                if isinstance(item, dict) and str(item.get("value", "")).strip()
+            ]
             clarity = str(payload.get("style_clarity", "direct"))
             opening = {
                 "direct": "",
@@ -187,6 +286,7 @@ class OfflineTemplateLLM:
             missing = [tok for tok in tokens if tok not in combined]
             if missing:
                 combined = f"{combined} (Reference: {', '.join(missing)})".strip()
+            combined = ensure_required_write_literals_in_prompt(combined, req_write)
             return json.dumps({"prompt": combined}, ensure_ascii=False)
 
         if stage == "6C_KNOWLEDGE_PHRASER":
@@ -540,19 +640,25 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     sys_msg = (
         "You are Call 6A, a blind task prompt writer. Turn goal_action and required_verbatim_clauses into a natural "
         "user instruction. Express domain concepts, services, and record types in plain English (e.g. 'work orders', "
-        "'grid assets') rather than raw camelCase or snake_case code identifiers, EXCEPT keep literal quoted IDs/titles "
-        "and every token in required_verbatim_tokens, comparators (<=, >=, <, >), and numbers exact. "
+        "'grid assets') rather than raw camelCase or snake_case code identifiers, EXCEPT keep literal quoted IDs/titles, "
+        "every value in required_write_literals, and every token in required_verbatim_tokens, comparators (<=, >=, <, >), "
+        "and numbers exact. Whenever required_write_literals is non-empty, weave EVERY exact target write value verbatim "
+        "and naturally into the user instruction (e.g. exact file paths like '/notes/clm-003.txt', quoted document content, "
+        "exact status/label text like 'broken', or exact numbers); NEVER replace required write values with vague "
+        "placeholders such as 'at a fresh path', 'to a new value', or 'with updated policy content'. "
         "When goal_action describes processing a batch of multiple entities, keep plural batch phrasing coherent. "
         "NEVER invent distinguishing hints, NEVER mention internal schema names, and NEVER append abort or blocker "
         "meta-warnings (such as 'do not force an invalid state change' or 'if the live system blocks'). "
         'Output one JSON object ONLY: {"prompt": "<instruction text>"}.'
     )
+    req_write_lits = list(coarse_prompt.required_write_literals)
     payload = {
         "stage": "6A_PROMPT_WRITER",
         "coarse_prompt": coarse_prompt.model_dump(),
         "goal_action": coarse_prompt.goal_action,
         "required_verbatim_clauses": list(coarse_prompt.required_verbatim_clauses),
         "required_verbatim_tokens": list(coarse_prompt.required_verbatim_tokens),
+        "required_write_literals": [{"field": f, "value": v} for f, v in req_write_lits],
         "style_persona": coarse_prompt.style_persona,
         "style_clarity": coarse_prompt.style_clarity,
         "style_noise": coarse_prompt.style_noise,
@@ -566,11 +672,13 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     prompt = str(parsed.get("prompt", "")).strip()
     if not prompt:
         raise ValueError("Call 6A produced an empty prompt.")
-    return repair_prompt_identifiers(
+    preserve = [*coarse_prompt.required_verbatim_tokens, *(v for _, v in req_write_lits)]
+    repaired = repair_prompt_identifiers(
         prompt,
         schema_identifiers=coarse_prompt.target_surface_terms,
-        preserve_tokens=coarse_prompt.required_verbatim_tokens,
+        preserve_tokens=preserve,
     )
+    return ensure_required_write_literals_in_prompt(repaired, req_write_lits)
 
 
 def phrase_knowledge_6c(

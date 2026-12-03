@@ -17,6 +17,7 @@ from projects.appworld_ul.compiler.distribution import (  # noqa: E402
     Phase2DistributionScheduler,
     build_realized_distribution_summary,
     build_wave1_stress_schedule,
+    build_wave4_verify_schedule,
     compute_pairwise_coverage_report,
     compute_realized_distribution,
     verify_compiled_zero_appworld_overlap,
@@ -91,6 +92,12 @@ def parse_args() -> argparse.Namespace:
         "--verify-halo-env", action="store_true", help="Run dry episodes through AppWorldULSyntheticEnvironment."
     )
     parser.add_argument("--max-calls", type=int, default=350, help="Hard cumulative API call cap.")
+    parser.add_argument(
+        "--usersim-reserve-calls",
+        type=int,
+        default=15,
+        help="Minimum calls reserved at the end of a wave for live UserSim sanity checks.",
+    )
     parser.add_argument("--max-total-tokens", type=int, default=1_500_000, help="Hard cumulative token cap.")
     parser.add_argument("--max-cost-usd", type=float, default=1.50, help="Hard cumulative USD cap.")
     parser.add_argument("--max-attempts", type=int, default=3, help="Max repair attempts per WorldIR / TaskPlanIR.")
@@ -536,6 +543,8 @@ def main() -> None:
     prior_records = _load_existing_wave_records(out_dir, exclude_wave=args.wave)
     if args.wave == "wave1":
         world_schedules = build_wave1_stress_schedule(seed=args.seed)[: args.num_worlds]
+    elif args.wave == "wave4_verify":
+        world_schedules = build_wave4_verify_schedule(seed=args.seed)[: args.num_worlds]
     else:
         scheduler = Phase2DistributionScheduler(
             seed=args.seed + 1000,
@@ -555,7 +564,7 @@ def main() -> None:
 
     try:
         for wspec in world_schedules:
-            if budget.max_calls is not None and budget.calls > budget.max_calls - 20:
+            if budget.max_calls is not None and budget.calls > budget.max_calls - args.usersim_reserve_calls - 5:
                 errors.append(
                     {
                         "world_idx": str(wspec.world_index),
@@ -599,7 +608,7 @@ def main() -> None:
                 continue
 
             for slot in wspec.task_slots:
-                if budget.max_calls is not None and budget.calls > budget.max_calls - 15:
+                if budget.max_calls is not None and budget.calls > budget.max_calls - args.usersim_reserve_calls:
                     errors.append(
                         {
                             "world_idx": str(wspec.world_index),

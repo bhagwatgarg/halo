@@ -1037,6 +1037,64 @@ def build_wave1_stress_schedule(seed: int = 2025) -> list[WorldScheduleSpec]:
     return specs
 
 
+def build_wave4_verify_schedule(seed: int = 5100) -> list[WorldScheduleSpec]:
+    """Deterministic 2-world live verification schedule targeting W6, W7, W3, F3, and F4."""
+    return [
+        WorldScheduleSpec(
+            world_index=0,
+            source_mode="synthetic",
+            domain_hint=SYNTHETIC_DOMAIN_CATALOG[5]["domain_hint"],
+            blueprint=None,
+            axes={
+                "response_dialect": "paginated_items_has_more",
+                "error_dialect": "helpful_hint",
+                "api_messiness": "clean",
+                "page_size": 5,
+                "naming_style": "snake_case",
+                "id_style": "prefixed",
+            },
+            world_features={
+                "require_prose_embedded": True,
+                "require_temporal_columns": True,
+                "require_container_endpoint": True,
+                "require_search_and_date": True,
+            },
+            task_slots=(
+                TaskSlotSpec(0, "W6_container_lifecycle", ()),
+                TaskSlotSpec(1, "W7_prose_extraction_action", ("F3_temporal_or_stock_violation",)),
+                TaskSlotSpec(2, "W3_set_difference_gap", ("C1_conditional_trigger_positive",)),
+            ),
+            seed=seed + 7,
+        ),
+        WorldScheduleSpec(
+            world_index=1,
+            source_mode="synthetic",
+            domain_hint=SYNTHETIC_DOMAIN_CATALOG[13]["domain_hint"],
+            blueprint=None,
+            axes={
+                "response_dialect": "status_data_envelope",
+                "error_dialect": "terse_code",
+                "api_messiness": "bundled_overlapping",
+                "page_size": 8,
+                "naming_style": "camelCase",
+                "id_style": "slug",
+            },
+            world_features={
+                "require_prose_embedded": True,
+                "require_temporal_columns": True,
+                "require_container_endpoint": True,
+                "require_search_and_date": True,
+            },
+            task_slots=(
+                TaskSlotSpec(0, "W6_container_lifecycle", ("F4_missing_api_capability_pivot",)),
+                TaskSlotSpec(1, "W7_prose_extraction_action", ("U1_db_entity_collision",)),
+                TaskSlotSpec(2, "W3_set_difference_gap", ("F4_missing_api_capability_pivot",)),
+            ),
+            seed=seed + 113,
+        ),
+    ]
+
+
 def compute_pairwise_coverage_report(
     records: Sequence[Any],
     *,

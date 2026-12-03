@@ -22,6 +22,7 @@ from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
     LLMClient,
+    ensure_required_write_literals_in_prompt,
     extract_json_dict,
     hydrate_db_prose_6b,
     phrase_knowledge_6c,
@@ -376,7 +377,7 @@ _TASK_PLAN_SYSTEM_MSG = (
     "(extra keys are FORBIDDEN).\n"
     "Exact TaskPlanIR fields:\n"
     "  plan_id (str), archetype (exact requested string), primary_apps (list[str]), target_table (str), target_pk (str PK value of the target row e.g. '1' or 'INV-101', NOT column name), "
-    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers, without UL hints), steps (list[PlanStepIR]).\n"
+    "ul_slots (list, keep empty []), summary_goal (natural 1-sentence plain-English goal using English domain words instead of raw camelCase/snake_case app/table identifiers and stating concrete non-status mutate static_args values explicitly, without UL hints), steps (list[PlanStepIR]).\n"
     "Exact PlanStepIR fields: {step_id, op, app, endpoint, table, params, depends_on}.\n"
     "Closed DSL step ops & exact params:\n"
     "  - login: app='<app>', params={}\n"
@@ -762,6 +763,7 @@ def _coarse_prompt_signature(cand: CompiledTaskSpec) -> tuple[Any, ...]:
         cp.goal_action,
         cp.required_verbatim_clauses,
         cp.required_verbatim_tokens,
+        cp.required_write_literals,
         cp.style_persona,
         cp.style_clarity,
         cp.style_noise,
@@ -793,11 +795,16 @@ def _finalize_with_prose_and_lint(
             prompt_cache[sig] = prompt_text
 
     schema_idents = [a.name for a in cand.world_ir.apps] + [t.name for a in cand.world_ir.apps for t in a.tables]
+    preserve_toks = [
+        *cand.coarse_prompt.required_verbatim_tokens,
+        *(v for _, v in cand.coarse_prompt.required_write_literals),
+    ]
     prompt_text = repair_prompt_identifiers(
         prompt_text,
         schema_identifiers=schema_idents,
-        preserve_tokens=cand.coarse_prompt.required_verbatim_tokens,
+        preserve_tokens=preserve_toks,
     )
+    prompt_text = ensure_required_write_literals_in_prompt(prompt_text, cand.coarse_prompt.required_write_literals)
 
     verifier_summary = {
         "expect_zero_mutations": cand.verifier.expect_zero_mutations,
@@ -949,7 +956,13 @@ def compile_world_and_tasks_pipeline(
                 shared_prompt = repair_prompt_identifiers(
                     shared_prompt,
                     schema_identifiers=schema_idents_twin,
-                    preserve_tokens=c1_raw.coarse_prompt.required_verbatim_tokens,
+                    preserve_tokens=[
+                        *c1_raw.coarse_prompt.required_verbatim_tokens,
+                        *(v for _, v in c1_raw.coarse_prompt.required_write_literals),
+                    ],
+                )
+                shared_prompt = ensure_required_write_literals_in_prompt(
+                    shared_prompt, c1_raw.coarse_prompt.required_write_literals
                 )
                 if funnel is not None:
                     funnel.prose_6a_attempted += 1

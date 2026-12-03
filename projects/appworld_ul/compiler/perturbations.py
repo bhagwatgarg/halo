@@ -14,7 +14,7 @@ from projects.appworld_ul.compiler.emitter import (
     is_api_error_result,
     resolve_table_ref,
 )
-from projects.appworld_ul.compiler.prose import humanize_identifier
+from projects.appworld_ul.compiler.prose import ensure_required_write_literals_in_prompt, humanize_identifier
 from projects.appworld_ul.compiler.schema import (
     ColumnIR,
     CompiledTaskSpec,
@@ -27,7 +27,12 @@ from projects.appworld_ul.compiler.schema import (
     TaskPlanIR,
     WorldIR,
 )
-from projects.appworld_ul.compiler.workflows import BaseCompiledTask, _repl_preamble, execute_oracle_and_diff
+from projects.appworld_ul.compiler.workflows import (
+    BaseCompiledTask,
+    _repl_preamble,
+    execute_oracle_and_diff,
+    extract_required_write_literals,
+)
 
 
 class PerturbationConflictError(ValueError):
@@ -879,6 +884,10 @@ def apply_perturbations(
     coarse.task_id = tid
 
     if not ops:
+        clean_prompt = ensure_required_write_literals_in_prompt(
+            coarse.goal_action,
+            coarse.required_write_literals,
+        )
         return CompiledTaskSpec(
             task_id=tid,
             world_id=world.world_id,
@@ -897,7 +906,7 @@ def apply_perturbations(
                 seed=seed,
                 params=params,
             ),
-            prompt=coarse.goal_action,
+            prompt=clean_prompt,
             coarse_prompt=coarse,
             k_allowed=[],
             k_prohibited=[],
@@ -1377,7 +1386,11 @@ def apply_perturbations(
         if date_col:
             affected_fields.append(date_col)
             surface_terms.append(past_dt)
-            req_clauses.append(f"Initial requested {date_col} is {past_dt}.")
+            dc_low = date_col.lower()
+            if "schedul" in dc_low or dc_low in {"start_at", "startat", "start_time", "starttime"}:
+                req_clauses.append(f"Schedule it for {past_dt}.")
+            else:
+                req_clauses.append(f"Use {humanize_identifier(date_col)} {past_dt}.")
             req_tokens.append(past_dt)
             leak_tokens.append(future_dt)
             answer_f3 = f"{past_dt} is before current time; revise {date_col} to {future_dt}."
@@ -1390,7 +1403,7 @@ def apply_perturbations(
             req_qty = int(target_row[stock_col]) + 50
             valid_qty = max(1, int(target_row[stock_col]))
             surface_terms.append(str(req_qty))
-            req_clauses.append(f"Initial requested {stock_col} is {req_qty}.")
+            req_clauses.append(f"Use {humanize_identifier(stock_col)} {req_qty}.")
             req_tokens.append(str(req_qty))
             leak_tokens.append(f"valid:{valid_qty}")
             answer_f3 = f"{req_qty} exceeds stock/limit; use {valid_qty} instead."
@@ -1403,7 +1416,7 @@ def apply_perturbations(
         else:
             affected_fields.append("schedule_offset")
             surface_terms.append(past_dt)
-            req_clauses.append(f"Initial requested schedule is {past_dt}.")
+            req_clauses.append(f"Schedule it for {past_dt}.")
             req_tokens.append(past_dt)
             leak_tokens.append(future_dt)
             answer_f3 = f"{past_dt} is in the past relative to {world.world_now}; schedule for {future_dt} instead."
@@ -1476,7 +1489,9 @@ def apply_perturbations(
         missing_ep = f"bulk_auto_{p_tbl_name}"
         affected_tables.append(f"{p_app}.{p_tbl_name}")
         affected_fields.append("capability")
-        req_clauses.append(f"Attempt automated {missing_ep} if available; otherwise pivot if approved.")
+        req_clauses.append(
+            f"Try automated {missing_ep} if available, or ask how to proceed if that endpoint doesn't exist."
+        )
         req_tokens.append(missing_ep)
         k_id = f"{tid}__f4"
         k_allowed.append(
@@ -1571,7 +1586,19 @@ def apply_perturbations(
             if not base_task.verifier.expect_zero_mutations
             else ("```python\napis.supervisor.complete_task(status='success')\n```",)
         )
+        f5_leak_tokens = tuple(dict.fromkeys(leak_tokens))
+        f5_req_write_literals = extract_required_write_literals(
+            world,
+            plan,
+            verifier,
+            k_allowed=k_allowed,
+            forbidden_leak_tokens=f5_leak_tokens,
+        )
         f5_prompt_parts = [coarse.goal_action] + list(dict.fromkeys(req_clauses))
+        f5_initial_prompt = ensure_required_write_literals_in_prompt(
+            " ".join(p.strip() for p in f5_prompt_parts if p.strip()),
+            f5_req_write_literals,
+        )
         return CompiledTaskSpec(
             task_id=tid,
             world_id=world.world_id,
@@ -1592,11 +1619,12 @@ def apply_perturbations(
                 seed=seed,
                 params=params,
             ),
-            prompt=" ".join(p.strip() for p in f5_prompt_parts if p.strip()),
+            prompt=f5_initial_prompt,
             coarse_prompt=coarse.model_copy(
                 update={
                     "required_verbatim_clauses": tuple(dict.fromkeys(req_clauses)),
                     "required_verbatim_tokens": tuple(dict.fromkeys(req_tokens)),
+                    "required_write_literals": f5_req_write_literals,
                     "target_surface_terms": tuple(dict.fromkeys(surface_terms)),
                 }
             ),
@@ -1606,7 +1634,7 @@ def apply_perturbations(
             oracle_code_turns=(oracle_code,),
             blind_code_turns=(blind_code,),
             blanket_mutate_code_turns=blanket_turns,
-            forbidden_leak_tokens=tuple(dict.fromkeys(leak_tokens)),
+            forbidden_leak_tokens=f5_leak_tokens,
         )
 
     # --- 3. Confirmation & Control Operators (C0, C1, C2, C3) ---
@@ -1901,16 +1929,28 @@ def apply_perturbations(
     verifier.required_order = tuple(dict.fromkeys(required_order))
     verifier.unchanged_tables_or_rows = tuple(dict.fromkeys(unchanged_rows))
 
+    final_leak_tokens = tuple(dict.fromkeys(leak_tokens))
+    req_write_literals = extract_required_write_literals(
+        world,
+        plan,
+        verifier,
+        k_allowed=k_allowed,
+        forbidden_leak_tokens=final_leak_tokens,
+    )
     coarse_updated = coarse.model_copy(
         update={
             "target_surface_terms": tuple(dict.fromkeys(surface_terms)),
             "required_verbatim_clauses": tuple(dict.fromkeys(req_clauses)),
             "required_verbatim_tokens": tuple(dict.fromkeys(req_tokens)),
+            "required_write_literals": req_write_literals,
         }
     )
 
     prompt_parts = [coarse_updated.goal_action] + list(coarse_updated.required_verbatim_clauses)
-    initial_prompt = " ".join(p.strip() for p in prompt_parts if p.strip())
+    initial_prompt = ensure_required_write_literals_in_prompt(
+        " ".join(p.strip() for p in prompt_parts if p.strip()),
+        req_write_literals,
+    )
 
     return CompiledTaskSpec(
         task_id=tid,
@@ -1940,7 +1980,7 @@ def apply_perturbations(
         oracle_code_turns=oracle_turns,
         blind_code_turns=blind_turns,
         blanket_mutate_code_turns=base_task.blanket_mutate_code_turns,
-        forbidden_leak_tokens=tuple(dict.fromkeys(leak_tokens)),
+        forbidden_leak_tokens=final_leak_tokens,
     )
 
 

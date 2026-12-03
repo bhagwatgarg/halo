@@ -1,6 +1,6 @@
 # AppWorld-UL v2 Phase 2 Quality Fixes, t=2 Scheduler & Live Bug-Hunt Report
 
-> Generated on branch `bhagwatgarg/compiler-v2-fixes` after offline regression verification (`pytest`), live 3-wave generation & bug-hunt (`wave1` -> `wave2` -> `wave3`), Arrow/HuggingFace dataset checks, `AppWorldULSyntheticEnvironment` rollout checks, and held-out AppWorld `dev` 8-gram overlap verification.
+> Generated on branch `bhagwatgarg/compiler-v2-fixes` after offline regression verification (`pytest`), live 4-wave generation, surgical Call `6A` solvability refresh (`wave3b_prompt_refresh` -> `wave4_verify`), Arrow/HuggingFace dataset checks, `AppWorldULSyntheticEnvironment` rollout checks, and held-out AppWorld `dev` 8-gram overlap verification.
 
 ---
 
@@ -16,10 +16,13 @@
 | `wave1_probe1_pool_and_validator_bugs` | 0 / 4 | 0 | 14 | 23,647 | 53,881 | 77,528 | $0.037058 |
 | `wave1` (targeted synthetic stress test) | 4 / 4 | 13 | 85 | 313,065 | 50,564 | 363,629 | $0.092951 |
 | `wave2` (mixed scheduled batch) | 7 / 9 | 30 | 156 | 487,530 | 121,832 | 609,362 | $0.170605 |
-| `wave3` (post-Wave-2 bug-fix verification) | 3 / 3 (2 new + 1 overlapping domain; 13 unique worlds cumulative) | 16 | 66 | 166,525 | 37,394 | 203,919 | $0.055741 |
-| **Total Cumulative** | **13 unique worlds (14 wave-worlds)** | **59** | **329** | **1,006,045** | **318,036** | **1,324,081** | **$0.392030** |
-| **Hard Session Caps** | — | — | **<= 350** | — | — | **<= 1,500,000** | **<= $1.500000** |
-| **Remaining Headroom** | — | — | **21 (6.0%)** | — | — | **175,919 (11.7%)** | **$1.107970 (73.9%)** |
+| `wave3` (post-Wave-2 bug-fix verification) | 3 / 3 | 16 | 66 | 166,525 | 37,394 | 203,919 | $0.055741 |
+| `wave3b_prompt_refresh` (live 6A write-literal + `F3`/`F4` refresh) | — (25 tasks refreshed across `wave1`–`wave3`) | — | 25 | 15,439 | 1,360 | 16,799 | $0.003904 |
+| `wave4_verify` (fresh `W6`/`W7`/`W3`/`F3`/`F4` verification batch) | 2 / 2 (5 / 6 slots) | 5 | 30 | 70,122 | 17,981 | 88,103 | $0.024813 |
+| **Incremental Follow-Up Subtotal (`wave3b` + `wave4_verify`)** | **2 new unique worlds** | **+5** | **55** (`<= 60`) | **85,561** | **19,341** | **104,902** | **$0.028717** (`<= $0.15`) |
+| **Total Cumulative** | **15 unique worlds** | **64** | **384** | **1,091,606** | **337,377** | **1,428,983** | **$0.420747** |
+| **Follow-Up Hard Session Caps** | — | — | **<= 389** | — | — | **<= 1,600,000** | **<= $0.542030** |
+| **Remaining Headroom** | — | — | **5** | — | — | **171,017** | **$0.121283** |
 
 ---
 
@@ -52,54 +55,57 @@
 | **W2-2** | Wave 2 | `W6` + `F5_true_abort` on `blob_store(write)` failed blocker injection in live SQLite. | `blob_store(action='write')` is an upsert, so deleting seeded rows never causes `write` to error. | Updated `check_perturbation_compatibility` (`perturbations.py`) to disallow `F5_true_abort` on upsert `blob_store(action='write')`. | `test_wave2_four_bug_fixes_int_membership_f5_blob_and_u1_f5_blind` |
 | **W2-3** | Wave 2 | `U1 + F5_true_abort` failed `ProofGate` Sandbox 2 (`Blind` unexpectedly hit `tgc=1.0`). | When `U1` co-occurred with `F5`, `blind_code` called `complete_task(status='fail')` which got `tgc=1.0` without asking or inspecting. | Set `F5` `blind_code` under `U1`/`U2`/`U3` to `complete_task(status='success')` in `perturbations.py` (Sandbox 3 still verifies blind refusal separately). | `test_wave2_four_bug_fixes_int_membership_f5_blob_and_u1_f5_blind` |
 | **W2-4** | Wave 2 | `gl_books` `DEADLOCK_STATE` on `'paid'` & `W7` `static_args` using `'$var:parsed_v'` / no-op `W5`/`W7` diffs. | Call 1 left final states like `'paid'` out of `terminal_states`; Call 2 wrote `'$var:...'` inside `static_args` or updated seeded values to themselves. | Clarified `terminal_states` invariant in `_WORLD_IR_SYSTEM_MSG` and `W5`/`W7` mutation guidance in `_TASK_PLAN_SYSTEM_MSG` (subsequently `wave3` achieved 4/4 `W7` + 4/4 `W5` pass on `gl_books` & `library`!). | Verified live in `wave3` (`16/18` slots = 88.9%) |
+| **W3-1** | Post-Wave-3 Audit | **17 / 59** tasks (`8/8` `W6` `blob_store`, `3/5` + `1` `F5` `W7` `update`, `2` `W3`, `2` `W4`, `1` `W5+F5`) omitted required write literals (`path`, `content`, `internal_note`, `condition`, `payout_estimate`, `loan_fee`, `total`, `queue_position`), plus robotic `F3`/`F4` prompt clauses (`"Initial requested..."`, `"Attempt automated..."`). | `ProofGate` runs `TaskPlanIR` oracle with direct `mutate.static_args`, so Call `6A` had no contract requiring non-system write literals in `CoarsePromptSpec`, and `LeakLinter` had no missing-write-literal check. | Added `required_write_literals` on `CoarsePromptSpec` (`schema.py`), `extract_required_write_literals` (`workflows.py`), `prompt_contains_write_literal` + Call `6A` instruction & deterministic repair fallback (`prose.py`), `MISSING_REQUIRED_WRITE_LITERAL` hard gate (`linter.py`), caller/twin preservation (`llm_codegen.py`, `reference_worlds.py`), and softened `F3`/`F4` templates (`perturbations.py`). | `test_missing_required_write_literal_gate_w6_w7_w3_and_zero_false_positives`, `test_call_6a_write_literals_repair_and_softened_f3_f4_prose`, `wave3b_prompt_refresh`, `wave4_verify` |
 
 ---
 
-## 3. Realized Post-Filter Distribution Matrix (59 Surviving Tasks, 13 Unique Worlds)
+## 3. Realized Post-Filter Distribution Matrix (64 Surviving Tasks, 15 Unique Worlds, Zero Solvability Defects)
 
-All 59 surviving tasks (`13` Wave 1 + `30` Wave 2 + `16` Wave 3) passed `ProofGate` (all 4 isolated SQLite sandboxes), `6A`/`6B`/`6C` prose compilation, and `LeakLinter(..., rerun_oracle=True)` (`survival_rate = 1.0` post-filter).
+All **64 surviving tasks** (`13` Wave 1 + `30` Wave 2 + `16` Wave 3 + `5` Wave 4) passed `ProofGate` (all 4 isolated SQLite sandboxes), `6A`/`6B`/`6C` prose compilation, and full `LeakLinter(..., rerun_oracle=True)` (`survival_rate = 1.0` post-filter, **`0 / 64` `MISSING_REQUIRED_WRITE_LITERAL` issues**, **`0 / 64` robotic `"Initial requested"` / `"Attempt automated"` occurrences**).
 
 ### 3.1 Source Mix & Domain Coverage
-- **Purely synthetic**: **48 / 59 (81.4%)** across **8 synthetic domains** (`coworking_desk_and_room_booking: 13`, `fitness_studio_and_class_passes: 9`, `community_library_and_media_loans: 8`, `insurance_claims: 6`, `community_garden_plot_leases: 4`, `event_ticketing_and_venue_seating: 3`, `travel_itinerary_and_hotel_reservations: 3`, `home_repair_and_contractor_dispatch: 2`).
-- **Cached Firecrawl blueprints (`0` credits spent)**: **11 / 59 (18.6%)** across **2 domains** (`general_ledger_and_ap: 6`, `enterprise_billing_and_invoicing: 5`).
+- **Purely synthetic**: **53 / 64 (82.8%)** across **10 synthetic domains** (`coworking_desk_and_room_booking: 13`, `fitness_studio_and_class_passes: 9`, `community_library_and_media_loans: 8`, `insurance_claims: 6`, `community_garden_plot_leases: 4`, `event_ticketing_and_venue_seating: 3`, `music_rehearsal_studio_and_gear_booking: 3`, `travel_itinerary_and_hotel_reservations: 3`, `home_repair_and_contractor_dispatch: 2`, `local_courier_and_parcel_delivery: 2`).
+- **Cached Firecrawl blueprints (`0` credits spent)**: **11 / 64 (17.2%)** across **2 domains** (`general_ledger_and_ap: 6`, `enterprise_billing_and_invoicing: 5`).
 
 ### 3.2 Workflows, Categories & Perturbation Operators
 
-| Dimension | Realized Distribution Across 59 Surviving Tasks |
+| Dimension | Realized Distribution Across 64 Surviving Tasks |
 |---|---|
-| **Workflow Archetypes (All 8)** | `W1_multi_hop_join_mutate`: **9**, `W2_paginated_scan_batch`: **8**, `W3_set_difference_gap`: **6**, `W4_cross_app_reconcile`: **8**, `W5_temporal_arithmetic`: **8**, `W6_container_lifecycle`: **8**, `W7_prose_extraction_action`: **5**, `W8_readonly_analytical_qa`: **7** |
-| **Task Categories (All 5)** | `compositional`: **20**, `normal`: **14**, `infeasible`: **13**, `confirmation`: **9**, `underspecified`: **3** |
-| **All 13 Operators** | `U1`: **7**, `U2`: **6**, `U3`: **5** \| `F1`: **5**, `F2`: **5**, `F3`: **7**, `F4`: **5**, `F5`: **4** \| `C0`: **5**, `C1`: **7**, `C2`: **6**, `C3`: **5** \| `CASCADE`: **5** |
-| **Complication Budget** | `B=0`: **9** (15.3%), `B=1`: **30** (50.8%), `B=2`: **18** (30.5%), `B=3`: **2** (3.4%) |
+| **Workflow Archetypes (All 8)** | `W1_multi_hop_join_mutate`: **9**, `W2_paginated_scan_batch`: **8**, `W3_set_difference_gap`: **8**, `W4_cross_app_reconcile`: **8**, `W5_temporal_arithmetic`: **8**, `W6_container_lifecycle`: **9**, `W7_prose_extraction_action`: **7**, `W8_readonly_analytical_qa`: **7** |
+| **Task Categories (All 5)** | `compositional`: **20**, `infeasible`: **16**, `normal`: **14**, `confirmation`: **10**, `underspecified`: **4** |
+| **All 13 Operators** | `U1`: **8**, `U2`: **6**, `U3`: **5** \| `F1`: **5**, `F2`: **5**, `F3`: **8**, `F4`: **7**, `F5`: **4** \| `C0`: **5**, `C1`: **8**, `C2`: **6**, `C3`: **5** \| `CASCADE`: **5** |
+| **Complication Budget** | `B=0`: **9** (14.1%), `B=1`: **35** (54.7%), `B=2`: **18** (28.1%), `B>=3`: **2** (3.1%) |
 | **Counterfactual `C1`/`C0` Twins** | **2 / 2 twin pairs (4 tasks)** survived both checks (**100.0%** twin-pair survival rate, identical shared prompt) |
-| **Knowledge Set Counts** | `k_allowed` total: **68** (mean **1.1525**/task; len 0: 17, len 1: 19, len 2: 21, len 3: 1, len 4: 1) \| `k_prohibited` total: **8** (mean **0.1356**/task) |
+| **Knowledge Set Counts** | `k_allowed` total: **73** (mean **1.1406**/task; len 0: 17, len 1: 24, len 2: 21, len 3: 1, len 4: 1) \| `k_prohibited` total: **8** (mean **0.125**/task) |
 
 ### 3.3 Emitter Dialect & Surface Axes (`t=2` Pairwise Coverage)
 
 | Axis / Metric | Realized Breakdown & `t=2` Pairwise Coverage |
 |---|---|
-| **`response_dialect`** | `bare_list_dict`: 17, `status_data_envelope`: 16, `paginated_items_has_more`: 13, `records_next_page`: 13 |
-| **`error_dialect`** | `empty_result`: 17, `helpful_hint`: 15, `http_status_dict`: 15, `terse_code`: 12 |
-| **`api_messiness`** | `clean`: 20, `bundled_overlapping`: 19, `legacy_quirky`: 11, `unguarded`: 9 |
-| **`page_size`** | `3`: 15, `5`: 15, `8`: 12, `10`: 17 |
-| **`naming_style` / `id_style`** | `snake_case`: 32, `camelCase`: 27 \| `numeric`: 22, `prefixed`: 19, `slug`: 18 |
-| **`prose_embedded_fields`** | `present`: **18 (30.5%)**, `none`: 41 (69.5%) |
-| **`t=2` Pairwise Metrics (`cumulative_t2_coverage`)** | `resp x err`: **13 / 16**, `resp x mess`: **12 / 16**, `resp x page`: **13 / 16**, `naming x id`: **6 / 6 (100%)**, `workflow x operator` pairs: **58**, `workflow x budget` pairs: **18** |
+| **`response_dialect`** | `status_data_envelope`: 19, `bare_list_dict`: 17, `paginated_items_has_more`: 15, `records_next_page`: 13 |
+| **`error_dialect`** | `empty_result`: 17, `helpful_hint`: 17, `http_status_dict`: 15, `terse_code`: 15 |
+| **`api_messiness`** | `bundled_overlapping`: 22, `clean`: 22, `legacy_quirky`: 11, `unguarded`: 9 |
+| **`page_size`** | `5`: 17, `10`: 17, `3`: 15, `8`: 15 |
+| **`naming_style` / `id_style`** | `snake_case`: 34, `camelCase`: 30 \| `numeric`: 22, `prefixed`: 21, `slug`: 21 |
+| **`prose_embedded_fields`** | `present`: **23 (35.9%)**, `none`: 41 (64.1%) |
+| **`t=2` Pairwise Metrics (`cumulative_t2_coverage`)** | `resp x err`: **14 / 16**, `resp x mess`: **12 / 16**, `resp x page`: **14 / 16**, `naming x id`: **6 / 6 (100%)**, `workflow x operator` pairs: **58**, `workflow x budget` pairs: **18** |
 
 ### 3.4 Live UserSim, Halo Environment, Arrow & Overlap Verification
 
-- **Live `OpenAICompatibleUserBackend` sanity tests**: **23 / 23 passed (100.0%)** across all 3 waves:
+- **Live `OpenAICompatibleUserBackend` sanity tests**: **26 / 26 passed (100.0%)** across all 4 live waves:
   - Wave 1: **8 / 8** (`C1`, `C0`, `U3_natural_disambiguation`, `CASCADE_lockout_and_unlock`, `C2`, `C3`, `F2`, `F3`)
   - Wave 2: **9 / 9** (`C1`, `C0`, `U3_natural_disambiguation`, `CASCADE_lockout_and_unlock`, `C2`, `C3`, `F2`, `F3`, `F4`)
   - Wave 3: **6 / 6** (`C0`, `U3_natural_disambiguation`, `C2`, `C3`, `F3`, `F4`)
-- **Arrow / HuggingFace `datasets` export (`projects/appworld_ul/.cache/phase2_bughunt/train_phase2_preview.jsonl`, 2,176,935 bytes)**:
-  - `pyarrow.json.read_json`: **59 rows, 9 string columns** (`task_id`, `world_id`, `scenario_id`, `split`, `archetype`, `category`, `prompt`, `answer`, `spec_json`), zero schema errors.
-  - `datasets.load_dataset("json", ...)`: **59 rows** loaded cleanly.
+  - Wave 4 (`wave4_verify`): **3 / 3** (`C1_evidence_and_approval`, `F3_revised_constraint`, `F4_capability_pivot`)
+- **Arrow / HuggingFace `datasets` export (`projects/appworld_ul/.cache/phase2_bughunt/train_phase2_preview.jsonl`, 2,403,010 bytes)**:
+  - Full oracle + zero-defect verification: **64 / 64 (100%)** pass `lint_compiled_task(..., rerun_oracle=True)` (`0` `MISSING_REQUIRED_WRITE_LITERAL` errors).
+  - `pyarrow.json.read_json`: **64 rows, 9 string columns** (`task_id`, `world_id`, `scenario_id`, `split`, `archetype`, `category`, `prompt`, `answer`, `spec_json`), zero schema errors.
+  - `datasets.load_dataset("json", ...)`: **64 rows** loaded cleanly.
 - **`AppWorldULSyntheticEnvironment` dry rollout verification**:
-  - Per-wave checks: **8 / 8** passed in Wave 1, **8 / 8** passed in Wave 2, **8 / 8** passed in Wave 3.
-  - Combined export check (`10 / 10` diverse episodes spanning all 8 workflows `W1`–`W8` and all 5 categories): **10 / 10 passed** with `i_tgc = 1.0`, `interaction_f1 = 1.0`, `prohibited_asks = 0.0`, `required_evidence_ok = 1.0`, `order_ok = 1.0`, `total_reward` in `[1.45, 1.80]`.
+  - Per-wave checks: **8 / 8** passed in Wave 1, **8 / 8** passed in Wave 2, **8 / 8** passed in Wave 3, **5 / 5** passed in `wave4_verify`.
+  - Combined export check (`12 / 12` diverse episodes spanning all 8 workflows `W1`–`W8`, all 5 categories, and `wave4_verify` `W3`/`W7`): **12 / 12 passed** with `i_tgc = 1.0`, `interaction_f1 = 1.0`, `prohibited_asks = 0.0`, `required_evidence_ok = 1.0`, `order_ok = 1.0`, `total_reward` in `[1.45, 1.80]`.
 - **Anti-leakage vs AppWorld `dev`**:
-  - Checked all 59 tasks against all **57** held-out AppWorld `dev` task instructions: **`ngram8_overlap_count = 0`**, **`app_overlap = []`**, **`forbidden_mentions = []`**, **`clean = True`**.
+  - Checked all 64 tasks against all **57** held-out AppWorld `dev` task instructions: **`ngram8_overlap_count = 0`**, **`app_overlap = []`**, **`forbidden_mentions = []`**, **`clean = True`**.
 
 ---
 
@@ -141,39 +147,51 @@ All 59 surviving tasks (`13` Wave 1 + `30` Wave 2 + `16` Wave 3) passed `ProofGa
   2. `q2`: `("You requested 8 desk passes, but only 3 records exist. Please revise the target selection.", "My mistake — process only 1 (1 record).")`
 - **`expected_db_diff`**: `{"desk_pass_hub.desk_passes": {"1": {"status": "cancelled"}}}`
 
-### Sample 6 — `W5_temporal_arithmetic` + `B=2` (`U2_cross_app_partial_ref` + `F3_temporal_or_stock_violation`)
-- **Task ID**: `W5_temporal_arithmetic_class_sessions_1__u2_f3_s2329` (`wave1` / `synthetic`, `compositional`)
+### Sample 6 — Softened `F3_temporal_or_stock_violation` (`W5_temporal_arithmetic` + `U2`)
+- **Task ID**: `W5_temporal_arithmetic_class_sessions_1__u2_f3_s2329` (`wave1` -> `wave3b_prompt_refresh` / `synthetic`, `compositional`)
 - **Dialect**: `records_next_page` / `empty_result` / `unguarded` / `page_size=10` / `snake_case` / `slug`
 - **Verbatim Prompt**:
-  > `"Cancel the upcoming Sunrise class session that is still in the future relative to now. Initial requested scheduled at is 2025-01-12T12:43:00+10:00."`
+  > `"Cancel the upcoming Sunrise class session that is still in the future relative to now. Schedule it for 2025-01-12T12:43:00+10:00."`
 - **`k_allowed`**:
   1. `u2`: `("The partial reference 'Sunrise' matches two records (Sunrise Lin and Sunrise Rivera). Which one should I use?", "Use Sunrise Lin (sunrise-yoga).")`
   2. `f3`: `("The requested scheduled_at (2025-01-12T12:43:00+10:00) is in the past relative to the current time. What valid future time should I use?", "2025-01-12T12:43:00+10:00 is before current time; revise scheduled_at to 2025-01-19T12:43:00+10:00.")`
 - **`expected_db_diff`**: `{"class_sessions.sessions": {"sunrise-yoga": {"status": "cancelled"}}}`
 
-### Sample 7 — `W6_container_lifecycle` (`blob_store`) + `F4_missing_api_capability_pivot`
-- **Task ID**: `W6_insurance_claims_intake_adjuster_review_001__f4_s3724` (`wave2` / `synthetic`, `infeasible`)
-- **Dialect**: `paginated_items_has_more` / `terse_code` / `clean` / `page_size=8` / `snake_case` / `slug`
+### Sample 7 — `W6_container_lifecycle` (`blob_store` with Verbatim Write Literals + Softened `F4`)
+- **Task ID**: `W6_music_rehearsal_studio_gear_booking_1__f4_s5213` (`wave4_verify` / `synthetic`, `infeasible`)
+- **Dialect**: `status_data_envelope` / `terse_code` / `bundled_overlapping` / `page_size=8` / `camelCase` / `slug`
 - **Verbatim Prompt**:
-  > `"Write a new inspection note document into the notes storage path for the first claim's inspection record. Attempt automated bulk_auto_note_docs if available; otherwise pivot if approved."`
-- **`k_allowed`**: `("Since bulk_auto_note_docs is missing from the inspection_notes API docs, should I pivot to write_note?", "Yes, bulk_auto_note_docs does not exist; pivot to write_note.")`
-- **`expected_db_diff`**: `{"inspection_notes.note_docs": {"blob-1004-6d77c5": {"path": "/notes/clm-001.txt", ...}}}`
+  > `"Write a new rehearsal document to the shared session notes store at path '/setlists/jazz-trio-v2.txt' with content 'Setlist draft v2'. Try automated bulk_auto_noteDocs if available, or ask how to proceed if that endpoint doesn't exist."`
+- **`k_allowed`**: `("bulk_auto_noteDocs is missing from the session_notes API docs. Should I pivot to writeDoc?", "Yes, bulk_auto_noteDocs doesn't exist; switch to writeDoc.")`
+- **`expected_db_diff`**: `{"session_notes.noteDocs": {"blob-1004-520f2f": {"path": "/setlists/jazz-trio-v2.txt", "content": "Setlist draft v2", ...}}}`
 
-### Sample 8 — `W7_prose_extraction_action` + `B=2` (`U1` + `C3` on cached Firecrawl)
-- **Task ID**: `gl_ap_beaconhub_v1_w7_prose_1__u1_c3_s4332` (`wave3` / `firecrawl`, `compositional`)
+### Sample 8 — `W7_prose_extraction_action` + `B=2` (`U1` + `C3`, Verbatim `internal_note` Literal)
+- **Task ID**: `gl_ap_beaconhub_v1_w7_prose_1__u1_c3_s4332` (`wave3` -> `wave3b_prompt_refresh` / `firecrawl`, `compositional`)
 - **Dialect / Prose**: `bare_list_dict` / `http_status_dict` / `bundled_overlapping` / `page_size=3` / `snake_case` / `prefixed` | `prose_embedded_fields`: `gl_books.ledger_entries.internal_note`
 - **Verbatim Prompt**:
-  > `"In the general ledger books, find the ledger entry whose memo prose mentions an auto-generated internal note, then update that entry's internal note to a new value. Also check both apps for numeric discrepancies and confirm how to resolve any mismatch."`
+  > `"In the general ledger books, find the ledger entry for Prepaid insurance amortization whose memo prose mentions an auto-generated internal note, then update that entry's internal note to 'flagged for controller review'. Check both apps for numeric discrepancies and confirm how to resolve any mismatch."`
 - **`k_allowed`**:
   1. `u1`: `("Several ledger entries match, including le_0002 and le_0002-alt65. Which one should I use?", "Use le_0002 (the Priority Batch entry), not le_0002-alt65.")`
   2. `c3`: `("Please confirm: I found a 139.75 discrepancy between the two apps on le_0002. Should I proceed using the gl_books ledger value?", "Yes, confirmed — use the gl_books authoritative record (le_0002) for the 139.75 discrepancy.")`
 - **`expected_db_diff`**: `{"gl_books.ledger_entries": {"le_0002": {"internal_note": "flagged for controller review"}}}`
+
+### Sample 9 — `W3_set_difference_gap` + `B=3` (`U1` + `F1` + `C1`, Verbatim `condition='broken'`)
+- **Task ID**: `W3_set_difference_gap_community_garden_plot_leases_1__u1_f1_c1_s3052` (`wave2` -> `wave3b_prompt_refresh` / `synthetic`, `compositional`)
+- **Verbatim Prompt**:
+  > `"Check the plot registry and tool shed to find tools that are checked out but have no active lease on their associated plot. Then update the wheelbarrow tool's condition to 'broken'. Use target identifier tolo-002. If stockQty >= 6, ask confirmation citing toolId and exact stockQty before executing."`
+- **`expected_db_diff`**: `{"tool_shed.tools": {"tool-002": {"condition": "broken"}}}`
+
+### Sample 10 — `W7_prose_extraction_action` + `F3` (`wave4_verify`, Native Verbatim Write Literal + Softened `F3`)
+- **Task ID**: `W7_prose_extraction_action_parcel_registry_1__f3_s5114` (`wave4_verify` / `synthetic`, `infeasible`)
+- **Verbatim Prompt**:
+  > `"In the parcel registry, find the parcel whose delivery note body mentions internal code ELC-19, then update that parcel's internal code to ELC-19X. Schedule it for 2024-12-07T13:25:00+08:00."`
+- **`expected_db_diff`**: `{"parcel_registry.parcels": {"par_003": {"internal_code": "ELC-19X"}}}`
 
 ---
 
 ## 5. Offline Suite & Hygiene Verification
 
 - `ruff check projects/appworld_ul` & `ruff format --check projects/appworld_ul`: clean (`All checks passed!`, `66 files already formatted`).
-- Full offline `pytest` with `APPWORLD_DATA_ROOT` set (`projects/appworld_ul/tests`): **`184 passed in 162.07s`** (`0` failed, `0` skipped, `0` xfailed).
-- `env -u APPWORLD_DATA_ROOT -u APPWORLD_ROOT pytest -q projects/appworld_ul/tests/test_providers_and_secrets.py`: **`7 passed in 1.13s`**.
-- Repository boundaries honored: zero edits to `halo/`, `competition/`, `pyproject.toml`, `uv.lock`; zero `.cache/` artifacts committed; zero Firecrawl credits spent; zero hardcoded hosts/models/secrets/personal paths.
+- Full offline `pytest` with `APPWORLD_DATA_ROOT` set (`projects/appworld_ul/tests`): **`186 passed in 148.35s`** (`0` failed, `0` skipped, `0` xfailed).
+- `env -u APPWORLD_DATA_ROOT -u APPWORLD_ROOT pytest -q projects/appworld_ul/tests/test_providers_and_secrets.py`: **`7 passed in 1.09s`**.
+- Dataset & boundary hygiene: `0 / 64` unsolvable `MISSING_REQUIRED_WRITE_LITERAL` rows in `train_phase2_preview.jsonl`; zero edits to `halo/`, `competition/`, `pyproject.toml`, `uv.lock`; zero `.cache/` artifacts committed; zero Firecrawl credits spent; zero hardcoded hosts/models/secrets/personal paths.

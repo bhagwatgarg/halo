@@ -5,8 +5,10 @@ from dataclasses import dataclass, field
 from typing import get_args
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches_banlist
+from projects.appworld_ul.compiler.prose import prompt_contains_write_literal
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec, PerturbationOp, WorldIR
+from projects.appworld_ul.compiler.workflows import extract_required_write_literals
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
 
 _IR_JARGON_TOKENS: tuple[str, ...] = (
@@ -265,7 +267,9 @@ def lint_compiled_task(
             )
 
     prompt_unquoted = _QUOTED_OR_ADDR_RE.sub(" ", prompt)
-    preserved_lower = {t.lower() for t in task.coarse_prompt.required_verbatim_tokens}
+    preserved_lower = {t.lower() for t in task.coarse_prompt.required_verbatim_tokens} | {
+        v.lower() for _, v in task.coarse_prompt.required_write_literals if v
+    }
     schema_idents: list[str] = []
     for app in task.world_ir.apps:
         for raw_name in [app.name, *(tbl.name for tbl in app.tables)]:
@@ -278,6 +282,36 @@ def lint_compiled_task(
             report.add(
                 "RAW_IDENTIFIER_LEAK",
                 f"Prompt leaks unhumanized schema identifier {ident!r} outside quotes.",
+            )
+
+    # 3c. Required write literals solvability gate (agents cannot guess hidden mutate values)
+    non_conf_k_answers = [str(k.answer or "") for k in task.k_allowed if not k.is_confirmation]
+    leak_lower = {str(t).strip().lower() for t in task.forbidden_leak_tokens if str(t).strip()}
+    required_write_lits = list(
+        extract_required_write_literals(
+            task.world_ir,
+            task.task_plan_ir,
+            task.verifier,
+            k_allowed=task.k_allowed,
+            forbidden_leak_tokens=task.forbidden_leak_tokens,
+        )
+    )
+    seen_lit_keys = {(f.lower(), v.lower()) for f, v in required_write_lits}
+    for fld, val in task.coarse_prompt.required_write_literals:
+        val_s = str(val).strip()
+        if not val_s:
+            continue
+        if val_s.lower() in leak_lower or any(prompt_contains_write_literal(ans, val_s) for ans in non_conf_k_answers):
+            continue
+        key = (str(fld).lower(), val_s.lower())
+        if key not in seen_lit_keys:
+            seen_lit_keys.add(key)
+            required_write_lits.append((str(fld), val_s))
+    for fld, val in required_write_lits:
+        if not prompt_contains_write_literal(prompt, val):
+            report.add(
+                "MISSING_REQUIRED_WRITE_LITERAL",
+                f"Prompt omits required write target literal {fld}={val!r}; blind agents cannot guess this value.",
             )
 
     # 4. Re-run Oracle Sandbox #1 on the final prose-hydrated SQLite DB
