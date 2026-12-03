@@ -854,6 +854,7 @@ class CompiledWorld:
                 "constraints": [],
             }
 
+        ep_desc = ep.description or f"{ep.kind} on {ep.table or app_obj.app_name}"
         params: list[dict[str, Any]] = []
         if ep.kind != "login" and ep.requires_auth and app_obj.app_ir.requires_login:
             tok_required = not (self.world_ir.api_messiness == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS)
@@ -956,8 +957,35 @@ class CompiledWorld:
         elif ep.kind == "state_transition":
             tbl = self._table_ir(app_obj.app_name, ep.table)
             params.append(p_dict(tbl.primary_key, "string", required=True, desc=f"Target {tbl.primary_key}."))
+            try:
+                sm = self._find_state_machine(app_obj.app_ir, ep)
+            except CompiledApiError:
+                sm = None
+            if sm is not None:
+                relevant = (
+                    [r for r in sm.transitions if r.action_name == ep.action_name]
+                    if ep.action_name
+                    else list(sm.transitions)
+                )
+                valid_actions = list(dict.fromkeys(r.action_name for r in relevant))
+                edge_strs = [f"{r.action_name} ({r.from_state} -> {r.to_state})" for r in relevant]
+            else:
+                valid_actions = []
+                edge_strs = []
             if not ep.action_name:
-                params.append(p_dict("action_name", "string", required=True, desc="Transition action name."))
+                action_desc = (
+                    f"Transition action name. Valid actions: {', '.join(edge_strs)}."
+                    if edge_strs
+                    else "Transition action name."
+                )
+                action_param = p_dict("action_name", "string", required=True, desc=action_desc)
+                if valid_actions:
+                    action_param["constraints"] = [f"value in {valid_actions!r}"]
+                params.append(action_param)
+            if edge_strs:
+                edge_summary = f"Transitions: {', '.join(edge_strs)}."
+                if edge_summary not in ep_desc:
+                    ep_desc = f"{ep_desc.rstrip()} {edge_summary}".strip()
             for f in ep.optional_fields:
                 params.append(p_dict(f, "any", required=False, desc=f"Optional field {f}."))
             method = "POST"
@@ -1027,7 +1055,7 @@ class CompiledWorld:
             "api_name": ep.name,
             "path": f"/{app_obj.app_name}/{ep.name}",
             "method": method,
-            "description": ep.description or f"{ep.kind} on {ep.table or app_obj.app_name}",
+            "description": ep_desc,
             "parameters": params,
             "response_schemas": {
                 "dialect": self.world_ir.response_dialect,
@@ -1364,6 +1392,10 @@ class CompiledWorld:
                         args_ctx=args,
                     )
                     result_payload = self._project_row(tbl, updated, hide_prose_embedded=ep.hide_prose_embedded)
+                    if isinstance(result_payload, dict):
+                        for k in updates:
+                            if k in updated:
+                                result_payload[k] = updated[k]
                 else:
                     self._run_validators(
                         ep.validators,

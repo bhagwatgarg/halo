@@ -43,6 +43,16 @@ role_defaults:
     max_tokens: 2048
     timeout_s: 120.0
     max_retries: 1
+  blind_teacher:
+    temperature: 0.0
+    max_tokens: 1536
+    timeout_s: 120.0
+    max_retries: 2
+  open_baseline:
+    temperature: 0.0
+    max_tokens: 1536
+    timeout_s: 120.0
+    max_retries: 2
 
 providers:
   nebius:
@@ -70,6 +80,8 @@ providers:
       paraphraser: "Qwen/Qwen3-30B-A3B-Instruct-2507"
       judge: "deepseek-ai/DeepSeek-V4-Pro-0813"
       policy: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      blind_teacher: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      open_baseline: "Qwen/Qwen3-30B-A3B-Instruct-2507"
     pricing_usd_per_1m:
       "deepseek-ai/DeepSeek-V4.1-Flash-1017":
         input: 0.20
@@ -108,6 +120,8 @@ providers:
       paraphraser: "qwen-3.8-27b-fp8"
       judge: "deepseek-v4.1-flash-1017"
       policy: "deepseek-v4.1-flash-1017"
+      blind_teacher: "deepseek-v4.1-flash-1017"
+      open_baseline: "qwen-3.8-27b-fp8"
     pricing_usd_per_1m:
       "deepseek-v4.1-flash-1017":
         input: 0.20
@@ -136,6 +150,8 @@ providers:
       paraphraser: "Qwen/Qwen3-32B"
       judge: "deepseek-ai/DeepSeek-V3.1"
       policy: "Qwen/Qwen3-32B"
+      blind_teacher: "deepseek-ai/DeepSeek-V3.1"
+      open_baseline: "Qwen/Qwen3-32B"
     pricing_usd_per_1m:
       default:
         input: 0.50
@@ -155,6 +171,8 @@ providers:
       paraphraser: "gpt-4.1-mini"
       judge: "gpt-4.1"
       policy: "gpt-4.1-mini"
+      blind_teacher: "gpt-4.1"
+      open_baseline: "gpt-4.1-mini"
     pricing_usd_per_1m:
       "gpt-4.1":
         input: 2.00
@@ -180,6 +198,8 @@ providers:
       paraphraser: "qwen/qwen3-30b-a3b"
       judge: "deepseek/deepseek-chat-v3-0324"
       policy: "qwen/qwen3-30b-a3b"
+      blind_teacher: "deepseek/deepseek-chat-v3-0324"
+      open_baseline: "qwen/qwen3-30b-a3b"
     pricing_usd_per_1m:
       default:
         input: 0.30
@@ -199,6 +219,8 @@ providers:
       paraphraser: "mistral-small-latest"
       judge: "mistral-large-latest"
       policy: "mistral-small-latest"
+      blind_teacher: "mistral-large-latest"
+      open_baseline: "mistral-small-latest"
     pricing_usd_per_1m:
       "mistral-large-latest":
         input: 2.00
@@ -224,6 +246,8 @@ providers:
       paraphraser: "Llama-4-Scout-17B-16E-Instruct-FP8"
       judge: "Llama-4-Maverick-17B-128E-Instruct-FP8"
       policy: "Llama-4-Scout-17B-16E-Instruct-FP8"
+      blind_teacher: "Llama-4-Maverick-17B-128E-Instruct-FP8"
+      open_baseline: "Llama-4-Scout-17B-16E-Instruct-FP8"
     pricing_usd_per_1m:
       default:
         input: 0.40
@@ -270,6 +294,8 @@ providers:
       prose_gen: "local-prose-gen"
       paraphraser: "local-paraphraser"
       judge: "local-judge"
+      blind_teacher: "local-policy"
+      open_baseline: "local-policy"
     pricing_usd_per_1m:
       default:
         input: 0.0

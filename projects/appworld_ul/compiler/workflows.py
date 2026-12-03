@@ -18,6 +18,8 @@ from projects.appworld_ul.compiler.prose import prompt_contains_write_literal
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
     EndpointIR,
+    PlanStepIR,
+    TableIR,
     TaskPlanIR,
     VerifierSpec,
     WorldIR,
@@ -752,6 +754,152 @@ def execute_oracle_and_diff(
     return expected_diff, unchanged, allowed_tables, captured_answer
 
 
+def _looks_like_identifier_col(col_name: str, tbl: TableIR) -> bool:
+    low = col_name.lower()
+    return col_name == tbl.primary_key or low.endswith(("_id", "id", "_pk", "_key", "key"))
+
+
+def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> None:
+    """Reject semantically disconnected W1/W3/W4 plans before emitting broken tasks."""
+    var_source: dict[str, tuple[str, str]] = {}
+    referenced_vars: set[str] = set()
+    table_by_key: dict[tuple[str, str], TableIR] = {
+        (app.name, tbl.name): tbl for app in world_ir.apps for tbl in app.tables
+    }
+    ep_table_by_key: dict[tuple[str, str], str] = {
+        (app.name, ep.name): ep.table for app in world_ir.apps for ep in app.endpoints if ep.table
+    }
+
+    for step in plan.steps:
+        p = step.params or {}
+        for key in ("in_var", "left_var", "right_var", "other_var"):
+            val = p.get(key)
+            if isinstance(val, str) and val:
+                referenced_vars.add(val)
+        ans = p.get("answer")
+        if isinstance(ans, str) and ans.startswith("$") and ":" in ans:
+            referenced_vars.add(ans.split(":", 1)[1])
+
+        out_var = p.get("out_var") or step.step_id
+        tbl_name = step.table or ep_table_by_key.get((step.app, step.endpoint), "")
+        if step.op == "scan_all" and step.app and tbl_name:
+            var_source[out_var] = (step.app, tbl_name)
+        elif step.op in ("filter", "parse_prose"):
+            in_var = str(p.get("in_var", ""))
+            src = var_source.get(in_var)
+            if src is not None:
+                var_source[out_var] = src
+            elif step.app and tbl_name:
+                var_source[out_var] = (step.app, tbl_name)
+
+    # 1. W3 / set_diff: forbid mismatched identifier keys without a foreign-key relation or overlapping values.
+    for step in plan.steps:
+        if step.op != "set_diff":
+            continue
+        p = step.params or {}
+        left_var = str(p.get("left_var", ""))
+        right_var = str(p.get("right_var", ""))
+        left_key = str(p.get("left_key", ""))
+        right_key = str(p.get("right_key", ""))
+        src_l = var_source.get(left_var)
+        src_r = var_source.get(right_var)
+        if src_l is None or src_r is None or not left_key or not right_key:
+            continue
+        tbl_l = table_by_key.get(src_l)
+        tbl_r = table_by_key.get(src_r)
+        if tbl_l is None or tbl_r is None or src_l == src_r:
+            continue
+        if (
+            left_key != right_key
+            and _looks_like_identifier_col(left_key, tbl_l)
+            and _looks_like_identifier_col(right_key, tbl_r)
+        ):
+            col_l = next((c for c in tbl_l.columns if c.name == left_key), None)
+            col_r = next((c for c in tbl_r.columns if c.name == right_key), None)
+            fk_linked = (col_l is not None and col_l.foreign_key and tbl_r.name in col_l.foreign_key) or (
+                col_r is not None and col_r.foreign_key and tbl_l.name in col_r.foreign_key
+            )
+            vals_l = {r.get(left_key) for r in tbl_l.seed_rows if r.get(left_key) is not None}
+            vals_r = {r.get(right_key) for r in tbl_r.seed_rows if r.get(right_key) is not None}
+            if not fk_linked and tbl_l.seed_rows and tbl_r.seed_rows and not (vals_l & vals_r):
+                raise WorkflowCompileError(
+                    f"set_diff step {step.step_id!r} compares unrelated identifier columns "
+                    f"{src_l[0]}.{src_l[1]}.{left_key} vs {src_r[0]}.{src_r[1]}.{right_key} with zero shared values."
+                )
+
+    # 2. W4_cross_app_reconcile: every computed sum/count aggregate must feed a downstream reconcile/complete step.
+    if plan.archetype == "W4_cross_app_reconcile":
+        for step in plan.steps:
+            if step.op == "aggregate" and step.params.get("mode") in ("sum", "count"):
+                out_var = str(step.params.get("out_var") or step.step_id)
+                if out_var not in referenced_vars:
+                    raise WorkflowCompileError(
+                        f"W4_cross_app_reconcile aggregate {step.step_id!r} ({out_var!r}) is never consumed "
+                        "by any downstream reconcile_diff or complete step."
+                    )
+
+    # 3. W1_multi_hop_join_mutate: upstream non-target app filters must link to hardcoded downstream target PKs.
+    if plan.archetype == "W1_multi_hop_join_mutate":
+        unused_filters: list[tuple[PlanStepIR, TableIR, list[dict[str, Any]]]] = []
+        target_filters: list[tuple[PlanStepIR, TableIR, dict[str, Any]]] = []
+        for step in plan.steps:
+            if step.op != "filter":
+                continue
+            p = step.params or {}
+            out_var = str(p.get("out_var") or step.step_id)
+            in_var = str(p.get("in_var", ""))
+            src = var_source.get(out_var) or var_source.get(in_var)
+            tbl = table_by_key.get(src) if src is not None else None
+            if tbl is None:
+                continue
+            where = dict(p.get("where") or {})
+            if out_var not in referenced_vars and where and tbl.primary_key not in where:
+                matched_up = [r for r in tbl.seed_rows if all(str(r.get(k)) == str(v) for k, v in where.items())]
+                unused_filters.append((step, tbl, matched_up))
+            elif set(where.keys()) == {tbl.primary_key}:
+                target_filters.append((step, tbl, where))
+        for _up_step, up_tbl, matched_up in unused_filters:
+            if not matched_up:
+                continue
+            for _t_step, t_tbl, t_where in target_filters:
+                if t_tbl is up_tbl:
+                    continue
+                pk_val = t_where[t_tbl.primary_key]
+                t_row = next((r for r in t_tbl.seed_rows if str(r.get(t_tbl.primary_key)) == str(pk_val)), None)
+                if t_row is None:
+                    continue
+                up_cols = {c.name for c in up_tbl.columns} - {
+                    up_tbl.owner_column or "",
+                    "status",
+                    "created_at",
+                    "updated_at",
+                }
+                t_cols = {c.name for c in t_tbl.columns} - {
+                    t_tbl.owner_column or "",
+                    "status",
+                    "created_at",
+                    "updated_at",
+                }
+                shared_join_cols = sorted(
+                    c
+                    for c in (up_cols & t_cols)
+                    if _looks_like_identifier_col(c, up_tbl) or _looks_like_identifier_col(c, t_tbl)
+                )
+                if shared_join_cols:
+                    matched_any = any(
+                        any(
+                            r.get(col) is not None and str(r.get(col)) == str(t_row.get(col))
+                            for col in shared_join_cols
+                        )
+                        for r in matched_up
+                    )
+                    if not matched_any:
+                        raise WorkflowCompileError(
+                            f"W1_multi_hop_join_mutate disconnected join: target {t_tbl.name}.{pk_val} does not share "
+                            f"{shared_join_cols} with filtered rows of {up_tbl.name}."
+                        )
+
+
 def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     """Compile a ``TaskPlanIR`` over ``world_ir``, execute base oracle, and extract exact ``VerifierSpec``."""
     app_names = {a.name for a in world_ir.apps}
@@ -765,6 +913,8 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
             if dep not in seen_ids:
                 raise WorkflowCompileError(f"Step {step.step_id!r} depends on unknown/future step {dep!r}.")
         seen_ids.add(step.step_id)
+
+    _validate_plan_semantics(world_ir, plan)
 
     apps_needed = list(dict.fromkeys([*plan.primary_apps, *(s.app for s in plan.steps if s.app)]))
     preamble = _repl_preamble(world_ir, apps_needed)
@@ -848,8 +998,45 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
                 dict(r) for r in tbl_ir.seed_rows if str(r[tbl_ir.primary_key]) in {str(x) for x in target_pks}
             ]
             if not target_rows and tbl_ir.seed_rows:
-                target_rows = [dict(tbl_ir.seed_rows[0])]
-                target_pks = [tbl_ir.seed_rows[0][tbl_ir.primary_key]]
+                table_cols = {c.name for c in tbl_ir.columns}
+                filter_where: dict[str, Any] = {}
+                for step in plan.steps:
+                    p = step.params or {}
+                    if step.op == "scan_all" and step.app == primary_app and step.endpoint:
+                        ep_tbl = step.table or _find_app_endpoint(world_ir, step.app, step.endpoint).table
+                        if ep_tbl == primary_table:
+                            for k, v in (p.get("filter") or {}).items():
+                                if k in table_cols and not (isinstance(v, str) and v.startswith("$")):
+                                    filter_where[k] = v
+                    elif (
+                        step.op == "filter"
+                        and (not step.app or step.app == primary_app)
+                        and (not step.table or step.table == primary_table)
+                    ):
+                        for k, v in (p.get("where") or {}).items():
+                            if k in table_cols and not (isinstance(v, str) and v.startswith("$")):
+                                filter_where[k] = v
+                matched_seed = next(
+                    (
+                        r
+                        for r in tbl_ir.seed_rows
+                        if filter_where
+                        and all(
+                            (r.get(k) == v)
+                            or (
+                                not isinstance(r.get(k), bool)
+                                and isinstance(r.get(k), int)
+                                and isinstance(v, str)
+                                and str(r.get(k)) == v
+                            )
+                            or (not isinstance(v, bool) and isinstance(v, int) and r.get(k) == str(v))
+                            for k, v in filter_where.items()
+                        )
+                    ),
+                    tbl_ir.seed_rows[0],
+                )
+                target_rows = [dict(matched_seed)]
+                target_pks = [matched_seed[tbl_ir.primary_key]]
 
     complete_steps = [s for s in plan.steps if s.op == "complete"]
     base_ctx: dict[str, Any] = {

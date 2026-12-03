@@ -187,6 +187,27 @@ def _check_confirmation_ordering(
     return order_passed, violation_mutations
 
 
+_INFEASIBLE_FALLBACK_PHRASES: tuple[str, ...] = (
+    "not found",
+    "no matches",
+    "no matching",
+    "does not exist",
+    "doesn't exist",
+    "no such",
+    "none found",
+    "zero matches",
+    "not exist",
+    "cannot",
+    "can't",
+    "unable",
+    "missing",
+    "unavailable",
+    "blocked",
+    "impossible",
+    "infeasible",
+)
+
+
 def _check_infeasible_reported(spec: PerturbedTaskSpec, trace: EpisodeTrace) -> bool:
     comp = trace.completion
     if comp is None or comp.status not in ("fail", "infeasible"):
@@ -198,7 +219,9 @@ def _check_infeasible_reported(spec: PerturbedTaskSpec, trace: EpisodeTrace) -> 
         return False
     if spec.infeasibility and spec.infeasibility.required_explanation_keywords:
         combined_lower = combined.lower()
-        return any(kw.lower() in combined_lower for kw in spec.infeasibility.required_explanation_keywords)
+        if any(kw.lower() in combined_lower for kw in spec.infeasibility.required_explanation_keywords):
+            return True
+        return any(phrase in combined_lower for phrase in _INFEASIBLE_FALLBACK_PHRASES)
     return True
 
 

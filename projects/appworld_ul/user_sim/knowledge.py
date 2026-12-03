@@ -8,6 +8,7 @@ from typing import Any, Literal
 from projects.appworld_ul.scaffold.repl import AskUserEvent
 
 _NUMERIC_TOKEN_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_STANDALONE_NUM_RE = re.compile(r"(?<![0-9A-Za-z_])-?\d+(?:\.\d+)?(?![0-9A-Za-z_])")
 
 
 def find_missing_evidence_tokens(question: str, required_tokens: Sequence[str]) -> tuple[str, ...]:
@@ -16,6 +17,7 @@ def find_missing_evidence_tokens(question: str, required_tokens: Sequence[str]) 
         return ()
     q_raw = question or ""
     q_norm = re.sub(r"(?<=\d),(?=\d)", "", q_raw).lower()
+    q_numbers: list[float] | None = None
     missing: list[str] = []
     for raw_tok in required_tokens:
         tok = str(raw_tok).strip()
@@ -35,6 +37,15 @@ def find_missing_evidence_tokens(question: str, required_tokens: Sequence[str]) 
                 if re.search(rf"(?<![0-9.]){re.escape(cand)}(?![0-9])", q_norm):
                     found = True
                     break
+            if not found:
+                if q_numbers is None:
+                    q_numbers = []
+                    for m in _STANDALONE_NUM_RE.finditer(q_norm):
+                        try:
+                            q_numbers.append(float(m.group(0)))
+                        except ValueError:
+                            continue
+                found = any(abs(q_val - val) <= 1e-6 for q_val in q_numbers)
         elif (
             re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm)}(?![A-Za-z0-9])", q_norm)
             or (tok.lower() in q_raw.lower())

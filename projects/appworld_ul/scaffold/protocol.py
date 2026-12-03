@@ -24,6 +24,7 @@ Your workspace exposes an `apis` object with these methods and modules:
    - `apis.<app>.<fn>(...)` -> authenticate (if needed), read, paginate, or mutate application state.
 3. User & task supervision:
    - `apis.supervisor.show_profile()` -> returns user profile details.
+   - `apis.supervisor.show_account_passwords()` -> returns app account credentials when an application requires authentication.
    - `apis.supervisor.ask_user(question)` -> asks the user a concise question and returns their answer string.
    - `apis.supervisor.complete_task(answer=None, status="success", explanation=None)` -> ends the task.
      * Pass `answer` when the instruction asks a question or requests a value.

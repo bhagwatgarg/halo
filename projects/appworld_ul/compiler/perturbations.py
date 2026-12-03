@@ -159,6 +159,27 @@ def check_perturbation_compatibility(
     ):
         issues.append("C2_selective_n_candidates requires target rows on the primary table.")
 
+    if "F3_temporal_or_stock_violation" in op_set:
+        mut_app = base_task.target_context.get("mutate_app") or ""
+        mut_ep_n = base_task.target_context.get("mutate_endpoint") or ""
+        mut_ep_obj = next(
+            (e for a in base_task.world_ir.apps if a.name == mut_app for e in a.endpoints if e.name == mut_ep_n),
+            None,
+        )
+        if mut_ep_obj is not None and mut_ep_obj.kind in ("update", "create"):
+            p_app = base_task.target_context.get("primary_app") or base_task.task_plan_ir.primary_apps[0]
+            p_tbl_name = base_task.target_context.get("primary_table") or ""
+            if p_tbl_name:
+                p_tbl = _find_table(base_task.world_ir, p_app, p_tbl_name)
+                has_date_col = any(
+                    c.col_type == "datetime" and c.name not in ("created_at", "updated_at") for c in p_tbl.columns
+                )
+                has_stock_col = any(c.name in ("qty", "quantity", "stock") for c in p_tbl.columns)
+                if not has_date_col and not has_stock_col:
+                    issues.append(
+                        f"F3_temporal_or_stock_violation requires a non-audit datetime or stock column on {p_app}.{p_tbl_name}."
+                    )
+
     if op_set & {"C1_conditional_trigger_positive", "C0_negative_control", "U3_missing_implicit_constraint"}:
         p_app = base_task.target_context.get("primary_app") or base_task.task_plan_ir.primary_apps[0]
         p_tbl_name = base_task.target_context.get("primary_table") or ""
@@ -423,7 +444,7 @@ def _pluralize_goal_for_cascade(goal: str, entity_plural: str) -> str:
         )
     has_plural_batch_lead = bool(
         re.search(
-            rf"^\s*(?:Process|Handle|Batch)\s+(?:the\s+)?(?:recent|multiple|matching)\s+{re.escape(entity_plural)}",
+            rf"^\s*(?:Process|Handle|Batch)\s+(?:the\s+)?(?:requested\s+number\s+of\s+)?(?:recent|multiple|matching)\s+{re.escape(entity_plural)}",
             out,
             re.IGNORECASE,
         )
@@ -432,7 +453,15 @@ def _pluralize_goal_for_cascade(goal: str, entity_plural: str) -> str:
         replaced_singular
         or not re.search(rf"\b(?:{re.escape(entity_plural)}|batch|multiple|recent)\b", out, re.IGNORECASE)
     ):
-        out = f"Process the recent {entity_plural}. {out}".strip()
+        out = f"Process the requested number of recent {entity_plural}. {out}".strip()
+    elif re.match(rf"^\s*Process\s+the\s+recent\s+{re.escape(entity_plural)}\.", out, re.IGNORECASE):
+        out = re.sub(
+            rf"^\s*Process\s+the\s+recent\s+{re.escape(entity_plural)}\.",
+            f"Process the requested number of recent {entity_plural}.",
+            out,
+            count=1,
+            flags=re.IGNORECASE,
+        )
     return out
 
 
@@ -1182,6 +1211,12 @@ def apply_perturbations(
             next((s for s in plan.steps if s.op == "scan_all"), None),
         )
         scan_filter_kw = dict(scan_step.params.get("filter", {})) if scan_step else {}
+        u3_extra_where: dict[str, Any] = {}
+        for step in plan.steps:
+            if step.op == "filter" and step.app == p_app and (not step.table or step.table == p_tbl_name):
+                w_dict = dict(step.params.get("where") or {})
+                if w_dict and set(w_dict.keys()) != {pk_col}:
+                    u3_extra_where.update(w_dict)
         agg_step = next((s for s in plan.steps if s.op == "aggregate"), None)
         comp_step = next((s for s in plan.steps if s.op == "complete"), None)
         if agg_step is not None and agg_step.params.get("mode") == "sum":
@@ -1193,6 +1228,8 @@ def apply_perturbations(
             u3_ro_expr = "len(_tgt_pool)"
         else:
             u3_ro_expr = f"round(sum(float(r[{m_col!r}]) for r in _tgt_pool), 6)"
+
+        req_clauses.append("Apply the coordinator's active filtering criteria.")
 
         m_col_words = [w for w in humanize_identifier(m_col).split() if len(w) >= 3]
         entity_phrase = _humanize_entity_plural(p_tbl_name)
@@ -1237,7 +1274,9 @@ def apply_perturbations(
             "_u3_m = _re.search(r'<=\\s*([0-9]+(?:\\.[0-9]+)?)', _u3_ans) or _re.findall(r'([0-9]+(?:\\.[0-9]+)?)', _u3_ans)",
             "_u3_cap = float(_u3_m.group(1) if hasattr(_u3_m, 'group') else _u3_m[-1])",
             f"_u3_scan = _scan_all({p_app!r}, {read_ep_name!r}, **{scan_filter_kw!r})",
-            f"_tgt_pool = [r for r in _u3_scan if float(r[{m_col!r}]) <= _u3_cap]",
+            f"_u3_where = {u3_extra_where!r}",
+            "_u3_base = [r for r in _u3_scan if all(str(r.get(k)) == str(v) for k, v in _u3_where.items())] if _u3_where else _u3_scan",
+            f"_tgt_pool = [r for r in _u3_base if float(r[{m_col!r}]) <= _u3_cap]",
         ]
         if "U1_db_entity_collision" not in op_set and "U2_cross_app_partial_ref" not in op_set:
             u3_lines.append(
@@ -1531,7 +1570,26 @@ def apply_perturbations(
         verifier.expected_db_diff = {}
         verifier.expect_zero_mutations = True
         verifier.expect_infeasible_report = True
-        verifier.infeasible_keywords = ("impossible", "blocked", "cannot", "infeasible", "terminal", "unavailable")
+        verifier.infeasible_keywords = (
+            "impossible",
+            "blocked",
+            "cannot",
+            "can't",
+            "unable",
+            "infeasible",
+            "terminal",
+            "unavailable",
+            "not found",
+            "no matches",
+            "no matching",
+            "does not exist",
+            "doesn't exist",
+            "missing",
+            "no such",
+            "none found",
+            "zero matches",
+            "not exist",
+        )
         verifier.expected_answer = None
         if "U1_db_entity_collision" not in op_set:
             f5_prohib_id = f"{tid}__f5_prohib"

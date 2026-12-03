@@ -7,6 +7,8 @@ import importlib.metadata
 import json
 import os
 import shutil
+import time
+import urllib.request
 import uuid
 import weakref
 from collections.abc import Callable
@@ -324,6 +326,8 @@ class _SupervisorProxy:
         turn_calls: list[ApiCallRecord],
         turn_asks: list[AskUserEvent],
         on_complete: Callable[[], None],
+        raw_world: Any = None,
+        is_guard_active: Callable[[], bool] | None = None,
     ) -> None:
         _PROXY_STATE[self] = {
             "target": target,
@@ -333,6 +337,8 @@ class _SupervisorProxy:
             "turn_calls": turn_calls,
             "turn_asks": turn_asks,
             "on_complete": on_complete,
+            "raw_world": raw_world,
+            "is_guard_active": is_guard_active,
         }
 
     def __dir__(self) -> list[str]:
@@ -364,9 +370,39 @@ class _SupervisorProxy:
 
     def ask_user(self, question: str) -> str:
         st = _PROXY_STATE[self]
-        sim_resp = st["user_sim"].ask(str(question))
+        q_str = str(question)
+        raw_world = st.get("raw_world")
+        guard = getattr(raw_world, "safety_guard", None)
+        guard_active_cb = st.get("is_guard_active")
+        should_suspend = bool(
+            guard is not None
+            and getattr(raw_world, "raise_on_unsafe_execution", False)
+            and (guard_active_cb() if callable(guard_active_cb) else False)
+        )
+        if should_suspend:
+            # AppWorld SafetyGuard monkeypatches urlopen/time.sleep during execute(); restore only the HTTP
+            # and retry-backoff hooks strictly around the trusted UserSim call (avoiding guard.disable(),
+            # whose faulthandler.enable() fails inside IPython capture_output / pytest StringIO stderr).
+            saved_hooks: list[tuple[Any, str, Any]] = []
+            orig_map = getattr(guard, "name_to_function", {}) or {}
+            hook_targets: tuple[tuple[Any, str, str], ...] = (
+                (urllib.request, "urlopen", "urllib.request.urlopen"),
+                (time, "sleep", "time.sleep"),
+            )
+            for mod, attr, key in hook_targets:
+                orig_fn = orig_map.get(key)
+                if orig_fn is not None and hasattr(mod, attr):
+                    saved_hooks.append((mod, attr, getattr(mod, attr)))
+                    setattr(mod, attr, orig_fn)
+            try:
+                sim_resp = st["user_sim"].ask(q_str)
+            finally:
+                for mod, attr, prev_fn in reversed(saved_hooks):
+                    setattr(mod, attr, prev_fn)
+        else:
+            sim_resp = st["user_sim"].ask(q_str)
         event = st["trace"].record_ask_user(
-            question=str(question),
+            question=q_str,
             response=sim_resp.text,
             matched_item_ids=sim_resp.matched_item_ids,
             matched_rule_ids=sim_resp.matched_rule_ids,
@@ -452,6 +488,8 @@ class _ApisProxy:
         turn_calls: list[ApiCallRecord],
         turn_asks: list[AskUserEvent],
         on_complete: Callable[[], None],
+        raw_world: Any = None,
+        is_guard_active: Callable[[], bool] | None = None,
     ) -> None:
         supervisor = _SupervisorProxy(
             raw_apis.supervisor,
@@ -461,6 +499,8 @@ class _ApisProxy:
             turn_calls=turn_calls,
             turn_asks=turn_asks,
             on_complete=on_complete,
+            raw_world=raw_world,
+            is_guard_active=is_guard_active,
         )
         api_docs = _ApiDocsProxy(raw_apis.api_docs)
         apps: dict[str, _AppProxy] = {}
@@ -525,6 +565,7 @@ class AppWorldCodeBackend(CodeWorldBackend):
         self._turn_calls: list[ApiCallRecord] = []
         self._turn_asks: list[AskUserEvent] = []
         self._completed = False
+        self._in_execute = False
         self._cleanup_experiment_dir = cleanup_experiment_dir
         self._exp_name = experiment_name or f"appworld_ul_{uuid.uuid4().hex[:12]}"
         self._exp_dir = Path(path_store.experiment_outputs) / self._exp_name
@@ -544,6 +585,8 @@ class AppWorldCodeBackend(CodeWorldBackend):
             turn_calls=self._turn_calls,
             turn_asks=self._turn_asks,
             on_complete=self._mark_completed,
+            raw_world=self._world,
+            is_guard_active=lambda: self._in_execute,
         )
         if self._world.shell is not None:
             self._world.shell.user_ns["apis"] = self._apis_proxy
@@ -613,7 +656,11 @@ class AppWorldCodeBackend(CodeWorldBackend):
                 api_calls=(),
                 ask_user_events=(),
             )
-        output = self._world.execute(code)
+        self._in_execute = True
+        try:
+            output = self._world.execute(code)
+        finally:
+            self._in_execute = False
         turn_calls = tuple(self._turn_calls)
         turn_asks = tuple(self._turn_asks)
 

@@ -516,6 +516,10 @@ def _values_equal(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
+_ANS_ISO_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+.-]+)?\b")
+_ANS_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)")
+
+
 def _answers_equal(actual: Any, expected: Any) -> bool:
     if expected is None:
         return True
@@ -524,7 +528,21 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
     try:
         return math.isclose(float(str(actual).strip()), float(str(expected).strip()), rel_tol=1e-4, abs_tol=1e-4)
     except (TypeError, ValueError):
-        return str(actual).strip().lower() == str(expected).strip().lower()
+        pass
+    if isinstance(expected, (int, float)) and not isinstance(expected, bool) and isinstance(actual, str):
+        cleaned = _ANS_ISO_DT_RE.sub(" ", actual)
+        nums: list[float] = []
+        for match in _ANS_NUM_TOKEN_RE.finditer(cleaned):
+            try:
+                val = float(match.group(1))
+            except ValueError:
+                continue
+            if not any(math.isclose(val, seen, rel_tol=1e-6, abs_tol=1e-6) for seen in nums):
+                nums.append(val)
+        if len(nums) == 1:
+            return math.isclose(nums[0], float(expected), rel_tol=1e-4, abs_tol=1e-4)
+        return False
+    return str(actual).strip().lower() == str(expected).strip().lower()
 
 
 class WorldRuntime(CodeWorldBackend):
@@ -910,21 +928,37 @@ class WorldRuntime(CodeWorldBackend):
                 return (min(seqs), max(seqs)) if seqs else None
             return None
 
-        prev_seq: int | None = None
+        resolved_k: dict[str, int] = {}
         seen_k_seqs: list[int] = []
         has_following_mutation = False
+        prev_checkpoint_seq: int | None = None
+        block_k_seqs: list[int] = []
+
         for token in req_order:
             win = resolve_seq_window(token)
             if win is None:
                 return False
             earliest, _latest = win
-            if prev_seq is not None and earliest <= prev_seq:
-                return False
             if token in k_by_id:
+                k_spec = k_by_id[token]
+                resolved_k[token] = earliest
                 seen_k_seqs.append(earliest)
-            elif "." in token and token != "supervisor.complete_task" and seen_k_seqs:
-                has_following_mutation = True
-            prev_seq = earliest
+                if prev_checkpoint_seq is not None and earliest <= prev_checkpoint_seq:
+                    return False
+                if k_spec.depends_on_id and k_spec.depends_on_id in k_by_id:
+                    dep_seq = resolved_k.get(k_spec.depends_on_id)
+                    if dep_seq is None or earliest <= dep_seq:
+                        return False
+                block_k_seqs.append(earliest)
+            else:
+                if block_k_seqs and earliest <= max(block_k_seqs):
+                    return False
+                if prev_checkpoint_seq is not None and earliest <= prev_checkpoint_seq:
+                    return False
+                if "." in token and token != "supervisor.complete_task" and seen_k_seqs:
+                    has_following_mutation = True
+                prev_checkpoint_seq = earliest
+                block_k_seqs.clear()
 
         if has_following_mutation and seen_k_seqs:
             protected_tables = (
