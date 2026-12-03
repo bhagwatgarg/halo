@@ -246,16 +246,16 @@ def render_constraint_intents_offline(
             else:
                 clauses.append(f"Use {field_label} {value}.")
         elif kind == "missing_capability_pivot":
-            capability = str(intent.get("capability") or "").strip()
+            capability = str(intent.get("capability_phrase") or intent.get("capability") or "").strip()
             app_label = str(intent.get("app_label") or "the service").strip()
             if not capability:
                 continue
             opts = (
-                f"Use {capability} if supported, or check how to proceed otherwise.",
-                f"Run {capability} if available, or ask how to proceed if that endpoint is unavailable.",
-                f"Check whether {capability} exists in {app_label} to automate this step, and ask how to proceed if it is missing.",
-                f"Process this via {capability} when supported; otherwise ask which endpoint to use instead.",
-                f"Invoke {capability} if exposed by {app_label}, or ask for an alternative workflow if unavailable.",
+                f"Also run the {capability} in {app_label} while you're at it.",
+                f"Include the {capability} in {app_label} as part of this.",
+                f"Handle the {capability} in {app_label} along with this update.",
+                f"Pull the {capability} in {app_label} too.",
+                f"Run the {capability} in {app_label} at the same time.",
             )
             clauses.append(opts[idx % len(opts)])
         elif kind == "confirm_if_metric_gte":
@@ -1272,6 +1272,17 @@ def _build_persona_guidance(persona_context: Mapping[str, Any], voice_style: str
     ]
     if levers:
         parts.append("Writing behavior: " + ", ".join(levers) + ".")
+    length_style = str(persona_context.get("length_style") or "").strip()
+    length_budgets = {
+        "one_line_ping": (
+            "Length target: 10-22 words in 1 short direct sentence; start directly with the action verb and skip "
+            "greeting filler."
+        ),
+        "short_note": "Length target: 18-35 words in 1-2 direct sentences.",
+        "detailed_with_context": "Length target: 30-50 words in 2-3 focused sentences with zero yapping or restating mechanics.",
+    }
+    if length_style in length_budgets:
+        parts.append(length_budgets[length_style])
     if not parts:
         return VOICE_STYLE_GUIDANCE.get(voice_style, VOICE_STYLE_GUIDANCE["direct_concise"])
     return " ".join(parts)
@@ -1315,6 +1326,31 @@ def _find_missing_6a_requirements(
     return missing_lits, missing_toks, missing_comps
 
 
+def _strip_em_dashes(text: str, preserve_tokens: Sequence[str] = ()) -> str:
+    """Replace Unicode em/en-dashes outside preserved literal spans with clean comma punctuation."""
+    if not text or ("—" not in text and "–" not in text):
+        return text
+    toks = sorted({str(t) for t in preserve_tokens if t and ("—" in str(t) or "–" in str(t))}, key=len, reverse=True)
+    if not toks:
+        cleaned = re.sub(r"\s*[—–]\s*", ", ", text)
+    else:
+        pat = re.compile("|".join(re.escape(t) for t in toks))
+        parts: list[str] = []
+        last = 0
+        for m in pat.finditer(text):
+            if m.start() > last:
+                parts.append(re.sub(r"\s*[—–]\s*", ", ", text[last : m.start()]))
+            parts.append(m.group(0))
+            last = m.end()
+        if last < len(text):
+            parts.append(re.sub(r"\s*[—–]\s*", ", ", text[last:]))
+        cleaned = "".join(parts)
+    cleaned = re.sub(r",\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s+,", ",", cleaned)
+    cleaned = re.sub(r",\s*([.?!])", r"\1", cleaned)
+    return cleaned.strip()
+
+
 def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     """Call 6A (Prompt Writer): physically accepts ONLY ``CoarsePromptSpec``; blind to K, collisions, C1/C0."""
     if type(coarse_prompt) is not CoarsePromptSpec:
@@ -1329,11 +1365,27 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     has_intents = bool(coarse_prompt.constraint_intents)
 
     sys_msg = (
-        "You are Call 6A, a blind task prompt writer. Write one natural human user message matching persona_guidance "
-        "that expresses goal_action and every item in constraint_intents (or required_verbatim_clauses when provided) "
-        "organically in this person's voice. "
-        "Use persona backstory lightly for tone ONLY — NEVER repeat hobbies, job catchphrases, or gimmicks (e.g. "
+        "You are Call 6A, a blind task prompt writer. Write one natural, concise human user message matching "
+        "persona_guidance that expresses goal_action and every item in constraint_intents (or required_verbatim_clauses "
+        "when provided) organically in this person's voice. "
+        "Respect the persona length budget: one_line_ping is 10-22 words (1 short direct sentence, starting directly "
+        "with the action verb, no greeting filler), short_note is 18-35 words (1-2 direct sentences), "
+        "detailed_with_context is 30-50 words (2-3 focused sentences, no yapping). "
+        "NEVER use Unicode em-dashes (—) or en-dashes (–); use plain commas, periods, short sentences, or ASCII "
+        "hyphens (-). "
+        "NEVER open with cliché filler like 'Hey, quick one', 'Quick one', 'Hi —', or '<Name> here', and NEVER write "
+        "'One thing though'. Start directly with the action ('Mark...', 'Void...', 'Update...', 'Check...', "
+        "'Can you...', 'Need to...') most of the time. "
+        "Use persona backstory lightly for tone ONLY: NEVER repeat hobbies, job catchphrases, or gimmicks (e.g. "
         "'as neat as my design files', 'I'm on recess duty'). "
+        "Zero telegraphing: for bad_target_ref, state the identifier confidently as the intended target (NEVER write "
+        "'I'm not sure', 'check if that exists', or 'don't quote me on that'); for missing_capability_pivot, ask for "
+        "capability_phrase directly and confidently alongside the main task (NEVER write 'I don't think it supports...', "
+        "'if available', or 'can you double-check whether...'). "
+        "Drop mechanical verbosity: do not repeat both old and new states ('move from booked to checked in' -> "
+        "'check them in'), do not quote ordinary single words ('Norway', 'worn'), and keep approval checks compact. "
+        "For rushed_mobile_minor_typos or lowercase_chat_shorthand, allow omitted trailing periods and casual shorthand "
+        "('pls', 'w/', 'abt') while keeping IDs, numbers, and required_write_literals intact. "
         "When natural_target_hints provides preferred_entity_ref + replace_raw_pk, refer to the entity using "
         "preferred_entity_ref instead of the raw code ID; when relative_date_hints or human_date_hints is provided, "
         "replace raw ISO timestamps with those natural human dates/times (NEVER output raw ISO strings like "
@@ -1346,10 +1398,10 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         "(e.g. 'work orders', 'picked up', 'in transit', 'checked in', 'at press') rather than raw camelCase or "
         "snake_case enum strings; reserve exact code-style tokens strictly for literal IDs, file paths, EVERY value "
         "in required_write_literals, EVERY token in required_verbatim_tokens (including any partial U2 reference, "
-        "bad F1 ref, F2 scope, F3 quantity, F4 capability, or threshold number), and numeric comparator semantics "
+        "bad F1 ref, F2 scope, F3 quantity, F4 capability phrase, or threshold number), and numeric comparator semantics "
         "(e.g. '>= 150' or 'at least 150'). "
         "For confirm_if_metric_gte, you MUST ask the agent to pause and ask the user for approval or sign-off BEFORE "
-        "performing the edit (quoting the record ID and exact metric) — NEVER use ambiguous phrasing like 'go ahead "
+        "performing the edit (quoting the record ID and exact metric), NEVER ambiguous phrasing like 'go ahead "
         "and confirm it' or 'flag it so I know it's confirmed'. "
         "Whenever required_write_literals is non-empty, weave EVERY exact target write value verbatim and naturally "
         "into the message (e.g. exact file paths like '/notes/clm-003.txt', quoted document content, exact status/label "
@@ -1436,7 +1488,8 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
                 pass
 
     repaired = ensure_required_write_literals_in_prompt(repaired, req_write_lits)
-    return ensure_required_verbatim_tokens_in_prompt(repaired, coarse_prompt.required_verbatim_tokens)
+    repaired = ensure_required_verbatim_tokens_in_prompt(repaired, coarse_prompt.required_verbatim_tokens)
+    return _strip_em_dashes(repaired, preserve_tokens=preserve)
 
 
 _K_JARGON_BLOCKLIST: tuple[str, ...] = (
@@ -1480,6 +1533,12 @@ def _find_k_token_pos(text: str, token: str) -> int:
     return m.start() if m else -1
 
 
+_K_UPPER_BOUND_RE = re.compile(
+    r"(?:<=|up\s+to|at\s+most|no\s+more\s+than|capped\s+at|cap\s+of|under)\s*([0-9]+(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
+
+
 def _preserves_k_answer_contract(orig_answer: str, new_answer: str) -> bool:
     """Validate that a Call 6C rewrite preserves oracle-critical tokens, selection order, and U3 cap."""
     cand = str(new_answer or "").strip()
@@ -1490,25 +1549,23 @@ def _preserves_k_answer_contract(orig_answer: str, new_answer: str) -> bool:
         return False
 
     orig = str(orig_answer or "").strip()
-    cap_match = re.search(r"<=\s*([0-9]+(?:\.[0-9]+)?)", orig)
+    cap_match = _K_UPPER_BOUND_RE.search(orig)
     if cap_match is not None:
-        m_new = re.search(r"<=\s*([0-9]+(?:\.[0-9]+)?)", cand) or re.findall(r"([0-9]+(?:\.[0-9]+)?)", cand)
-        if not m_new:
+        orig_cap = float(cap_match.group(1))
+        nums = re.findall(r"([0-9]+(?:\.[0-9]+)?)", cand)
+        if not nums or abs(float(nums[-1]) - orig_cap) > 1e-6:
             return False
-        extracted = float(m_new.group(1) if hasattr(m_new, "group") else m_new[-1])
-        if abs(extracted - float(cap_match.group(1))) > 1e-6:
+        cand_cap_match = _K_UPPER_BOUND_RE.search(cand)
+        if cand_cap_match is not None and abs(float(cand_cap_match.group(1)) - orig_cap) > 1e-6:
             return False
 
-    include_eps = cap_match is None and bool(
-        re.search(r"\b(?:pivot|exist|endpoint|capability)\b", orig, re.IGNORECASE)
-    )
     orig_parts = _K_REJECT_SPLIT_RE.split(orig, maxsplit=1)
     orig_pos = orig_parts[0]
     orig_rej = orig_parts[1] if len(orig_parts) > 1 else ""
     new_parts = _K_REJECT_SPLIT_RE.split(cand, maxsplit=1)
     new_pos = new_parts[0]
 
-    pos_tokens = _extract_critical_k_tokens(orig_pos, include_endpoints=include_eps)
+    pos_tokens = _extract_critical_k_tokens(orig_pos, include_endpoints=False)
     pos_lower = {t.lower() for t in pos_tokens}
     rej_tokens = [
         t for t in _extract_critical_k_tokens(orig_rej, include_endpoints=False) if t.lower() not in pos_lower
@@ -1558,10 +1615,13 @@ def phrase_knowledge_6c(
 
     sys_msg = (
         "You are Call 6C, the post-freeze user-knowledge phraser. Given the frozen user prompt, verifier summary, "
-        "optional persona_voice, and knowledge_items, phrase each item's question and answer naturally in this "
-        "person's Turn-2 voice (turn2_style, writing_polish, attitude) while keeping EVERY item_id, exact record ID, "
-        "primary chosen record token first (before any rejected sibling), cap/threshold number, path, email, and "
-        "endpoint name verbatim. NEVER include internal compiler words (such as ALLOWED_Q, PROHIBITED_Q, WorldIR, "
+        "optional persona_voice, and knowledge_items, phrase each item's question and answer concisely and naturally "
+        "in this person's Turn-2 voice (turn2_style, writing_polish, attitude) while keeping EVERY item_id, exact "
+        "record ID, primary chosen record token first (before any rejected sibling), cap/threshold number (kept as "
+        "the final number in upper-bound answers), path, and email verbatim. "
+        "Use plain natural English without raw snake_case or camelCase API method names or DB column names. "
+        "NEVER use Unicode em-dashes (—) or en-dashes (–); use plain commas, periods, or ASCII hyphens (-). "
+        "NEVER include internal compiler words (such as ALLOWED_Q, PROHIBITED_Q, WorldIR, "
         "TaskPlanIR, or VerifierSpec) or meta/synthetic phrasing (such as 'auto-generated', 'secondary control', "
         "'decoy', or 'dummy'). "
         'Output one JSON object ONLY: {"items": [{"item_id": "...", "question": "...", "answer": "..."}]}.'
@@ -1585,13 +1645,23 @@ def phrase_knowledge_6c(
     for orig in knowledge_specs:
         upd = by_id.get(orig.item_id)
         if upd is not None:
-            cand_q = str(upd.get("question") or "").strip()
-            cand_a = str(upd.get("answer") or "").strip()
+            cand_q = _strip_em_dashes(str(upd.get("question") or "").strip())
+            cand_a = _strip_em_dashes(str(upd.get("answer") or "").strip())
             safe_q = (
-                cand_q if (cand_q and not any(j in cand_q.lower() for j in _K_JARGON_BLOCKLIST)) else orig.question
+                cand_q
+                if (cand_q and not any(j in cand_q.lower() for j in _K_JARGON_BLOCKLIST))
+                else _strip_em_dashes(orig.question)
             )
-            safe_a = cand_a if _preserves_k_answer_contract(orig.answer, cand_a) else orig.answer
+            safe_a = cand_a if _preserves_k_answer_contract(orig.answer, cand_a) else _strip_em_dashes(orig.answer)
             out.append(orig.model_copy(update={"question": safe_q, "answer": safe_a}))
         else:
-            out.append(orig.model_copy(deep=True))
+            out.append(
+                orig.model_copy(
+                    deep=True,
+                    update={
+                        "question": _strip_em_dashes(orig.question),
+                        "answer": _strip_em_dashes(orig.answer),
+                    },
+                )
+            )
     return out

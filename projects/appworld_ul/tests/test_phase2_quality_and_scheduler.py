@@ -418,7 +418,8 @@ def test_bug2_forbids_id_fk_and_code_columns_in_numeric_thresholds() -> None:
     w_with_metric = _camel_id_vs_metric_world(include_metric=True)
     base_metric = compile_task_plan(w_with_metric, _camel_order_plan())
     u3_task = apply_perturbations(base_metric, ["U3_missing_implicit_constraint"], seed=1)
-    assert "estimatedHours" in u3_task.k_allowed[0].answer
+    assert "estimated hours" in u3_task.k_allowed[0].answer
+    assert "estimatedHours" in u3_task.perturbation.affected_fields
     assert "assetId" not in u3_task.k_allowed[0].answer
     assert "assetCode" not in u3_task.k_allowed[0].answer
     assert run_proof_gate(u3_task).passed

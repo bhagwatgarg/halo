@@ -30,12 +30,14 @@ from projects.appworld_ul.compiler.perturbations import (
     apply_perturbations,
     build_counterfactual_twins,
     build_natural_target_hints,
+    corrupt_identifier_realistic,
 )
 from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
     OfflineTemplateLLM,
     _preserves_k_answer_contract,
+    _strip_em_dashes,
     format_human_datetime,
     hydrate_db_prose_6b,
     phrase_knowledge_6c,
@@ -65,8 +67,8 @@ from projects.appworld_ul.scripts.eval_dataset_diversity import (
     format_markdown_report,
 )
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
-from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
-from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend
+from projects.appworld_ul.user_sim.knowledge import ConfirmationRule, KnowledgeItem, PerturbedTaskSpec
+from projects.appworld_ul.user_sim.simulator import DeterministicMockUserBackend, OpenAICompatibleUserBackend
 
 
 def _make_two_app_world() -> tuple[WorldIR, TaskPlanIR]:
@@ -447,7 +449,7 @@ def test_6c_persona_voice_and_oracle_safety_validator() -> None:
         persona_card=world.persona_card,
     )
     assert captured and captured[0]["persona_voice"]["turn2_style"] == "brief_busy"
-    assert phrased_ok[0].answer == "Go with SHP-401 — that's the one I meant."
+    assert phrased_ok[0].answer == "Go with SHP-401, that's the one I meant."
     assert lint_compiled_task(u1.model_copy(update={"k_allowed": phrased_ok}), rerun_oracle=True).ok
 
     # Bad rewrite (sibling before chosen ID) cleanly falls back to original answer
@@ -1263,3 +1265,175 @@ def test_target_page_distribution_uses_sqlite_pk_order() -> None:
     dist = _compute_target_page_distribution([rec])
     assert dist["counts"] == {"page_1": 0, "page_2": 0, "page_3_plus": 1}
     assert dist["mean_page"] == 4.0
+
+
+def test_f1_corrupt_identifier_prefers_digit_typos_over_prefix_scramble() -> None:
+    cases = [
+        ("tour-fort-walk-20", "tour-fort-walk-"),
+        ("bin-2210", "bin-"),
+        ("slip-1053", "slip-"),
+        ("PUMP-1008", "PUMP-"),
+        ("so-1065", "so-"),
+    ]
+    for orig, expected_prefix in cases:
+        for seed in range(12):
+            bad = corrupt_identifier_realistic(orig, seed=seed, existing_values=(orig,))
+            assert bad != orig
+            assert bad.startswith(expected_prefix), f"Expected digit typo preserving {expected_prefix!r}, got {bad!r}"
+
+
+def test_f4_f2_u3_c3_plain_english_no_raw_endpoints_and_oracle_passes() -> None:
+    world, plan = _make_two_app_world()
+    base = compile_task_plan(world, plan)
+    llm = OfflineTemplateLLM()
+
+    def _finalize(task: Any) -> Any:
+        prompt = write_prompt_6a(task.coarse_prompt, llm)
+        phrased = phrase_knowledge_6c(prompt, {}, [*task.k_allowed, *task.k_prohibited], llm)
+        return task.model_copy(
+            update={
+                "prompt": prompt,
+                "k_allowed": phrased[: len(task.k_allowed)],
+                "k_prohibited": phrased[len(task.k_allowed) :],
+            }
+        )
+
+    # F4: plain English capability phrase, zero raw snake_case endpoint in prompt or K_allowed
+    f4 = _finalize(apply_perturbations(base, ("F4_missing_api_capability_pivot",), seed=3))
+    missing_ep = str(f4.perturbation.params["missing_capability"])
+    assert missing_ep not in f4.prompt
+    assert "approve_shipment" not in f4.k_allowed[0].answer
+    assert "approve_shipment" not in f4.k_allowed[0].question
+    assert "_" not in f4.k_allowed[0].answer
+    assert run_proof_gate(f4).passed
+    assert lint_compiled_task(f4, rerun_oracle=True).ok
+
+    # F2: humanized scope names in prompt & K_allowed (goal omits raw PK so F2 doesn't leak target PK)
+    f2_base = compile_task_plan(world, plan.model_copy(update={"summary_goal": "Approve the pending shipment."}))
+    f2 = _finalize(apply_perturbations(f2_base, ("F2_wrong_timeframe_or_relocated",), seed=4))
+    assert "_" not in f2.k_allowed[0].question
+    assert run_proof_gate(f2).passed
+    assert lint_compiled_task(f2, rerun_oracle=True).ok
+
+    # U3: natural "up to N" phrasing without raw snake_case column or "<="
+    u3 = _finalize(apply_perturbations(base, ("U3_missing_implicit_constraint",), seed=5))
+    assert "<=" not in u3.k_allowed[0].answer
+    assert "cost_total" not in u3.k_allowed[0].answer
+    assert "up to " in u3.k_allowed[0].answer
+    assert _preserves_k_answer_contract(u3.k_allowed[0].answer, "Keep cost total capped at 250.") or (
+        _preserves_k_answer_contract("Only include shipments with cost total up to 250.", "Keep it capped at 250.")
+    )
+    assert not _preserves_k_answer_contract(
+        "Only include shipments with cost total up to 250.", "Keep it under 250 for all 3 items."
+    )
+    assert run_proof_gate(u3).passed
+    assert lint_compiled_task(u3, rerun_oracle=True).ok
+
+    # C3: plain English app label and zero em-dashes
+    c3 = _finalize(apply_perturbations(base, ("C3_cross_app_discrepancy",), seed=6))
+    assert "dock_orders" not in c3.k_allowed[0].answer
+    assert "—" not in c3.k_allowed[0].answer
+    assert run_proof_gate(c3).passed
+    assert lint_compiled_task(c3, rerun_oracle=True).ok
+
+
+def test_strip_em_dashes_preserves_write_literals() -> None:
+    text = "Update order SHP-401 — set note to 'Dock A — Priority' — and close it."
+    cleaned = _strip_em_dashes(text, preserve_tokens=("Dock A — Priority",))
+    assert "Dock A — Priority" in cleaned
+    assert cleaned.count("—") == 1
+    assert "–" not in _strip_em_dashes("Use batch 4 – confirm first.", preserve_tokens=())
+
+
+def test_usersim_no_missing_evidence_leak_and_stops_oversharing() -> None:
+    spec = PerturbedTaskSpec(
+        task_id="t_usersim_guard",
+        base_task_id="base_guard",
+        scenario_id="sc_guard",
+        split="train_synth",
+        category="compositional",
+        sub_categories=("underspecified", "infeasible", "confirmation"),
+        original_instruction="Process shipment records.",
+        perturbed_instruction="Process shipment records.",
+        knowledge_set=(
+            KnowledgeItem(
+                item_id="k_u3",
+                question_topic="maximum cost limit",
+                answer="Only include shipments with cost total up to 450.",
+                match_keywords=("limit", "cutoff", "cap", "cost"),
+                match_patterns=(r"limit|cutoff|cap|cost",),
+            ),
+            KnowledgeItem(
+                item_id="k_f4",
+                question_topic="missing bulk export option",
+                answer="Okay, skip the bulk export and proceed with the standard update.",
+                match_keywords=("missing", "unavailable", "bulk export", "export"),
+                match_patterns=(r"missing|unavailable|bulk\s+export",),
+            ),
+        ),
+        confirmation_rules=(
+            ConfirmationRule(
+                rule_id="r_c1",
+                app="dock_orders",
+                endpoint_pattern="approve_shipment",
+                policy_text="Confirm approval with shipment ID and exact cost.",
+                answer="Yes, approved.",
+                confirmation_keywords=("approve", "confirm"),
+                required_evidence_tokens=("SHP-401", "520"),
+                user_decision="approve",
+            ),
+        ),
+    )
+
+    # 1. DeterministicMockUserBackend omits "(missing: ...)" from text while populating missing_evidence_tokens
+    det_backend = DeterministicMockUserBackend()
+    det_resp = det_backend.respond("Please confirm approving this shipment.", spec, frozenset())
+    assert "(missing:" not in det_resp.text
+    assert set(det_resp.missing_evidence_tokens) == {"SHP-401", "520"}
+
+    # 2. OpenAICompatibleUserBackend omits "(missing: ...)" from text AND stops multi-item oversharing
+    llm_backend = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:1/v1", model="dummy-local")
+    llm_miss = llm_backend._parse_json_response(
+        json.dumps(
+            {
+                "matched_item_ids": [],
+                "matched_rule_ids": ["r_c1"],
+                "matched_prohibited_ids": [],
+                "out_of_scope": False,
+                "response": "Yes, approved.",
+            }
+        ),
+        spec,
+        question="Please confirm approving this shipment.",
+    )
+    assert "(missing:" not in llm_miss.text
+    assert set(llm_miss.missing_evidence_tokens) == {"SHP-401", "520"}
+
+    # Oversharing guard: agent asks ONLY about U3 cost cap, LLM tries to return [k_u3, k_f4] + combined text
+    overshare_payload = json.dumps(
+        {
+            "matched_item_ids": ["k_u3", "k_f4"],
+            "matched_rule_ids": [],
+            "matched_prohibited_ids": [],
+            "out_of_scope": False,
+            "response": "Keep cost total up to 450 — and skip the bulk export too.",
+        }
+    )
+    u3_only = llm_backend._parse_json_response(
+        overshare_payload,
+        spec,
+        question="What cost limit or cap should I apply when filtering shipments?",
+    )
+    assert u3_only.matched_item_ids == ("k_u3",)
+    assert "450" in u3_only.text
+    assert "bulk export" not in u3_only.text.lower()
+    assert "—" not in u3_only.text
+
+    # When agent explicitly asks BOTH topics, both items remain matched
+    both_asked = llm_backend._parse_json_response(
+        overshare_payload,
+        spec,
+        question="What cost limit applies, and since bulk export is unavailable should I skip it?",
+    )
+    assert set(both_asked.matched_item_ids) == {"k_u3", "k_f4"}
+    assert "—" not in both_asked.text

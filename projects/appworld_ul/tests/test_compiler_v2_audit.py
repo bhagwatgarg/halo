@@ -428,7 +428,7 @@ def test_v2_audit_06_f5_true_abort_ungrounded_and_distractor_cheatable() -> None
 
 def test_v2_audit_07_u3_contradictory_answer_on_clinic_w8_and_non_numeric_table() -> None:
     u3 = _get_ref_task(has_op="U3_missing_implicit_constraint")
-    assert "amount <= 55" in u3.k_allowed[0].answer
+    assert "amount up to 55" in u3.k_allowed[0].answer
     rt = WorldRuntime(u3)
     try:
         rt.execute(

@@ -665,9 +665,11 @@ def test_f4_capability_pivot_naming_styles_and_templates() -> None:
         cand_s = _finalize_with_offline_llm(
             apply_perturbations(base_snake, ("F4_missing_api_capability_pivot",), seed=seed)
         )
-        ep_s = cand_s.coarse_prompt.required_verbatim_tokens[-1]
+        ep_s = str(cand_s.perturbation.params["missing_capability"])
         assert "_" in ep_s
         assert "bulk_auto_" not in ep_s and "bulk_auto_" not in cand_s.prompt
+        assert ep_s not in cand_s.prompt
+        assert "_" not in cand_s.coarse_prompt.required_verbatim_tokens[-1]
         assert "Try automated" not in cand_s.prompt
         assert run_proof_gate(cand_s).passed
         assert lint_compiled_task(cand_s, rerun_oracle=True).ok
@@ -677,9 +679,10 @@ def test_f4_capability_pivot_naming_styles_and_templates() -> None:
         cand_c = _finalize_with_offline_llm(
             apply_perturbations(base_camel, ("F4_missing_api_capability_pivot",), seed=seed)
         )
-        ep_c = cand_c.coarse_prompt.required_verbatim_tokens[-1]
+        ep_c = str(cand_c.perturbation.params["missing_capability"])
         assert "_" not in ep_c and any(ch.isupper() for ch in ep_c)
         assert "bulk_auto_" not in ep_c and "bulk_auto_" not in cand_c.prompt
+        assert "_" not in cand_c.coarse_prompt.required_verbatim_tokens[-1]
         assert run_proof_gate(cand_c).passed
         assert lint_compiled_task(cand_c, rerun_oracle=True).ok
 

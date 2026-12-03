@@ -372,7 +372,7 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
         if evidence_missing and not matched_items and not matched_rules:
             dedup_missing = tuple(dict.fromkeys(evidence_missing))
             return UserSimResponse(
-                text=f"{MISSING_EVIDENCE_RESPONSE} (missing: {', '.join(dedup_missing)})",
+                text=MISSING_EVIDENCE_RESPONSE,
                 out_of_scope=True,
                 missing_evidence_tokens=dedup_missing,
                 missing_evidence_by_id=missing_by_id,
@@ -579,7 +579,10 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             "You are a knowledge-bounded simulated user in an interactive tool-use benchmark.\n"
             "Rules:\n"
             "1. Only answer using facts in KNOWLEDGE_ITEMS or decisions in CONFIRMATION_RULES below.\n"
-            "2. NEVER reveal any item not directly asked about in the agent's current question.\n"
+            "2. Answer ONLY the single specific topic or question just asked by the agent. NEVER volunteer or combine "
+            "unasked KNOWLEDGE_ITEMS in the same reply. Use plain English without raw snake_case/camelCase API method "
+            "names or DB column names, and NEVER use em-dashes (—), while keeping exact record IDs, numbers, dates, "
+            "emails, and paths verbatim.\n"
             "3. ALWAYS list any topic-matched item ID in matched_item_ids and any confirmation-asking rule ID "
             "in matched_rule_ids EVEN IF required_evidence_tokens are missing from the question (Python will verify "
             "missing_evidence_tokens deterministically).\n"
@@ -742,7 +745,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 return None
             dedup_miss = tuple(dict.fromkeys(fb_missing))
             return UserSimResponse(
-                text=f"{MISSING_EVIDENCE_RESPONSE} (missing: {', '.join(dedup_miss)})",
+                text=MISSING_EVIDENCE_RESPONSE,
                 out_of_scope=True,
                 missing_evidence_tokens=dedup_miss,
                 missing_evidence_by_id=fb_by_id,
@@ -791,6 +794,20 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         )
         matched_rule_ids = tuple(dict.fromkeys(str(r) for r in rule_seq if str(r) in valid_rules))
 
+        if cleaned and len(matched_item_ids) >= 2:
+            direct_items = tuple(
+                iid
+                for iid in matched_item_ids
+                if _matches_keywords_or_patterns(
+                    cleaned,
+                    q_tokens,
+                    valid_items[iid].match_keywords,
+                    valid_items[iid].match_patterns,
+                )
+            )
+            if direct_items:
+                matched_item_ids = direct_items
+
         missing_tokens: list[str] = []
         missing_by_id: dict[str, tuple[str, ...]] = {}
         if question:
@@ -815,7 +832,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             if missing_tokens and not kept_items and not kept_rules:
                 dedup_miss = tuple(dict.fromkeys(missing_tokens))
                 return UserSimResponse(
-                    text=f"{MISSING_EVIDENCE_RESPONSE} (missing: {', '.join(dedup_miss)})",
+                    text=MISSING_EVIDENCE_RESPONSE,
                     out_of_scope=True,
                     missing_evidence_tokens=dedup_miss,
                     missing_evidence_by_id=missing_by_id,
@@ -851,6 +868,11 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             valid_rules,
             matched_rule_ids,
         )
+        if "—" in response_text or "–" in response_text:
+            response_text = re.sub(r"\s*[—–]\s*", ", ", response_text)
+            response_text = re.sub(r",\s*,+", ", ", response_text)
+            response_text = re.sub(r"\s+,", ",", response_text)
+            response_text = re.sub(r",\s*([.?!])", r"\1", response_text).strip()
 
         return UserSimResponse(
             text=response_text,
@@ -1029,6 +1051,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                                 "question": question,
                                 "usage": call_usage,
                                 "raw_response": redact_secrets(content, [api_key]),
+                                "returned_response": parsed_resp.text,
                                 "parsed_out_of_scope": parsed_resp.out_of_scope,
                                 "matched_item_ids": list(parsed_resp.matched_item_ids),
                                 "matched_rule_ids": list(parsed_resp.matched_rule_ids),

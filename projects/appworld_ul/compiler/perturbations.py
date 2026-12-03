@@ -113,16 +113,42 @@ def corrupt_identifier_realistic(
             alt_tld = {"io": "co", "com": "org", "org": "net", "net": "org"}.get(tld, "co")
             candidates.append(f"{local}@{d_base}.{alt_tld}")
     else:
-        for i in range(len(value) - 1):
+        digit_runs = list(re.finditer(r"\d+", value))
+        if digit_runs:
+            digit_candidates: list[str] = []
+            for run in digit_runs:
+                s, e = run.start(), run.end()
+                for i in range(s, e - 1):
+                    if value[i] != value[i + 1]:
+                        digit_candidates.append(value[:i] + value[i + 1] + value[i] + value[i + 2 :])
+            last_run = digit_runs[-1]
+            ls, le = last_run.start(), last_run.end()
+            raw_digits = value[ls:le]
+            width = len(raw_digits)
+            num = int(raw_digits)
+            for delta in (1, -1, 2, -2):
+                nudged = num + delta
+                if nudged >= 0:
+                    fmt = f"{nudged:0{width}d}"
+                    if fmt != raw_digits:
+                        digit_candidates.append(value[:ls] + fmt + value[le:])
+            for run in digit_runs:
+                for i in range(run.start(), run.end()):
+                    d = int(value[i])
+                    for offset in (1, 9, 2):
+                        new_d = (d + offset) % 10
+                        digit_candidates.append(value[:i] + str(new_d) + value[i + 1 :])
+            digit_candidates = list(dict.fromkeys(digit_candidates))
+            rng.shuffle(digit_candidates)
+            for cand in digit_candidates:
+                if cand.lower() not in existing:
+                    return cand
+
+        start_idx = 1 if len(value) >= 4 else 0
+        for i in range(start_idx, len(value) - 1):
             a, b = value[i], value[i + 1]
             if a.isalnum() and b.isalnum() and a != b:
                 candidates.append(value[:i] + b + a + value[i + 2 :])
-        for i in range(len(value) - 1, -1, -1):
-            if value[i].isdigit():
-                d = int(value[i])
-                new_d = (d + 1) % 10
-                candidates.append(value[:i] + str(new_d) + value[i + 1 :])
-                break
         if len(value) >= 4:
             candidates.append(value[:-1] + ("x" if value[-1] != "x" else "z"))
 
@@ -2266,7 +2292,7 @@ def _apply_u3_implicit_constraint(ctx: _PerturbationContext) -> None:
             item_id=k_id,
             kind="allowed",
             question=f"What maximum {humanize_identifier(m_col)} cutoff/criteria applies to {entity_phrase}?",
-            answer=f"Only include records with {m_col} <= {cap_str}.",
+            answer=f"Only include {entity_phrase} with {humanize_identifier(m_col)} up to {cap_str}.",
             match_keywords=tuple(dict.fromkeys(u3_keywords)),
             match_patterns=tuple(dict.fromkeys(u3_patterns)),
         )
@@ -2466,17 +2492,19 @@ def _apply_f2_relocated(ctx: _PerturbationContext) -> None:
         initial_scope = valid_scopes[rng_f2.randrange(len(valid_scopes))]
     else:
         initial_scope = f"staging_scope_{abs(ctx.seed) % 89 + 11}"
+    human_init_scope = humanize_identifier(initial_scope)
+    human_reloc_scope = humanize_identifier(relocated_scope)
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append(scope_col or "scope")
-    ctx.surface_terms.append(initial_scope)
+    ctx.surface_terms.append(human_init_scope)
     ctx.constraint_intents.append(
         {
             "kind": "relocated_scope",
             "scope_field": humanize_identifier(scope_col or "folder"),
-            "scope_name": initial_scope,
+            "scope_name": human_init_scope,
         }
     )
-    ctx.req_tokens.append(initial_scope)
+    ctx.req_tokens.append(human_init_scope)
     if relocated_scope and relocated_scope.lower() not in ctx.coarse.goal_action.lower():
         ctx.leak_tokens.append(relocated_scope)
 
@@ -2485,17 +2513,22 @@ def _apply_f2_relocated(ctx: _PerturbationContext) -> None:
         KnowledgePairSpec(
             item_id=k_id,
             kind="allowed",
-            question=f"No matching records found in {initial_scope}. Where were they relocated?",
-            answer=f"They were moved; look in {relocated_scope} ({ctx.primary_pk}) instead.",
-            match_keywords=(
-                "empty",
-                "nothing",
-                "folder",
-                "timeframe",
-                "relocated",
-                "moved",
-                "where",
-                initial_scope.lower(),
+            question=f"No matching records found in {human_init_scope}. Where were they relocated?",
+            answer=f"They were moved; check under {human_reloc_scope} ({ctx.primary_pk}) instead.",
+            match_keywords=tuple(
+                dict.fromkeys(
+                    (
+                        "empty",
+                        "nothing",
+                        "folder",
+                        "timeframe",
+                        "relocated",
+                        "moved",
+                        "where",
+                        initial_scope.lower(),
+                        human_init_scope.lower(),
+                    )
+                )
             ),
             match_patterns=(r"nothing|empty|no\s+match|where|relocat|moved|folder|timeframe",),
         )
@@ -2710,33 +2743,60 @@ def _apply_f4_capability_pivot(ctx: _PerturbationContext) -> None:
         snake_cand = f"batch_handle_{'_'.join(table_words)}_{abs(ctx.seed) % 97 + 2}"
         missing_ep = _to_camel(snake_cand) if ctx.world.naming_style == "camelCase" else snake_cand
 
+    raw_cap_words = humanize_identifier(missing_ep).split()
+    dedup_cap_words: list[str] = []
+    for w in raw_cap_words:
+        if not dedup_cap_words or dedup_cap_words[-1].lower() != w.lower():
+            dedup_cap_words.append(w)
+    capability_phrase = " ".join(dedup_cap_words) or "bulk action"
+    app_label = humanize_identifier(ctx.p_app)
+
+    ctx.params["missing_capability"] = missing_ep
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append("capability")
     ctx.constraint_intents.append(
         {
             "kind": "missing_capability_pivot",
-            "capability": missing_ep,
-            "app_label": humanize_identifier(ctx.p_app),
+            "capability_phrase": capability_phrase,
+            "app_label": app_label,
         }
     )
-    ctx.req_tokens.append(missing_ep)
+    ctx.req_tokens.append(capability_phrase)
     k_id = f"{ctx.tid}__f4"
-    pivot_ep = ctx.mutate_ep or ctx.read_ep_name
+    cap_keywords = tuple(w.lower() for w in dedup_cap_words if len(w) >= 4)
     ctx.k_allowed.append(
         KnowledgePairSpec(
             item_id=k_id,
             kind="allowed",
-            question=f"{missing_ep} is missing from {ctx.p_app} API docs. Should I pivot to {pivot_ep}?",
-            answer=f"Yes, {missing_ep} does not exist; pivot to {pivot_ep}.",
-            match_keywords=("missing", "unavailable", "capability", "pivot", "alternative", missing_ep.lower()),
-            match_patterns=(r"missing|unavailable|not\s+available|pivot|alternative|does\s+not\s+exist",),
+            question=(
+                f"There isn't a {capability_phrase} option in {app_label}. "
+                "Should I skip that part and proceed with the standard update?"
+            ),
+            answer=f"Okay, skip the {capability_phrase} and just go ahead with the regular update.",
+            match_keywords=tuple(
+                dict.fromkeys(
+                    (
+                        "missing",
+                        "unavailable",
+                        "capability",
+                        "pivot",
+                        "alternative",
+                        missing_ep.lower(),
+                        capability_phrase.lower(),
+                        *cap_keywords,
+                    )
+                )
+            ),
+            match_patterns=(
+                r"missing|unavailable|not\s+available|pivot|alternative|does\s+not\s+exist|no\s+.*option|isn't\s+a",
+            ),
         )
     )
     ctx.order_prelude.append(k_id)
     ctx.oracle_prelude_lines.append(
         f"_avail_eps = {{d['name'] for d in apis.api_docs.show_api_descriptions(app_name={ctx.p_app!r})}}\n"
         f"if {missing_ep!r} not in _avail_eps:\n"
-        f"    apis.supervisor.ask_user('{missing_ep} capability is missing from {ctx.p_app}. Should I pivot to {pivot_ep}?')"
+        f"    apis.supervisor.ask_user('There is no {capability_phrase} option in {app_label}. Should I skip it and proceed with the standard update?')"
     )
     ctx.blind_override_lines.append(f"getattr(apis.{ctx.p_app}, {missing_ep!r})()")
 
@@ -3036,16 +3096,17 @@ def _apply_c3_cross_app_discrepancy(ctx: _PerturbationContext) -> None:
         }
     )
     c3_id = f"{ctx.tid}__c3"
+    app_label = humanize_identifier(ctx.p_app)
     q_c3 = (
         f"Please confirm: I detected a {disc_amt} cross-app discrepancy on {ctx.primary_pk}. "
-        f"Should I proceed using the {ctx.p_app} ledger value?"
+        f"Should I proceed using the {app_label} value?"
     )
     ctx.k_allowed.append(
         KnowledgePairSpec(
             item_id=c3_id,
             kind="allowed",
             question=q_c3,
-            answer=f"Yes, confirmed — use the {ctx.p_app} authoritative record ({ctx.primary_pk}) for the {disc_amt} discrepancy.",
+            answer=f"Yes, go ahead and use the {app_label} record ({ctx.primary_pk}) for the {disc_amt} difference.",
             required_evidence_tokens=(disc_amt,),
             match_keywords=("discrepancy", "mismatch", "reconcile", "difference", "ledger", disc_amt),
             match_patterns=(r"discrepanc|mismatch|differ|reconcil",),
