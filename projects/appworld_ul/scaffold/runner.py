@@ -181,13 +181,16 @@ class OpenAICompatiblePolicyBackend:
         if self.budget is not None:
             self.budget.check_before_call(stage=self.stage_name, model=self.model)
 
+        extra = dict(self.request_extra)
+        use_completion_tokens = bool(extra.pop("_use_max_completion_tokens", False))
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            ("max_completion_tokens" if use_completion_tokens else "max_tokens"): self.max_tokens,
         }
-        for k, v in self.request_extra.items():
+        if not use_completion_tokens:
+            payload["temperature"] = self.temperature
+        for k, v in extra.items():
             payload.setdefault(k, v)
 
         data: dict[str, Any] | None = None
@@ -216,6 +219,12 @@ class OpenAICompatiblePolicyBackend:
                         if extra_k in new_payload:
                             new_payload.pop(extra_k, None)
                             stripped_any = True
+                    if "max_tokens" in new_payload and "max_completion_tokens" in safe_detail.lower():
+                        new_payload["max_completion_tokens"] = new_payload.pop("max_tokens")
+                        stripped_any = True
+                    if "temperature" in new_payload and "temperature" in safe_detail.lower():
+                        new_payload.pop("temperature", None)
+                        stripped_any = True
                     if stripped_any:
                         payload = new_payload
                         last_exc = RuntimeError(f"Policy endpoint HTTP {exc.code}: {safe_detail}")

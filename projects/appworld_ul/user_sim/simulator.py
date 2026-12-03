@@ -907,13 +907,15 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         if self.budget is not None:
             self.budget.check_before_call(stage=self.stage_name, model=model)
 
+        use_completion_tokens = bool(request_extra.pop("_use_max_completion_tokens", False))
         payload: dict[str, Any] = {
             "model": model,
             "messages": self._build_messages(question, spec, already_elicited=already_elicited),
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            ("max_completion_tokens" if use_completion_tokens else "max_tokens"): self.max_tokens,
             "response_format": {"type": "json_object"},
         }
+        if not use_completion_tokens:
+            payload["temperature"] = self.temperature
         for k, v in request_extra.items():
             payload.setdefault(k, v)
         data: dict[str, Any] | None = None
@@ -948,6 +950,12 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                         if extra_k in new_payload:
                             new_payload.pop(extra_k, None)
                             stripped_any = True
+                    if "max_tokens" in new_payload and "max_completion_tokens" in safe_detail.lower():
+                        new_payload["max_completion_tokens"] = new_payload.pop("max_tokens")
+                        stripped_any = True
+                    if "temperature" in new_payload and "temperature" in safe_detail.lower():
+                        new_payload.pop("temperature", None)
+                        stripped_any = True
                     if "response_format" in new_payload and not stripped_any:
                         new_payload.pop("response_format", None)
                         stripped_any = True

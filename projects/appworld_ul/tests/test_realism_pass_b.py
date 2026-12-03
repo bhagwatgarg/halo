@@ -1680,3 +1680,91 @@ def test_f1_never_emits_zero_id_and_u3_float_cutoff_prefers_clean_round_number()
     assert "." not in cap_tok and cap_tok.isdigit(), f"Expected clean integer cutoff, got {ans!r}"
     assert run_proof_gate(u3_float).passed
     assert lint_compiled_task(u3_float, rerun_oracle=True).ok
+
+
+def test_multi_provider_rollout_cli_and_providers_yaml_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from projects.appworld_ul.scripts import run_blind_rollout_smoke as rbs  # noqa: PLC0415
+
+    m_cfg = resolve_provider_config("user_sim", provider="mistral", require_api_key=False)
+    assert m_cfg.model == "ministral-8b-2512"
+    assert m_cfg.pricing.input_usd_per_1m == pytest.approx(0.10)
+
+    b_cfg = resolve_provider_config("blind_teacher", provider="baseten", require_api_key=False)
+    assert b_cfg.model == "deepseek-ai/DeepSeek-V4-Pro-0813"
+    assert b_cfg.pricing.output_usd_per_1m == pytest.approx(2.40)
+
+    o_cfg = resolve_provider_config("blind_teacher", provider="openai", require_api_key=False)
+    assert o_cfg.model == "gpt-5.4-mini"
+    assert o_cfg.pricing.input_usd_per_1m == pytest.approx(0.25)
+
+    or_cfg = resolve_provider_config("user_sim", provider="openrouter", require_api_key=False)
+    assert or_cfg.model == "qwen/qwen3.5-9b"
+    assert or_cfg.request_extra.get("reasoning") == {"effort": "none"}
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "run_blind_rollout_smoke.py",
+            "--arm",
+            "test_arm",
+            "--suite",
+            "phase2_synthetic",
+            "--policy-provider",
+            "baseten",
+            "--policy-model",
+            "moonshotai/Kimi-K3.1-Pro",
+            "--user-sim-provider",
+            "mistral",
+            "--user-sim-model",
+            "ministral-8b-2512",
+        ],
+    )
+    args = rbs.parse_args()
+    assert args.policy_provider == "baseten"
+    assert args.policy_model == "moonshotai/Kimi-K3.1-Pro"
+    assert args.user_sim_provider == "mistral"
+    assert args.user_sim_model == "ministral-8b-2512"
+
+
+def test_openai_gpt5_policy_payload_uses_max_completion_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request  # noqa: PLC0415
+
+    from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend  # noqa: PLC0415
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *exc: Any) -> bool:
+            del exc
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {
+                    "choices": [{"message": {"content": "```python\nprint('ok')\n```"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+            ).encode("utf-8")
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        captured.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    backend = OpenAICompatiblePolicyBackend(
+        role="blind_teacher",
+        provider="openai",
+        model="gpt-5.4-mini",
+        api_key="sk-test-dummy",
+        require_api_key=False,
+    )
+    out = backend.generate([{"role": "user", "content": "hi"}])
+    assert "print('ok')" in out
+    assert len(captured) == 1
+    assert "max_completion_tokens" in captured[0]
+    assert "max_tokens" not in captured[0]
+    assert "temperature" not in captured[0]

@@ -124,9 +124,29 @@ def parse_args() -> argparse.Namespace:
         help="Role key from configs/providers.yaml for the blind agent policy.",
     )
     parser.add_argument(
+        "--policy-provider",
+        default=None,
+        help="Optional provider override strictly for the policy backend (defaults to --provider).",
+    )
+    parser.add_argument(
+        "--policy-model",
+        default=None,
+        help="Optional model override strictly for the policy backend (defaults to providers.yaml).",
+    )
+    parser.add_argument(
         "--user-sim-role",
         default="user_sim",
         help="Role key from configs/providers.yaml for the UserSim backend.",
+    )
+    parser.add_argument(
+        "--user-sim-provider",
+        default=None,
+        help="Optional provider override strictly for the UserSim backend (defaults to --provider).",
+    )
+    parser.add_argument(
+        "--user-sim-model",
+        default=None,
+        help="Optional model override strictly for the UserSim backend (defaults to providers.yaml).",
     )
     parser.add_argument(
         "--dataset-jsonl",
@@ -474,16 +494,23 @@ def main() -> None:
     start_summary = tracker.summary()
 
     # Validate credentials early before touching worlds or AppWorld DBs.
+    policy_provider = args.policy_provider or args.provider
+    policy_model = args.policy_model or getattr(args, "model", None)
+    user_sim_provider = args.user_sim_provider or args.provider
+    user_sim_model = args.user_sim_model or None
+
     policy_cfg = resolve_provider_config(
         args.policy_role,
-        provider=args.provider,
+        provider=policy_provider,
+        model=policy_model,
         config_path=args.provider_config,
         secrets_dir=args.secrets_dir,
         require_api_key=True,
     )
     user_cfg = resolve_provider_config(
         args.user_sim_role,
-        provider=args.provider,
+        provider=user_sim_provider,
+        model=user_sim_model,
         config_path=args.provider_config,
         secrets_dir=args.secrets_dir,
         require_api_key=True,
@@ -491,7 +518,8 @@ def main() -> None:
 
     policy = OpenAICompatiblePolicyBackend(
         role=args.policy_role,
-        provider=args.provider,
+        provider=policy_provider,
+        model=policy_model,
         fallback_provider=args.fallback_provider,
         config_path=args.provider_config,
         secrets_dir=args.secrets_dir,
@@ -500,7 +528,8 @@ def main() -> None:
         require_api_key=True,
     )
     user_backend = OpenAICompatibleUserBackend(
-        provider=args.provider,
+        provider=user_sim_provider,
+        model=user_sim_model,
         fallback_provider=args.fallback_provider,
         config_path=args.provider_config,
         secrets_dir=args.secrets_dir,
