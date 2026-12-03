@@ -1603,3 +1603,80 @@ def test_openrouter_decision_validator_mocked_http_budget_and_keyless_fallback(
     assert len(llm_calls) == 1
     assert llm_calls[0]["failed_checks"] == ["sounds_like_real_human"]
     assert "or more" in rewritten
+
+
+def test_causal_since_threshold_rejected_on_c0_c1_and_conditional_accepted() -> None:
+    world, plan = _make_two_app_world()
+    base = compile_task_plan(world, plan)
+    c1, c0 = build_counterfactual_twins(base, seed=5)
+    thresh = str(c1.coarse_prompt.constraint_intents[0]["threshold"])
+
+    causal_prompt = (
+        f"Approve shipment SHP-401. Hold off until I approve, since the cost total is at or above {thresh}."
+    )
+    for twin in (c1, c0):
+        rep_bad = lint_compiled_task(twin.model_copy(update={"prompt": causal_prompt}), rerun_oracle=False)
+        assert any(i.code == "CAUSAL_THRESHOLD_IN_PROMPT" for i in rep_bad.issues)
+
+    _, _, miss = _find_missing_6a_requirements(causal_prompt, c1.coarse_prompt)
+    assert any("conditional wording" in m for m in miss)
+
+    cond_prompt = f"Approve shipment SHP-401. If the cost total is {thresh} or more, check with me first."
+    rep_ok = lint_compiled_task(c1.model_copy(update={"prompt": cond_prompt}), rerun_oracle=False)
+    assert not any(i.code == "CAUSAL_THRESHOLD_IN_PROMPT" for i in rep_ok.issues)
+
+
+def test_decision_validator_scopes_approval_gate_strictly_to_metric_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, plan = _make_two_app_world()
+    base = compile_task_plan(world, plan)
+    c3 = apply_perturbations(base, ("C3_cross_app_discrepancy",), seed=6)
+    c1 = apply_perturbations(base, ("C1_conditional_trigger_positive",), seed=5)
+
+    seen_q_keys: list[set[str]] = []
+    validator = OpenRouterDecisionValidator(api_key="or-test-key-dummy")
+
+    def _fake_post(payload: dict[str, Any]) -> dict[str, Any]:
+        qs = set(payload["questions"].keys())
+        seen_q_keys.append(qs)
+        return {
+            "answers": {k: {"noul": 0.95, "abstain": False} for k in qs},
+            "usage": {"input_tokens": 200, "cost": 0.000008},
+        }
+
+    monkeypatch.setattr(validator, "_post_decisions", _fake_post)
+    rep_c3 = validator.validate_turn1_prompt(c3.prompt, c3.coarse_prompt)
+    assert rep_c3.passed is True
+    assert "approval_gate_clear" not in seen_q_keys[0]
+
+    rep_c1 = validator.validate_turn1_prompt(c1.prompt, c1.coarse_prompt)
+    assert rep_c1.passed is True
+    assert "approval_gate_clear" in seen_q_keys[1]
+
+
+def test_f1_never_emits_zero_id_and_u3_float_cutoff_prefers_clean_round_number() -> None:
+    for raw_id in ("1", "9", "10", "2", "invoice-1"):
+        for seed in range(25):
+            bad = corrupt_identifier_realistic(raw_id, seed=seed, existing_values=(raw_id,))
+            assert bad != "0" and not bad.endswith("-0"), f"Got synthetic zero ID {bad!r} from {raw_id!r}"
+
+    # Float U3 column with fractional target value (e.g. 300.24) should snap cutoff to clean whole integer 310
+    world, plan = _make_two_app_world()
+    ship_tbl = world.apps[1].tables[0]
+    frac_rows = [dict(r) for r in ship_tbl.seed_rows]
+    frac_rows[0]["cost_total"] = 300.24
+    frac_world = world.model_copy(
+        update={
+            "apps": [
+                world.apps[0],
+                world.apps[1].model_copy(update={"tables": [ship_tbl.model_copy(update={"seed_rows": frac_rows})]}),
+            ]
+        }
+    )
+    u3_float = apply_perturbations(compile_task_plan(frac_world, plan), ("U3_missing_implicit_constraint",), seed=3)
+    ans = u3_float.k_allowed[0].answer
+    cap_tok = ans.rsplit("up to ", 1)[1].rstrip(".")
+    assert "." not in cap_tok and cap_tok.isdigit(), f"Expected clean integer cutoff, got {ans!r}"
+    assert run_proof_gate(u3_float).passed
+    assert lint_compiled_task(u3_float, rerun_oracle=True).ok

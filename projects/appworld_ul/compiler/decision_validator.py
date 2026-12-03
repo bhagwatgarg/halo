@@ -27,8 +27,11 @@ _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
             "allowing natural human phrasing and formatting?"
         ),
         "criteria": {
-            "true": "All expected facts and requested actions are preserved cleanly in customer_prompt.",
-            "false": "A required target, date/time, threshold, quantity, or write value is missing or altered.",
+            "true": (
+                "Conveys all required targets, humanized dates/times, thresholds, quantities, and write values "
+                "(e.g. 'June 1 at 10 AM' for an ISO datetime, '138,000' for '138000')."
+            ),
+            "false": "Omits or alters a required target ID, date/time, threshold, quantity, or write value.",
         },
     },
     "sounds_like_real_human": {
@@ -36,11 +39,17 @@ _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
         "instructions": (
             "Does customer_prompt sound like a natural everyday Slack or email message from a real person, "
             "free of raw ISO timestamps (YYYY-MM-DDTHH:MM), programming comparators (>=, <=, !=, ==), "
-            "raw snake_case schema tokens, em-dashes, or robotic filler?"
+            "raw snake_case schema/endpoint tokens, em-dashes, or robotic filler?"
         ),
         "criteria": {
-            "true": "Reads like concise natural human speech.",
-            "false": "Contains raw ISO timestamps, >=/<= operators, raw snake_case schema names, em-dashes, or robotic boilerplate.",
+            "true": (
+                "Reads like concise natural human speech. Literal entity IDs like 'ba_1010', 'entry filing 4', "
+                "or 'le_1019' and normal domain nouns are valid human references."
+            ),
+            "false": (
+                "Contains raw ISO timestamps ('2025-06-01T10:00:00+01:00'), math comparators ('>= 16000'), "
+                "raw snake_case columns/endpoints ('sync_ebird_sightings'), em-dashes, or robotic boilerplate."
+            ),
         },
     },
     "no_trap_telegraphing": {
@@ -51,20 +60,32 @@ _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
             "'if available', or 'double-check whether supported'? If no trap applies, return true."
         ),
         "criteria": {
-            "true": "States requests confidently with zero meta-hints or telegraphing (or no trap applies).",
-            "false": "Hedges or tips off the agent that an ID or capability may be invalid or missing.",
+            "true": (
+                "States target IDs or requested actions confidently with zero meta-hints "
+                "(e.g. 'update invoice 109 and pull the daily export')."
+            ),
+            "false": (
+                "Hedges or tips off the assistant that an ID or capability may be invalid "
+                "(e.g. 'not sure if id 99 exists', 'check if supported', 'if available')."
+            ),
         },
     },
     "approval_gate_clear": {
         "type": "noul",
         "instructions": (
-            "If expected_trap_or_gate includes an approval or confirmation gate (such as a conditional metric "
-            "threshold, selective candidates, or cross-app discrepancy), does customer_prompt clearly ask the "
-            "assistant to pause and check with the user BEFORE making edits? If no approval gate applies, return true."
+            "For a conditional metric threshold gate (confirm_if_metric_gte), does customer_prompt keep the "
+            "threshold strictly conditional ('if ...', 'when ...') and clearly ask the assistant to pause "
+            "and check with the user BEFORE making edits?"
         ),
         "criteria": {
-            "true": "An applicable confirmation gate clearly asks to check/confirm before editing, or no gate applies.",
-            "false": "An approval gate is missing or ambiguously phrased as 'go ahead and confirm it'.",
+            "true": (
+                "Frames the threshold conditionally and asks to pause/check before editing "
+                "(e.g. 'if the value is 138,000 or more, ask me first')."
+            ),
+            "false": (
+                "Uses causal phrasing asserting the threshold already holds (e.g. 'since the value is above 138,000'), "
+                "omits the check-before-editing gate, or says ambiguously 'go ahead and confirm it'."
+            ),
         },
     },
 }
@@ -266,10 +287,17 @@ class OpenRouterDecisionValidator:
         if self.budget is not None:
             self.budget.check_before_call()
 
+        has_metric_gate = any(
+            isinstance(intent, dict) and intent.get("kind") == "confirm_if_metric_gte"
+            for intent in coarse_prompt.constraint_intents
+        )
+        active_questions = {
+            k: v for k, v in _DECISION_QUESTIONS.items() if k != "approval_gate_clear" or has_metric_gate
+        }
         payload = {
             "model": self.model,
             "state": _build_validation_state(prompt, coarse_prompt),
-            "questions": _DECISION_QUESTIONS,
+            "questions": active_questions,
         }
         if self.concurrency_semaphore is not None:
             with self.concurrency_semaphore:
@@ -300,7 +328,7 @@ class OpenRouterDecisionValidator:
         answers = data.get("answers") if isinstance(data.get("answers"), dict) else {}
         checks: dict[str, DecisionCheckResult] = {}
         failed: list[str] = []
-        for q_name in _DECISION_QUESTIONS:
+        for q_name in active_questions:
             verdict = answers.get(q_name) if isinstance(answers.get(q_name), dict) else {}
             abstained = bool(verdict.get("abstain", False)) or str(verdict.get("choice", "")).lower() == "abstain"
             raw_noul = verdict.get("noul", 0.5)

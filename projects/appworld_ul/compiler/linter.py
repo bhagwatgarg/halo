@@ -7,6 +7,7 @@ from typing import get_args
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches_banlist
 from projects.appworld_ul.compiler.prose import (
     prompt_contains_write_literal,
+    prompt_has_causal_threshold_bug,
     prompt_satisfies_comparator,
     prompt_satisfies_schedule_intent,
 )
@@ -320,6 +321,11 @@ def lint_compiled_task(
                     report.add(
                         "DROPPED_VERBATIM_TOKEN",
                         f"Prompt dropped comparator {comp!r} (or natural English equivalent) from confirm_if_metric_gte intent.",
+                    )
+                if prompt_has_causal_threshold_bug(prompt):
+                    report.add(
+                        "CAUSAL_THRESHOLD_IN_PROMPT",
+                        "Prompt asserts confirm_if_metric_gte causally ('since'/'because') or omits conditional wording ('if'/'when').",
                     )
             elif intent.get("kind") == "requested_schedule_or_qty" and intent.get("is_schedule"):
                 if not prompt_satisfies_schedule_intent(prompt, intent):

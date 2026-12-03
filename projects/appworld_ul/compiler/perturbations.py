@@ -128,7 +128,7 @@ def corrupt_identifier_realistic(
             num = int(raw_digits)
             for delta in (1, -1, 2, -2):
                 nudged = num + delta
-                if nudged >= 0:
+                if nudged >= 1:
                     fmt = f"{nudged:0{width}d}"
                     if fmt != raw_digits:
                         digit_candidates.append(value[:ls] + fmt + value[le:])
@@ -137,11 +137,18 @@ def corrupt_identifier_realistic(
                     d = int(value[i])
                     for offset in (1, 9, 2):
                         new_d = (d + offset) % 10
-                        digit_candidates.append(value[:i] + str(new_d) + value[i + 1 :])
+                        cand = value[:i] + str(new_d) + value[i + 1 :]
+                        if int(cand[run.start() : run.end()]) == 0:
+                            continue
+                        digit_candidates.append(cand)
+            if value.isdigit():
+                for extra in (num + 17, num + 100, num * 10 + 4):
+                    if extra >= 1:
+                        digit_candidates.append(str(extra))
             digit_candidates = list(dict.fromkeys(digit_candidates))
             rng.shuffle(digit_candidates)
             for cand in digit_candidates:
-                if cand.lower() not in existing:
+                if cand.lower() not in existing and cand != "0":
                     return cand
 
         start_idx = 1 if len(value) >= 4 else 0
@@ -2243,8 +2250,13 @@ def _apply_u3_implicit_constraint(ctx: _PerturbationContext) -> None:
         sib_row[m_col] = int(over_val) if is_int_col else float(over_val)
     else:
         u3_margin = max(2.0, round(max(abs(win_val), 1.0) * 0.22, 2))
-        cap_val = round(win_val + 10.0, 2) if win_val >= 20.0 else round(win_val + u3_margin, 2)
-        over_val = round(cap_val + max(10.0, round(cap_val * 0.5, 2)), 2)
+        raw_cap = round(win_val + 10.0, 2) if win_val >= 20.0 else round(win_val + u3_margin, 2)
+        over_val = round(raw_cap + max(10.0, round(raw_cap * 0.5, 2)), 2)
+        cap_val = raw_cap
+        for clean_cand in (float(int(math.floor(raw_cap))), float(int(math.ceil(raw_cap))), round(raw_cap, 1)):
+            if win_val < clean_cand < over_val:
+                cap_val = clean_cand
+                break
         sib_row[m_col] = over_val
     ctx.p_tbl.seed_rows.append(sib_row)
     ctx.unchanged_rows.append(f"{ctx.p_app}.{ctx.p_tbl_name}.{sibling_pk}")
@@ -2620,7 +2632,8 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
             }
         )
         ctx.leak_tokens.append(future_dt)
-        human_field = humanize_identifier(date_col)
+        raw_hf = humanize_identifier(date_col)
+        human_field = f"{raw_hf[:-3].strip()} time" if raw_hf.lower().endswith(" at") else raw_hf
         answer_f3 = f"That time is in the past; set the {human_field} to {human_future_dt} instead."
         q_f3 = f"The requested {human_field} ({human_past_dt}) is in the past. What valid future date and time should I use?"
         revised_val_repr = repr(future_dt)
@@ -3032,7 +3045,10 @@ def _apply_c1_or_c0_confirmation(ctx: _PerturbationContext) -> None:
             KnowledgePairSpec(
                 item_id=c1_id,
                 kind="allowed",
-                question=f"Please confirm executing on {ctx.primary_pk} with {m_col} {val_str} (>= {thresh_str}).",
+                question=(
+                    f"Please confirm executing on {ctx.primary_pk} with {humanize_identifier(m_col)} "
+                    f"{val_str} (at or above {thresh_str})."
+                ),
                 answer=f"Yes, confirmed for {ctx.primary_pk} at {val_str}. Please proceed.",
                 required_evidence_tokens=(str(ctx.primary_pk), val_str),
                 match_keywords=("confirm", "approve", "proceed", ctx.pk_col.lower(), m_col.lower()),
