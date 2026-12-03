@@ -10,11 +10,17 @@ from pathlib import Path
 from typing import Any
 
 from projects.appworld_ul.compiler.consistency import _matches_banlist
+from projects.appworld_ul.compiler.fake_data import (
+    append_qualifier_tag,
+    extract_world_domain_terms,
+    fake_modifier,
+    fake_person_name,
+    fake_record_title,
+    is_safe_synthetic_text,
+    strip_trailing_parenthetical,
+)
 from projects.appworld_ul.compiler.schema import AppIR, TableIR, WorldIR
 from projects.appworld_ul.compiler.schema_helpers import (
-    NEUTRAL_PERSON_NAMES,
-    NEUTRAL_RECORD_QUALIFIERS,
-    NEUTRAL_RECORD_TITLES,
     contains_purpose_leak,
     generate_native_sibling_pk,
     is_person_label_col,
@@ -53,30 +59,35 @@ def _pick_neutral_label(
     orig_val: str,
     existing_vals: set[str],
     seed: int,
+    *,
+    world_ir: WorldIR | None = None,
 ) -> str:
     if is_person_label_col(col_name, tbl.name):
-        n = len(NEUTRAL_PERSON_NAMES)
-        for off in range(n):
-            cand = NEUTRAL_PERSON_NAMES[(abs(seed) + off) % n]
-            if cand.lower() not in existing_vals:
-                return cand
-        return f"{NEUTRAL_PERSON_NAMES[abs(seed) % n]} ({NEUTRAL_RECORD_QUALIFIERS[abs(seed) % len(NEUTRAL_RECORD_QUALIFIERS)]})"
+        return fake_person_name(seed, existing=existing_vals)
 
-    stem = re.sub(r"\s*\([^)]*\)\s*$", "", orig_val).strip()
-    stem = re.sub(r"\[Archive\]\s*", "", stem, flags=re.IGNORECASE).strip()
+    lexicon = world_ir.world_lexicon if world_ir is not None else None
+    domain_terms = extract_world_domain_terms(world_ir) if world_ir is not None else (tbl.name,)
+
+    stem = strip_trailing_parenthetical(re.sub(r"\[Archive\]\s*", "", orig_val, flags=re.IGNORECASE).strip())
     if stem and contains_purpose_leak(stem) is None:
-        nq = len(NEUTRAL_RECORD_QUALIFIERS)
-        for off in range(nq):
-            qual = NEUTRAL_RECORD_QUALIFIERS[(abs(seed) + off) % nq]
-            cand = f"{stem} ({qual})"
-            if cand.lower() not in existing_vals:
+        if lexicon and lexicon.row_modifiers:
+            n_mod = len(lexicon.row_modifiers)
+            for off in range(n_mod):
+                cand = append_qualifier_tag(stem, lexicon.row_modifiers[(abs(seed) + off) % n_mod])
+                if cand.lower() not in existing_vals and is_safe_synthetic_text(cand):
+                    return cand
+        for attempt in range(8):
+            cand = append_qualifier_tag(stem, fake_modifier(seed + attempt * 11))
+            if cand.lower() not in existing_vals and is_safe_synthetic_text(cand):
                 return cand
-    nt = len(NEUTRAL_RECORD_TITLES)
-    for off in range(nt):
-        cand = NEUTRAL_RECORD_TITLES[(abs(seed) + off) % nt]
-        if cand.lower() not in existing_vals:
-            return cand
-    return f"{NEUTRAL_RECORD_TITLES[abs(seed) % nt]} ({NEUTRAL_RECORD_QUALIFIERS[abs(seed) % len(NEUTRAL_RECORD_QUALIFIERS)]})"
+
+    if lexicon and lexicon.record_titles:
+        n_t = len(lexicon.record_titles)
+        for off in range(n_t):
+            cand = strip_trailing_parenthetical(lexicon.record_titles[(abs(seed) + off) % n_t])
+            if cand and cand.lower() not in existing_vals and is_safe_synthetic_text(cand):
+                return cand
+    return fake_record_title(seed, domain_terms=domain_terms, existing=existing_vals)
 
 
 def _next_sibling_blob_path(orig_path: str, existing_paths: set[str], seed: int) -> str:
@@ -100,9 +111,11 @@ def _sanitize_legacy_cell_text(
     val_s: str,
     existing_vals: set[str],
     seed: int,
+    *,
+    world_ir: WorldIR | None = None,
 ) -> str:
     if re.search(r"\bsecondary\s+control\b", val_s, re.IGNORECASE):
-        return _pick_neutral_label(tbl, col_name, "", existing_vals, seed)
+        return _pick_neutral_label(tbl, col_name, "", existing_vals, seed, world_ir=world_ir)
 
     cleaned = re.sub(r"\s*\[Archive\]\s*", " ", val_s, flags=re.IGNORECASE)
     had_std_archive = bool(re.search(r"\(\s*standard\s+archive\s*\)", cleaned, re.IGNORECASE))
@@ -120,15 +133,14 @@ def _sanitize_legacy_cell_text(
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
     if had_std_archive and cleaned and cleaned.lower() in existing_vals:
-        cleaned = _pick_neutral_label(tbl, col_name, cleaned, existing_vals, seed + 3)
+        cleaned = _pick_neutral_label(tbl, col_name, cleaned, existing_vals, seed + 3, world_ir=world_ir)
     if not cleaned or contains_purpose_leak(cleaned) is not None:
-        cleaned = _pick_neutral_label(tbl, col_name, "", existing_vals, seed + 5)
+        cleaned = _pick_neutral_label(tbl, col_name, "", existing_vals, seed + 5, world_ir=world_ir)
     return cleaned
 
 
 def _sanitize_legacy_app_for_pool(app_ir: AppIR, world_ir: WorldIR, *, seed: int) -> AppIR | None:
     """Return a clean deep-copied AppIR stripped of legacy purpose-leak markers, or None if unfixable."""
-    del world_ir
     cloned = app_ir.model_copy(deep=True)
     pk_remap: dict[tuple[str, str], Any] = {}
 
@@ -183,6 +195,7 @@ def _sanitize_legacy_app_for_pool(app_ir: AppIR, world_ir: WorldIR, *, seed: int
                         val_s,
                         existing_vals,
                         seed + tbl_idx * 41 + r_idx * 7,
+                        world_ir=world_ir,
                     )
                     existing_vals.add(cleaned.lower())
                     row[col_name] = cleaned

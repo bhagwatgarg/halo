@@ -417,6 +417,15 @@ class AppIR(_StrictModel):
     endpoints: list[EndpointIR] = Field(min_length=1)
 
 
+class WorldLexiconIR(_StrictModel):
+    """Optional domain-native vocabulary generated per world for row expansion and perturbations."""
+
+    record_titles: list[str] = Field(default_factory=list)
+    row_modifiers: list[str] = Field(default_factory=list)
+    qualifier_pairs: list[tuple[str, str]] = Field(default_factory=list)
+    missing_capabilities: list[str] = Field(default_factory=list)
+
+
 class WorldIR(_StrictModel):
     """Top-level compiled world specification with frozen clock and surface diversity profile."""
 
@@ -433,6 +442,12 @@ class WorldIR(_StrictModel):
     naming_style: NamingStyle
     id_style: IdStyle
     apps: list[AppIR] = Field(min_length=1)
+    world_lexicon: WorldLexiconIR = Field(default_factory=WorldLexiconIR)
+
+    @field_validator("world_lexicon", mode="before")
+    @classmethod
+    def _coerce_none_world_lexicon(cls, value: Any) -> Any:
+        return {} if value is None else value
 
     @field_validator("world_now")
     @classmethod

@@ -1,5 +1,6 @@
 """Tests for all 6 DB/ID/label/prompt anti-leak fixes and hard LeakLinter gates."""
 
+import dataclasses
 import json
 import re
 
@@ -34,6 +35,7 @@ from projects.appworld_ul.compiler.schema import (
     TaskPlanIR,
     TransitionRule,
     WorldIR,
+    WorldLexiconIR,
 )
 from projects.appworld_ul.compiler.workflows import compile_task_plan
 from projects.appworld_ul.tests.fixtures.reference_worlds import build_deskops_studio_world, compile_reference_suite
@@ -542,21 +544,32 @@ def test_u1_entity_collision_pools_and_seed_flipping() -> None:
         assert run_proof_gate(cand).passed
         assert lint_compiled_task(cand, rerun_oracle=True).ok
         winning_tags_rec.append(win_tag)
-    assert len(set(winning_tags_rec)) >= 4
-    # Same pair index at seed=0 vs seed=6 must flip winner vs sibling
-    t_s0 = apply_perturbations(base_desk, ("U1_db_entity_collision",), seed=0)
-    t_s6 = apply_perturbations(base_desk, ("U1_db_entity_collision",), seed=6)
-    assert t_s0.forbidden_leak_tokens[0] == t_s6.forbidden_leak_tokens[1]
-    assert t_s0.forbidden_leak_tokens[1] == t_s6.forbidden_leak_tokens[0]
+    assert len(set(winning_tags_rec)) >= 6
+    # Winner vs sibling flipping when world_lexicon provides qualifier_pairs
+    lex_desk_world = base_desk.world_ir.model_copy(
+        update={
+            "world_lexicon": WorldLexiconIR(
+                qualifier_pairs=[
+                    ("West Wing", "East Wing"),
+                    ("Main", "Annex"),
+                    ("Building A", "Building B"),
+                    ("North Bay", "South Bay"),
+                ]
+            )
+        }
+    )
+    lex_base_desk = dataclasses.replace(base_desk, world_ir=lex_desk_world)
+    t_s0 = apply_perturbations(lex_base_desk, ("U1_db_entity_collision",), seed=0)
+    t_s4 = apply_perturbations(lex_base_desk, ("U1_db_entity_collision",), seed=4)
+    assert t_s0.forbidden_leak_tokens[0] == t_s4.forbidden_leak_tokens[1]
+    assert t_s0.forbidden_leak_tokens[1] == t_s4.forbidden_leak_tokens[0]
 
     base_person = compile_task_plan(_make_person_world(), _make_person_plan())
     win_tags_person: list[str] = []
     for seed in range(6):
         cand = _finalize_with_offline_llm(apply_perturbations(base_person, ("U1_db_entity_collision",), seed=seed))
-        assert any(
-            q in cand.forbidden_leak_tokens[0]
-            for q in ("Office", "Desk", "Morning", "Evening", "Team", "Lead", "Backup", "Floor")
-        )
+        assert cand.forbidden_leak_tokens[0] != cand.forbidden_leak_tokens[1]
+        assert cand.forbidden_leak_tokens[0].isascii()
         assert run_proof_gate(cand).passed
         assert lint_compiled_task(cand, rerun_oracle=True).ok
         win_tags_person.append(cand.forbidden_leak_tokens[0])
@@ -576,12 +589,25 @@ def test_u2_partial_ref_non_person_person_flipping_and_prompt_gate() -> None:
         assert run_proof_gate(cand).passed
         assert lint_compiled_task(cand, rerun_oracle=True).ok
         non_person_wins.append(cand.forbidden_leak_tokens[0])
-    assert len(set(non_person_wins)) >= 4
-    # Same pair at seed=0 and seed=6 flips winner vs sibling
-    u2_s0 = apply_perturbations(base_plan, ("U2_cross_app_partial_ref",), seed=0)
-    u2_s6 = apply_perturbations(base_plan, ("U2_cross_app_partial_ref",), seed=6)
-    assert u2_s0.forbidden_leak_tokens[0] == u2_s6.forbidden_leak_tokens[1]
-    assert u2_s0.forbidden_leak_tokens[1] == u2_s6.forbidden_leak_tokens[0]
+    assert len(set(non_person_wins)) >= 6
+    # Same pair flips winner vs sibling when world_lexicon supplies qualifier_pairs
+    lex_plan_world = base_plan.world_ir.model_copy(
+        update={
+            "world_lexicon": WorldLexiconIR(
+                qualifier_pairs=[
+                    ("Core", "Partner"),
+                    ("Direct", "Channel"),
+                    ("Primary", "Regional"),
+                    ("North", "South"),
+                ]
+            )
+        }
+    )
+    lex_base_plan = dataclasses.replace(base_plan, world_ir=lex_plan_world)
+    u2_s0 = apply_perturbations(lex_base_plan, ("U2_cross_app_partial_ref",), seed=0)
+    u2_s4 = apply_perturbations(lex_base_plan, ("U2_cross_app_partial_ref",), seed=4)
+    assert u2_s0.forbidden_leak_tokens[0] == u2_s4.forbidden_leak_tokens[1]
+    assert u2_s0.forbidden_leak_tokens[1] == u2_s4.forbidden_leak_tokens[0]
 
     # 2. Person label column (buyer_name="Elena Foster"): uses neutral surname pairs, never Lin/Rivera
     base_person = compile_task_plan(_make_person_world(), _make_person_plan())

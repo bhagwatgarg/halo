@@ -11,6 +11,15 @@ from typing import Any
 from pydantic import ValidationError
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, validate_world_ir
+from projects.appworld_ul.compiler.fake_data import (
+    fake_email,
+    fake_org_identity,
+    fake_person_name,
+    is_safe_synthetic_text,
+    strip_trailing_parenthetical,
+    to_ascii_slug,
+    to_ascii_text,
+)
 from projects.appworld_ul.compiler.linter import lint_compiled_task
 from projects.appworld_ul.compiler.perturbations import (
     PerturbationConflictError,
@@ -296,102 +305,6 @@ def _summarize_world_for_planner(world_ir: WorldIR) -> dict[str, Any]:
     }
 
 
-_PERSONA_FIRST_NAMES: tuple[str, ...] = (
-    "Amina",
-    "Mateo",
-    "Sora",
-    "Lydia",
-    "Rohan",
-    "Tessa",
-    "Henrik",
-    "Celine",
-    "Tariq",
-    "Noor",
-    "Gideon",
-    "Mei",
-    "Rafael",
-    "Ingrid",
-    "Darius",
-    "Klara",
-    "Samir",
-    "Fiona",
-    "Kenzo",
-    "Paloma",
-    "Bram",
-    "Yuna",
-    "Caleb",
-    "Zara",
-    "Jonas",
-    "Leila",
-    "Victor",
-    "Hana",
-    "Elias",
-    "Maren",
-    "Idris",
-    "Nadia",
-)
-_PERSONA_LAST_NAMES: tuple[str, ...] = (
-    "Alvarez",
-    "Okafor",
-    "Lindqvist",
-    "Kulkarni",
-    "Takahashi",
-    "Mercer",
-    "Haddad",
-    "Sorensen",
-    "Castellanos",
-    "Bhatia",
-    "Morin",
-    "Delgado",
-    "Kowalski",
-    "Mensah",
-    "Nakashima",
-    "Ferraro",
-    "Petrov",
-    "Subramanian",
-    "Vandenberg",
-    "Cardenas",
-    "Albrecht",
-    "Choudhary",
-    "Solberg",
-    "Ribeiro",
-    "Keller",
-    "Barakat",
-    "Fujimoto",
-    "Gallagher",
-    "Novak",
-    "Osei",
-    "Montoya",
-    "Bauer",
-)
-_ORG_ROOTS: tuple[str, ...] = (
-    "harbor",
-    "cedar",
-    "meridian",
-    "cobalt",
-    "linden",
-    "solstice",
-    "granite",
-    "meadow",
-    "kestrel",
-    "vernal",
-    "beacon",
-    "redwood",
-    "cypress",
-    "canopy",
-    "summit",
-    "quarry",
-    "alder",
-    "mosaic",
-    "cascade",
-    "terrace",
-    "horizon",
-    "bridgeway",
-    "riverbend",
-    "crestline",
-)
-_ORG_SUFFIXES: tuple[str, ...] = ("ops", "works", "hub", "co", "labs", "services", "group", "network")
-_ORG_TLDS: tuple[str, ...] = ("org", "io", "net", "co")
 _TZ_CHOICES: tuple[tuple[str, int], ...] = (
     ("America/Chicago", -5),
     ("America/Denver", -6),
@@ -407,17 +320,15 @@ _TZ_CHOICES: tuple[tuple[str, int], ...] = (
 
 
 def generate_world_persona(seed: int, domain_hint: str = "") -> dict[str, Any]:
-    """Generate a deterministic, non-cliché owner persona, organization domain, and world_now clock."""
-    rng = random.Random(seed * 7919 + sum(ord(c) for c in domain_hint))
-    first = rng.choice(_PERSONA_FIRST_NAMES)
-    last = rng.choice(_PERSONA_LAST_NAMES)
-    org_root = rng.choice(_ORG_ROOTS)
-    org_suffix = rng.choice(_ORG_SUFFIXES)
-    tld = rng.choice(_ORG_TLDS)
+    """Generate a deterministic, multi-locale owner persona, organization domain, and world_now clock."""
+    persona_seed = seed * 7919 + sum(ord(c) for c in domain_hint)
+    rng = random.Random(persona_seed)
+    full_name = fake_person_name(persona_seed)
+    parts = full_name.split()
+    first, last = parts[0], parts[-1]
+    org_display, _org_slug, email_domain = fake_org_identity(persona_seed + 17)
     tz_name, tz_hours = rng.choice(_TZ_CHOICES)
 
-    org_slug = f"{org_root}{org_suffix}"
-    org_display = f"{org_root.capitalize()} {org_suffix.capitalize()}"
     domain_clean = re.sub(r"[^a-z0-9]+", "_", domain_hint.lower()).strip("_") or "operations"
     role_words = [w for w in domain_clean.split("_") if w]
     role_stem = " ".join(w.capitalize() for w in role_words[:3]) if role_words else "Operations"
@@ -427,19 +338,76 @@ def generate_world_persona(seed: int, domain_hint: str = "") -> dict[str, Any]:
     offset_mins = rng.randint(0, 10) * 35 + rng.randint(0, 29)
     world_now = (base_dt + timedelta(days=offset_days, minutes=offset_mins)).isoformat()
 
-    handle = re.sub(r"[^a-z0-9]", "", f"{first[0]}{last}".lower())
-    email = f"{first.lower()}.{last.lower()}@{org_slug}.{tld}"
+    handle = to_ascii_slug(f"{first[0]}{last}") or "operator"
+    email = fake_email(full_name, email_domain)
     return {
         "organization": org_display,
-        "email_domain": f"{org_slug}.{tld}",
+        "email_domain": email_domain,
         "world_now": world_now,
         "owner_profile": {
-            "name": f"{first} {last}",
+            "name": full_name,
             "email": email,
             "handle": handle,
             "role": f"{role_stem} Coordinator",
             "timezone": tz_name,
         },
+    }
+
+
+def normalize_world_lexicon(raw: Any) -> dict[str, Any]:
+    """Sanitize and normalize optional ``world_lexicon`` output from Call 1 into a strict WorldLexiconIR dict."""
+    if not isinstance(raw, dict):
+        return {"record_titles": [], "row_modifiers": [], "qualifier_pairs": [], "missing_capabilities": []}
+
+    def _clean_list(items: Any, *, max_items: int, strip_parens: bool = False, snake: bool = False) -> list[str]:
+        if not isinstance(items, (list, tuple)):
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            raw_text = to_ascii_text(item)
+            if not raw_text or not is_safe_synthetic_text(raw_text):
+                continue
+            text = strip_trailing_parenthetical(raw_text).strip("()[] ") if strip_parens else raw_text
+            if snake:
+                text = to_ascii_slug(text, sep="_")
+            if not text or not is_safe_synthetic_text(text):
+                continue
+            key = text.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+            if len(out) >= max_items:
+                break
+        return out
+
+    pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    raw_pairs = raw.get("qualifier_pairs")
+    if isinstance(raw_pairs, (list, tuple)):
+        for entry in raw_pairs:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                continue
+            a = strip_trailing_parenthetical(to_ascii_text(entry[0])).strip("()[] ")
+            b = strip_trailing_parenthetical(to_ascii_text(entry[1])).strip("()[] ")
+            if not a or not b or a.lower() == b.lower():
+                continue
+            if not (is_safe_synthetic_text(a) and is_safe_synthetic_text(b)):
+                continue
+            key = (a.lower(), b.lower())
+            if key in seen_pairs or (key[1], key[0]) in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            pairs.append((a, b))
+            if len(pairs) >= 12:
+                break
+
+    return {
+        "record_titles": _clean_list(raw.get("record_titles"), max_items=16, strip_parens=True),
+        "row_modifiers": _clean_list(raw.get("row_modifiers"), max_items=16, strip_parens=True),
+        "qualifier_pairs": pairs,
+        "missing_capabilities": _clean_list(raw.get("missing_capabilities"), max_items=8, snake=True),
     }
 
 
@@ -460,7 +428,9 @@ _WORLD_IR_SYSTEM_MSG = (
     "Exact WorldIR fields:\n"
     "  schema_version='v2', world_id, domain, domain_tags (list[str]), world_now (ISO-8601 with tz offset matching world_persona.world_now), "
     "owner_profile (copy world_persona.owner_profile {name, email, handle, role, timezone}), response_dialect, error_dialect, api_messiness, page_size (int in [3,5,8,10]), "
-    "naming_style ('snake_case'|'camelCase'), id_style ('prefixed'|'numeric'|'slug'), apps (3 compact AppIR items).\n"
+    "naming_style ('snake_case'|'camelCase'), id_style ('prefixed'|'numeric'|'slug'), apps (3 compact AppIR items), "
+    "world_lexicon ({record_titles: ~12 domain-authentic record titles, row_modifiers: ~10 domain-authentic branch/tier/location/shift modifiers, "
+    "qualifier_pairs: ~6 contrasting [a, b] 2-tuples for disambiguation, missing_capabilities: ~4 plausible domain-native snake_case missing capability verbs/prefixes}).\n"
     "Exact AppIR fields: {name, description, domain_tags, requires_login (bool), tables (1-2 concise tables/app), state_machines, endpoints (<= 6 if 1 table, <= 8 if 2 tables)}.\n"
     "Exact ColumnIR: {name, col_type ('str'|'int'|'float'|'bool'|'datetime'|'enum'), nullable (bool), enum_values ([] unless enum; NEVER null), foreign_key (null or 'table.col'|'app.table.col'), default}.\n"
     "Exact TableIR: {name, primary_key, columns (5-7 concise columns), owner_column ('owner_email' MUST be in columns, or null), prose_columns ([] unless world_features.require_prose_embedded), prose_embedded_fields ([] unless world_features.require_prose_embedded), prose_target_column (null unless prose_columns non-empty), seed_rows (3 compact rows)}.\n"
@@ -718,6 +688,8 @@ def generate_world_ir(
                 json_mode=True,
             )
             raw_dict = extract_json_dict(raw_text)
+            if "world_lexicon" in raw_dict:
+                raw_dict["world_lexicon"] = normalize_world_lexicon(raw_dict.get("world_lexicon"))
             world_ir = WorldIR.model_validate(raw_dict)
             if funnel is not None:
                 funnel.worlds_schema_valid += 1

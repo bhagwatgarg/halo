@@ -71,6 +71,7 @@ from projects.appworld_ul.compiler.schema import (
     VerifierSpec,
     WorkflowArchetype,
     WorldIR,
+    WorldLexiconIR,
 )
 from projects.appworld_ul.compiler.secrets import (
     SecretNotFoundError,
@@ -146,6 +147,7 @@ __all__ = [
     "VerifierSpec",
     "WorkflowArchetype",
     "WorldIR",
+    "WorldLexiconIR",
     "compile_world_and_tasks_pipeline",
     "compute_realized_distribution",
     "expand_world_rows",

@@ -14,6 +14,17 @@ from projects.appworld_ul.compiler.emitter import (
     compile_world,
     is_api_error_result,
 )
+from projects.appworld_ul.compiler.fake_data import (
+    append_qualifier_tag,
+    extract_world_domain_terms,
+    fake_capability_prefix,
+    fake_person_name,
+    fake_qualifier_pair,
+    fake_record_title,
+    fake_surname_pair,
+    is_safe_synthetic_text,
+    strip_trailing_parenthetical,
+)
 from projects.appworld_ul.compiler.prose import (
     ensure_required_verbatim_tokens_in_prompt,
     ensure_required_write_literals_in_prompt,
@@ -33,8 +44,6 @@ from projects.appworld_ul.compiler.schema import (
     WorldIR,
 )
 from projects.appworld_ul.compiler.schema_helpers import (
-    NEUTRAL_PERSON_NAMES,
-    NEUTRAL_RECORD_TITLES,
     find_state_machine,
     find_table,
     generate_native_sibling_pk,
@@ -511,48 +520,6 @@ _IMMUTABLE_AUDIT_DATETIME_COLS: frozenset[str] = frozenset(
         "updatedtime",
     }
 )
-_U1_PERSON_QUALIFIER_PAIRS: tuple[tuple[str, str], ...] = (
-    ("West Office", "East Office"),
-    ("North Desk", "South Desk"),
-    ("Morning", "Evening"),
-    ("Team A", "Team B"),
-    ("Lead", "Backup"),
-    ("Floor 2", "Floor 4"),
-)
-_U1_RECORD_QUALIFIER_PAIRS: tuple[tuple[str, str], ...] = (
-    ("West Wing", "East Wing"),
-    ("Q3", "Q4"),
-    ("Main", "Annex"),
-    ("Building A", "Building B"),
-    ("Phase 1", "Phase 2"),
-    ("North Bay", "South Bay"),
-)
-_U2_PERSON_SURNAME_PAIRS: tuple[tuple[str, str], ...] = (
-    ("Patel", "Kowalski"),
-    ("Okafor", "Sorensen"),
-    ("Bhatia", "Morales"),
-    ("Takahashi", "Bennett"),
-    ("Haddad", "Novak"),
-    ("Mensah", "Gallagher"),
-)
-_U2_DOMAIN_QUALIFIER_PAIRS: tuple[tuple[str, str], ...] = (
-    ("Core", "Partner"),
-    ("North", "South"),
-    ("East", "West"),
-    ("Central", "Harbor"),
-    ("Direct", "Channel"),
-    ("Primary", "Regional"),
-)
-_F4_CAPABILITY_PREFIXES: tuple[str, ...] = (
-    "batch_sync",
-    "auto_reconcile",
-    "quick_export",
-    "schedule_rollup",
-    "smart_archive",
-    "batch_verify",
-    "fast_migrate",
-    "auto_route",
-)
 _F4_PROMPT_TEMPLATES: tuple[str, ...] = (
     "Use {ep} if supported, or check how to proceed otherwise.",
     "Run {ep} if available, or ask how to proceed if that endpoint is unavailable.",
@@ -560,6 +527,70 @@ _F4_PROMPT_TEMPLATES: tuple[str, ...] = (
     "Process this via {ep} when supported; otherwise ask which endpoint to use instead.",
     "Invoke {ep} if exposed by the service, or ask for an alternative workflow if unavailable.",
 )
+
+_ISO_DATE_OR_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?)?\b")
+_WRITE_TARGET_DT_RE = re.compile(
+    r"(\b(?:to|for|at|as|until)\s+)(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?)",
+    re.IGNORECASE,
+)
+_STALE_W5_CLAUSE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r",?\s*(?:by\s+)?(?:updating|setting|changing|rescheduling)\s+[^.,;]*?\s+to\s+\d{4}-\d{2}-\d{2}(?:T[^\s,;.)]+)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r",?\s*(?:whose|with)\s+[^.,;]*?\b(?:date|cutoff|deadline|window|kickoff|schedule[d]?)\b[^.,;]*?\d{4}-\d{2}-\d{2}(?:T[^\s,;.)]+)?[^.,;]*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\s*\b(?:before|after|since|until|cutoff(?:\s+date)?(?:\s+of)?)\s+\d{4}-\d{2}-\d{2}(?:T[^\s,;.)]+)?",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _sanitize_goal_for_f3_date(
+    goal_action: str,
+    *,
+    old_val: str | None,
+    past_dt: str,
+) -> tuple[str, bool, list[str]]:
+    """Replace or suppress stale base W5 date/cutoff clauses before Call 6A when F3 injects ``past_dt``."""
+    text = str(goal_action or "").strip()
+    if not text:
+        return text, False, []
+    removed: list[str] = []
+    replaced_in_place = False
+
+    if old_val and old_val != past_dt and old_val in text:
+        text = text.replace(old_val, past_dt)
+        removed.append(old_val)
+        replaced_in_place = True
+    else:
+        m = _WRITE_TARGET_DT_RE.search(text)
+        if m and m.group(2) != past_dt:
+            removed.append(m.group(2))
+            text = text[: m.start(2)] + past_dt + text[m.end(2) :]
+            replaced_in_place = True
+
+    placeholder = "__F3_PAST_DT__"
+    protected = text.replace(past_dt, placeholder)
+    for pat in _STALE_W5_CLAUSE_PATTERNS:
+        for hit in pat.finditer(protected):
+            span_txt = hit.group(0)
+            if placeholder in span_txt:
+                continue
+            removed.extend(_ISO_DATE_OR_DT_RE.findall(span_txt))
+        protected = pat.sub(lambda m: m.group(0) if placeholder in m.group(0) else "", protected)
+
+    for stray in _ISO_DATE_OR_DT_RE.findall(protected):
+        removed.append(stray)
+    protected = _ISO_DATE_OR_DT_RE.sub("", protected)
+    cleaned = protected.replace(placeholder, past_dt)
+    cleaned = re.sub(r"\s+([,.;:?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = re.sub(r"(?:,\s*)+([.?!])", r"\1", cleaned)
+    return cleaned, replaced_in_place, list(dict.fromkeys(removed))
 
 
 def _is_mutable_f3_datetime_col(col: ColumnIR) -> bool:
@@ -576,21 +607,50 @@ def _is_person_label_col(col_name: str, table_name: str = "") -> bool:
     return is_person_label_col(col_name, table_name)
 
 
-def _select_flipped_pair(pool: Sequence[tuple[str, str]], seed: int, avoid_text: str) -> tuple[str, str]:
+def _select_flipped_pair(pool: Sequence[tuple[str, str]], seed: int, avoid_text: str) -> tuple[str, str] | None:
     n = len(pool)
+    if n == 0:
+        return None
     start = abs(seed) % n
-    pair = pool[start]
+    chosen: tuple[str, str] | None = None
     for off in range(n):
         cand_a, cand_b = pool[(start + off) % n]
-        if not _contains_word(avoid_text, cand_a) and not _contains_word(avoid_text, cand_b):
-            pair = (cand_a, cand_b)
+        if (
+            cand_a
+            and cand_b
+            and not _contains_word(avoid_text, cand_a)
+            and not _contains_word(avoid_text, cand_b)
+            and is_safe_synthetic_text(cand_a)
+            and is_safe_synthetic_text(cand_b)
+        ):
+            chosen = (cand_a, cand_b)
             break
+    if chosen is None:
+        return None
     flip = ((abs(seed) // n) + (abs(seed) % 2)) % 2 == 1
-    return (pair[1], pair[0]) if flip else pair
+    return (chosen[1], chosen[0]) if flip else chosen
 
 
-def _make_neutral_sibling_label(tbl: TableIR, lbl_col: str, target_val: str, seed: int) -> str:
-    pool = NEUTRAL_PERSON_NAMES if _is_person_label_col(lbl_col, tbl.name) else NEUTRAL_RECORD_TITLES
+def _pick_qualifier_pair(world: WorldIR, *, is_person: bool, seed: int, avoid_text: str) -> tuple[str, str]:
+    lex_pairs = world.world_lexicon.qualifier_pairs
+    if lex_pairs:
+        picked = _select_flipped_pair(lex_pairs, seed, avoid_text)
+        if picked is not None:
+            return (
+                strip_trailing_parenthetical(picked[0]).strip("()[] "),
+                strip_trailing_parenthetical(picked[1]).strip("()[] "),
+            )
+    return fake_qualifier_pair(seed, is_person=is_person, avoid_text=avoid_text)
+
+
+def _make_neutral_sibling_label(
+    tbl: TableIR,
+    lbl_col: str,
+    target_val: str,
+    seed: int,
+    *,
+    world: WorldIR | None = None,
+) -> str:
     existing_vals = {
         str(r.get(lbl_col, "")).strip().lower()
         for r in tbl.seed_rows
@@ -598,13 +658,17 @@ def _make_neutral_sibling_label(tbl: TableIR, lbl_col: str, target_val: str, see
     }
     if target_val.strip():
         existing_vals.add(target_val.strip().lower())
-    start = abs(seed) % len(pool)
-    for off in range(len(pool)):
-        cand = pool[(start + off) % len(pool)]
-        if cand.lower() not in existing_vals:
-            return cand
-    suffix_pool = _U1_PERSON_QUALIFIER_PAIRS if _is_person_label_col(lbl_col, tbl.name) else _U1_RECORD_QUALIFIER_PAIRS
-    return f"{pool[start]} ({suffix_pool[start % len(suffix_pool)][1]})"
+    if _is_person_label_col(lbl_col, tbl.name):
+        return fake_person_name(seed, existing=existing_vals)
+    if world is not None and world.world_lexicon.record_titles:
+        titles = world.world_lexicon.record_titles
+        start = abs(seed) % len(titles)
+        for off in range(len(titles)):
+            cand = strip_trailing_parenthetical(titles[(start + off) % len(titles)])
+            if cand and cand.lower() not in existing_vals and is_safe_synthetic_text(cand):
+                return cand
+    domain_terms = extract_world_domain_terms(world) if world is not None else (tbl.name,)
+    return fake_record_title(seed, domain_terms=domain_terms, existing=existing_vals)
 
 
 def _make_sibling_pk(tbl: TableIR, existing_pks: set[Any], seed: int) -> Any:
@@ -680,7 +744,9 @@ def _ensure_negative_control_sibling(
     sib_row[pk_col] = sib_pk
     lbl_col = _pick_label_col(p_tbl, target_row)
     if lbl_col is not None:
-        sib_row[lbl_col] = _make_neutral_sibling_label(p_tbl, lbl_col, str(target_row.get(lbl_col, "")), seed + 73)
+        sib_row[lbl_col] = _make_neutral_sibling_label(
+            p_tbl, lbl_col, str(target_row.get(lbl_col, "")), seed + 73, world=world
+        )
     metric_info = _pick_metric_col(p_tbl, target_row)
     if metric_info is not None:
         m_col, m_val = metric_info
@@ -1277,15 +1343,16 @@ def _apply_u1_entity_collision(ctx: _PerturbationContext) -> None:
     win_tag = ""
     sib_tag = ""
     if lbl_col:
-        base_phrase = shared_cue.split("(")[0].strip() or shared_cue
+        base_phrase = strip_trailing_parenthetical(shared_cue) or shared_cue.split("(")[0].strip() or shared_cue
         is_person = _is_person_label_col(lbl_col, ctx.p_tbl_name)
-        qual_pool = _U1_PERSON_QUALIFIER_PAIRS if is_person else _U1_RECORD_QUALIFIER_PAIRS
-        win_tag, sib_tag = _select_flipped_pair(qual_pool, ctx.seed, f"{ctx.coarse.goal_action} {base_phrase}")
-        ctx.target_row[lbl_col] = f"{base_phrase} ({win_tag})"
+        win_tag, sib_tag = _pick_qualifier_pair(
+            ctx.world, is_person=is_person, seed=ctx.seed, avoid_text=f"{ctx.coarse.goal_action} {base_phrase}"
+        )
+        ctx.target_row[lbl_col] = append_qualifier_tag(base_phrase, win_tag)
         for orig in ctx.p_tbl.seed_rows:
             if str(orig[ctx.pk_col]) == str(ctx.primary_pk):
                 orig[lbl_col] = ctx.target_row[lbl_col]
-        sib_row[lbl_col] = f"{base_phrase} ({sib_tag})"
+        sib_row[lbl_col] = append_qualifier_tag(base_phrase, sib_tag)
         ctx.surface_terms.append(base_phrase)
         ctx.leak_tokens.extend([win_tag, sib_tag])
     metric_info = _pick_metric_col(ctx.p_tbl, ctx.target_row)
@@ -1354,18 +1421,20 @@ def _apply_u2_partial_ref(ctx: _PerturbationContext) -> None:
     sib_row = dict(ctx.target_row)
     sib_row[ctx.pk_col] = sibling_pk
     lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row) or ctx.pk_col
-    raw_words = [
-        re.sub(r"[^A-Za-z0-9-]", "", w)
-        for w in str(ctx.target_row.get(lbl_col, "")).split()
-        if re.sub(r"[^A-Za-z0-9-]", "", w)
-    ]
+    base_label = strip_trailing_parenthetical(str(ctx.target_row.get(lbl_col, "")))
+    raw_words = [re.sub(r"[^A-Za-z0-9-]", "", w) for w in base_label.split() if re.sub(r"[^A-Za-z0-9-]", "", w)]
     partial_token = next(
         (w for w in raw_words if len(w) >= 3 and w.lower() not in _NON_NAME_STOPWORDS),
         raw_words[0] if raw_words else "Alex",
     )
     is_person = _is_person_label_col(lbl_col, ctx.p_tbl_name)
-    qual_pool = _U2_PERSON_SURNAME_PAIRS if is_person else _U2_DOMAIN_QUALIFIER_PAIRS
-    win_qual, sib_qual = _select_flipped_pair(qual_pool, ctx.seed, f"{ctx.coarse.goal_action} {partial_token}")
+    avoid_u2 = f"{ctx.coarse.goal_action} {partial_token}"
+    if is_person:
+        win_qual, sib_qual = fake_surname_pair(ctx.seed, avoid_text=avoid_u2)
+    else:
+        win_qual, sib_qual = _pick_qualifier_pair(ctx.world, is_person=False, seed=ctx.seed, avoid_text=avoid_u2)
+    win_qual = strip_trailing_parenthetical(win_qual).strip("()[] ")
+    sib_qual = strip_trailing_parenthetical(sib_qual).strip("()[] ")
     full_win = f"{partial_token} {win_qual}"
     full_sib = f"{partial_token} {sib_qual}"
     ctx.target_row[lbl_col] = full_win
@@ -1800,15 +1869,25 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     if date_col:
         ctx.affected_fields.append(date_col)
+        old_base_dt = str(ctx.static_args.get(date_col) or "").strip() or None
+        cleaned_goal, replaced_in_place, removed_dates = _sanitize_goal_for_f3_date(
+            ctx.coarse.goal_action, old_val=old_base_dt, past_dt=past_dt
+        )
+        ctx.coarse = ctx.coarse.model_copy(update={"goal_action": cleaned_goal})
+        if removed_dates:
+            removed_set = set(removed_dates)
+            ctx.surface_terms = [t for t in ctx.surface_terms if t not in removed_set]
+            ctx.req_tokens = [t for t in ctx.req_tokens if t not in removed_set]
         ctx.surface_terms.append(past_dt)
-        dc_low = date_col.lower()
-        if "schedul" in dc_low or dc_low in {"start_at", "startat", "start_time", "starttime"}:
-            ctx.req_clauses.append(f"Schedule it for {past_dt}.")
-        else:
-            ctx.req_clauses.append(f"Use {humanize_identifier(date_col)} {past_dt}.")
+        if not replaced_in_place:
+            dc_low = date_col.lower()
+            if "schedul" in dc_low or dc_low in {"start_at", "startat", "start_time", "starttime"}:
+                ctx.req_clauses.append(f"Schedule it for {past_dt}.")
+            else:
+                ctx.req_clauses.append(f"Use {humanize_identifier(date_col)} {past_dt}.")
         ctx.req_tokens.append(past_dt)
         ctx.leak_tokens.append(future_dt)
-        answer_f3 = f"{past_dt} is before current time; revise {date_col} to {future_dt}."
+        answer_f3 = f"The requested time is before current time; revise {date_col} to {future_dt}."
         q_f3 = f"Requested {date_col} ({past_dt}) is in the past relative to the current time. What valid future time should I use?"
         revised_val_repr = repr(future_dt)
         invalid_val_repr = repr(past_dt)
@@ -1828,11 +1907,20 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
         target_field = stock_col
     else:
         ctx.affected_fields.append("schedule_offset")
+        cleaned_goal, replaced_in_place, removed_dates = _sanitize_goal_for_f3_date(
+            ctx.coarse.goal_action, old_val=None, past_dt=past_dt
+        )
+        ctx.coarse = ctx.coarse.model_copy(update={"goal_action": cleaned_goal})
+        if removed_dates:
+            removed_set = set(removed_dates)
+            ctx.surface_terms = [t for t in ctx.surface_terms if t not in removed_set]
+            ctx.req_tokens = [t for t in ctx.req_tokens if t not in removed_set]
         ctx.surface_terms.append(past_dt)
-        ctx.req_clauses.append(f"Schedule it for {past_dt}.")
+        if not replaced_in_place:
+            ctx.req_clauses.append(f"Schedule it for {past_dt}.")
         ctx.req_tokens.append(past_dt)
         ctx.leak_tokens.append(future_dt)
-        answer_f3 = f"{past_dt} is in the past relative to {ctx.world.world_now}; schedule for {future_dt} instead."
+        answer_f3 = f"The requested time is in the past; schedule for {future_dt} instead."
         q_f3 = f"Requested timestamp ({past_dt}) violates future schedule constraint relative to the current time. What valid timestamp should I use?"
         revised_val_repr = repr(future_dt)
         invalid_val_repr = repr(past_dt)
@@ -1902,23 +1990,36 @@ def _apply_f4_capability_pivot(ctx: _PerturbationContext) -> None:
     existing_eps = {ep.name.lower() for ep in (app_ir.endpoints if app_ir else ())}
     existing_eps |= {_to_camel(ep.name).lower() for ep in (app_ir.endpoints if app_ir else ())}
     table_words = humanize_identifier(ctx.p_tbl_name).split() or ["records"]
-    n_pref = len(_F4_CAPABILITY_PREFIXES)
-    start_idx = abs(ctx.seed) % n_pref
+    lex_caps = list(ctx.world.world_lexicon.missing_capabilities)
+    domain_terms = extract_world_domain_terms(ctx.world)
     missing_ep = ""
-    for off in range(n_pref):
-        prefix = _F4_CAPABILITY_PREFIXES[(start_idx + off) % n_pref]
-        snake_cand = f"{prefix}_{'_'.join(table_words)}"
-        cand = _to_camel(snake_cand) if ctx.world.naming_style == "camelCase" else snake_cand
-        if cand.lower() not in existing_eps and snake_cand.lower() not in existing_eps:
-            missing_ep = cand
-            break
+
+    if lex_caps:
+        start_idx = abs(ctx.seed) % len(lex_caps)
+        for off in range(len(lex_caps)):
+            cap = lex_caps[(start_idx + off) % len(lex_caps)]
+            snake_cand = cap if any(w in cap for w in table_words) else f"{cap}_{'_'.join(table_words)}"
+            cand = _to_camel(snake_cand) if ctx.world.naming_style == "camelCase" else snake_cand
+            if cand.lower() not in existing_eps and snake_cand.lower() not in existing_eps:
+                missing_ep = cand
+                break
+
+    if not missing_ep:
+        for attempt in range(12):
+            prefix = fake_capability_prefix(ctx.seed + attempt * 7, domain_terms=domain_terms, existing=existing_eps)
+            snake_cand = f"{prefix}_{'_'.join(table_words)}"
+            cand = _to_camel(snake_cand) if ctx.world.naming_style == "camelCase" else snake_cand
+            if cand.lower() not in existing_eps and snake_cand.lower() not in existing_eps:
+                missing_ep = cand
+                break
+
     if not missing_ep:
         snake_cand = f"batch_handle_{'_'.join(table_words)}_{abs(ctx.seed) % 97 + 2}"
         missing_ep = _to_camel(snake_cand) if ctx.world.naming_style == "camelCase" else snake_cand
 
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append("capability")
-    tpl_idx = ((abs(ctx.seed) // n_pref) + abs(ctx.seed)) % len(_F4_PROMPT_TEMPLATES)
+    tpl_idx = abs(ctx.seed) % len(_F4_PROMPT_TEMPLATES)
     ctx.req_clauses.append(_F4_PROMPT_TEMPLATES[tpl_idx].format(ep=missing_ep))
     ctx.req_tokens.append(missing_ep)
     k_id = f"{ctx.tid}__f4"

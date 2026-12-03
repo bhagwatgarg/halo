@@ -248,51 +248,6 @@ def resolve_blob_target_table(
 
 SIBLING_SLUG_SUFFIXES: tuple[str, ...] = ("-east", "-north", "-west", "-south", "-2", "-b", "-v2", "-main", "-ext")
 
-NEUTRAL_PERSON_NAMES: tuple[str, ...] = (
-    "Jordan Patel",
-    "Hannah Kim",
-    "Devon Brooks",
-    "Nadia Okafor",
-    "Omar Haddad",
-    "Klara Novak",
-    "Rohan Kulkarni",
-    "Tessa Lindqvist",
-    "Mateo Alvarez",
-    "Celine Morin",
-    "Samir Bhatia",
-    "Ingrid Solberg",
-    "Kenzo Takahashi",
-    "Paloma Delgado",
-    "Darius Mensah",
-    "Fiona Gallagher",
-)
-
-NEUTRAL_RECORD_TITLES: tuple[str, ...] = (
-    "Regional Dispatch",
-    "North Route",
-    "East Sector",
-    "Field Operations",
-    "Harbor Desk",
-    "Metro Corridor",
-    "Central Hub",
-    "West Allocation",
-    "Backup Schedule",
-    "Partner Ledger",
-    "Supply Transfer",
-    "Quarterly Review",
-)
-
-NEUTRAL_RECORD_QUALIFIERS: tuple[str, ...] = (
-    "East Wing",
-    "North Bay",
-    "Annex",
-    "Building B",
-    "West Sector",
-    "Main Hall",
-    "South Desk",
-    "Phase 2",
-)
-
 PERSON_LABEL_EXCLUDE_WORDS: frozenset[str] = frozenset(
     {
         "email",
