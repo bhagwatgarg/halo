@@ -269,6 +269,7 @@ def test_w5_f3_eliminates_double_contradictory_dates() -> None:
 
     # End-to-end W5 + F3 on clinic_ops_world (pick table with a mutable future datetime column & update endpoint)
     world = expand_world_rows(build_clinic_ops_world(), target_rows_range=(10, 12), seed=15)
+    world = hydrate_db_prose_6b(world, OfflineTemplateLLM())
     appt_app, appt_tbl, dt_col, upd_ep = next(
         (a, t, c.name, ep.name)
         for a in world.apps

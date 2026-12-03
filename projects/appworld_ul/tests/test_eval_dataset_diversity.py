@@ -180,6 +180,7 @@ def _build_synthetic_task(
     k_allowed: list[KnowledgePairSpec] | None = None,
     req_tokens: tuple[str, ...] = (),
     leak_tokens: tuple[str, ...] = (),
+    target_pk: str = "1",
 ) -> CompiledTaskSpec:
     app_n, tbl_n = world.apps[0].name, world.apps[0].tables[0].name
     arch = ALL_WORKFLOW_ARCHETYPES[archetype_idx % len(ALL_WORKFLOW_ARCHETYPES)]
@@ -196,7 +197,7 @@ def _build_synthetic_task(
             archetype=arch,
             primary_apps=(app_n,),
             target_table=tbl_n,
-            target_pk="1",
+            target_pk=target_pk,
             steps=[
                 PlanStepIR(step_id="s1", op="login", app=app_n),
                 PlanStepIR(step_id="s2", op="complete", params={"answer": None}, depends_on=("s1",)),
@@ -325,6 +326,7 @@ def test_mode_collapsed_static_pool_vs_diverse_faker_lexicon_batch() -> None:
         )
         tid = f"diverse_task_{i:02d}"
         is_f4 = i % 3 == 0
+        sorted_pks = sorted(int(r["rec_id"]) for r in world.apps[0].tables[0].seed_rows)
         diverse_tasks.append(
             _build_synthetic_task(
                 world,
@@ -339,6 +341,7 @@ def test_mode_collapsed_static_pool_vs_diverse_faker_lexicon_batch() -> None:
                 voice_style=("terse_slack", "direct_concise", "friendly_followup", "ops_ticket")[i % 4],
                 req_tokens=(cap_name,) if is_f4 else (),
                 k_allowed=_f4_k_allowed(tid, cap_name) if is_f4 else [],
+                target_pk=str(sorted_pks[(i * 4) % len(sorted_pks)]),
             )
         )
 

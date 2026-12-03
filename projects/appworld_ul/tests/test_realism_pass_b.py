@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,7 +15,9 @@ except ImportError:
     pa = None
 
 from projects.appworld_ul.compiler.axes import get_region_specs
-from projects.appworld_ul.compiler.linter import lint_compiled_task
+from projects.appworld_ul.compiler.consistency import validate_world_ir
+from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
+from projects.appworld_ul.compiler.linter import LintReport, _check_locked_db_columns, lint_compiled_task
 from projects.appworld_ul.compiler.llm_codegen import (
     _WORLD_IR_SYSTEM_MSG,
     _coarse_prompt_signature,
@@ -28,6 +31,7 @@ from projects.appworld_ul.compiler.perturbations import (
     build_counterfactual_twins,
     build_natural_target_hints,
 )
+from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
     OfflineTemplateLLM,
@@ -44,6 +48,7 @@ from projects.appworld_ul.compiler.runtime import compiled_spec_to_perturbed_tas
 from projects.appworld_ul.compiler.schema import (
     AppIR,
     CoarsePromptSpec,
+    CollectionMembershipSpec,
     ColumnIR,
     EndpointIR,
     OwnerProfileIR,
@@ -55,6 +60,7 @@ from projects.appworld_ul.compiler.schema import (
 )
 from projects.appworld_ul.compiler.workflows import compile_task_plan
 from projects.appworld_ul.scripts.eval_dataset_diversity import (
+    _compute_target_page_distribution,
     evaluate_dataset_diversity,
     format_markdown_report,
 )
@@ -1046,3 +1052,214 @@ def test_generate_world_ir_work_uses_domain_native_role_while_personal_keeps_fak
     assert personal_world.persona_card is not None
     assert personal_world.persona_card.occupation == "Ceramicist"
     assert personal_world.owner_profile.role == "Ceramicist"
+
+
+def test_pool_seed_and_sanitize_hydrates_bg_prose_and_linter_checks_borrowed_apps(tmp_path: Path) -> None:
+    target_world, target_plan = _make_two_app_world()
+    legacy_app = AppIR(
+        name="field_memos",
+        description="Operational dispatch memos and site handoff records",
+        domain_tags=("warehouse", "logistics"),
+        tables=[
+            TableIR(
+                name="memos",
+                primary_key="memo_id",
+                columns=[
+                    ColumnIR(name="memo_id", col_type="str"),
+                    ColumnIR(name="title", col_type="str"),
+                    ColumnIR(name="internal_ref", col_type="str"),
+                    ColumnIR(name="body", col_type="str"),
+                    ColumnIR(name="owner_email", col_type="str"),
+                ],
+                owner_column="owner_email",
+                prose_columns=("body",),
+                prose_embedded_fields=("internal_ref",),
+                prose_target_column="body",
+                seed_rows=[
+                    {
+                        "memo_id": "MEM-101",
+                        "title": "Dock Gate Inspection",
+                        "internal_ref": "REF-A1",
+                        "body": "Completed inspection for REF-A1 before morning shift.",
+                        "owner_email": "legacy@example.org",
+                    },
+                    {
+                        "memo_id": "MEM-102",
+                        "title": "Cold Storage Handoff",
+                        "internal_ref": "REF-A2",
+                        "body": "<FILL_BG_PROSE>",
+                        "owner_email": "legacy@example.org",
+                    },
+                ],
+            )
+        ],
+        endpoints=[
+            EndpointIR(name="list_memos", kind="list_paginated", description="List memos", table="memos"),
+            EndpointIR(name="get_memo", kind="get_by_id", description="Get memo", table="memos"),
+        ],
+    )
+    legacy_world = target_world.model_copy(
+        update={
+            "world_id": "legacy_memos_world",
+            "apps": [legacy_app],
+        }
+    )
+    (tmp_path / "legacy_memos.json").write_text(json.dumps({"world_ir": legacy_world.model_dump(mode="json")}))
+
+    pool = CompiledAppPool()
+    added = pool.seed_from_dir(tmp_path, target_rows_range=(10, 14), seed=7)
+    assert added == 1
+
+    borrowed = pool.select_distractors(target_world, count=1, seed=9, inject_decoy_record=True)
+    assert len(borrowed) == 1
+    b_tbl = borrowed[0].tables[0]
+    assert len(b_tbl.seed_rows) >= 10
+    for row in b_tbl.seed_rows:
+        for val in row.values():
+            if isinstance(val, str):
+                assert "<FILL_BG_PROSE>" not in val
+                assert "<FILL_PROSE>" not in val
+        assert str(row["internal_ref"]) in str(row["body"])
+
+    # Linter must verify borrowed distractor apps in task.world_ir even when post_6b_world_ir has native apps only
+    base_task = apply_perturbations(compile_task_plan(target_world, target_plan), (), seed=0)
+    mounted_ok = base_task.model_copy(
+        update={"world_ir": base_task.world_ir.model_copy(update={"apps": [*base_task.world_ir.apps, borrowed[0]]})}
+    )
+    rep_ok = lint_compiled_task(mounted_ok, post_6b_world_ir=target_world, rerun_oracle=False)
+    assert rep_ok.ok, rep_ok.issues
+
+    bad_borrowed = borrowed[0].model_copy(deep=True)
+    bad_borrowed.tables[0].seed_rows[0]["body"] = "<FILL_BG_PROSE>"
+    mounted_bad = base_task.model_copy(
+        update={"world_ir": base_task.world_ir.model_copy(update={"apps": [*base_task.world_ir.apps, bad_borrowed]})}
+    )
+    rep_bad = lint_compiled_task(mounted_bad, post_6b_world_ir=target_world, rerun_oracle=False)
+    codes = {i.code for i in rep_bad.issues}
+    assert "UNHYDRATED_PROSE_MARKER" in codes
+    assert "PROSE_EMBEDDED_FIELD_MISSING" in codes
+
+
+def test_locked_column_check_exempts_fill_prose_marker() -> None:
+    world, _ = _make_two_app_world()
+    pre_world = world.model_copy(deep=True)
+    # 'title' is NOT in prose_columns; row 0 has <FILL_PROSE> marker, row 1 has ordinary text
+    pre_world.apps[1].tables[0].seed_rows[0]["title"] = "<FILL_PROSE>"
+    orig_row1_title = pre_world.apps[1].tables[0].seed_rows[1]["title"]
+
+    post_ok = pre_world.model_copy(deep=True)
+    post_ok.apps[1].tables[0].seed_rows[0]["title"] = "Hydrated morning crate dispatch"
+    rep_ok = LintReport()
+    _check_locked_db_columns(pre_world, post_ok, rep_ok)
+    assert rep_ok.ok, rep_ok.issues
+
+    post_bad = post_ok.model_copy(deep=True)
+    post_bad.apps[1].tables[0].seed_rows[1]["title"] = f"{orig_row1_title} mutated"
+    rep_bad = LintReport()
+    _check_locked_db_columns(pre_world, post_bad, rep_bad)
+    assert any(i.code == "LOCKED_COLUMN_MUTATED" and ".title" in i.message for i in rep_bad.issues)
+
+
+def test_membership_fk_type_mismatch_caught_by_consistency_and_emitter() -> None:
+    base_world, _ = _make_two_app_world()
+    jury_app = AppIR(
+        name="county_jury_ops",
+        description="County jury panel scheduling and juror membership",
+        requires_login=False,
+        tables=[
+            TableIR(
+                name="panels",
+                primary_key="panel_id",
+                columns=[
+                    ColumnIR(name="panel_id", col_type="int"),
+                    ColumnIR(name="panel_label", col_type="str"),
+                ],
+                seed_rows=[{"panel_id": 1, "panel_label": "Civil Panel A"}],
+            ),
+            TableIR(
+                name="jurors",
+                primary_key="juror_id",
+                columns=[
+                    ColumnIR(name="juror_id", col_type="int"),
+                    ColumnIR(name="juror_name", col_type="str"),
+                ],
+                seed_rows=[{"juror_id": 10, "juror_name": "Astrid Lindqvist"}],
+            ),
+            TableIR(
+                name="panel_members",
+                primary_key="membership_id",
+                columns=[
+                    ColumnIR(name="membership_id", col_type="int"),
+                    ColumnIR(name="panel_id", col_type="int", foreign_key="panels.panel_id"),
+                    ColumnIR(name="juror_name", col_type="str"),
+                ],
+                seed_rows=[],
+            ),
+        ],
+        endpoints=[
+            EndpointIR(name="list_panels", kind="list_paginated", description="List panels", table="panels"),
+            EndpointIR(name="list_jurors", kind="list_paginated", description="List jurors", table="jurors"),
+            EndpointIR(
+                name="add_panel_member",
+                kind="collection_membership",
+                description="Add juror to panel",
+                membership_spec=CollectionMembershipSpec(
+                    table="panel_members",
+                    action="add",
+                    container_fk="panel_id",
+                    member_fk="juror_name",
+                    container_target_table="panels",
+                    member_target_table="jurors",
+                ),
+            ),
+        ],
+    )
+    bad_world = base_world.model_copy(update={"world_id": "jury_fk_mismatch", "apps": [jury_app]})
+
+    val_rep = validate_world_ir(bad_world, run_runtime_smoke=False)
+    assert any(i.code == "INVALID_MEMBERSHIP_SPEC" and "juror_name" in i.message for i in val_rep.issues), (
+        val_rep.issues
+    )
+
+    compiled = compile_world(bad_world)
+    try:
+        res = compiled.apps["county_jury_ops"].add_panel_member(panel_id=1, juror_name="Astrid Lindqvist")
+    except CompiledApiError as exc:
+        assert exc.code == "ERR_INVALID_FK_TYPE"
+    else:
+        assert is_api_error_result(res), f"Expected error response, got {res!r}"
+
+
+def test_target_page_distribution_uses_sqlite_pk_order() -> None:
+    shuffled_pks = [19, 3, 14, 1, 20, 7, 11, 2, 18, 6, 15, 4, 10, 8, 17, 5, 13, 9, 16, 12]
+    rec = {
+        "task_id": "t_page_order",
+        "ops": (),
+        "spec": {
+            "task_plan_ir": {
+                "target_table": "items",
+                "target_pk": "19",
+                "primary_apps": ["warehouse_ops"],
+            }
+        },
+        "world_ir": {
+            "page_size": 5,
+            "apps": [
+                {
+                    "name": "warehouse_ops",
+                    "page_size": 5,
+                    "tables": [
+                        {
+                            "name": "items",
+                            "primary_key": "item_id",
+                            "columns": [{"name": "item_id", "col_type": "int"}],
+                            "seed_rows": [{"item_id": pk} for pk in shuffled_pks],
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    dist = _compute_target_page_distribution([rec])
+    assert dist["counts"] == {"page_1": 0, "page_2": 0, "page_3_plus": 1}
+    assert dist["mean_page"] == 4.0

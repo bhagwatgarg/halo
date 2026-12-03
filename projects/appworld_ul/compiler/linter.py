@@ -126,7 +126,8 @@ def _check_locked_db_columns(
             for idx, (r_pre, r_post) in enumerate(zip(pre_tbl.seed_rows, post_tbl.seed_rows, strict=True)):
                 all_cols = set(r_pre.keys()) | set(r_post.keys())
                 for col in all_cols:
-                    if col in prose_cols or "<FILL_BG_PROSE>" in str(r_pre.get(col) or ""):
+                    pre_val_s = str(r_pre.get(col) or "")
+                    if col in prose_cols or "<FILL_PROSE>" in pre_val_s or "<FILL_BG_PROSE>" in pre_val_s:
                         continue
                     if r_pre.get(col) != r_post.get(col):
                         report.add(
@@ -158,6 +159,18 @@ def _check_prose_embedded_fields(world_ir: WorldIR, report: LintReport) -> None:
                         report.add(
                             "PROSE_EMBEDDED_FIELD_MISSING",
                             f"{app.name}.{tbl.name}[{idx}].{target_col} missing verbatim {ef}={val!r}.",
+                        )
+
+
+def _check_unhydrated_prose_markers(world_ir: WorldIR, report: LintReport) -> None:
+    for app in world_ir.apps:
+        for tbl in app.tables:
+            for idx, row in enumerate(tbl.seed_rows):
+                for col_name, val in row.items():
+                    if isinstance(val, str) and ("<FILL_PROSE>" in val or "<FILL_BG_PROSE>" in val):
+                        report.add(
+                            "UNHYDRATED_PROSE_MARKER",
+                            f"{app.name}.{tbl.name}[{idx}].{col_name} still contains an unhydrated prose marker.",
                         )
 
 
@@ -261,7 +274,23 @@ def lint_compiled_task(
     if pre_6b_world_ir is not None and post_6b_world_ir is not None:
         _check_locked_db_columns(pre_6b_world_ir, post_6b_world_ir, report)
 
-    _check_prose_embedded_fields(post_6b_world_ir or task.world_ir, report)
+    _check_prose_embedded_fields(task.world_ir, report)
+    _check_unhydrated_prose_markers(task.world_ir, report)
+    if post_6b_world_ir is not None and post_6b_world_ir is not task.world_ir:
+        task_tables = {(app.name, tbl.name): tbl.seed_rows for app in task.world_ir.apps for tbl in app.tables}
+        extra_apps = []
+        for app in post_6b_world_ir.apps:
+            extra_tbls = [
+                tbl
+                for tbl in app.tables
+                if (app.name, tbl.name) not in task_tables or task_tables[(app.name, tbl.name)] != tbl.seed_rows
+            ]
+            if extra_tbls:
+                extra_apps.append(app.model_copy(update={"tables": extra_tbls}))
+        if extra_apps:
+            extra_world = post_6b_world_ir.model_copy(update={"apps": extra_apps})
+            _check_prose_embedded_fields(extra_world, report)
+            _check_unhydrated_prose_markers(extra_world, report)
 
     prompt = (task.prompt or "").strip()
     if not prompt:

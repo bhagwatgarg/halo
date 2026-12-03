@@ -32,6 +32,7 @@ from projects.appworld_ul.compiler.schema_helpers import (
     parse_foreign_key_ref,
     parse_iso_datetime,
     resolve_blob_target_table,
+    resolve_membership_fk_target,
     resolve_membership_target_ref,
     resolve_table_ref,
     validator_capacity_column,
@@ -717,6 +718,7 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
     for sm in app.state_machines:
         sms_by_table[sm.table].append(sm)
     tables_by_name = {t.name: t for t in app.tables}
+    tmap = build_table_map(world_ir)
     eps_seen: set[str] = set()
     table_backed_kinds = {
         "list_paginated",
@@ -786,6 +788,33 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
                                     f"{path}.membership_spec",
                                     f"membership_spec target table {target_ref!r} must resolve to another existing table (not {ms.table!r}).",
                                 )
+                    for fk_name, target_ref in (
+                        (ms.container_fk, ms.container_target_table),
+                        (ms.member_fk, ms.member_target_table),
+                    ):
+                        if fk_name in col_map:
+                            fk_target = resolve_membership_fk_target(
+                                world_ir,
+                                app.name,
+                                col_map[fk_name],
+                                target_ref,
+                                table_map=tmap,
+                            )
+                            if fk_target is not None:
+                                t_app, t_tbl, t_col = fk_target
+                                target_tbl_ir = tmap.get((t_app, t_tbl))
+                                target_col_ir = (
+                                    next((c for c in target_tbl_ir.columns if c.name == t_col), None)
+                                    if target_tbl_ir is not None
+                                    else None
+                                )
+                                if target_col_ir is not None and col_map[fk_name].col_type != target_col_ir.col_type:
+                                    report.add(
+                                        "INVALID_MEMBERSHIP_SPEC",
+                                        f"{path}.membership_spec",
+                                        f"membership_spec FK {fk_name!r} ({col_map[fk_name].col_type}) does not match "
+                                        f"target {t_app}.{t_tbl}.{t_col} ({target_col_ir.col_type}).",
+                                    )
                     if ms.action == "add":
                         auto_filled = membership_auto_filled_columns(tbl, ms)
                         for c in tbl.columns:

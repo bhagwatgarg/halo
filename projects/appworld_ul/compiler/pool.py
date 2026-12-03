@@ -20,6 +20,7 @@ from projects.appworld_ul.compiler.fake_data import (
     is_safe_synthetic_text,
     strip_trailing_parenthetical,
 )
+from projects.appworld_ul.compiler.prose import OfflineTemplateLLM, hydrate_db_prose_6b
 from projects.appworld_ul.compiler.schema import AppIR, TableIR, WorldIR
 from projects.appworld_ul.compiler.schema_helpers import (
     contains_purpose_leak,
@@ -42,7 +43,9 @@ def _sync_table_prose_embedded(tbl: TableIR) -> None:
     if not target_col:
         return
     for row in tbl.seed_rows:
-        prose_val = str(row.get(target_col) or "").replace("<FILL_PROSE>", "").strip()
+        raw_prose = str(row.get(target_col) or "")
+        had_marker = "<FILL_PROSE>" in raw_prose or "<FILL_BG_PROSE>" in raw_prose
+        prose_val = raw_prose.replace("<FILL_PROSE>", "").replace("<FILL_BG_PROSE>", "").strip()
         additions: list[str] = []
         for ef in tbl.prose_embedded_fields:
             val = row.get(ef)
@@ -50,7 +53,7 @@ def _sync_table_prose_embedded(tbl: TableIR) -> None:
                 continue
             if str(val) not in prose_val:
                 additions.append(f"{ef}: {val}.")
-        if additions or "<FILL_PROSE>" in str(row.get(target_col) or ""):
+        if additions or had_marker:
             row[target_col] = f"{prose_val} {' '.join(additions)}".strip() or "Internal record note."
 
 
@@ -367,7 +370,10 @@ class CompiledAppPool:
                         seed=seed + idx * 19 + 53,
                         validate=False,
                     )
+                    expanded_world = hydrate_db_prose_6b(expanded_world, OfflineTemplateLLM())
                     cleaned = expanded_world.apps[0]
+                    for tbl in cleaned.tables:
+                        _sync_table_prose_embedded(tbl)
                 self.register_app(
                     cleaned,
                     source_world_id=world_ir.world_id,
@@ -542,6 +548,20 @@ class CompiledAppPool:
                 tr.delta = [d for d in tr.delta if _keep_ref(d.target_table)]
                 tr.also_update = [au for au in tr.also_update if _keep_ref(au.target_table)]
                 tr.emit_row = [er for er in tr.emit_row if _keep_ref(er.target_table)]
+
+        has_unhydrated_markers = any(
+            isinstance(val, str) and ("<FILL_PROSE>" in val or "<FILL_BG_PROSE>" in val)
+            for tbl in cloned.tables
+            for row in tbl.seed_rows
+            for val in row.values()
+        )
+        if has_unhydrated_markers:
+            cloned = hydrate_db_prose_6b(
+                target_world.model_copy(update={"apps": [cloned]}),
+                OfflineTemplateLLM(),
+            ).apps[0]
+        for tbl in cloned.tables:
+            _sync_table_prose_embedded(tbl)
 
         return cloned
 

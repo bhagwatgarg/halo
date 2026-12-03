@@ -718,11 +718,31 @@ def _compute_target_page_distribution(records: Sequence[dict[str, Any]]) -> dict
                 if str(tbl.get("name") or "") != target_tbl:
                     continue
                 pk_col = str(tbl.get("primary_key") or "")
-                seed_rows = tbl.get("seed_rows") or ()
-                for row_idx, row in enumerate(seed_rows):
-                    if isinstance(row, Mapping) and str(row.get(pk_col, "")) == target_pk:
+                pk_col_type = next(
+                    (
+                        str(c.get("col_type") or "")
+                        for c in (tbl.get("columns") or ())
+                        if isinstance(c, Mapping) and str(c.get("name") or "") == pk_col
+                    ),
+                    "",
+                )
+                seed_rows = [r for r in (tbl.get("seed_rows") or ()) if isinstance(r, Mapping)]
+                if pk_col_type == "int":
+
+                    def _pk_int_key(r: Mapping[str, Any], _pk_col: str = pk_col) -> tuple[int, int, str]:
+                        raw = r.get(_pk_col)
+                        try:
+                            return (0, int(raw), "")
+                        except (TypeError, ValueError):
+                            return (1, 0, str(raw if raw is not None else ""))
+
+                    sorted_rows = sorted(seed_rows, key=_pk_int_key)
+                else:
+                    sorted_rows = sorted(seed_rows, key=lambda r: str(r.get(pk_col, "")))
+                for sorted_idx, row in enumerate(sorted_rows):
+                    if str(row.get(pk_col, "")) == target_pk:
                         ps = max(1, int(app.get("page_size") or rec["world_ir"].get("page_size") or 5))
-                        found_page = (row_idx // ps) + 1
+                        found_page = (sorted_idx // ps) + 1
                         break
                 if found_page is not None:
                     break

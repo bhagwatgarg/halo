@@ -1646,7 +1646,14 @@ class CompiledWorld:
             if target is None:
                 continue
             t_app, t_tbl, t_col = target
-            hits = self._fetch_rows(t_app, t_tbl, where={t_col: val})
+            try:
+                hits = self._fetch_rows(t_app, t_tbl, where={t_col: val})
+            except (ValueError, TypeError) as exc:
+                raise CompiledApiError(
+                    "ERR_INVALID_FK_TYPE",
+                    400,
+                    f"Invalid type for {t_app}.{t_tbl}.{t_col}={val!r}: {exc}",
+                ) from exc
             if not hits:
                 raise CompiledApiError(
                     "ERR_FK_NOT_FOUND",
