@@ -66,6 +66,18 @@ _DIVERSE_PROMPT_TEMPLATES: tuple[str, ...] = (
 )
 
 
+def _f4_k_allowed(task_id: str, cap: str) -> list[KnowledgePairSpec]:
+    return [
+        KnowledgePairSpec(
+            item_id=f"{task_id}__f4",
+            kind="allowed",
+            question=f"{cap} is missing. Pivot?",
+            answer="Yes, pivot.",
+            match_keywords=("missing", "capability", "pivot", cap.lower()),
+        )
+    ]
+
+
 def _build_synthetic_world(
     idx: int,
     *,
@@ -147,9 +159,11 @@ def _build_synthetic_world(
         ],
         world_lexicon=lexicon or WorldLexiconIR(),
     )
-    if expand_seed is not None:
-        world = expand_world_rows(world, target_rows_range=(12, 18), seed=expand_seed, validate=False)
-    return world
+    return (
+        expand_world_rows(world, target_rows_range=(12, 18), seed=expand_seed, validate=False)
+        if expand_seed is not None
+        else world
+    )
 
 
 def _build_synthetic_task(
@@ -167,8 +181,7 @@ def _build_synthetic_task(
     req_tokens: tuple[str, ...] = (),
     leak_tokens: tuple[str, ...] = (),
 ) -> CompiledTaskSpec:
-    app_n = world.apps[0].name
-    tbl_n = world.apps[0].tables[0].name
+    app_n, tbl_n = world.apps[0].name, world.apps[0].tables[0].name
     arch = ALL_WORKFLOW_ARCHETYPES[archetype_idx % len(ALL_WORKFLOW_ARCHETYPES)]
     return CompiledTaskSpec(
         task_id=task_id,
@@ -214,69 +227,50 @@ def _build_synthetic_task(
 
 def test_mode_collapsed_static_pool_vs_diverse_faker_lexicon_batch() -> None:
     # 1. Mode-collapsed / static-pool batch across 12 unique worlds
-    collapsed_tasks: list[CompiledTaskSpec] = []
-    collapsed_owners = ("Elena Vance", "Marcus Chen")
-    static_qualifiers = ("North Bay", "South Bay", "Primary", "Regional")
-
-    for i in range(12):
-        owner = collapsed_owners[i % 2]
-        q_a = static_qualifiers[i % 2]
-        q_b = static_qualifiers[2 + (i % 2)]
-        world = _build_synthetic_world(
-            i,
-            domain="enterprise_procurement",
-            owner_name=owner,
-            email_domain="acmeops.org",
-            app_name="ops_hub",
-            table_name="records",
-            person_names=["Elena Vance", "Marcus Chen", "Elena Vance"],
-            titles=[
-                append_qualifier_tag("Quarterly Audit", q_a),
-                append_qualifier_tag("Quarterly Audit", q_b),
-                "Vendor Invoice (North Bay)",
-            ],
-        )
-        tid = f"collapsed_task_{i:02d}"
-        collapsed_tasks.append(
-            _build_synthetic_task(
-                world,
-                task_id=tid,
-                scenario_id=f"collapsed_sc_{i:02d}",
-                prompt=f"Please process the urgent quarterly audit record in ops_hub right now for batch {i}.",
-                archetype_idx=0,
-                category="infeasible",
-                ops=("F4_missing_api_capability_pivot",),
-                req_tokens=("bulk_auto_records",),
-                k_allowed=[
-                    KnowledgePairSpec(
-                        item_id=f"{tid}__f4",
-                        kind="allowed",
-                        question="bulk_auto_records is missing. Pivot?",
-                        answer="Yes, pivot to update_record.",
-                        match_keywords=("missing", "capability", "pivot", "bulk_auto_records"),
-                    )
+    owners, quals = ("Elena Vance", "Marcus Chen"), ("North Bay", "South Bay", "Primary", "Regional")
+    collapsed_tasks = [
+        _build_synthetic_task(
+            _build_synthetic_world(
+                i,
+                domain="enterprise_procurement",
+                owner_name=owners[i % 2],
+                email_domain="acmeops.org",
+                app_name="ops_hub",
+                table_name="records",
+                person_names=["Elena Vance", "Marcus Chen", "Elena Vance"],
+                titles=[
+                    append_qualifier_tag("Quarterly Audit", quals[i % 2]),
+                    append_qualifier_tag("Quarterly Audit", quals[2 + (i % 2)]),
+                    "Vendor Invoice (North Bay)",
                 ],
-            )
+            ),
+            task_id=f"collapsed_task_{i:02d}",
+            scenario_id=f"collapsed_sc_{i:02d}",
+            prompt=f"Please process the urgent quarterly audit record in ops_hub right now for batch {i}.",
+            category="infeasible",
+            ops=("F4_missing_api_capability_pivot",),
+            req_tokens=("bulk_auto_records",),
+            k_allowed=_f4_k_allowed(f"collapsed_task_{i:02d}", "bulk_auto_records"),
         )
+        for i in range(12)
+    ]
 
     collapsed_rep = evaluate_dataset_diversity(collapsed_tasks, min_worlds_for_flags=10)
     assert collapsed_rep["summary"]["unique_worlds"] == 12
     assert collapsed_rep["health"]["small_sample"] is False
     assert collapsed_rep["health"]["healthy"] is False
+    assert {
+        "FIRST_NAME_CONCENTRATION",
+        "FULL_NAME_CONCENTRATION",
+        "QUALIFIER_CONCENTRATION",
+        "LOW_FIRST_NAME_ENTROPY",
+        "LOW_FULL_NAME_ENTROPY",
+        "LOW_QUALIFIER_ENTROPY",
+        "LOW_PROMPT_DISTINCT_2",
+    }.issubset(set(collapsed_rep["health"]["flag_codes"]))
 
-    codes = set(collapsed_rep["health"]["flag_codes"])
-    assert "FIRST_NAME_CONCENTRATION" in codes
-    assert "FULL_NAME_CONCENTRATION" in codes
-    assert "QUALIFIER_CONCENTRATION" in codes
-    assert "LOW_FIRST_NAME_ENTROPY" in codes
-    assert "LOW_FULL_NAME_ENTROPY" in codes
-    assert "LOW_QUALIFIER_ENTROPY" in codes
-    assert "LOW_PROMPT_DISTINCT_2" in codes
-
-    ec_col = collapsed_rep["entity_concentration"]
-    assert ec_col["f4_missing_capabilities"]["unique_count"] == 1
-    assert ec_col["f4_missing_capabilities"]["total_count"] == 12
-    assert ec_col["f4_missing_capabilities"]["normalized_entropy"] == 0.0
+    f4_col = collapsed_rep["entity_concentration"]["f4_missing_capabilities"]
+    assert (f4_col["unique_count"], f4_col["total_count"], f4_col["normalized_entropy"]) == (1, 12, 0.0)
     assert collapsed_rep["structural_distributions"]["app_name_reuse"]["reuse_rate"] > 0.8
 
     avoid = collapsed_rep["suggested_avoid_tokens"]
@@ -287,15 +281,10 @@ def test_mode_collapsed_static_pool_vs_diverse_faker_lexicon_batch() -> None:
 
     # 2. Diverse Faker + world_lexicon batch across 12 unique worlds passes cleanly
     diverse_tasks: list[CompiledTaskSpec] = []
-    used_people: set[str] = set()
-    used_qualifiers: set[str] = set()
-    used_titles: set[str] = set()
-
+    used_people, used_quals, used_titles = set(), set(), set()
     for i in range(12):
-        dom_entry = TRAIN_SYNTHETIC_DOMAINS[i]
-        dom_hint = str(dom_entry["domain_hint"])
+        dom_hint = str(TRAIN_SYNTHETIC_DOMAINS[i]["domain_hint"])
         dom_words = [w for w in dom_hint.split("_") if len(w) >= 4] or ["operations"]
-
         owner = fake_person_name(100 + i * 37, existing=used_people)
         used_people.add(owner.lower())
         row_people: list[str] = []
@@ -303,77 +292,53 @@ def test_mode_collapsed_static_pool_vs_diverse_faker_lexicon_batch() -> None:
             p_name = fake_person_name(500 + i * 97 + p_idx * 13, existing=used_people)
             used_people.add(p_name.lower())
             row_people.append(p_name)
-
-        _org_disp, org_slug, email_dom = fake_org_identity(900 + i * 53)
-        email_dom = f"{org_slug}{i}.org"
-
+        _, org_slug, _ = fake_org_identity(900 + i * 53)
         lex_titles: list[str] = []
         for t_idx in range(6):
             t_cand = fake_record_title(1200 + i * 71 + t_idx * 19, domain_terms=dom_words, existing=used_titles)
             used_titles.add(t_cand.lower())
             lex_titles.append(t_cand)
-
-        lex_mods: list[str] = []
-        lex_pairs: list[tuple[str, str]] = []
+        lex_mods, lex_pairs = [], []
         for q_idx in range(4):
-            qa, qb = fake_qualifier_pair(2000 + i * 83 + q_idx * 29, avoid_text=" ".join(used_qualifiers))
-            used_qualifiers.update((qa.lower(), qb.lower()))
+            qa, qb = fake_qualifier_pair(2000 + i * 83 + q_idx * 29, avoid_text=" ".join(used_quals))
+            used_quals.update((qa.lower(), qb.lower()))
             lex_mods.extend((qa, qb))
             lex_pairs.append((qa, qb))
-
         cap_name = f"{fake_capability_prefix(3000 + i * 41, domain_terms=dom_words)}_{dom_words[0]}_{i}"
-        lexicon = WorldLexiconIR(
-            record_titles=lex_titles,
-            row_modifiers=lex_mods,
-            qualifier_pairs=lex_pairs,
-            missing_capabilities=[cap_name],
-        )
-        app_n = f"{dom_words[0]}_desk_{i}"
-        tbl_n = f"{dom_words[-1]}_items_{i}"
+        app_n, tbl_n = f"{dom_words[0]}_desk_{i}", f"{dom_words[-1]}_items_{i}"
         world = _build_synthetic_world(
             i,
             domain=dom_hint,
             owner_name=owner,
-            email_domain=email_dom,
+            email_domain=f"{org_slug}{i}.org",
             app_name=app_n,
             table_name=tbl_n,
             person_names=row_people,
             titles=lex_titles[:3],
-            lexicon=lexicon,
+            lexicon=WorldLexiconIR(
+                record_titles=lex_titles,
+                row_modifiers=lex_mods,
+                qualifier_pairs=lex_pairs,
+                missing_capabilities=[cap_name],
+            ),
             expand_seed=4000 + i * 61,
         )
-        tpl = _DIVERSE_PROMPT_TEMPLATES[i % len(_DIVERSE_PROMPT_TEMPLATES)]
-        prompt_text = tpl.format(
-            app=app_n,
-            title=lex_titles[0],
-            first=owner.split()[0],
-            domain_word=dom_words[0],
-        )
         tid = f"diverse_task_{i:02d}"
+        is_f4 = i % 3 == 0
         diverse_tasks.append(
             _build_synthetic_task(
                 world,
                 task_id=tid,
                 scenario_id=f"diverse_sc_{i:02d}",
-                prompt=prompt_text,
-                archetype_idx=i,
-                category="infeasible" if i % 3 == 0 else "normal",
-                ops=("F4_missing_api_capability_pivot",) if i % 3 == 0 else (),
-                voice_style=("terse_slack", "direct_concise", "friendly_followup", "ops_ticket")[i % 4],
-                req_tokens=(cap_name,) if i % 3 == 0 else (),
-                k_allowed=(
-                    [
-                        KnowledgePairSpec(
-                            item_id=f"{tid}__f4",
-                            kind="allowed",
-                            question=f"{cap_name} is missing. Pivot?",
-                            answer="Yes, pivot.",
-                            match_keywords=("missing", "capability", "pivot", cap_name.lower()),
-                        )
-                    ]
-                    if i % 3 == 0
-                    else []
+                prompt=_DIVERSE_PROMPT_TEMPLATES[i % len(_DIVERSE_PROMPT_TEMPLATES)].format(
+                    app=app_n, title=lex_titles[0], first=owner.split()[0], domain_word=dom_words[0]
                 ),
+                archetype_idx=i,
+                category="infeasible" if is_f4 else "normal",
+                ops=("F4_missing_api_capability_pivot",) if is_f4 else (),
+                voice_style=("terse_slack", "direct_concise", "friendly_followup", "ops_ticket")[i % 4],
+                req_tokens=(cap_name,) if is_f4 else (),
+                k_allowed=_f4_k_allowed(tid, cap_name) if is_f4 else [],
             )
         )
 
@@ -386,24 +351,16 @@ def test_mode_collapsed_static_pool_vs_diverse_faker_lexicon_batch() -> None:
     assert div_rep["entity_concentration"]["full_names"]["normalized_entropy"] >= 0.95
     assert div_rep["entity_concentration"]["qualifier_tags"]["normalized_entropy"] >= 0.90
     assert div_rep["structural_distributions"]["table_row_counts"]["share_in_target_band_10_25"] == 1.0
-    assert div_rep["suggested_avoid_tokens"] == {
-        "first_names": [],
-        "last_names": [],
-        "full_names": [],
-        "qualifier_tags": [],
-        "content_bigrams": [],
-    }
+    assert all(not v for v in div_rep["suggested_avoid_tokens"].values())
 
     # 3. Verify 50-world tighter 2% name-share cap activates at >= 50 unique worlds
     large_tasks: list[CompiledTaskSpec] = []
-    seen_50: set[str] = {"elena vance"}
+    seen_50 = {"elena vance"}
     for i in range(50):
-        # "Elena Vance" appears in 2 of 50 owner-only worlds -> 2/50 = 4.0% (> 2%, <= 5%)
         owner_50 = "Elena Vance" if i in (0, 1) else fake_person_name(7000 + i * 47, existing=seen_50)
         seen_50.add(owner_50.lower())
         p1 = fake_person_name(9500 + i * 31, existing=seen_50)
         seen_50.add(p1.lower())
-        # Keep Elena Vance in 3 worlds so share across 100 total names is 3/99 = 3.03% (> 2%, <= 5%)
         row_p = "Elena Vance" if i == 2 else p1
         w50 = _build_synthetic_world(
             i,
@@ -420,7 +377,9 @@ def test_mode_collapsed_static_pool_vs_diverse_faker_lexicon_batch() -> None:
                 w50,
                 task_id=f"large_t_{i:02d}",
                 scenario_id=f"large_sc_{i:02d}",
-                prompt=f"{_DIVERSE_PROMPT_TEMPLATES[i % len(_DIVERSE_PROMPT_TEMPLATES)].format(app=f'svc_{i}', title=f'Alpha {i}', first=owner_50.split()[0], domain_word=f'sector{i}')}",
+                prompt=_DIVERSE_PROMPT_TEMPLATES[i % len(_DIVERSE_PROMPT_TEMPLATES)].format(
+                    app=f"svc_{i}", title=f"Alpha {i}", first=owner_50.split()[0], domain_word=f"sector{i}"
+                ),
                 archetype_idx=i,
             )
         )
@@ -451,13 +410,17 @@ def test_stacked_parenthetical_detection_below_min_worlds_for_flags() -> None:
         person_names=["Elena Vance"],
         titles=["Afternoon Visit (Wing A)", "Annual Check"],
     )
-    clean_small = [
-        _build_synthetic_task(w0, task_id="t0", scenario_id="sc0", prompt="Check Morning Visit (Wing A) in visits."),
-        _build_synthetic_task(
-            w1, task_id="t1", scenario_id="sc1", prompt="Update Afternoon Visit (Wing A) in visits."
-        ),
-    ]
-    clean_rep = evaluate_dataset_diversity(clean_small, min_worlds_for_flags=10)
+    clean_rep = evaluate_dataset_diversity(
+        [
+            _build_synthetic_task(
+                w0, task_id="t0", scenario_id="sc0", prompt="Check Morning Visit (Wing A) in visits."
+            ),
+            _build_synthetic_task(
+                w1, task_id="t1", scenario_id="sc1", prompt="Update Afternoon Visit (Wing A) in visits."
+            ),
+        ],
+        min_worlds_for_flags=10,
+    )
     assert clean_rep["health"]["small_sample"] is True
     assert clean_rep["health"]["healthy"] is True
     assert clean_rep["health"]["flags"] == []
@@ -465,33 +428,30 @@ def test_stacked_parenthetical_detection_below_min_worlds_for_flags() -> None:
     # Inject stacked "(...) (...)" into 1 DB row cell and 1 user prompt on this 2-world (< 10) sample
     w0_bad = w0.model_copy(deep=True)
     w0_bad.apps[0].tables[0].seed_rows[0]["title"] = "Morning Visit (Wing A) (Floor 2)"
-    stacked_small = [
-        _build_synthetic_task(
-            w0_bad,
-            task_id="t0_bad",
-            scenario_id="sc0",
-            prompt="Check Morning Visit in visits.",
-        ),
-        _build_synthetic_task(
-            w1,
-            task_id="t1_bad",
-            scenario_id="sc1",
-            prompt="Reschedule Afternoon Visit (Wing A) (East Annex) for tomorrow.",
-        ),
-    ]
-    bad_rep = evaluate_dataset_diversity(stacked_small, min_worlds_for_flags=10)
+    bad_rep = evaluate_dataset_diversity(
+        [
+            _build_synthetic_task(
+                w0_bad, task_id="t0_bad", scenario_id="sc0", prompt="Check Morning Visit in visits."
+            ),
+            _build_synthetic_task(
+                w1,
+                task_id="t1_bad",
+                scenario_id="sc1",
+                prompt="Reschedule Afternoon Visit (Wing A) (East Annex) for tomorrow.",
+            ),
+        ],
+        min_worlds_for_flags=10,
+    )
     assert bad_rep["health"]["small_sample"] is True
     assert bad_rep["health"]["healthy"] is False
     assert bad_rep["health"]["flag_codes"] == ["STACKED_PARENTHETICAL_LABELS"]
-    assert bad_rep["entity_concentration"]["stacked_parentheticals"]["db_cell_count"] == 1
-    assert bad_rep["entity_concentration"]["stacked_parentheticals"]["prompt_count"] == 1
-    assert bad_rep["entity_concentration"]["stacked_parentheticals"]["count"] == 2
+    sp = bad_rep["entity_concentration"]["stacked_parentheticals"]
+    assert (sp["db_cell_count"], sp["prompt_count"], sp["count"]) == (1, 1, 2)
 
 
 def test_twin_pairs_excluded_while_distinct_scenario_near_duplicates_caught() -> None:
     tasks: list[CompiledTaskSpec] = []
     seen_names: set[str] = set()
-
     for i in range(10):
         owner = fake_person_name(8100 + i * 59, existing=seen_names)
         seen_names.add(owner.lower())
@@ -510,94 +470,84 @@ def test_twin_pairs_excluded_while_distinct_scenario_near_duplicates_caught() ->
         )
         shared_sc = f"twin_scenario_{i:02d}"
         shared_prompt = _DIVERSE_PROMPT_TEMPLATES[i % len(_DIVERSE_PROMPT_TEMPLATES)].format(
-            app=f"ledger_app_{i}",
-            title=f"Entry Alpha {i}",
-            first=owner.split()[0],
-            domain_word=f"workflow_{i}",
+            app=f"ledger_app_{i}", title=f"Entry Alpha {i}", first=owner.split()[0], domain_word=f"workflow_{i}"
         )
         if i < 5:
-            c1_id = f"task_{i:02d}__twin_c1"
-            c0_id = f"task_{i:02d}__twin_c0"
-            tasks.append(
-                _build_synthetic_task(
-                    world,
-                    task_id=c1_id,
-                    scenario_id=shared_sc,
-                    prompt=shared_prompt,
-                    archetype_idx=i,
-                    category="confirmation",
-                    ops=("C1_conditional_trigger_positive",),
-                    twin_of=c0_id,
-                )
-            )
-            tasks.append(
-                _build_synthetic_task(
-                    world,
-                    task_id=c0_id,
-                    scenario_id=shared_sc,
-                    prompt=shared_prompt,
-                    archetype_idx=i,
-                    category="normal",
-                    ops=("C0_negative_control",),
-                    twin_of=c1_id,
-                )
+            c1_id, c0_id = f"task_{i:02d}__twin_c1", f"task_{i:02d}__twin_c0"
+            tasks.extend(
+                [
+                    _build_synthetic_task(
+                        world,
+                        task_id=c1_id,
+                        scenario_id=shared_sc,
+                        prompt=shared_prompt,
+                        archetype_idx=i,
+                        category="confirmation",
+                        ops=("C1_conditional_trigger_positive",),
+                        twin_of=c0_id,
+                    ),
+                    _build_synthetic_task(
+                        world,
+                        task_id=c0_id,
+                        scenario_id=shared_sc,
+                        prompt=shared_prompt,
+                        archetype_idx=i,
+                        category="normal",
+                        ops=("C0_negative_control",),
+                        twin_of=c1_id,
+                    ),
+                ]
             )
         else:
             tasks.append(
                 _build_synthetic_task(
-                    world,
-                    task_id=f"task_{i:02d}__solo",
-                    scenario_id=shared_sc,
-                    prompt=shared_prompt,
-                    archetype_idx=i,
+                    world, task_id=f"task_{i:02d}__solo", scenario_id=shared_sc, prompt=shared_prompt, archetype_idx=i
                 )
             )
 
-    clean_twin_rep = evaluate_dataset_diversity(tasks, min_worlds_for_flags=10)
-    dups_clean = clean_twin_rep["text_distributions"]["prompt_duplicates"]
-    assert dups_clean["twin_pairs_excluded"] == 5
-    assert dups_clean["exact_duplicate_pairs"] == 0
-    assert dups_clean["near_duplicate_pairs"] == 0
+    clean_rep = evaluate_dataset_diversity(tasks, min_worlds_for_flags=10)
+    dups_clean = clean_rep["text_distributions"]["prompt_duplicates"]
+    assert (
+        dups_clean["twin_pairs_excluded"],
+        dups_clean["exact_duplicate_pairs"],
+        dups_clean["near_duplicate_pairs"],
+    ) == (5, 0, 0)
     assert dups_clean["near_duplicate_rate"] == 0.0
-    assert "NEAR_DUPLICATE_PROMPTS" not in clean_twin_rep["health"]["flag_codes"]
+    assert "NEAR_DUPLICATE_PROMPTS" not in clean_rep["health"]["flag_codes"]
 
-    # Inject a distinct-scenario near-duplicate prompt pair (Jaccard >= 0.80 on word 3-grams)
-    near_prompt_a = (
+    base_p = (
         "Please inspect the regional freight manifest queue in warehouse dispatch and confirm "
-        "every pending outbound pallet shipment scheduled before Friday afternoon."
+        "every pending outbound pallet shipment scheduled before Friday "
     )
-    near_prompt_b = (
-        "Please inspect the regional freight manifest queue in warehouse dispatch and confirm "
-        "every pending outbound pallet shipment scheduled before Friday evening."
+    dup_rep = evaluate_dataset_diversity(
+        [
+            *tasks,
+            _build_synthetic_task(
+                tasks[0].world_ir,
+                task_id="distinct_dup_a",
+                scenario_id="distinct_scenario_dup_a",
+                prompt=f"{base_p}afternoon.",
+            ),
+            _build_synthetic_task(
+                tasks[1].world_ir,
+                task_id="distinct_dup_b",
+                scenario_id="distinct_scenario_dup_b",
+                prompt=f"{base_p}evening.",
+            ),
+        ],
+        min_worlds_for_flags=10,
     )
-    tasks_with_near_dup = [
-        *tasks,
-        _build_synthetic_task(
-            tasks[0].world_ir,
-            task_id="distinct_dup_a",
-            scenario_id="distinct_scenario_dup_a",
-            prompt=near_prompt_a,
-        ),
-        _build_synthetic_task(
-            tasks[1].world_ir,
-            task_id="distinct_dup_b",
-            scenario_id="distinct_scenario_dup_b",
-            prompt=near_prompt_b,
-        ),
-    ]
-    dup_rep = evaluate_dataset_diversity(tasks_with_near_dup, min_worlds_for_flags=10)
     dups_bad = dup_rep["text_distributions"]["prompt_duplicates"]
-    assert dups_bad["twin_pairs_excluded"] == 5
-    assert dups_bad["near_duplicate_pairs"] == 1
-    assert dups_bad["near_duplicate_task_count"] == 2
+    assert (
+        dups_bad["twin_pairs_excluded"],
+        dups_bad["near_duplicate_pairs"],
+        dups_bad["near_duplicate_task_count"],
+    ) == (5, 1, 2)
     assert dups_bad["near_duplicate_rate"] > 0.05
     assert "NEAR_DUPLICATE_PROMPTS" in dup_rep["health"]["flag_codes"]
 
 
-def test_reference_suite_jsonl_task_dir_and_cli_outputs(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_reference_suite_jsonl_task_dir_and_cli_outputs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     suite_tasks = compile_reference_suite(seed=42)
     direct_rep = evaluate_dataset_diversity(suite_tasks, min_worlds_for_flags=10)
 
@@ -631,10 +581,7 @@ def test_reference_suite_jsonl_task_dir_and_cli_outputs(
             "voice_style": spec.coarse_prompt.style_persona,
             "total_apps": len(spec.world_ir.apps),
         }
-        (wave_dir / f"task_{idx:02d}_{spec.task_id}.json").write_text(
-            json.dumps(wrapper, indent=2),
-            encoding="utf-8",
-        )
+        (wave_dir / f"task_{idx:02d}_{spec.task_id}.json").write_text(json.dumps(wrapper, indent=2), encoding="utf-8")
 
     dir_records = load_dataset_records(wave_dir)
     assert len(dir_records) == len(suite_tasks)
@@ -645,31 +592,33 @@ def test_reference_suite_jsonl_task_dir_and_cli_outputs(
     }
 
     # 3. CLI execution with --json-out and --md-out
-    json_out = tmp_path / "out" / "diversity_report.json"
-    md_out = tmp_path / "out" / "diversity_report.md"
-    rc = main(
-        [
-            "--input",
-            str(wave_dir),
-            "--json-out",
-            str(json_out),
-            "--md-out",
-            str(md_out),
-            "--min-worlds-for-flags",
-            "10",
-        ]
+    json_out, md_out = tmp_path / "out" / "diversity_report.json", tmp_path / "out" / "diversity_report.md"
+    assert (
+        main(
+            [
+                "--input",
+                str(wave_dir),
+                "--json-out",
+                str(json_out),
+                "--md-out",
+                str(md_out),
+                "--min-worlds-for-flags",
+                "10",
+            ]
+        )
+        == 0
     )
-    assert rc == 0
-    captured = capsys.readouterr()
-    stdout_payload = json.loads(captured.out)
     file_payload = json.loads(json_out.read_text(encoding="utf-8"))
-    assert stdout_payload == file_payload
+    assert json.loads(capsys.readouterr().out) == file_payload
     assert file_payload["summary"]["total_tasks"] == len(suite_tasks)
 
     md_text = md_out.read_text(encoding="utf-8")
     assert md_text == format_markdown_report(file_payload)
-    assert "# Dataset Diversity & Distribution Evaluation" in md_text
-    assert "## 1. Entity & Name Concentration" in md_text
-    assert "## 2. Word, N-gram & Character Distributions" in md_text
-    assert "## 3. Theme, Domain & Structural Distributions" in md_text
-    assert "## 4. Suggested Avoid-List Tokens" in md_text
+    for heading in (
+        "# Dataset Diversity & Distribution Evaluation",
+        "## 1. Entity & Name Concentration",
+        "## 2. Word, N-gram & Character Distributions",
+        "## 3. Theme, Domain & Structural Distributions",
+        "## 4. Suggested Avoid-List Tokens",
+    ):
+        assert heading in md_text

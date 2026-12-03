@@ -447,19 +447,19 @@ def test_external_synthetic_domains_json_loader_invariants() -> None:
     assert set(raw.keys()) == {"train", "heldout"}
 
     train_loaded, heldout_loaded = _load_synthetic_domains_file()
-    assert len(train_loaded) == 64
-    assert len(heldout_loaded) == 24
+    assert len(train_loaded) == 180
+    assert len(heldout_loaded) == 40
     assert train_loaded == TRAIN_SYNTHETIC_DOMAINS
     assert heldout_loaded == HELDOUT_EVAL_SYNTHETIC_DOMAINS
-    assert len(SYNTHETIC_DOMAIN_CATALOG) == 88
+    assert len(SYNTHETIC_DOMAIN_CATALOG) == 220
     assert get_synthetic_domains("train") == TRAIN_SYNTHETIC_DOMAINS
     assert get_synthetic_domains("heldout") == HELDOUT_EVAL_SYNTHETIC_DOMAINS
     assert get_synthetic_domains("all") == SYNTHETIC_DOMAIN_CATALOG
 
     train_ids = {d["domain_id"] for d in TRAIN_SYNTHETIC_DOMAINS}
     heldout_ids = {d["domain_id"] for d in HELDOUT_EVAL_SYNTHETIC_DOMAINS}
-    assert len(train_ids) == 64
-    assert len(heldout_ids) == 24
+    assert len(train_ids) == 180
+    assert len(heldout_ids) == 40
     assert train_ids.isdisjoint(heldout_ids)
 
     for entry in SYNTHETIC_DOMAIN_CATALOG:

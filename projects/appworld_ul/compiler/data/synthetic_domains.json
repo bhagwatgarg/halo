@@ -319,6 +319,586 @@
       "domain_id": "corporate_expense_audit_vouchers",
       "domain_hint": "corporate_travel_expense_voucher_audits (receipt policies, per-diem caps, manager approvals)",
       "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "podcast_episode_production_desk",
+      "domain_hint": "podcast_recording_and_episode_publishing_desk (guest bookings, edit passes, sponsor reads)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "indie_bookstore_event_calendar",
+      "domain_hint": "independent_bookstore_author_events_and_orders (signing tables, special orders, staff picks)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "photography_studio_lighting_bay",
+      "domain_hint": "commercial_photography_studio_and_gear_bay (backdrop rolls, strobe kits, shoot bookings)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "animation_render_farm_queue",
+      "domain_hint": "animation_studio_shot_and_render_queue (scene shots, render nodes, dailies reviews)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "theatre_costume_wardrobe_vault",
+      "domain_hint": "repertory_theatre_costume_and_fitting_vault (garment racks, actor fittings, laundry tags)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "comic_zine_print_distribution",
+      "domain_hint": "indie_comic_and_zine_distributor_consignments (issue bundles, shop accounts, reprint runs)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "art_gallery_exhibition_install",
+      "domain_hint": "contemporary_art_gallery_exhibition_logistics (wall placements, plinth loans, collector holds)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "audio_mastering_suite_sessions",
+      "domain_hint": "audio_mastering_and_vinyl_lacquer_sessions (stem deliveries, reference mixes, test pressings)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "documentary_archive_clearance",
+      "domain_hint": "documentary_footage_licensing_and_clearance (clip logs, rights holders, cue sheets)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "video_game_playtest_feedback",
+      "domain_hint": "game_studio_playtest_sessions_and_bug_triage (build branches, tester cohorts, telemetry notes)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "magazine_editorial_issue_board",
+      "domain_hint": "print_magazine_editorial_and_factcheck_board (story pitches, layout proofs, photo credits)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "dance_company_tour_rehearsals",
+      "domain_hint": "touring_dance_company_rehearsal_and_stage_ops (studio blocks, marley floors, costume trunks)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "screenplay_coverage_readers",
+      "domain_hint": "literary_agency_script_coverage_assignments (manuscripts, reader notes, submission grids)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "podcast_ad_insertion_campaigns",
+      "domain_hint": "audio_network_ad_campaign_trafficking (flight dates, host reads, impression caps)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "community_radio_dj_playlists",
+      "domain_hint": "community_radio_show_slots_and_pledge_drives (broadcast shifts, turntable logs, donor gifts)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "architecture_model_workshop",
+      "domain_hint": "architecture_firm_scale_model_workshop (laser cutters, foam boards, client review decks)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "dental_practice_hygiene_chairs",
+      "domain_hint": "dental_clinic_chair_scheduling_and_lab_cases (hygiene bays, crown lab orders, recall notices)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "physical_therapy_rehab_plans",
+      "domain_hint": "outpatient_physical_therapy_exercise_plans (therapy sessions, mobility scores, home bands)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "optometry_lens_dispensary",
+      "domain_hint": "optometry_clinic_frame_and_lens_orders (exam slots, prescription lenses, lab trays)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "blood_bank_donor_drives",
+      "domain_hint": "regional_blood_center_mobile_donor_drives (coach bays, donor slots, cooler transfers)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "genomics_sequencing_flowcells",
+      "domain_hint": "genomics_core_library_prep_and_flowcell_runs (sample plates, barcode pools, qc metrics)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "environmental_water_lab_assays",
+      "domain_hint": "environmental_testing_lab_water_samples (bottle kits, turbidity tests, chain custody)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "sleep_clinic_polysomnography",
+      "domain_hint": "sleep_medicine_clinic_overnight_study_rooms (sensor kits, study rooms, scorer queues)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "veterinary_equine_barn_calls",
+      "domain_hint": "mobile_equine_veterinary_barn_route_ops (ranch stops, vaccine vials, x-ray plates)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "nutrition_dietitian_meal_consults",
+      "domain_hint": "registered_dietitian_client_consult_portal (intake logs, macro targets, followup visits)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "medical_device_calibration_lab",
+      "domain_hint": "biomedical_equipment_calibration_service (infusion pumps, safety tags, loaner units)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "occupational_ergonomics_audits",
+      "domain_hint": "workplace_ergonomics_desk_assessments (chair fittings, sit-stand orders, followup checks)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "microbiology_culture_collection",
+      "domain_hint": "university_microbiology_strain_repository (agar slants, incubator racks, transfer permits)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "audiology_hearing_aid_fittings",
+      "domain_hint": "audiology_clinic_device_fittings_and_repairs (ear molds, audiograms, warranty swaps)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "sports_medicine_concussion_eval",
+      "domain_hint": "athletic_training_injury_and_clearance_log (baseline tests, brace loans, return clearances)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "soil_agronomy_field_sampling",
+      "domain_hint": "agricultural_soil_lab_core_sampling_ops (field grids, nutrient reports, lime quotes)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "radiology_imaging_slot_triage",
+      "domain_hint": "outpatient_imaging_scanner_slot_dispatch (mri bays, contrast prep, referral orders)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "municipal_building_permit_desk",
+      "domain_hint": "city_building_permit_and_plan_review_desk (zoning packets, inspector visits, fee receipts)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "public_transit_bus_depot_ops",
+      "domain_hint": "municipal_bus_depot_pullout_and_driver_bids (coach bays, route paddles, farebox audits)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "school_district_substitute_desk",
+      "domain_hint": "k12_school_district_substitute_teacher_desk (absence postings, credential tiers, campus signins)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "university_dorm_housing_assign",
+      "domain_hint": "campus_residence_hall_room_assignments (dorm rooms, roommate swaps, key checkouts)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "civic_polling_place_kits",
+      "domain_hint": "county_election_polling_site_supply_kits (precinct totes, poll workers, scanner seals)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "public_works_pothole_crews",
+      "domain_hint": "municipal_street_repair_crew_dispatch (asphalt tickets, patch trucks, utility marks)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "animal_shelter_foster_network",
+      "domain_hint": "municipal_animal_shelter_foster_placements (kennel intakes, foster homes, adoption holds)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "university_scholarship_committee",
+      "domain_hint": "university_financial_aid_scholarship_review (applicant packets, rubric scores, award letters)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "fire_department_hydrant_checks",
+      "domain_hint": "municipal_fire_hydrant_flow_inspections (hydrant zones, pressure logs, valve repairs)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "adult_education_workshop_enroll",
+      "domain_hint": "community_college_continuing_ed_workshops (evening classes, lab fees, instructor rosters)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "courthouse_jury_panel_clerk",
+      "domain_hint": "county_courthouse_jury_summons_and_panels (juror pools, deferral requests, stipend checks)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "city_tree_canopy_arborists",
+      "domain_hint": "urban_forestry_street_tree_pruning_crews (tree parcels, trim permits, stump removals)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "academic_peer_review_journal",
+      "domain_hint": "scholarly_journal_manuscript_peer_review (submissions, referee invites, revision rounds)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "youth_summer_camp_bunk_roster",
+      "domain_hint": "nonprofit_summer_camp_cabin_and_allergy_ops (cabin rosters, swim levels, counselor shifts)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "museums_school_field_trips",
+      "domain_hint": "science_museum_school_group_field_trips (bus arrivals, docent tours, lunchroom slots)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "regional_food_bank_pantry_drops",
+      "domain_hint": "regional_food_bank_partner_pantry_drops (crate weights, refrigerated vans, volunteer shifts)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "charter_sailboat_marina_slips",
+      "domain_hint": "coastal_marina_slip_and_charter_bookings (berth assignments, skipper checks, fuel docks)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "mountain_lodge_ski_rentals",
+      "domain_hint": "alpine_resort_ski_and_snowboard_rentals (boot sizes, din settings, locker passes)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "guided_hiking_expedition_gear",
+      "domain_hint": "guided_trekking_outfitter_trip_rosters (trail permits, pack weights, shuttle pickups)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "specialty_coffee_roastery_orders",
+      "domain_hint": "wholesale_coffee_roastery_bag_fulfillment (roast profiles, cafe accounts, grind specs)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "craft_brewery_taproom_kegs",
+      "domain_hint": "craft_brewery_cellar_and_keg_distribution (fermenter tanks, keg deposits, taproom lines)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "bed_and_breakfast_guest_stays",
+      "domain_hint": "country_inn_room_and_breakfast_bookings (suite preferences, dietary notes, late checkins)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "wedding_florist_stem_orders",
+      "domain_hint": "event_floral_studio_stem_and_arch_orders (bloom buckets, cooler holds, venue setups)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "cooking_school_class_stations",
+      "domain_hint": "culinary_school_recreational_class_bookings (prep stations, pantry kits, chef instructors)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "ferry_terminal_vehicle_lanes",
+      "domain_hint": "coastal_ferry_vehicle_deck_reservations (lane queues, height classes, boarding passes)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "national_park_backcountry_huts",
+      "domain_hint": "alpine_hut_bunk_and_trail_pass_bookings (hut bunks, stove fuel, weather advisories)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "golf_club_tee_sheet_caddies",
+      "domain_hint": "public_golf_course_tee_times_and_carts (foursome slots, cart fleet, tournament flights)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "bakery_custom_cake_orders",
+      "domain_hint": "artisan_bakery_custom_cake_order_board (tier flavors, pickup windows, piping notes)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "dive_shop_tank_boat_charters",
+      "domain_hint": "scuba_dive_shop_boat_and_tank_fills (nitrox tanks, cert cards, reef moorings)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "hostel_dorm_bed_housekeeping",
+      "domain_hint": "backpacker_hostel_bunk_and_tour_desk (dorm bunks, locker keys, walking tours)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "food_truck_commissary_bays",
+      "domain_hint": "shared_commissary_kitchen_and_truck_bays (prep tables, shore power, grease trap logs)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "home_aquascape_plant_trim_log",
+      "domain_hint": "planted_freshwater_aquarium_trim_and_co2_log (tank lighting, root tabs, shrimp colonies)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "amateur_ham_radio_qso_logbook",
+      "domain_hint": "amateur_radio_contact_and_antenna_logbook (band frequencies, repeater nets, qsl cards)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "home_darkroom_film_developing",
+      "domain_hint": "analog_film_darkroom_roll_and_chem_log (film stocks, developer baths, print sleeves)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "model_railroad_layout_roster",
+      "domain_hint": "scale_model_railroad_rolling_stock_roster (loco decoders, turnout blocks, scenery kits)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "homebrewing_fermenter_batches",
+      "domain_hint": "homebrewing_grain_bill_and_gravity_log (mash temps, hop additions, bottle conditioning)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "birdwatching_life_list_sightings",
+      "domain_hint": "field_birding_sightings_and_trip_checklists (species counts, hotspot trails, optics gear)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "sewing_quilting_fabric_stash",
+      "domain_hint": "home_sewing_pattern_and_fabric_stash_log (yardage bolts, thread spools, garment fits)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "urban_cycling_bikepacking_kits",
+      "domain_hint": "bikepacking_gear_weight_and_route_planner (frame bags, camp stoves, elevation legs)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "bonsai_tree_wiring_repot_log",
+      "domain_hint": "bonsai_collection_pruning_and_soil_log (pot drainage, wire dates, winter shelter)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "dividend_portfolio_rebalance",
+      "domain_hint": "personal_index_portfolio_rebalance_tracker (asset bands, dividend dates, tax lots)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "home_renovation_permit_budget",
+      "domain_hint": "homeowner_remodel_contractor_bid_tracker (room scopes, tile samples, draw schedules)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "vintage_book_restoration_bench",
+      "domain_hint": "bookbinding_and_rare_book_repair_bench (cloth spines, archival glue, slipcase orders)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "kayak_paddling_club_boathouse",
+      "domain_hint": "community_boathouse_kayak_rack_bookings (hull racks, drybags, river gauge logs)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "3d_printing_filament_spool_log",
+      "domain_hint": "makerspace_filament_spools_and_print_jobs (nozzle profiles, spool weights, bed checks)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "home_solar_net_metering_log",
+      "domain_hint": "residential_rooftop_solar_inverter_tracker (kwh exports, panel washes, utility credits)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "fountain_pen_ink_rotation_log",
+      "domain_hint": "fountain_pen_nib_and_ink_bottle_catalog (nib grinds, ink fills, paper notebooks)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "credit_union_loan_payoff_plan",
+      "domain_hint": "personal_debt_snowball_and_escrow_planner (loan balances, extra payments, rate resets)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "data_center_rack_cabinet_ops",
+      "domain_hint": "colocation_data_center_rack_and_cage_ops (power circuits, cross connects, badge visits)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "patent_ip_filing_annuities",
+      "domain_hint": "corporate_patent_portfolio_and_annuities (filing jurisdictions, office actions, renewal fees)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "product_localization_string_qa",
+      "domain_hint": "software_localization_language_release_ops (locale bundles, linguist signoffs, glossary terms)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "trade_show_booth_crate_ops",
+      "domain_hint": "b2b_trade_show_booth_and_lead_scanner_ops (exhibit crates, drayage forms, badge leads)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "corporate_security_badge_desk",
+      "domain_hint": "campus_physical_security_badge_provisioning (access zones, visitor passes, door audits)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "software_release_change_board",
+      "domain_hint": "enterprise_release_change_advisory_board (deploy windows, rollback plans, qa signoffs)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "employee_relocation_stipends",
+      "domain_hint": "hr_employee_relocation_and_moving_cases (housing stipends, mover quotes, visa checks)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "commercial_solar_om_tickets",
+      "domain_hint": "utility_scale_solar_farm_om_work_orders (tracker motors, combiner boxes, drone scans)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "semiconductor_fab_reticle_bank",
+      "domain_hint": "semiconductor_mask_reticle_library_ops (pod slots, pellicle checks, scanner transfers)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "insurance_underwriting_binders",
+      "domain_hint": "commercial_property_underwriting_binders (risk surveys, loss runs, policy endorsements)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "telecom_cell_tower_lease_ops",
+      "domain_hint": "wireless_tower_site_lease_and_climb_ops (antenna mounts, structural certs, gate codes)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "corporate_fleet_fuel_card_audit",
+      "domain_hint": "company_service_van_fuel_card_reconcile (odometer logs, pin resets, station exceptions)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "payroll_contractor_1099_batch",
+      "domain_hint": "finance_contractor_milestone_payout_batch (w9 checks, invoice approvals, ach batches)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "enterprise_soc2_evidence_vault",
+      "domain_hint": "compliance_audit_control_evidence_requests (control owners, sample pulls, auditor notes)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "call_center_qa_calibration",
+      "domain_hint": "support_center_ticket_qa_calibrations (rubric scores, coaching plans, shift queues)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "commercial_cleaning_janitorial",
+      "domain_hint": "facilities_janitorial_crew_floor_audits (supply closets, floor waxing, night checklists)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "private_aviation_hangar_slots",
+      "domain_hint": "regional_fbo_hangar_and_deice_scheduling (tail numbers, gpu carts, fuel releases)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "textile_mill_dye_lot_matching",
+      "domain_hint": "apparel_textile_mill_dye_lot_approvals (lab dips, bolt weights, shade tolerances)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "cross_dock_ltl_freight_bays",
+      "domain_hint": "regional_ltl_freight_cross_dock_terminals (dock doors, bill ladings, trailer seals)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "grain_elevator_silo_moisture",
+      "domain_hint": "agricultural_grain_elevator_silo_intake (scale tickets, moisture tests, rail car fills)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "urban_bikeshare_rebalancing",
+      "domain_hint": "city_bikeshare_dock_rebalancing_vans (station docks, battery swaps, repair triage)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "medical_courier_stat_samples",
+      "domain_hint": "clinical_stat_specimen_courier_dispatch (lockbox routes, temp loggers, lab handoffs)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "hazardous_waste_manifest_hauls",
+      "domain_hint": "industrial_hazmat_drum_pickup_manifests (drum labels, epa manifests, treatment bays)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "ready_mix_concrete_batch_plant",
+      "domain_hint": "concrete_batch_plant_mixer_truck_dispatch (slump specs, pour windows, drum washes)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "port_drayage_chassis_pool",
+      "domain_hint": "intermodal_container_chassis_pool_depot (chassis pins, tire checks, gate out passes)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "linen_uniform_laundry_routes",
+      "domain_hint": "commercial_linen_and_uniform_route_trucks (par levels, soil bags, hospital deliveries)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "vending_machine_restock_routes",
+      "domain_hint": "campus_vending_and_micro_market_restocks (coil counts, expiry pulls, coin audits)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "crane_rigging_heavy_haul_permits",
+      "domain_hint": "heavy_equipment_crane_and_oversize_hauls (bridge permits, pilot cars, lift plans)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "propane_cylinder_exchange_cages",
+      "domain_hint": "regional_propane_tank_route_deliveries (cage counts, leak tags, bulk bobtails)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "scrap_metal_recycling_scales",
+      "domain_hint": "metal_recycling_yard_scale_and_rolloffs (bin swaps, alloy grades, weighbridge slips)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "greenhouse_nursery_plant_racks",
+      "domain_hint": "wholesale_plant_nursery_shipping_racks (rolling carts, climate zones, garden centers)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "mobile_crane_oilfield_water",
+      "domain_hint": "industrial_bulk_water_tanker_dispatch (tank levels, hose certs, site turnarounds)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "ev_charger_field_service_vans",
+      "domain_hint": "public_ev_fast_charger_field_maintenance (connector swaps, firmware logs, parts vans)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "airport_cargo_uld_containers",
+      "domain_hint": "air_cargo_uld_pallet_build_and_screening (net weights, dry ice tags, flight manifests)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "cold_storage_blast_freezer_ops",
+      "domain_hint": "seafood_blast_freezer_lot_traceability (catch lots, glaze weights, export certs)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "event_staging_truss_trucking",
+      "domain_hint": "concert_staging_truss_and_generator_fleet (rigging cases, truck packs, loadin times)",
+      "category": "ops_logistics"
     }
   ],
   "heldout": [
@@ -440,6 +1020,86 @@
     {
       "domain_id": "earthquake_seismograph_station_net",
       "domain_hint": "seismic_monitoring_station_solar_and_telemetry_ops (geophone nodes, battery swaps, packet gaps)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "falconry_mews_raptor_weight_log",
+      "domain_hint": "licensed_falconry_mews_feeding_and_weight_log (flight weights, jess checks, lure sessions)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "luthier_acoustic_guitar_bench",
+      "domain_hint": "custom_luthier_string_instrument_build_bench (tonewood sets, bracing glued, setup specs)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "glider_soaring_club_tow_planes",
+      "domain_hint": "soaring_club_glider_and_towplane_flight_ops (winch launches, annual checks, thermal logs)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "hydroponic_vertical_farm_racks",
+      "domain_hint": "indoor_hydroponic_microgreens_rack_schedule (nutrient ec, tray sowings, harvest packs)",
+      "category": "ops_enterprise"
+    },
+    {
+      "domain_id": "polar_research_base_resupply",
+      "domain_hint": "polar_field_station_cargo_and_sled_resupply (fuel drums, snowcat runs, ration crates)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "pipe_organ_tuning_workshop",
+      "domain_hint": "church_pipe_organ_voicing_and_tuning_routes (rank reeds, bellows leather, console relays)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "meteorology_weather_balloon_ops",
+      "domain_hint": "upper_air_radiosonde_weather_balloon_site (helium tanks, sonde codes, launch windows)",
+      "category": "health_science"
+    },
+    {
+      "domain_id": "historical_lighthouse_keeper_ops",
+      "domain_hint": "maritime_heritage_lighthouse_lantern_checks (fresnel lenses, foghorn tests, tower tours)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "oyster_aquaculture_tide_cages",
+      "domain_hint": "tidal_oyster_farm_tumble_and_harvest_cages (mesh bags, salinity logs, depuration tanks)",
+      "category": "ops_logistics"
+    },
+    {
+      "domain_id": "stained_glass_studio_commissions",
+      "domain_hint": "architectural_stained_glass_lead_panel_shop (glass sheets, cartoon patterns, kiln paints)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "alpine_avalanche_patrol_routes",
+      "domain_hint": "ski_patrol_explosive_control_and_sweep_ops (cornice zones, toboggan caches, beacon gates)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "planetarium_dome_show_schedule",
+      "domain_hint": "science_planetarium_projector_and_dome_ops (star scripts, laser bulbs, school seatings)",
+      "category": "civic_education"
+    },
+    {
+      "domain_id": "silk_screen_poster_edition_shop",
+      "domain_hint": "fine_art_screenprint_edition_and_mesh_shop (screen meshes, color layers, numbered prints)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "caving_speleology_survey_team",
+      "domain_hint": "karst_cave_mapping_and_rope_gear_inventory (disto readings, static ropes, gate permits)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "artisan_cheesemaking_aging_cave",
+      "domain_hint": "creamery_cheese_curd_and_aging_cave_racks (milk batches, brine turns, rind wash logs)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "satellite_ground_station_passes",
+      "domain_hint": "leo_satellite_dish_pass_and_downlink_ops (azimuth windows, s-band dishes, packet logs)",
       "category": "ops_enterprise"
     }
   ]

@@ -249,131 +249,23 @@ def resolve_blob_target_table(
 SIBLING_SLUG_SUFFIXES: tuple[str, ...] = ("-east", "-north", "-west", "-south", "-2", "-b", "-v2", "-main", "-ext")
 
 PERSON_LABEL_EXCLUDE_WORDS: frozenset[str] = frozenset(
-    {
-        "email",
-        "id",
-        "code",
-        "handle",
-        "phone",
-        "title",
-        "subject",
-        "memo",
-        "department",
-        "route",
-        "item",
-        "product",
-        "org",
-        "company",
-        "vendor",
-        "account",
-        "plan",
-        "project",
-        "policy",
-        "service",
-        "asset",
-        "facility",
-    }
+    "email id code handle phone title subject memo department route item product org company "
+    "vendor account plan project policy service asset facility".split()
 )
 
 PERSON_LABEL_INCLUDE_WORDS: frozenset[str] = frozenset(
-    {
-        "person",
-        "member",
-        "customer",
-        "buyer",
-        "owner",
-        "patient",
-        "client",
-        "contact",
-        "recipient",
-        "sender",
-        "employee",
-        "staff",
-        "agent",
-        "author",
-        "requester",
-        "assignee",
-        "manager",
-        "doctor",
-        "nurse",
-        "driver",
-        "guest",
-        "attendee",
-        "applicant",
-        "student",
-        "instructor",
-        "holder",
-        "subscriber",
-        "tenant",
-        "resident",
-        "coordinator",
-        "clerk",
-        "analyst",
-        "reviewer",
-        "approver",
-        "operator",
-        "advisor",
-        "user",
-        "reporter",
-        "beneficiary",
-        "payee",
-        "payer",
-        "full",
-    }
+    "person member customer buyer owner patient client contact recipient sender employee staff "
+    "agent author requester assignee manager doctor nurse driver guest attendee applicant student "
+    "instructor holder subscriber tenant resident coordinator clerk analyst reviewer approver "
+    "operator advisor user reporter beneficiary payee payer full".split()
 )
 
 PERSON_TABLE_WORDS: frozenset[str] = frozenset(
-    {
-        "person",
-        "people",
-        "contact",
-        "contacts",
-        "member",
-        "members",
-        "customer",
-        "customers",
-        "client",
-        "clients",
-        "patient",
-        "patients",
-        "employee",
-        "employees",
-        "staff",
-        "user",
-        "users",
-        "buyer",
-        "buyers",
-        "recipient",
-        "recipients",
-        "assignee",
-        "assignees",
-        "guest",
-        "guests",
-        "attendee",
-        "attendees",
-        "applicant",
-        "applicants",
-        "student",
-        "students",
-        "driver",
-        "drivers",
-        "doctor",
-        "doctors",
-        "resident",
-        "residents",
-        "tenant",
-        "tenants",
-        "subscriber",
-        "subscribers",
-        "holder",
-        "holders",
-        "owner",
-        "owners",
-        "agent",
-        "agents",
-        "advisor",
-        "advisors",
-    }
+    "person people contact contacts member members customer customers client clients patient patients "
+    "employee employees staff user users buyer buyers recipient recipients assignee assignees "
+    "guest guests attendee attendees applicant applicants student students driver drivers "
+    "doctor doctors resident residents tenant tenants subscriber subscribers holder holders "
+    "owner owners agent agents advisor advisors".split()
 )
 
 PURPOSE_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -439,25 +331,12 @@ def generate_native_sibling_pk(tbl: TableIR, existing_pks: set[Any], seed: int) 
     base = re.sub(r"-alt\d+$", "", base, flags=re.IGNORECASE)
     if re.fullmatch(r"DCY-\d+", base, re.IGNORECASE):
         base = "REC-100"
-    sep_match = re.fullmatch(r"(.+?)([-_])(\d+)", base)
-    if sep_match:
-        prefix, sep, tail = sep_match.groups()
+    if num_match := re.fullmatch(r"(.+?[-_]|[A-Za-z]*)(\d+)", base):
+        prefix, tail = num_match.groups()
         width = len(tail)
         num = int(tail) + 7 + (abs(seed) % 5)
-        cand_str = f"{prefix}{sep}{num:0{width}d}"
-        while cand_str in existing_strs:
+        while (cand_str := f"{prefix}{num:0{width}d}") in existing_strs:
             num += 1
-            cand_str = f"{prefix}{sep}{num:0{width}d}"
-        return cand_str
-    trail_match = re.fullmatch(r"([A-Za-z]*)(\d+)", base)
-    if trail_match:
-        prefix, tail = trail_match.groups()
-        width = len(tail)
-        num = int(tail) + 7 + (abs(seed) % 5)
-        cand_str = f"{prefix}{num:0{width}d}"
-        while cand_str in existing_strs:
-            num += 1
-            cand_str = f"{prefix}{num:0{width}d}"
         return cand_str
     start = abs(seed) % len(SIBLING_SLUG_SUFFIXES)
     for off in range(len(SIBLING_SLUG_SUFFIXES)):

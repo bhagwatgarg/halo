@@ -111,54 +111,50 @@ def _compute_batch_filter_candidates(app: Any, tbl: Any) -> list[dict[str, Any]]
     if len(tbl.seed_rows) < 4:
         return []
     sm = next((s for s in app.state_machines if s.table == tbl.name), None)
-    if sm is not None:
-        init_set = set(sm.initial_states)
-        mutable_rows = [r for r in tbl.seed_rows if str(r.get(sm.status_column)) in init_set]
-    else:
-        mutable_rows = list(tbl.seed_rows)
+    init_set = set(sm.initial_states) if sm is not None else None
+    mutable_rows = (
+        [r for r in tbl.seed_rows if str(r.get(sm.status_column)) in init_set]
+        if sm is not None and init_set is not None
+        else list(tbl.seed_rows)
+    )
     if len(mutable_rows) < 3:
         return []
 
-    prose_cols = set(tbl.prose_columns)
-    if tbl.prose_target_column:
-        prose_cols.add(tbl.prose_target_column)
-    discrete_cands: list[tuple[int, dict[str, Any]]] = []
+    slices: list[tuple[dict[str, Any], list[dict[str, Any]]]] = (
+        [
+            ({sm.status_column: st}, [r for r in mutable_rows if r.get(sm.status_column) == st])
+            for st in sm.initial_states
+        ]
+        if sm is not None
+        else [({}, mutable_rows)]
+    )
+    prose_cols = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
     seen_keys: set[str] = set()
 
+    def _add_cand(bucket: list[tuple[int, dict[str, Any]]], cand: dict[str, Any], match_count: int) -> None:
+        sig = json.dumps(cand, sort_keys=True)
+        if sig not in seen_keys:
+            seen_keys.add(sig)
+            bucket.append((abs(match_count - 3), cand))
+
+    discrete_cands: list[tuple[int, dict[str, Any]]] = []
     for col in tbl.columns:
         if (
-            col.name == tbl.primary_key
-            or col.name == tbl.owner_column
+            col.name in (tbl.primary_key, tbl.owner_column)
             or col.name in prose_cols
             or (sm is not None and col.name == sm.status_column)
             or col.col_type not in ("str", "enum", "bool")
         ):
             continue
-        by_val: dict[Any, list[dict[str, Any]]] = {}
-        for row in mutable_rows:
-            val = row.get(col.name)
-            if val is None or val == "":
-                continue
-            if isinstance(val, str) and len(val) > 40:
-                continue
-            by_val.setdefault(val, []).append(row)
-        for val, group in by_val.items():
-            if sm is not None:
-                for st_val in sm.initial_states:
-                    sub = [r for r in group if r.get(sm.status_column) == st_val]
-                    same_state_total = sum(1 for r in mutable_rows if r.get(sm.status_column) == st_val)
-                    if 2 <= len(sub) <= 4 and len(sub) < same_state_total:
-                        cand = {"where": {sm.status_column: st_val, col.name: val}, "match_count": len(sub)}
-                        sig = json.dumps(cand, sort_keys=True)
-                        if sig not in seen_keys:
-                            seen_keys.add(sig)
-                            discrete_cands.append((abs(len(sub) - 3), cand))
-            elif 2 <= len(group) <= 4 and len(group) < len(mutable_rows):
-                cand = {"where": {col.name: val}, "match_count": len(group)}
-                sig = json.dumps(cand, sort_keys=True)
-                if sig not in seen_keys:
-                    seen_keys.add(sig)
-                    discrete_cands.append((abs(len(group) - 3), cand))
+        for base_where, slice_rows in slices:
+            by_val: dict[Any, int] = {}
+            for row in slice_rows:
+                val = row.get(col.name)
+                if val is not None and val != "" and not (isinstance(val, str) and len(val) > 40):
+                    by_val[val] = by_val.get(val, 0) + 1
+            for val, cnt in by_val.items():
+                if 2 <= cnt <= 4 and cnt < len(slice_rows):
+                    _add_cand(discrete_cands, {"where": {**base_where, col.name: val}, "match_count": cnt}, cnt)
 
     discrete_cands.sort(key=lambda item: (item[0], json.dumps(item[1], sort_keys=True)))
     out = [c for _, c in discrete_cands[:3]]
@@ -169,53 +165,26 @@ def _compute_batch_filter_candidates(app: Any, tbl: Any) -> list[dict[str, Any]]
     for col in tbl.columns:
         if col.col_type not in ("int", "float") or _is_identifier_column(col, tbl):
             continue
-        if sm is not None:
-            for st_val in sm.initial_states:
-                pool_rows = [
-                    r
-                    for r in mutable_rows
-                    if r.get(sm.status_column) == st_val
-                    and isinstance(r.get(col.name), (int, float))
-                    and not isinstance(r.get(col.name), bool)
-                ]
-                if len(pool_rows) < 3:
-                    continue
-                vals = sorted({r[col.name] for r in pool_rows})
-                for cutoff in vals:
-                    cnt = sum(1 for r in pool_rows if float(r[col.name]) >= float(cutoff))
-                    if 2 <= cnt <= 4 and cnt < len(pool_rows):
-                        cand = {
-                            "where": {sm.status_column: st_val},
-                            "gte": {col.name: cutoff},
-                            "match_count": cnt,
-                        }
-                        sig = json.dumps(cand, sort_keys=True)
-                        if sig not in seen_keys:
-                            seen_keys.add(sig)
-                            numeric_cands.append((abs(cnt - 3), cand))
-        else:
+        for base_where, slice_rows in slices:
             pool_rows = [
                 r
-                for r in mutable_rows
+                for r in slice_rows
                 if isinstance(r.get(col.name), (int, float)) and not isinstance(r.get(col.name), bool)
             ]
             if len(pool_rows) < 3:
                 continue
-            vals = sorted({r[col.name] for r in pool_rows})
-            for cutoff in vals:
+            for cutoff in sorted({r[col.name] for r in pool_rows}):
                 cnt = sum(1 for r in pool_rows if float(r[col.name]) >= float(cutoff))
                 if 2 <= cnt <= 4 and cnt < len(pool_rows):
-                    cand = {"gte": {col.name: cutoff}, "match_count": cnt}
-                    sig = json.dumps(cand, sort_keys=True)
-                    if sig not in seen_keys:
-                        seen_keys.add(sig)
-                        numeric_cands.append((abs(cnt - 3), cand))
+                    cand = {
+                        **({"where": dict(base_where)} if base_where else {}),
+                        "gte": {col.name: cutoff},
+                        "match_count": cnt,
+                    }
+                    _add_cand(numeric_cands, cand, cnt)
 
     numeric_cands.sort(key=lambda item: (item[0], json.dumps(item[1], sort_keys=True)))
-    for _, cand in numeric_cands:
-        if len(out) >= 3:
-            break
-        out.append(cand)
+    out.extend(c for _, c in numeric_cands[: max(0, 3 - len(out))])
     return out
 
 

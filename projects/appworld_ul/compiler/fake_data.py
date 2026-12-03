@@ -42,66 +42,12 @@ _CAPABILITY_VERBS: tuple[str, ...] = (
     "auto_dispatch",
 )
 _DOMAIN_TERM_STOPWORDS: frozenset[str] = frozenset(
-    {
-        "and",
-        "the",
-        "for",
-        "with",
-        "from",
-        "ops",
-        "app",
-        "apps",
-        "table",
-        "tables",
-        "data",
-        "system",
-        "service",
-        "services",
-        "manager",
-        "management",
-        "portal",
-        "hub",
-        "record",
-        "records",
-        "item",
-        "items",
-        "log",
-        "logs",
-        "list",
-        "entry",
-        "entries",
-    }
+    "and the for with from ops app apps table tables data system service services "
+    "manager management portal hub record records item items log logs list entry entries".split()
 )
 _ORG_NOISE_WORDS: frozenset[str] = frozenset(
-    {
-        "inc",
-        "llc",
-        "ltd",
-        "plc",
-        "gmbh",
-        "ag",
-        "sa",
-        "sarl",
-        "srl",
-        "bv",
-        "nv",
-        "spa",
-        "co",
-        "corp",
-        "and",
-        "et",
-        "und",
-        "y",
-        "e",
-        "figli",
-        "fils",
-        "sons",
-        "group",
-        "groep",
-        "gruppe",
-        "holding",
-        "holdings",
-    }
+    "inc llc ltd plc gmbh ag sa sarl srl bv nv spa co corp and et und y e "
+    "figli fils sons group groep gruppe holding holdings".split()
 )
 _RESERVED_NAMES: frozenset[str] = APPWORLD_BANLIST | frozenset({"dana", "whitfield", "northgate"})
 _TRAILING_PARENS_RE = re.compile(r"(?:\s*\([^()]*\))+\s*$")
@@ -254,10 +200,8 @@ def extract_world_domain_terms(world_ir: Any) -> tuple[str, ...]:
     raw_sources: list[str] = []
     if world_ir is None:
         return ()
-    for attr in ("domain",):
-        val = getattr(world_ir, attr, "")
-        if val:
-            raw_sources.append(str(val))
+    if getattr(world_ir, "domain", ""):
+        raw_sources.append(str(world_ir.domain))
     for tag in getattr(world_ir, "domain_tags", ()) or ():
         raw_sources.append(str(tag))
     for app in getattr(world_ir, "apps", ()) or ():

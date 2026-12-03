@@ -445,9 +445,9 @@ def test_upgrade3_scheduler_complexity_tier_balance_and_fallbacks() -> None:
 
 
 def test_upgrade4_domain_catalog_80_plus_and_locked_heldout_split() -> None:
-    assert len(SYNTHETIC_DOMAIN_CATALOG) >= 80
-    assert len(TRAIN_SYNTHETIC_DOMAINS) >= 60
-    assert len(HELDOUT_EVAL_SYNTHETIC_DOMAINS) >= 20
+    assert len(SYNTHETIC_DOMAIN_CATALOG) == 220
+    assert len(TRAIN_SYNTHETIC_DOMAINS) == 180
+    assert len(HELDOUT_EVAL_SYNTHETIC_DOMAINS) == 40
 
     train_ids = {d["domain_id"] for d in TRAIN_SYNTHETIC_DOMAINS}
     heldout_ids = {d["domain_id"] for d in HELDOUT_EVAL_SYNTHETIC_DOMAINS}

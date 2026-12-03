@@ -105,6 +105,21 @@ def _next_sibling_blob_path(orig_path: str, existing_paths: set[str], seed: int)
     return cand
 
 
+_LEGACY_CELL_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\s*\[Archive\]\s*", re.IGNORECASE), " "),
+    (re.compile(r"\s*\(\s*(?:priority\s+batch|standard\s+archive)\s*\)", re.IGNORECASE), ""),
+    (re.compile(r"\bbulk_auto_", re.IGNORECASE), "batch_"),
+    (re.compile(r"\bauto[-_\s]generated\b", re.IGNORECASE), "standard entry"),
+    (re.compile(r"(?<![A-Za-z])decoy(?![A-Za-z])", re.IGNORECASE), "secondary"),
+    (re.compile(r"(?<![A-Za-z])dummy_", re.IGNORECASE), "sample_"),
+    (re.compile(r"fake_target", re.IGNORECASE), "alt_target"),
+    (re.compile(r"(?<![A-Za-z])pert_", re.IGNORECASE), "op_"),
+    (re.compile(r"__twin_", re.IGNORECASE), "_v2_"),
+    (re.compile(r"-alt\d+\b", re.IGNORECASE), ""),
+    (re.compile(r"\bDCY-\d+\b", re.IGNORECASE), "ALT-901"),
+)
+
+
 def _sanitize_legacy_cell_text(
     tbl: TableIR,
     col_name: str,
@@ -117,19 +132,10 @@ def _sanitize_legacy_cell_text(
     if re.search(r"\bsecondary\s+control\b", val_s, re.IGNORECASE):
         return _pick_neutral_label(tbl, col_name, "", existing_vals, seed, world_ir=world_ir)
 
-    cleaned = re.sub(r"\s*\[Archive\]\s*", " ", val_s, flags=re.IGNORECASE)
-    had_std_archive = bool(re.search(r"\(\s*standard\s+archive\s*\)", cleaned, re.IGNORECASE))
-    cleaned = re.sub(r"\s*\(\s*priority\s+batch\s*\)", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*\(\s*standard\s+archive\s*\)", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\bbulk_auto_", "batch_", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\bauto[-_\s]generated\b", "standard entry", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?<![A-Za-z])decoy(?![A-Za-z])", "secondary", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?<![A-Za-z])dummy_", "sample_", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"fake_target", "alt_target", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?<![A-Za-z])pert_", "op_", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"__twin_", "_v2_", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"-alt\d+\b", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\bDCY-\d+\b", "ALT-901", cleaned, flags=re.IGNORECASE)
+    had_std_archive = bool(re.search(r"\(\s*standard\s+archive\s*\)", val_s, re.IGNORECASE))
+    cleaned = val_s
+    for pat, repl in _LEGACY_CELL_SUBS:
+        cleaned = pat.sub(repl, cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
     if had_std_archive and cleaned and cleaned.lower() in existing_vals:

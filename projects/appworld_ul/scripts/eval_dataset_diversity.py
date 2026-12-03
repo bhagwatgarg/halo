@@ -11,7 +11,7 @@ import string
 import sys
 import unicodedata
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -50,25 +50,26 @@ _ID_COL_RE = re.compile(
     r"_idx$|[a-z0-9]Idx$|_index$|[a-z0-9]Index$|^(?:code|key|pk|fk|sku|handle)$)"
 )
 
-_HONORIFICS_AND_SUFFIXES: frozenset[str] = frozenset("dr mr ms mrs mx prof jr sr ii iii iv md phd".split())
-_EXTRA_PERSON_ROLE_WORDS: frozenset[str] = frozenset(
+_HONORIFICS = frozenset("dr mr ms mrs mx prof jr sr ii iii iv md phd".split())
+_FIRST_NAME_COLS = frozenset({"first name", "given name", "forename"})
+_LAST_NAME_COLS = frozenset({"last name", "surname", "family name"})
+_EXTRA_PERSON_ROLES = frozenset(
     "volunteer player coach guardian parent speaker trainer inspector technician engineer "
     "organizer participant candidate host borrower lender".split()
 )
-_EXTRA_PERSON_EXCLUDES: frozenset[str] = PERSON_LABEL_EXCLUDE_WORDS | frozenset(
+_EXTRA_PERSON_EXCLUDES = PERSON_LABEL_EXCLUDE_WORDS | frozenset(
     "opponent team squad club venue branch store shop studio clinic school agency carrier "
     "supplier plot kit batch session course match event path url status".split()
 )
-_PROSE_OR_META_COLS: frozenset[str] = frozenset(
+_PROSE_OR_META_COLS = frozenset(
     "body content description notes note memo details comment comments path src_path dest_path "
     "url uri email phone timezone status".split()
 )
-_TITLE_COL_WORDS: frozenset[str] = frozenset(
-    "title subject label name summary headline topic item venue supplies".split()
-)
-_F4_GENERIC_KEYWORDS: frozenset[str] = frozenset("missing unavailable capability pivot alternative".split())
-_U2_GENERIC_KEYWORDS: frozenset[str] = frozenset("partial recipient disambiguate".split())
-_ENGLISH_STOPWORDS: frozenset[str] = frozenset(
+_TITLE_COL_WORDS = frozenset("title subject label name summary headline topic item venue supplies".split())
+_NON_TITLE_WORDS = frozenset("email path url uri phone status code id".split())
+_F4_GENERIC_KW = frozenset("missing unavailable capability pivot alternative".split())
+_U2_GENERIC_KW = frozenset("partial recipient disambiguate".split())
+_STOPWORDS = frozenset(
     "a about above across after again against all almost along already also although always am among an and "
     "another any anyone anything are around as at be because been before being below between both but by can "
     "could did do does doing done down during each either else every few for from further get got had has have "
@@ -81,91 +82,77 @@ _ENGLISH_STOPWORDS: frozenset[str] = frozenset(
 )
 
 
+def _norm_entropy(counts: Iterable[int], denom_n: int) -> float:
+    vals = [c for c in counts if c > 0]
+    total = sum(vals)
+    if total == 0 or denom_n <= 1:
+        return 0.0
+    raw_h = -sum((c / total) * math.log2(c / total) for c in vals)
+    return min(1.0, max(0.0, raw_h / math.log2(denom_n)))
+
+
+def _top_ranked(counts: Counter[str], key_name: str, limit: int) -> list[dict[str, Any]]:
+    total = sum(counts.values())
+    if not total:
+        return []
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return [{key_name: k, "count": cnt, "share": round(cnt / total, 4)} for k, cnt in ranked]
+
+
 class _CanonicalCounter:
-    """Case-insensitive frequency counter preserving the first-seen display spelling."""
+    """Case-insensitive frequency counter preserving first-seen display spelling."""
 
     def __init__(self) -> None:
         self.counts: Counter[str] = Counter()
         self.display: dict[str, str] = {}
 
     def add(self, raw_value: str) -> None:
-        cleaned = str(raw_value or "").strip()
-        if not cleaned:
-            return
-        key = cleaned.lower()
-        self.counts[key] += 1
-        self.display.setdefault(key, cleaned)
-
-    def add_unique(self, values: Sequence[str] | set[str]) -> None:
-        seen_keys: set[str] = set()
-        for val in values:
-            cleaned = str(val or "").strip()
-            if not cleaned:
-                continue
+        if cleaned := str(raw_value or "").strip():
             key = cleaned.lower()
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
             self.counts[key] += 1
             self.display.setdefault(key, cleaned)
 
+    def add_unique(self, values: Iterable[str]) -> None:
+        seen: set[str] = set()
+        for val in values:
+            cleaned = str(val or "").strip()
+            key = cleaned.lower()
+            if cleaned and key not in seen:
+                seen.add(key)
+                self.counts[key] += 1
+                self.display.setdefault(key, cleaned)
+
+    def _ranked(self) -> list[tuple[str, int]]:
+        return sorted(self.counts.items(), key=lambda kv: (-kv[1], self.display[kv[0]].lower()))
+
     def summarize(self, *, top_k: int = 10) -> dict[str, Any]:
         total = sum(self.counts.values())
-        unique = len(self.counts)
-        if total == 0:
-            return {
-                "unique_count": 0,
-                "total_count": 0,
-                "unique_ratio": 0.0,
-                "normalized_entropy": 0.0,
-                "max_share": 0.0,
-                "max_count": 0,
-                "max_item": None,
-                "top_10": [],
-            }
-        if total == 1:
-            norm_entropy = 1.0
-        else:
-            raw_h = -sum((cnt / total) * math.log2(cnt / total) for cnt in self.counts.values() if cnt > 0)
-            norm_entropy = min(1.0, max(0.0, raw_h / math.log2(total)))
-
-        ranked = sorted(self.counts.items(), key=lambda kv: (-kv[1], self.display[kv[0]].lower()))
-        top_key, top_cnt = ranked[0]
-        top_items = [
-            {
-                "value": self.display[k],
-                "count": cnt,
-                "share": round(cnt / total, 4),
-            }
-            for k, cnt in ranked[:top_k]
-        ]
+        ranked = self._ranked()
+        top_key, top_cnt = ranked[0] if ranked else (None, 0)
+        norm_h = 0.0 if total == 0 else (1.0 if total == 1 else _norm_entropy(self.counts.values(), total))
         return {
-            "unique_count": unique,
+            "unique_count": len(self.counts),
             "total_count": total,
-            "unique_ratio": round(unique / total, 4),
-            "normalized_entropy": round(norm_entropy, 4),
-            "max_share": round(top_cnt / total, 4),
+            "unique_ratio": round(len(self.counts) / total, 4) if total else 0.0,
+            "normalized_entropy": round(norm_h, 4),
+            "max_share": round(top_cnt / total, 4) if total else 0.0,
             "max_count": top_cnt,
-            "max_item": self.display[top_key],
-            "top_10": top_items,
+            "max_item": self.display[top_key] if top_key is not None else None,
+            "top_10": [
+                {"value": self.display[k], "count": cnt, "share": round(cnt / total, 4)} for k, cnt in ranked[:top_k]
+            ],
         }
 
     def items_above_share(self, share_cap: float, *, min_count: int = 2, limit: int = 25) -> list[str]:
         total = sum(self.counts.values())
-        if total == 0:
+        if not total:
             return []
-        ranked = sorted(self.counts.items(), key=lambda kv: (-kv[1], self.display[kv[0]].lower()))
-        return [self.display[k] for k, cnt in ranked if cnt >= min_count and (cnt / total) > share_cap][:limit]
+        return [self.display[k] for k, cnt in self._ranked() if cnt >= min_count and (cnt / total) > share_cap][:limit]
 
 
 def _percentile(sorted_vals: Sequence[float], q: float) -> float:
-    if not sorted_vals:
-        return 0.0
-    if len(sorted_vals) == 1:
-        return float(sorted_vals[0])
     pos = (len(sorted_vals) - 1) * q
-    lo = int(math.floor(pos))
-    hi = int(math.ceil(pos))
+    lo, hi = int(math.floor(pos)), int(math.ceil(pos))
     if lo == hi:
         return float(sorted_vals[lo])
     frac = pos - lo
@@ -196,23 +183,20 @@ def _normalize_record(raw: Any) -> dict[str, Any]:
     ):
         return dict(raw)
     if isinstance(raw, CompiledTaskSpec):
-        spec = raw.model_dump()
-        meta: dict[str, Any] = {}
+        spec, meta = raw.model_dump(), {}
     elif isinstance(raw, ArrowTaskRow):
-        spec = json.loads(raw.spec_json)
-        meta = raw.model_dump(exclude={"spec_json"})
+        spec, meta = json.loads(raw.spec_json), raw.model_dump(exclude={"spec_json"})
     elif isinstance(raw, Mapping):
-        if "spec_json" in raw and raw["spec_json"] is not None:
+        if raw.get("spec_json") is not None:
             raw_spec = raw["spec_json"]
             spec = json.loads(raw_spec) if isinstance(raw_spec, str) else dict(raw_spec)
             meta = {k: v for k, v in raw.items() if k != "spec_json"}
-        elif "task" in raw and raw["task"] is not None:
+        elif raw.get("task") is not None:
             inner = raw["task"]
             spec = inner.model_dump() if isinstance(inner, CompiledTaskSpec) else dict(inner)
             meta = {k: v for k, v in raw.items() if k != "task"}
         else:
-            spec = dict(raw)
-            meta = {}
+            spec, meta = dict(raw), {}
     else:
         raise TypeError(f"Unsupported dataset record type: {type(raw).__name__}")
 
@@ -220,29 +204,17 @@ def _normalize_record(raw: Any) -> dict[str, Any]:
     pert = dict(spec.get("perturbation") or {})
     plan = dict(spec.get("task_plan_ir") or {})
     coarse = dict(spec.get("coarse_prompt") or {})
-
-    task_id = str(spec.get("task_id") or meta.get("task_id") or "")
-    world_id = str(spec.get("world_id") or world_ir.get("world_id") or meta.get("world_id") or "")
-    scenario_id = str(spec.get("scenario_id") or meta.get("scenario_id") or "")
-    prompt = str(spec.get("prompt") or meta.get("prompt") or "")
-    archetype = str(spec.get("archetype") or meta.get("archetype") or plan.get("archetype") or "unknown")
-    category = str(spec.get("category") or meta.get("category") or pert.get("category") or "unknown")
-    complexity_tier = str(meta.get("complexity_tier") or plan.get("complexity_tier") or "single_write")
-    voice_style = str(meta.get("voice_style") or coarse.get("style_persona") or "unknown")
-    generator_model = str(meta.get("generator_model") or spec.get("generator_model") or "unspecified")
-    ops = tuple(str(op) for op in (pert.get("ops") or ()))
-
     return {
-        "task_id": task_id,
-        "world_id": world_id,
-        "scenario_id": scenario_id,
-        "prompt": prompt,
-        "archetype": archetype,
-        "category": category,
-        "complexity_tier": complexity_tier,
-        "voice_style": voice_style,
-        "generator_model": generator_model,
-        "ops": ops,
+        "task_id": str(spec.get("task_id") or meta.get("task_id") or ""),
+        "world_id": str(spec.get("world_id") or world_ir.get("world_id") or meta.get("world_id") or ""),
+        "scenario_id": str(spec.get("scenario_id") or meta.get("scenario_id") or ""),
+        "prompt": str(spec.get("prompt") or meta.get("prompt") or ""),
+        "archetype": str(spec.get("archetype") or meta.get("archetype") or plan.get("archetype") or "unknown"),
+        "category": str(spec.get("category") or meta.get("category") or pert.get("category") or "unknown"),
+        "complexity_tier": str(meta.get("complexity_tier") or plan.get("complexity_tier") or "single_write"),
+        "voice_style": str(meta.get("voice_style") or coarse.get("style_persona") or "unknown"),
+        "generator_model": str(meta.get("generator_model") or spec.get("generator_model") or "unspecified"),
+        "ops": tuple(str(op) for op in (pert.get("ops") or ())),
         "twin_of": pert.get("twin_of"),
         "borrowed_distractors": tuple(str(a) for a in (spec.get("borrowed_distractors") or ())),
         "world_ir": world_ir,
@@ -256,11 +228,8 @@ def load_dataset_records(path: str | Path) -> list[dict[str, Any]]:
     src = Path(path)
     if not src.exists():
         raise FileNotFoundError(f"Dataset input path does not exist: {src}")
-
     if src.is_dir():
-        task_files = sorted(src.glob("task_*.json"))
-        if not task_files:
-            task_files = sorted(p for p in src.rglob("task_*.json") if p.is_file())
+        task_files = sorted(src.glob("task_*.json")) or sorted(p for p in src.rglob("task_*.json") if p.is_file())
         if not task_files:
             jsonl_files = sorted(p for p in src.glob("*.jsonl") if p.is_file() and "trace" not in p.name.lower())
             if len(jsonl_files) == 1:
@@ -272,14 +241,11 @@ def load_dataset_records(path: str | Path) -> list[dict[str, Any]]:
     if src.suffix.lower() == ".jsonl":
         out: list[dict[str, Any]] = []
         for line_no, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                raw_obj = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid JSON on line {line_no} of {src}: {exc}") from exc
-            out.append(_normalize_record(raw_obj))
+            if stripped := line.strip():
+                try:
+                    out.append(_normalize_record(json.loads(stripped)))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSON on line {line_no} of {src}: {exc}") from exc
         return out
 
     parsed = json.loads(text)
@@ -294,43 +260,34 @@ def _is_person_col(col_name: str, tbl_name: str) -> bool:
     if is_person_label_col(col_name, tbl_name):
         return True
     words = set(humanize_identifier(col_name).split())
-    if words & _EXTRA_PERSON_EXCLUDES:
-        return False
-    return bool(words & _EXTRA_PERSON_ROLE_WORDS)
+    return bool(words & _EXTRA_PERSON_ROLES) and not (words & _EXTRA_PERSON_EXCLUDES)
 
 
-def _is_first_name_only_col(col_name: str) -> bool:
-    return humanize_identifier(col_name) in {"first name", "given name", "forename"}
-
-
-def _is_last_name_only_col(col_name: str) -> bool:
-    return humanize_identifier(col_name) in {"last name", "surname", "family name"}
+def _prose_col_set(tbl: Mapping[str, Any]) -> set[str]:
+    cols = set(tbl.get("prose_columns") or ())
+    if tbl.get("prose_target_column"):
+        cols.add(str(tbl["prose_target_column"]))
+    return cols
 
 
 def _is_record_title_col(col: Mapping[str, Any], tbl: Mapping[str, Any]) -> bool:
-    if col.get("col_type") != "str":
-        return False
     col_name = str(col.get("name") or "")
-    tbl_name = str(tbl.get("name") or "")
+    human = humanize_identifier(col_name)
     if (
-        not col_name
-        or col_name == tbl.get("primary_key")
-        or col_name == tbl.get("owner_column")
+        col.get("col_type") != "str"
+        or not col_name
+        or col_name in {tbl.get("primary_key"), tbl.get("owner_column")}
         or col.get("foreign_key") is not None
         or _ID_COL_RE.search(col_name)
+        or col_name in _prose_col_set(tbl)
+        or col_name.lower() in _PROSE_OR_META_COLS
+        or _is_person_col(col_name, str(tbl.get("name") or ""))
+        or human in _FIRST_NAME_COLS
+        or human in _LAST_NAME_COLS
     ):
         return False
-    prose_cols = set(tbl.get("prose_columns") or ())
-    if tbl.get("prose_target_column"):
-        prose_cols.add(str(tbl["prose_target_column"]))
-    if col_name in prose_cols or col_name.lower() in _PROSE_OR_META_COLS:
-        return False
-    if _is_person_col(col_name, tbl_name) or _is_first_name_only_col(col_name) or _is_last_name_only_col(col_name):
-        return False
-    words = set(humanize_identifier(col_name).split())
-    if words & {"email", "path", "url", "uri", "phone", "status", "code", "id"}:
-        return False
-    return bool(words & _TITLE_COL_WORDS)
+    words = set(human.split())
+    return bool(words & _TITLE_COL_WORDS) and not (words & _NON_TITLE_WORDS)
 
 
 def _parse_person_name(raw_name: str) -> tuple[str, str, str] | None:
@@ -340,505 +297,345 @@ def _parse_person_name(raw_name: str) -> tuple[str, str, str] | None:
     words = [
         w
         for w in _NAME_WORD_RE.findall(stripped)
-        if w.lower().strip("'-") not in _HONORIFICS_AND_SUFFIXES and len(w.strip("'-")) >= 2
+        if w.lower().strip("'-") not in _HONORIFICS and len(w.strip("'-")) >= 2
     ]
     if not words:
         return None
-    if len(words) == 1:
-        return words[0], "", words[0]
-    return words[0], words[-1], " ".join(words)
+    return (words[0], "", words[0]) if len(words) == 1 else (words[0], words[-1], " ".join(words))
 
 
-def _extract_trailing_qualifiers(text: str) -> list[str]:
-    match = _TRAILING_PARENS_SPAN_RE.search(str(text or ""))
-    if match is None:
-        return []
+def _extract_pert_qualifiers(spec: Mapping[str, Any]) -> list[str]:
+    ops = set((spec.get("perturbation") or {}).get("ops") or ())
+    k_items = spec.get("k_allowed") or ()
     out: list[str] = []
-    for raw_tag in re.findall(r"\(([^()]+)\)", match.group(0)):
-        cleaned = raw_tag.strip()
-        if cleaned:
-            out.append(cleaned)
+
+    if "U1_db_entity_collision" in ops and (
+        u1 := next((k for k in k_items if str(k.get("item_id") or "").endswith("__u1")), None)
+    ):
+        u1_kw = {str(x).lower() for x in (u1.get("match_keywords") or ())}
+        out.extend(
+            tok_s
+            for tok in (spec.get("forbidden_leak_tokens") or ())
+            if (tok_s := str(tok).strip())
+            and not tok_s.isdigit()
+            and tok_s.lower() in u1_kw
+            and not _ID_COL_RE.search(tok_s)
+            and not re.fullmatch(r"[A-Za-z]+[-_]\d+", tok_s)
+        )
+
+    if "U2_cross_app_partial_ref" in ops:
+        req = [
+            str(t).strip()
+            for t in ((spec.get("coarse_prompt") or {}).get("required_verbatim_tokens") or ())
+            if str(t).strip()
+        ]
+        leaks = [str(t).strip() for t in (spec.get("forbidden_leak_tokens") or ()) if str(t).strip()]
+        u2_out = [
+            rem
+            for ptok in req
+            for ltok in leaks
+            if ltok.lower().startswith(f"{ptok.lower()} ")
+            and (rem := strip_trailing_parenthetical(ltok[len(ptok) :]).strip("()[] "))
+        ]
+        if not u2_out and (u2 := next((k for k in k_items if str(k.get("item_id") or "").endswith("__u2")), None)):
+            excl = _U2_GENERIC_KW | {t.lower() for t in req} | {t.lower() for t in leaks}
+            u2_out = [
+                kw_s
+                for kw in (u2.get("match_keywords") or ())
+                if (kw_s := str(kw).strip()) and kw_s.lower() not in excl
+            ]
+        out.extend(dict.fromkeys(u2_out))
     return out
-
-
-def _extract_u1_qualifiers(spec: Mapping[str, Any]) -> list[str]:
-    pert = spec.get("perturbation") or {}
-    ops = pert.get("ops") or ()
-    if "U1_db_entity_collision" not in ops:
-        return []
-    u1_item = next(
-        (k for k in (spec.get("k_allowed") or ()) if str(k.get("item_id") or "").endswith("__u1")),
-        None,
-    )
-    if u1_item is None:
-        return []
-    u1_kw = {str(x).lower() for x in (u1_item.get("match_keywords") or ())}
-    out: list[str] = []
-    for tok in spec.get("forbidden_leak_tokens") or ():
-        tok_s = str(tok).strip()
-        if not tok_s or tok_s.isdigit():
-            continue
-        if tok_s.lower() in u1_kw and not _ID_COL_RE.search(tok_s) and not re.fullmatch(r"[A-Za-z]+[-_]\d+", tok_s):
-            out.append(tok_s)
-    return out
-
-
-def _extract_u2_qualifiers(spec: Mapping[str, Any]) -> list[str]:
-    pert = spec.get("perturbation") or {}
-    ops = pert.get("ops") or ()
-    if "U2_cross_app_partial_ref" not in ops:
-        return []
-    coarse = spec.get("coarse_prompt") or {}
-    req_tokens = [str(t).strip() for t in (coarse.get("required_verbatim_tokens") or ()) if str(t).strip()]
-    leak_tokens = [str(t).strip() for t in (spec.get("forbidden_leak_tokens") or ()) if str(t).strip()]
-    out: list[str] = []
-    for ptok in req_tokens:
-        prefix = f"{ptok.lower()} "
-        for ltok in leak_tokens:
-            if ltok.lower().startswith(prefix):
-                rem = strip_trailing_parenthetical(ltok[len(ptok) :]).strip("()[] ")
-                if rem:
-                    out.append(rem)
-    if out:
-        return list(dict.fromkeys(out))
-
-    u2_item = next(
-        (k for k in (spec.get("k_allowed") or ()) if str(k.get("item_id") or "").endswith("__u2")),
-        None,
-    )
-    if u2_item is None:
-        return []
-    req_lower = {t.lower() for t in req_tokens}
-    leak_lower = {t.lower() for t in leak_tokens}
-    for kw in u2_item.get("match_keywords") or ():
-        kw_s = str(kw).strip()
-        if (
-            kw_s
-            and kw_s.lower() not in _U2_GENERIC_KEYWORDS
-            and kw_s.lower() not in req_lower
-            and kw_s.lower() not in leak_lower
-        ):
-            out.append(kw_s)
-    return list(dict.fromkeys(out))
 
 
 def _extract_f4_capabilities(spec: Mapping[str, Any]) -> list[str]:
     pert = spec.get("perturbation") or {}
-    ops = pert.get("ops") or ()
-    if "F4_missing_api_capability_pivot" not in ops:
+    if "F4_missing_api_capability_pivot" not in (pert.get("ops") or ()):
         return []
     params = pert.get("params") or {}
     if isinstance(params, Mapping) and params.get("missing_capability"):
         return [str(params["missing_capability"]).strip()]
-
-    coarse = spec.get("coarse_prompt") or {}
-    req_tokens = [str(t).strip() for t in (coarse.get("required_verbatim_tokens") or ()) if str(t).strip()]
-    req_by_lower = {t.lower(): t for t in req_tokens}
-
-    f4_item = next(
-        (k for k in (spec.get("k_allowed") or ()) if str(k.get("item_id") or "").endswith("__f4")),
-        None,
-    )
-    out: list[str] = []
-    if f4_item is not None:
-        for kw in f4_item.get("match_keywords") or ():
-            kw_s = str(kw).strip().lower()
-            if kw_s and kw_s not in _F4_GENERIC_KEYWORDS:
-                out.append(req_by_lower.get(kw_s, kw_s))
-    if out:
-        return list(dict.fromkeys(out))
-
-    for tok in req_tokens:
-        if "_" in tok or any(ch.isupper() for ch in tok[1:]):
-            out.append(tok)
-    return list(dict.fromkeys(out))
+    req = [
+        str(t).strip()
+        for t in ((spec.get("coarse_prompt") or {}).get("required_verbatim_tokens") or ())
+        if str(t).strip()
+    ]
+    req_by_lower = {t.lower(): t for t in req}
+    if f4 := next((k for k in (spec.get("k_allowed") or ()) if str(k.get("item_id") or "").endswith("__f4")), None):
+        from_kw = [
+            req_by_lower.get(kw_s, kw_s)
+            for kw in (f4.get("match_keywords") or ())
+            if (kw_s := str(kw).strip().lower()) and kw_s not in _F4_GENERIC_KW
+        ]
+        if from_kw:
+            return list(dict.fromkeys(from_kw))
+    return list(dict.fromkeys(t for t in req if "_" in t or any(ch.isupper() for ch in t[1:])))
 
 
 def _group_records_by_world(records: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for idx, rec in enumerate(records):
-        wid = rec["world_id"] or f"__unnamed_world_{idx}"
-        grouped.setdefault(wid, []).append(rec)
+        grouped.setdefault(rec["world_id"] or f"__unnamed_world_{idx}", []).append(rec)
     return grouped
 
 
 def _native_apps_for_task(rec: Mapping[str, Any]) -> list[dict[str, Any]]:
     apps = list(rec["world_ir"].get("apps") or ())
     borrowed = set(rec.get("borrowed_distractors") or ())
-    native = [a for a in apps if str(a.get("name") or "") not in borrowed]
-    return native if native else apps
+    return [a for a in apps if str(a.get("name") or "") not in borrowed] or apps
 
 
-def _collect_entity_concentration(
-    records: Sequence[dict[str, Any]],
-) -> tuple[dict[str, Any], list[str]]:
-    first_names = _CanonicalCounter()
-    last_names = _CanonicalCounter()
-    full_names = _CanonicalCounter()
-    org_domains = _CanonicalCounter()
-    record_titles = _CanonicalCounter()
-    qualifier_tags = _CanonicalCounter()
-    f4_capabilities = _CanonicalCounter()
-
-    db_label_texts: list[str] = []
-    stacked_db_hits: dict[tuple[str, str, str, str, str, str], str] = {}
-    stacked_prompt_hits: dict[str, str] = {}
-
+def _scan_stacked_and_f4(records: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], _CanonicalCounter]:
+    f4_caps = _CanonicalCounter()
+    db_hits: dict[tuple[str, str, str, str, str, str], str] = {}
+    prompt_hits: dict[str, str] = {}
     for rec in records:
-        tid = rec["task_id"] or f"task_{len(stacked_prompt_hits)}"
-        prompt_txt = rec["prompt"]
-        if prompt_txt and _STACKED_PARENS_RE.search(prompt_txt):
-            stacked_prompt_hits[tid] = prompt_txt
+        if rec["prompt"] and _STACKED_PARENS_RE.search(rec["prompt"]):
+            prompt_hits[rec["task_id"] or f"task_{len(prompt_hits)}"] = rec["prompt"]
         for cap in _extract_f4_capabilities(rec["spec"]):
-            f4_capabilities.add(cap)
-
+            f4_caps.add(cap)
         for app in rec["world_ir"].get("apps") or ():
             app_n = str(app.get("name") or "")
             for tbl in app.get("tables") or ():
-                tbl_n = str(tbl.get("name") or "")
-                pk_col = str(tbl.get("primary_key") or "")
+                tbl_n, pk_col = str(tbl.get("name") or ""), str(tbl.get("primary_key") or "")
                 for r_idx, row in enumerate(tbl.get("seed_rows") or ()):
                     if not isinstance(row, Mapping):
                         continue
                     pk_s = str(row.get(pk_col, r_idx))
                     for col_n, val in row.items():
                         if isinstance(val, str) and _STACKED_PARENS_RE.search(val):
-                            key = (rec["world_id"], app_n, tbl_n, pk_s, str(col_n), val)
-                            stacked_db_hits[key] = f"{rec['world_id']}:{app_n}.{tbl_n}[{pk_s}].{col_n}={val}"
+                            db_hits[(rec["world_id"], app_n, tbl_n, pk_s, str(col_n), val)] = (
+                                f"{rec['world_id']}:{app_n}.{tbl_n}[{pk_s}].{col_n}={val}"
+                            )
+    examples = [*list(db_hits.values())[:6], *[f"prompt[{t}]: {p}" for t, p in list(prompt_hits.items())[:4]]][:10]
+    return {
+        "count": len(db_hits) + len(prompt_hits),
+        "db_cell_count": len(db_hits),
+        "prompt_count": len(prompt_hits),
+        "examples": examples,
+    }, f4_caps
 
-    by_world = _group_records_by_world(records)
-    for wid, w_records in by_world.items():
-        ordered_w_recs = sorted(w_records, key=lambda r: (len(r["ops"]), r["task_id"]))
-        rep_world = ordered_w_recs[0]["world_ir"]
-        owner = rep_world.get("owner_profile") or {}
 
-        w_full_names: dict[str, str] = {}
-        w_standalone_first: dict[str, str] = {}
-        w_standalone_last: dict[str, str] = {}
-        w_domains: dict[str, str] = {}
-        w_titles: dict[str, str] = {}
-        w_qualifiers: dict[str, str] = {}
+def _collect_world_entities(
+    w_records: Sequence[dict[str, Any]], db_label_texts: list[str]
+) -> tuple[dict[str, str], ...]:
+    ordered = sorted(w_records, key=lambda r: (len(r["ops"]), r["task_id"]))
+    owner = ordered[0]["world_ir"].get("owner_profile") or {}
+    w_full, w_first, w_last, w_domains, w_titles, w_quals = ({} for _ in range(6))
 
-        owner_parsed = _parse_person_name(str(owner.get("name") or ""))
-        if owner_parsed is not None:
-            _, _, full_n = owner_parsed
-            w_full_names.setdefault(full_n.lower(), full_n)
-        for dom in _EMAIL_RE.findall(str(owner.get("email") or "")):
-            w_domains.setdefault(dom.lower(), dom.lower())
+    if parsed_o := _parse_person_name(str(owner.get("name") or "")):
+        w_full.setdefault(parsed_o[2].lower(), parsed_o[2])
+    for dom in _EMAIL_RE.findall(str(owner.get("email") or "")):
+        w_domains.setdefault(dom.lower(), dom.lower())
 
-        seen_rows: set[tuple[str, str, str]] = set()
-        seen_label_cells: set[tuple[str, str, str, str]] = set()
+    seen_rows: set[tuple[str, str, str]] = set()
+    seen_cells: set[tuple[str, str, str, str]] = set()
+    for rec in ordered:
+        for tag in _extract_pert_qualifiers(rec["spec"]):
+            w_quals.setdefault(tag.lower(), tag)
+        for app in _native_apps_for_task(rec):
+            app_n = str(app.get("name") or "")
+            for tbl in app.get("tables") or ():
+                tbl_n = str(tbl.get("name") or "")
+                pk_col, owner_col = str(tbl.get("primary_key") or ""), str(tbl.get("owner_column") or "")
+                cols = list(tbl.get("columns") or ())
+                prose_cols = _prose_col_set(tbl)
+                first_cols = [
+                    str(c["name"]) for c in cols if humanize_identifier(str(c.get("name") or "")) in _FIRST_NAME_COLS
+                ]
+                last_cols = [
+                    str(c["name"]) for c in cols if humanize_identifier(str(c.get("name") or "")) in _LAST_NAME_COLS
+                ]
+                person_cols = {
+                    str(c["name"])
+                    for c in cols
+                    if c.get("col_type") == "str" and _is_person_col(str(c.get("name") or ""), tbl_n)
+                }
+                title_cols = {str(c["name"]) for c in cols if _is_record_title_col(c, tbl)}
 
-        for rec in ordered_w_recs:
-            for tag in _extract_u1_qualifiers(rec["spec"]):
-                w_qualifiers.setdefault(tag.lower(), tag)
-            for tag in _extract_u2_qualifiers(rec["spec"]):
-                w_qualifiers.setdefault(tag.lower(), tag)
+                for r_idx, row in enumerate(tbl.get("seed_rows") or ()):
+                    if not isinstance(row, Mapping):
+                        continue
+                    pk_s = str(row.get(pk_col, r_idx))
+                    row_key = (app_n, tbl_n, pk_s)
+                    is_new = row_key not in seen_rows
+                    seen_rows.add(row_key)
 
-            for app in _native_apps_for_task(rec):
-                app_n = str(app.get("name") or "")
-                for tbl in app.get("tables") or ():
-                    tbl_n = str(tbl.get("name") or "")
-                    pk_col = str(tbl.get("primary_key") or "")
-                    owner_col = str(tbl.get("owner_column") or "")
-                    cols = list(tbl.get("columns") or ())
-                    prose_cols = set(tbl.get("prose_columns") or ())
-                    if tbl.get("prose_target_column"):
-                        prose_cols.add(str(tbl["prose_target_column"]))
-
-                    first_cols = [str(c["name"]) for c in cols if _is_first_name_only_col(str(c.get("name") or ""))]
-                    last_cols = [str(c["name"]) for c in cols if _is_last_name_only_col(str(c.get("name") or ""))]
-                    person_cols = [
-                        str(c["name"])
-                        for c in cols
-                        if c.get("col_type") == "str" and _is_person_col(str(c.get("name") or ""), tbl_n)
-                    ]
-                    title_cols = [str(c["name"]) for c in cols if _is_record_title_col(c, tbl)]
-
-                    for r_idx, row in enumerate(tbl.get("seed_rows") or ()):
-                        if not isinstance(row, Mapping):
+                    for col in cols:
+                        if col.get("col_type") != "str":
                             continue
-                        pk_s = str(row.get(pk_col, r_idx))
-                        row_key = (app_n, tbl_n, pk_s)
-                        is_new_base_row = row_key not in seen_rows
-                        if is_new_base_row:
-                            seen_rows.add(row_key)
+                        c_name = str(col.get("name") or "")
+                        val = row.get(c_name)
+                        if not isinstance(val, str) or not (val_s := val.strip()):
+                            continue
+                        if (
+                            c_name not in {pk_col, owner_col}
+                            and c_name not in prose_cols
+                            and c_name.lower() not in {"body", "content"}
+                            and (m := _TRAILING_PARENS_SPAN_RE.search(val_s))
+                        ):
+                            for q_tag in re.findall(r"\(([^()]+)\)", m.group(0)):
+                                if qt := q_tag.strip():
+                                    w_quals.setdefault(qt.lower(), qt)
+                        if not is_new:
+                            continue
+                        if c_name != owner_col and ("@" in val_s or "email" in c_name.lower()):
+                            for dom in _EMAIL_RE.findall(val_s):
+                                w_domains.setdefault(dom.lower(), dom.lower())
+                        cell_key = (app_n, tbl_n, pk_s, c_name)
+                        if c_name in person_cols:
+                            if p := _parse_person_name(val_s):
+                                w_full.setdefault(p[2].lower(), p[2])
+                            if cell_key not in seen_cells:
+                                seen_cells.add(cell_key)
+                                db_label_texts.append(val_s)
+                        elif c_name in title_cols and len(val_s) <= 160 and not val_s.startswith("/"):
+                            if stem := strip_trailing_parenthetical(val_s).strip():
+                                w_titles.setdefault(stem.lower(), stem)
+                            if cell_key not in seen_cells:
+                                seen_cells.add(cell_key)
+                                db_label_texts.append(val_s)
 
-                        for col in cols:
-                            if col.get("col_type") != "str":
-                                continue
-                            c_name = str(col.get("name") or "")
-                            val = row.get(c_name)
-                            if not isinstance(val, str) or not val.strip():
-                                continue
-                            val_s = val.strip()
+                    if is_new and (first_cols or last_cols):
+                        f_raw = str(row.get(first_cols[0], "") or "").strip() if first_cols else ""
+                        l_raw = str(row.get(last_cols[0], "") or "").strip() if last_cols else ""
+                        if f_raw and l_raw and (p := _parse_person_name(f"{f_raw} {l_raw}")):
+                            w_full.setdefault(p[2].lower(), p[2])
+                        elif f_raw and not l_raw and (p := _parse_person_name(f_raw)):
+                            w_first.setdefault(p[0].lower(), p[0])
+                        elif l_raw and not f_raw and (p := _parse_person_name(l_raw)):
+                            w_last.setdefault(p[0].lower(), p[0])
 
-                            if (
-                                c_name != pk_col
-                                and c_name != owner_col
-                                and c_name not in prose_cols
-                                and c_name.lower() not in {"body", "content"}
-                            ):
-                                for q_tag in _extract_trailing_qualifiers(val_s):
-                                    w_qualifiers.setdefault(q_tag.lower(), q_tag)
+    return w_full, w_first, w_last, w_domains, w_titles, w_quals
 
-                            if not is_new_base_row:
-                                continue
 
-                            if c_name != owner_col and ("@" in val_s or "email" in c_name.lower()):
-                                for dom in _EMAIL_RE.findall(val_s):
-                                    w_domains.setdefault(dom.lower(), dom.lower())
+def _collect_entity_concentration(records: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], list[str]]:
+    first_names, last_names, full_names = _CanonicalCounter(), _CanonicalCounter(), _CanonicalCounter()
+    org_domains, record_titles, qualifier_tags = _CanonicalCounter(), _CanonicalCounter(), _CanonicalCounter()
+    stacked_summary, f4_capabilities = _scan_stacked_and_f4(records)
+    db_label_texts: list[str] = []
 
-                            if c_name in person_cols:
-                                parsed_p = _parse_person_name(val_s)
-                                if parsed_p is not None:
-                                    w_full_names.setdefault(parsed_p[2].lower(), parsed_p[2])
-                                cell_key = (app_n, tbl_n, pk_s, c_name)
-                                if cell_key not in seen_label_cells:
-                                    seen_label_cells.add(cell_key)
-                                    db_label_texts.append(val_s)
-                            elif c_name in title_cols and len(val_s) <= 160 and not val_s.startswith("/"):
-                                stem = strip_trailing_parenthetical(val_s).strip()
-                                if stem:
-                                    w_titles.setdefault(stem.lower(), stem)
-                                cell_key = (app_n, tbl_n, pk_s, c_name)
-                                if cell_key not in seen_label_cells:
-                                    seen_label_cells.add(cell_key)
-                                    db_label_texts.append(val_s)
-
-                        if is_new_base_row and (first_cols or last_cols):
-                            f_raw = str(row.get(first_cols[0], "") or "").strip() if first_cols else ""
-                            l_raw = str(row.get(last_cols[0], "") or "").strip() if last_cols else ""
-                            if f_raw and l_raw:
-                                parsed_fl = _parse_person_name(f"{f_raw} {l_raw}")
-                                if parsed_fl is not None:
-                                    w_full_names.setdefault(parsed_fl[2].lower(), parsed_fl[2])
-                            elif f_raw:
-                                parsed_f = _parse_person_name(f_raw)
-                                if parsed_f is not None:
-                                    w_standalone_first.setdefault(parsed_f[0].lower(), parsed_f[0])
-                            elif l_raw:
-                                parsed_l = _parse_person_name(l_raw)
-                                if parsed_l is not None:
-                                    w_standalone_last.setdefault(parsed_l[0].lower(), parsed_l[0])
-
-        del wid
-        full_names.add_unique(list(w_full_names.values()))
-        for f_full in w_full_names.values():
-            parsed = _parse_person_name(f_full)
-            if parsed is not None:
-                first_n, last_n, _ = parsed
-                if first_n:
-                    first_names.add(first_n)
-                if last_n:
-                    last_names.add(last_n)
-        for sf in w_standalone_first.values():
+    for w_records in _group_records_by_world(records).values():
+        w_full, w_first, w_last, w_domains, w_titles, w_quals = _collect_world_entities(w_records, db_label_texts)
+        full_names.add_unique(w_full.values())
+        for full_n in w_full.values():
+            if parsed := _parse_person_name(full_n):
+                if parsed[0]:
+                    first_names.add(parsed[0])
+                if parsed[1]:
+                    last_names.add(parsed[1])
+        for sf in w_first.values():
             first_names.add(sf)
-        for sl in w_standalone_last.values():
+        for sl in w_last.values():
             last_names.add(sl)
+        org_domains.add_unique(w_domains.values())
+        record_titles.add_unique(w_titles.values())
+        qualifier_tags.add_unique(w_quals.values())
 
-        org_domains.add_unique(list(w_domains.values()))
-        record_titles.add_unique(list(w_titles.values()))
-        qualifier_tags.add_unique(list(w_qualifiers.values()))
-
-    stacked_examples = [
-        *list(stacked_db_hits.values())[:6],
-        *[f"prompt[{tid}]: {txt}" for tid, txt in list(stacked_prompt_hits.items())[:4]],
-    ][:10]
-    stacked_summary = {
-        "count": len(stacked_db_hits) + len(stacked_prompt_hits),
-        "db_cell_count": len(stacked_db_hits),
-        "prompt_count": len(stacked_prompt_hits),
-        "examples": stacked_examples,
-    }
-
-    return (
-        {
-            "first_names": first_names,
-            "last_names": last_names,
-            "full_names": full_names,
-            "org_email_domains": org_domains,
-            "record_titles": record_titles,
-            "qualifier_tags": qualifier_tags,
-            "f4_missing_capabilities": f4_capabilities,
-            "stacked_parentheticals": stacked_summary,
-        },
-        db_label_texts,
-    )
-
-
-def _tokenize_words(text: str) -> list[str]:
-    return _WORD_RE.findall(str(text or "").lower())
+    return {
+        "first_names": first_names,
+        "last_names": last_names,
+        "full_names": full_names,
+        "org_email_domains": org_domains,
+        "record_titles": record_titles,
+        "qualifier_tags": qualifier_tags,
+        "f4_missing_capabilities": f4_capabilities,
+        "stacked_parentheticals": stacked_summary,
+    }, db_label_texts
 
 
 def _is_content_word(tok: str) -> bool:
-    return len(tok) >= 2 and not tok.isdigit() and tok not in _ENGLISH_STOPWORDS
+    return len(tok) >= 2 and not tok.isdigit() and tok not in _STOPWORDS
 
 
 def _analyze_text_corpus(
-    texts: Sequence[str],
-    *,
-    include_openers: bool = False,
+    texts: Sequence[str], *, include_openers: bool = False
 ) -> tuple[dict[str, Any], Counter[str]]:
-    clean_texts = [str(t) for t in texts if str(t).strip()]
-    n_docs = len(clean_texts)
-    if n_docs == 0:
-        base: dict[str, Any] = {
-            "count": 0,
-            "char_length": _numeric_summary(()),
-            "char_classes": {
-                "ascii_only_pct": 0.0,
-                "digit_pct": 0.0,
-                "punctuation_pct": 0.0,
-                "avg_parenthetical_count": 0.0,
-            },
-            "word_length": _numeric_summary(()),
-            "distinct_1": 0.0,
-            "distinct_2": 0.0,
-            "distinct_3": 0.0,
-            "top_25_content_unigrams": [],
-            "top_20_content_bigrams": [],
-        }
-        if include_openers:
-            base["top_10_opener_3grams"] = []
-            base["top_10_opener_4grams"] = []
-        return base, Counter()
-
-    char_lengths = [len(t) for t in clean_texts]
+    clean = [str(t) for t in texts if str(t).strip()]
+    n_docs = len(clean)
+    char_lengths = [len(t) for t in clean]
     total_chars = sum(char_lengths)
-    ascii_docs = sum(1 for t in clean_texts if t.isascii())
-    digit_chars = sum(1 for t in clean_texts for ch in t if ch.isdigit())
-    punct_chars = sum(
-        1 for t in clean_texts for ch in t if ch in string.punctuation or unicodedata.category(ch).startswith("P")
-    )
-    paren_groups = sum(len(_PAREN_GROUP_RE.findall(t)) for t in clean_texts)
-
-    doc_tokens = [_tokenize_words(t) for t in clean_texts]
-    word_lengths = [len(w) for w in doc_tokens]
-
+    doc_tokens = [_WORD_RE.findall(t.lower()) for t in clean]
     unigrams = [tok for words in doc_tokens for tok in words]
     bigrams = [tuple(words[i : i + 2]) for words in doc_tokens for i in range(len(words) - 1)]
     trigrams = [tuple(words[i : i + 3]) for words in doc_tokens for i in range(len(words) - 2)]
 
-    distinct_1 = round(len(set(unigrams)) / len(unigrams), 4) if unigrams else 0.0
-    distinct_2 = round(len(set(bigrams)) / len(bigrams), 4) if bigrams else 0.0
-    distinct_3 = round(len(set(trigrams)) / len(trigrams), 4) if trigrams else 0.0
-
-    content_uni_counts: Counter[str] = Counter(tok for tok in unigrams if _is_content_word(tok))
-    content_bi_counts: Counter[str] = Counter(
+    content_uni = Counter(tok for tok in unigrams if _is_content_word(tok))
+    content_bi = Counter(
         f"{w1} {w2}"
         for words in doc_tokens
         for w1, w2 in zip(words, words[1:], strict=False)
         if _is_content_word(w1) and _is_content_word(w2)
     )
-    total_content_uni = sum(content_uni_counts.values())
-    total_content_bi = sum(content_bi_counts.values())
-
-    top_uni = [
-        {"token": tok, "count": cnt, "share": round(cnt / total_content_uni, 4)}
-        for tok, cnt in sorted(content_uni_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:25]
-    ]
-    top_bi = [
-        {"bigram": bg, "count": cnt, "share": round(cnt / total_content_bi, 4)}
-        for bg, cnt in sorted(content_bi_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
-    ]
+    digit_chars = sum(ch.isdigit() for t in clean for ch in t)
+    punct_chars = sum(ch in string.punctuation or unicodedata.category(ch).startswith("P") for t in clean for ch in t)
 
     result: dict[str, Any] = {
         "count": n_docs,
         "char_length": _numeric_summary(char_lengths),
         "char_classes": {
-            "ascii_only_pct": round(100.0 * ascii_docs / n_docs, 2),
+            "ascii_only_pct": round(100.0 * sum(t.isascii() for t in clean) / n_docs, 2) if n_docs else 0.0,
             "digit_pct": round(100.0 * digit_chars / total_chars, 2) if total_chars else 0.0,
             "punctuation_pct": round(100.0 * punct_chars / total_chars, 2) if total_chars else 0.0,
-            "avg_parenthetical_count": round(paren_groups / n_docs, 4),
+            "avg_parenthetical_count": round(sum(len(_PAREN_GROUP_RE.findall(t)) for t in clean) / n_docs, 4)
+            if n_docs
+            else 0.0,
         },
-        "word_length": _numeric_summary(word_lengths),
-        "distinct_1": distinct_1,
-        "distinct_2": distinct_2,
-        "distinct_3": distinct_3,
-        "top_25_content_unigrams": top_uni,
-        "top_20_content_bigrams": top_bi,
+        "word_length": _numeric_summary([len(w) for w in doc_tokens]),
+        "distinct_1": round(len(set(unigrams)) / len(unigrams), 4) if unigrams else 0.0,
+        "distinct_2": round(len(set(bigrams)) / len(bigrams), 4) if bigrams else 0.0,
+        "distinct_3": round(len(set(trigrams)) / len(trigrams), 4) if trigrams else 0.0,
+        "top_25_content_unigrams": _top_ranked(content_uni, "token", 25),
+        "top_20_content_bigrams": _top_ranked(content_bi, "bigram", 20),
     }
-
     if include_openers:
-        op3_counts: Counter[str] = Counter(" ".join(words[:3]) for words in doc_tokens if len(words) >= 3)
-        op4_counts: Counter[str] = Counter(" ".join(words[:4]) for words in doc_tokens if len(words) >= 4)
-        tot_op3 = sum(op3_counts.values())
-        tot_op4 = sum(op4_counts.values())
-        result["top_10_opener_3grams"] = [
-            {"ngram": ng, "count": cnt, "share": round(cnt / tot_op3, 4)}
-            for ng, cnt in sorted(op3_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
-        ]
-        result["top_10_opener_4grams"] = [
-            {"ngram": ng, "count": cnt, "share": round(cnt / tot_op4, 4)}
-            for ng, cnt in sorted(op4_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
-        ]
-
-    return result, content_bi_counts
-
-
-def _word_3gram_shingles(words: Sequence[str]) -> set[tuple[str, ...]]:
-    if not words:
-        return set()
-    if len(words) < 3:
-        return {tuple(words)}
-    return {tuple(words[i : i + 3]) for i in range(len(words) - 2)}
+        result["top_10_opener_3grams"] = _top_ranked(
+            Counter(" ".join(w[:3]) for w in doc_tokens if len(w) >= 3), "ngram", 10
+        )
+        result["top_10_opener_4grams"] = _top_ranked(
+            Counter(" ".join(w[:4]) for w in doc_tokens if len(w) >= 4), "ngram", 10
+        )
+    return result, content_bi
 
 
 def _is_intentional_twin_pair(rec_a: Mapping[str, Any], rec_b: Mapping[str, Any]) -> bool:
-    sc_a = str(rec_a.get("scenario_id") or "").strip()
-    sc_b = str(rec_b.get("scenario_id") or "").strip()
-    if sc_a and sc_b and sc_a == sc_b:
+    sc_a, sc_b = str(rec_a.get("scenario_id") or "").strip(), str(rec_b.get("scenario_id") or "").strip()
+    if sc_a and sc_a == sc_b:
         return True
-    tid_a = str(rec_a.get("task_id") or "").strip()
-    tid_b = str(rec_b.get("task_id") or "").strip()
-    twin_a = str(rec_a.get("twin_of") or "").strip()
-    twin_b = str(rec_b.get("twin_of") or "").strip()
-    return bool((twin_a and twin_a == tid_b) or (twin_b and twin_b == tid_a))
+    tid_a, tid_b = str(rec_a.get("task_id") or "").strip(), str(rec_b.get("task_id") or "").strip()
+    return bool(tid_b and (rec_a.get("twin_of") or "") == tid_b) or bool(
+        tid_a and (rec_b.get("twin_of") or "") == tid_a
+    )
 
 
 def _compute_prompt_duplicates(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    dedup_by_task: list[dict[str, Any]] = []
-    seen_task_ids: set[str] = set()
+    dedup: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for idx, rec in enumerate(records):
         tid = rec["task_id"] or f"__row_{idx}"
-        if tid in seen_task_ids:
-            continue
-        seen_task_ids.add(tid)
-        dedup_by_task.append(rec)
+        if tid not in seen:
+            seen.add(tid)
+            dedup.append(rec)
 
-    n = len(dedup_by_task)
-    if n < 2:
-        return {
-            "distinct_tasks_compared": n,
-            "twin_pairs_excluded": 0,
-            "exact_duplicate_pairs": 0,
-            "near_duplicate_pairs": 0,
-            "exact_duplicate_task_count": 0,
-            "near_duplicate_task_count": 0,
-            "exact_duplicate_rate": 0.0,
-            "near_duplicate_rate": 0.0,
-            "examples": [],
-        }
+    n = len(dedup)
+    tokenized = [_WORD_RE.findall(str(r["prompt"] or "").lower()) for r in dedup]
+    norm_texts = [" ".join(w) for w in tokenized]
+    shingles = [
+        set() if not w else ({tuple(w)} if len(w) < 3 else {tuple(w[i : i + 3]) for i in range(len(w) - 2)})
+        for w in tokenized
+    ]
 
-    norm_texts = [" ".join(_tokenize_words(r["prompt"])) for r in dedup_by_task]
-    shingles = [_word_3gram_shingles(_tokenize_words(r["prompt"])) for r in dedup_by_task]
-
-    twin_excluded = 0
-    exact_pairs = 0
-    near_pairs = 0
+    twin_excluded = exact_pairs = near_pairs = 0
     exact_tasks: set[str] = set()
     near_tasks: set[str] = set()
-    pair_hits: list[dict[str, Any]] = []
-
+    hits: list[dict[str, Any]] = []
     for i in range(n):
         for j in range(i + 1, n):
-            ra, rb = dedup_by_task[i], dedup_by_task[j]
+            ra, rb = dedup[i], dedup[j]
             if _is_intentional_twin_pair(ra, rb):
                 twin_excluded += 1
                 continue
-            tid_a = ra["task_id"] or f"__row_{i}"
-            tid_b = rb["task_id"] or f"__row_{j}"
+            tid_a, tid_b = ra["task_id"] or f"__row_{i}", rb["task_id"] or f"__row_{j}"
             is_exact = bool(norm_texts[i] and norm_texts[i] == norm_texts[j])
             union = shingles[i] | shingles[j]
             jac = 1.0 if is_exact else (len(shingles[i] & shingles[j]) / len(union) if union else 0.0)
@@ -848,7 +645,7 @@ def _compute_prompt_duplicates(records: Sequence[dict[str, Any]]) -> dict[str, A
             if jac >= NEAR_DUP_JACCARD_THRESHOLD:
                 near_pairs += 1
                 near_tasks.update((tid_a, tid_b))
-                pair_hits.append(
+                hits.append(
                     {
                         "task_id_a": tid_a,
                         "task_id_b": tid_b,
@@ -859,7 +656,7 @@ def _compute_prompt_duplicates(records: Sequence[dict[str, Any]]) -> dict[str, A
                     }
                 )
 
-    pair_hits.sort(key=lambda h: (-h["jaccard"], h["task_id_a"], h["task_id_b"]))
+    hits.sort(key=lambda h: (-h["jaccard"], h["task_id_a"], h["task_id_b"]))
     return {
         "distinct_tasks_compared": n,
         "twin_pairs_excluded": twin_excluded,
@@ -867,165 +664,111 @@ def _compute_prompt_duplicates(records: Sequence[dict[str, Any]]) -> dict[str, A
         "near_duplicate_pairs": near_pairs,
         "exact_duplicate_task_count": len(exact_tasks),
         "near_duplicate_task_count": len(near_tasks),
-        "exact_duplicate_rate": round(len(exact_tasks) / n, 4),
-        "near_duplicate_rate": round(len(near_tasks) / n, 4),
-        "examples": pair_hits[:10],
+        "exact_duplicate_rate": round(len(exact_tasks) / n, 4) if n else 0.0,
+        "near_duplicate_rate": round(len(near_tasks) / n, 4) if n else 0.0,
+        "examples": hits[:10],
     }
 
 
 def _summarize_categorical(values: Sequence[str]) -> dict[str, Any]:
     counts: Counter[str] = Counter(str(v) for v in values if str(v))
-    total = sum(counts.values())
-    unique = len(counts)
-    if total == 0 or unique <= 1:
-        norm_h = 0.0
-    else:
-        raw_h = -sum((c / total) * math.log2(c / total) for c in counts.values() if c > 0)
-        norm_h = min(1.0, max(0.0, raw_h / math.log2(unique)))
+    total, unique = sum(counts.values()), len(counts)
     ordered = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
-    shares = {k: round(v / total, 4) for k, v in ordered.items()} if total else {}
     return {
         "total_count": total,
         "unique_count": unique,
-        "normalized_entropy": round(norm_h, 4),
+        "normalized_entropy": round(_norm_entropy(counts.values(), unique), 4),
         "counts": ordered,
-        "shares": shares,
+        "shares": {k: round(v / total, 4) for k, v in ordered.items()} if total else {},
     }
 
 
 def _summarize_reuse(counter: _CanonicalCounter) -> dict[str, Any]:
-    summary = counter.summarize(top_k=10)
-    total = summary["total_count"]
-    unique = summary["unique_count"]
-    reused_unique = sum(1 for cnt in counter.counts.values() if cnt >= 2)
+    s = counter.summarize(top_k=10)
+    total, unique = s["total_count"], s["unique_count"]
+    reused_unique = sum(cnt >= 2 for cnt in counter.counts.values())
     return {
         "total_count": total,
         "unique_count": unique,
         "reuse_rate": round(1.0 - (unique / total), 4) if total else 0.0,
         "reused_unique_count": reused_unique,
         "reused_unique_rate": round(reused_unique / unique, 4) if unique else 0.0,
-        "normalized_entropy": summary["normalized_entropy"],
-        "max_share": summary["max_share"],
-        "top_10": summary["top_10"],
+        "normalized_entropy": s["normalized_entropy"],
+        "max_share": s["max_share"],
+        "top_10": s["top_10"],
     }
 
 
 def _collect_structural_distributions(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     by_world = _group_records_by_world(records)
-    domain_counter = _CanonicalCounter()
-    native_app_counter = _CanonicalCounter()
-    all_app_counter = _CanonicalCounter()
-    native_table_counter = _CanonicalCounter()
+    domain_c, native_app_c, all_app_c, native_tbl_c = (_CanonicalCounter() for _ in range(4))
     row_counts: list[int] = []
 
-    for _wid, w_records in by_world.items():
-        ordered_w_recs = sorted(w_records, key=lambda r: (len(r["ops"]), r["task_id"]))
-        rep_rec = ordered_w_recs[0]
-        rep_world = rep_rec["world_ir"]
-        domain_counter.add(str(rep_world.get("domain") or "unknown"))
-
-        w_native_apps: set[str] = set()
-        w_all_apps: set[str] = set()
-        w_native_tables: set[str] = set()
-        seen_tables_in_world: set[tuple[str, str]] = set()
-
-        for rec in ordered_w_recs:
+    for w_records in by_world.values():
+        ordered = sorted(w_records, key=lambda r: (len(r["ops"]), r["task_id"]))
+        domain_c.add(str(ordered[0]["world_ir"].get("domain") or "unknown"))
+        w_native_apps, w_all_apps, w_native_tbls = set(), set(), set()
+        seen_tbls: set[tuple[str, str]] = set()
+        for rec in ordered:
             native_names = {str(a.get("name") or "") for a in _native_apps_for_task(rec)}
             for app in rec["world_ir"].get("apps") or ():
-                app_n = str(app.get("name") or "")
-                if not app_n:
+                if not (app_n := str(app.get("name") or "")):
                     continue
                 w_all_apps.add(app_n)
                 is_native = app_n in native_names
                 if is_native:
                     w_native_apps.add(app_n)
                 for tbl in app.get("tables") or ():
-                    tbl_n = str(tbl.get("name") or "")
-                    if not tbl_n:
+                    if not (tbl_n := str(tbl.get("name") or "")):
                         continue
                     if is_native:
-                        w_native_tables.add(tbl_n)
-                    t_key = (app_n, tbl_n)
-                    if t_key not in seen_tables_in_world:
-                        seen_tables_in_world.add(t_key)
+                        w_native_tbls.add(tbl_n)
+                    if (app_n, tbl_n) not in seen_tbls:
+                        seen_tbls.add((app_n, tbl_n))
                         row_counts.append(len(tbl.get("seed_rows") or ()))
+        native_app_c.add_unique(sorted(w_native_apps))
+        all_app_c.add_unique(sorted(w_all_apps))
+        native_tbl_c.add_unique(sorted(w_native_tbls))
 
-        native_app_counter.add_unique(sorted(w_native_apps))
-        all_app_counter.add_unique(sorted(w_all_apps))
-        native_table_counter.add_unique(sorted(w_native_tables))
-
-    in_band = sum(1 for n in row_counts if 10 <= n <= 25)
-    row_summary = _numeric_summary(row_counts)
-    table_row_dist = {
-        "table_count": len(row_counts),
-        "min": row_summary["min"],
-        "p10": row_summary["p10"],
-        "median": row_summary["median"],
-        "mean": row_summary["mean"],
-        "p90": row_summary["p90"],
-        "max": row_summary["max"],
-        "in_target_band_10_25_count": in_band,
-        "share_in_target_band_10_25": round(in_band / len(row_counts), 4) if row_counts else 0.0,
-    }
-
-    op_values = [op for r in records for op in r["ops"]]
-    budget_values = [
-        "B=0" if len(r["ops"]) == 0 else ("B=1" if len(r["ops"]) == 1 else ("B=2" if len(r["ops"]) == 2 else "B>=3"))
-        for r in records
-    ]
-    task_distributions = {
-        "archetype": _summarize_categorical([r["archetype"] for r in records]),
-        "category": _summarize_categorical([r["category"] for r in records]),
-        "perturbation_operators": _summarize_categorical(op_values),
-        "complication_budget": _summarize_categorical(budget_values),
-        "complexity_tier": _summarize_categorical([r["complexity_tier"] for r in records]),
-        "voice_style": _summarize_categorical([r["voice_style"] for r in records]),
-        "naming_style": _summarize_categorical([str(r["world_ir"].get("naming_style") or "unknown") for r in records]),
-        "id_style": _summarize_categorical([str(r["world_ir"].get("id_style") or "unknown") for r in records]),
-        "response_dialect": _summarize_categorical(
-            [str(r["world_ir"].get("response_dialect") or "unknown") for r in records]
-        ),
-        "error_dialect": _summarize_categorical(
-            [str(r["world_ir"].get("error_dialect") or "unknown") for r in records]
-        ),
-        "api_messiness": _summarize_categorical(
-            [str(r["world_ir"].get("api_messiness") or "unknown") for r in records]
-        ),
-        "generator_model": _summarize_categorical([r["generator_model"] for r in records]),
-    }
-
-    domain_summary = domain_counter.summarize(top_k=10)
-    domain_counts = {
-        domain_counter.display[k]: cnt
-        for k, cnt in sorted(domain_counter.counts.items(), key=lambda kv: (-kv[1], domain_counter.display[kv[0]]))
-    }
-
+    in_band = sum(10 <= n <= 25 for n in row_counts)
+    dom_s = domain_c.summarize(top_k=10)
     return {
         "domains": {
             "unique_worlds": len(by_world),
-            "unique_domains": domain_summary["unique_count"],
-            "unique_ratio": domain_summary["unique_ratio"],
-            "normalized_entropy": domain_summary["normalized_entropy"],
-            "max_share": domain_summary["max_share"],
-            "counts": domain_counts,
-            "top_10": domain_summary["top_10"],
+            "unique_domains": dom_s["unique_count"],
+            "unique_ratio": dom_s["unique_ratio"],
+            "normalized_entropy": dom_s["normalized_entropy"],
+            "max_share": dom_s["max_share"],
+            "counts": {
+                domain_c.display[k]: cnt
+                for k, cnt in sorted(domain_c.counts.items(), key=lambda kv: (-kv[1], domain_c.display[kv[0]]))
+            },
+            "top_10": dom_s["top_10"],
         },
-        "app_name_reuse": _summarize_reuse(native_app_counter),
-        "all_app_name_reuse_incl_borrowed": _summarize_reuse(all_app_counter),
-        "table_name_reuse": _summarize_reuse(native_table_counter),
-        "table_row_counts": table_row_dist,
-        "task_distributions": task_distributions,
-    }
-
-
-def _make_flag(code: str, metric: str, value: int | float, threshold: int | float, message: str) -> dict[str, Any]:
-    return {
-        "code": code,
-        "severity": "warning",
-        "metric": metric,
-        "value": value,
-        "threshold": threshold,
-        "message": message,
+        "app_name_reuse": _summarize_reuse(native_app_c),
+        "all_app_name_reuse_incl_borrowed": _summarize_reuse(all_app_c),
+        "table_name_reuse": _summarize_reuse(native_tbl_c),
+        "table_row_counts": {
+            "table_count": len(row_counts),
+            **_numeric_summary(row_counts),
+            "in_target_band_10_25_count": in_band,
+            "share_in_target_band_10_25": round(in_band / len(row_counts), 4) if row_counts else 0.0,
+        },
+        "task_distributions": {
+            "archetype": _summarize_categorical([r["archetype"] for r in records]),
+            "category": _summarize_categorical([r["category"] for r in records]),
+            "perturbation_operators": _summarize_categorical([op for r in records for op in r["ops"]]),
+            "complication_budget": _summarize_categorical(
+                ["B>=3" if len(r["ops"]) >= 3 else f"B={len(r['ops'])}" for r in records]
+            ),
+            "complexity_tier": _summarize_categorical([r["complexity_tier"] for r in records]),
+            "voice_style": _summarize_categorical([r["voice_style"] for r in records]),
+            **{
+                k: _summarize_categorical([str(r["world_ir"].get(k) or "unknown") for r in records])
+                for k in ("naming_style", "id_style", "response_dialect", "error_dialect", "api_messiness")
+            },
+            "generator_model": _summarize_categorical([r["generator_model"] for r in records]),
+        },
     }
 
 
@@ -1040,116 +783,105 @@ def _evaluate_health_and_avoid_list(
     prompt_dups: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, list[str]]]:
     small_sample = unique_worlds < min_worlds_for_flags
-    name_share_cap = NAME_SHARE_CAP_LARGE if unique_worlds >= LARGE_WORLD_THRESHOLD else NAME_SHARE_CAP_DEFAULT
+    name_cap = NAME_SHARE_CAP_LARGE if unique_worlds >= LARGE_WORLD_THRESHOLD else NAME_SHARE_CAP_DEFAULT
     flags: list[dict[str, Any]] = []
+
+    def add_flag(code: str, metric: str, value: int | float, threshold: int | float, message: str) -> None:
+        flags.append(
+            {
+                "code": code,
+                "severity": "warning",
+                "metric": metric,
+                "value": value,
+                "threshold": threshold,
+                "message": message,
+            }
+        )
 
     stacked = entity_summaries["stacked_parentheticals"]
     if stacked["count"] > 0:
-        flags.append(
-            _make_flag(
-                "STACKED_PARENTHETICAL_LABELS",
-                "entity_concentration.stacked_parentheticals.count",
-                stacked["count"],
-                0,
-                f"Detected {stacked['count']} stacked parenthetical '(...) (...)' label(s) "
-                f"(db={stacked['db_cell_count']}, prompts={stacked['prompt_count']}).",
-            )
+        add_flag(
+            "STACKED_PARENTHETICAL_LABELS",
+            "entity_concentration.stacked_parentheticals.count",
+            stacked["count"],
+            0,
+            f"Detected {stacked['count']} stacked parenthetical '(...) (...)' label(s) "
+            f"(db={stacked['db_cell_count']}, prompts={stacked['prompt_count']}).",
         )
 
     if not small_sample:
-        for bucket_key, code_name, label, cap in (
-            ("first_names", "FIRST_NAME_CONCENTRATION", "First name", name_share_cap),
-            ("full_names", "FULL_NAME_CONCENTRATION", "Full name", name_share_cap),
+        for bucket, code, label, cap in (
+            ("first_names", "FIRST_NAME_CONCENTRATION", "First name", name_cap),
+            ("full_names", "FULL_NAME_CONCENTRATION", "Full name", name_cap),
             ("qualifier_tags", "QUALIFIER_CONCENTRATION", "Qualifier", QUALIFIER_SHARE_CAP),
         ):
-            b_s = entity_summaries[bucket_key]
-            if b_s["max_count"] >= 2 and b_s["max_share"] > cap:
-                flags.append(
-                    _make_flag(
-                        code_name,
-                        f"entity_concentration.{bucket_key}.max_share",
-                        b_s["max_share"],
-                        cap,
-                        f"{label} {b_s['max_item']!r} share {b_s['max_share']:.2%} "
-                        f"({b_s['max_count']}/{b_s['total_count']}) exceeds {cap:.0%}.",
-                    )
+            bs = entity_summaries[bucket]
+            if bs["max_count"] >= 2 and bs["max_share"] > cap:
+                add_flag(
+                    code,
+                    f"entity_concentration.{bucket}.max_share",
+                    bs["max_share"],
+                    cap,
+                    f"{label} {bs['max_item']!r} share {bs['max_share']:.2%} ({bs['max_count']}/{bs['total_count']}) exceeds {cap:.0%}.",
                 )
-
-        for bucket_key, code_name in (
+        for bucket, code in (
             ("first_names", "LOW_FIRST_NAME_ENTROPY"),
             ("full_names", "LOW_FULL_NAME_ENTROPY"),
             ("qualifier_tags", "LOW_QUALIFIER_ENTROPY"),
         ):
-            b_sum = entity_summaries[bucket_key]
-            if b_sum["total_count"] >= min_worlds_for_flags and b_sum["normalized_entropy"] < ENTITY_ENTROPY_FLOOR:
-                flags.append(
-                    _make_flag(
-                        code_name,
-                        f"entity_concentration.{bucket_key}.normalized_entropy",
-                        b_sum["normalized_entropy"],
-                        ENTITY_ENTROPY_FLOOR,
-                        f"{bucket_key} normalized Shannon entropy {b_sum['normalized_entropy']:.4f} "
-                        f"is below {ENTITY_ENTROPY_FLOOR:.2f}.",
-                    )
+            bs = entity_summaries[bucket]
+            if bs["total_count"] >= min_worlds_for_flags and bs["normalized_entropy"] < ENTITY_ENTROPY_FLOOR:
+                add_flag(
+                    code,
+                    f"entity_concentration.{bucket}.normalized_entropy",
+                    bs["normalized_entropy"],
+                    ENTITY_ENTROPY_FLOOR,
+                    f"{bucket} normalized Shannon entropy {bs['normalized_entropy']:.4f} is below {ENTITY_ENTROPY_FLOOR:.2f}.",
                 )
-
         if prompt_text_dist["count"] >= 2 and prompt_text_dist["distinct_2"] < DISTINCT_2_FLOOR:
-            flags.append(
-                _make_flag(
-                    "LOW_PROMPT_DISTINCT_2",
-                    "text_distributions.prompts.distinct_2",
-                    prompt_text_dist["distinct_2"],
-                    DISTINCT_2_FLOOR,
-                    f"Prompt distinct-2 ratio {prompt_text_dist['distinct_2']:.4f} is below {DISTINCT_2_FLOOR:.2f}.",
-                )
+            add_flag(
+                "LOW_PROMPT_DISTINCT_2",
+                "text_distributions.prompts.distinct_2",
+                prompt_text_dist["distinct_2"],
+                DISTINCT_2_FLOOR,
+                f"Prompt distinct-2 ratio {prompt_text_dist['distinct_2']:.4f} is below {DISTINCT_2_FLOOR:.2f}.",
             )
-
         if prompt_dups["near_duplicate_rate"] > NEAR_DUP_RATE_CAP:
-            flags.append(
-                _make_flag(
-                    "NEAR_DUPLICATE_PROMPTS",
-                    "text_distributions.prompt_duplicates.near_duplicate_rate",
-                    prompt_dups["near_duplicate_rate"],
-                    NEAR_DUP_RATE_CAP,
-                    f"Non-twin near-duplicate prompt rate {prompt_dups['near_duplicate_rate']:.2%} "
-                    f"({prompt_dups['near_duplicate_task_count']}/{prompt_dups['distinct_tasks_compared']}) "
-                    f"exceeds {NEAR_DUP_RATE_CAP:.0%}.",
-                )
+            add_flag(
+                "NEAR_DUPLICATE_PROMPTS",
+                "text_distributions.prompt_duplicates.near_duplicate_rate",
+                prompt_dups["near_duplicate_rate"],
+                NEAR_DUP_RATE_CAP,
+                f"Non-twin near-duplicate prompt rate {prompt_dups['near_duplicate_rate']:.2%} "
+                f"({prompt_dups['near_duplicate_task_count']}/{prompt_dups['distinct_tasks_compared']}) exceeds {NEAR_DUP_RATE_CAP:.0%}.",
             )
 
     total_bi = sum(prompt_bigram_counts.values())
-    avoid_bigrams = (
-        [
-            bg
-            for bg, cnt in sorted(prompt_bigram_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-            if cnt >= 3 and (cnt / total_bi) > BIGRAM_AVOID_SHARE_CAP
-        ][:25]
-        if total_bi > 0
-        else []
-    )
-    first_c: _CanonicalCounter = raw_counters["first_names"]
-    last_c: _CanonicalCounter = raw_counters["last_names"]
-    full_c: _CanonicalCounter = raw_counters["full_names"]
-    qual_c: _CanonicalCounter = raw_counters["qualifier_tags"]
-
     suggested_avoid = {
-        "first_names": first_c.items_above_share(name_share_cap, min_count=2),
-        "last_names": last_c.items_above_share(name_share_cap, min_count=2),
-        "full_names": full_c.items_above_share(name_share_cap, min_count=2),
-        "qualifier_tags": qual_c.items_above_share(QUALIFIER_SHARE_CAP, min_count=2),
-        "content_bigrams": avoid_bigrams,
+        "first_names": raw_counters["first_names"].items_above_share(name_cap, min_count=2),
+        "last_names": raw_counters["last_names"].items_above_share(name_cap, min_count=2),
+        "full_names": raw_counters["full_names"].items_above_share(name_cap, min_count=2),
+        "qualifier_tags": raw_counters["qualifier_tags"].items_above_share(QUALIFIER_SHARE_CAP, min_count=2),
+        "content_bigrams": (
+            [
+                bg
+                for bg, cnt in sorted(prompt_bigram_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                if cnt >= 3 and (cnt / total_bi) > BIGRAM_AVOID_SHARE_CAP
+            ][:25]
+            if total_bi
+            else []
+        ),
     }
-
     health = {
         "small_sample": small_sample,
         "min_worlds_for_flags": min_worlds_for_flags,
         "unique_worlds": unique_worlds,
-        "name_share_threshold": name_share_cap,
+        "name_share_threshold": name_cap,
         "qualifier_share_threshold": QUALIFIER_SHARE_CAP,
         "distinct_2_floor": DISTINCT_2_FLOOR,
         "near_duplicate_rate_threshold": NEAR_DUP_RATE_CAP,
         "entropy_floor": ENTITY_ENTROPY_FLOOR,
-        "healthy": len(flags) == 0,
+        "healthy": not flags,
         "flag_codes": [f["code"] for f in flags],
         "flags": flags,
     }
@@ -1171,17 +903,11 @@ def evaluate_dataset_diversity(
 
     raw_counters, db_label_texts = _collect_entity_concentration(norm_records)
     entity_concentration = {
-        key: val.summarize(top_k=10) if isinstance(val, _CanonicalCounter) else val
-        for key, val in raw_counters.items()
+        k: v.summarize(top_k=10) if isinstance(v, _CanonicalCounter) else v for k, v in raw_counters.items()
     }
-
-    prompt_dist, prompt_bigram_counts = _analyze_text_corpus(
-        [r["prompt"] for r in norm_records],
-        include_openers=True,
-    )
+    prompt_dist, prompt_bi = _analyze_text_corpus([r["prompt"] for r in norm_records], include_openers=True)
     db_label_dist, _ = _analyze_text_corpus(db_label_texts, include_openers=False)
     prompt_dups = _compute_prompt_duplicates(norm_records)
-
     structural = _collect_structural_distributions(norm_records)
     health, suggested_avoid = _evaluate_health_and_avoid_list(
         unique_worlds=unique_worlds,
@@ -1189,10 +915,9 @@ def evaluate_dataset_diversity(
         raw_counters=raw_counters,
         entity_summaries=entity_concentration,
         prompt_text_dist=prompt_dist,
-        prompt_bigram_counts=prompt_bigram_counts,
+        prompt_bigram_counts=prompt_bi,
         prompt_dups=prompt_dups,
     )
-
     return {
         "summary": {
             "total_tasks": len(norm_records),
@@ -1216,137 +941,104 @@ def evaluate_dataset_diversity(
 
 
 def _fmt_top_list(items: Sequence[Mapping[str, Any]], key_name: str = "value", limit: int = 5) -> str:
-    if not items:
-        return "none"
-    return ", ".join(f"`{it[key_name]}` ({it['count']}, {it['share']:.1%})" for it in items[:limit])
+    return ", ".join(f"`{it[key_name]}` ({it['count']}, {it['share']:.1%})" for it in items[:limit]) or "none"
+
+
+def _fmt_corpus_row(label: str, d: Mapping[str, Any]) -> str:
+    cc, cl, wl = d["char_classes"], d["char_length"], d["word_length"]
+    return (
+        f"| {label} | {d['count']} | {cl['min']}/{cl['median']}/{cl['max']} | "
+        f"{wl['min']}/{wl['median']}/{wl['max']} | {cc['ascii_only_pct']:.1f}% | {cc['digit_pct']:.1f}% | "
+        f"{cc['punctuation_pct']:.1f}% | {cc['avg_parenthetical_count']:.2f} | "
+        f"{d['distinct_1']:.4f} | {d['distinct_2']:.4f} | {d['distinct_3']:.4f} |"
+    )
 
 
 def format_markdown_report(report: Mapping[str, Any]) -> str:
     """Render a concise Markdown summary from an ``evaluate_dataset_diversity`` report dict."""
-    summary = report["summary"]
-    health = report["health"]
-    ec = report["entity_concentration"]
-    td = report["text_distributions"]
-    sd = report["structural_distributions"]
-    avoid = report["suggested_avoid_tokens"]
-
-    status_str = "HEALTHY" if health["healthy"] else f"WARNINGS ({len(health['flags'])})"
+    summary, health = report["summary"], report["health"]
+    ec, td, sd, avoid = (
+        report["entity_concentration"],
+        report["text_distributions"],
+        report["structural_distributions"],
+        report["suggested_avoid_tokens"],
+    )
+    status = "HEALTHY" if health["healthy"] else f"WARNINGS ({len(health['flags'])})"
     if health["small_sample"]:
-        status_str += f" [small_sample: {summary['unique_worlds']} < {health['min_worlds_for_flags']} worlds]"
+        status += f" [small_sample: {summary['unique_worlds']} < {health['min_worlds_for_flags']} worlds]"
 
+    sp, p_dist, dups = ec["stacked_parentheticals"], td["prompts"], td["prompt_duplicates"]
+    dom, app_r, tbl_r, rows_d = sd["domains"], sd["app_name_reuse"], sd["table_name_reuse"], sd["table_row_counts"]
     lines = [
         "# Dataset Diversity & Distribution Evaluation",
         "",
         f"- **Tasks**: `{summary['total_tasks']}` | **Unique Worlds**: `{summary['unique_worlds']}` | **Scenarios**: `{summary['unique_scenarios']}`",
-        f"- **Health Status**: **{status_str}**",
-        f"- **Stacked Parentheticals `(...) (...)`**: `{ec['stacked_parentheticals']['count']}` (DB: `{ec['stacked_parentheticals']['db_cell_count']}`, Prompts: `{ec['stacked_parentheticals']['prompt_count']}`)",
+        f"- **Health Status**: **{status}**",
+        f"- **Stacked Parentheticals `(...) (...)`**: `{sp['count']}` (DB: `{sp['db_cell_count']}`, Prompts: `{sp['prompt_count']}`)",
+        "",
+        *(
+            ["## Health Warnings", "", *(f"- **`{f['code']}`**: {f['message']}" for f in health["flags"]), ""]
+            if health["flags"]
+            else []
+        ),
+        "## 1. Entity & Name Concentration (Deduplicated per Unique World)",
+        "",
+        "| Bucket | Unique | Total | Unique Ratio | Norm Entropy | Max Share | Top Items |",
+        "|---|---:|---:|---:|---:|---:|---|",
+        *(
+            f"| {label} | {ec[k]['unique_count']} | {ec[k]['total_count']} | {ec[k]['unique_ratio']:.4f} | "
+            f"{ec[k]['normalized_entropy']:.4f} | {ec[k]['max_share']:.2%} | {_fmt_top_list(ec[k]['top_10'])} |"
+            for label, k in (
+                ("First Names", "first_names"),
+                ("Last Names", "last_names"),
+                ("Full Names", "full_names"),
+                ("Org / Email Domains", "org_email_domains"),
+                ("Record Titles", "record_titles"),
+                ("Qualifiers (`(...)` / U1 / U2)", "qualifier_tags"),
+                ("F4 Missing Capabilities", "f4_missing_capabilities"),
+            )
+        ),
+        "",
+        "## 2. Word, N-gram & Character Distributions",
+        "",
+        "| Corpus | Count | Chars (min/med/max) | Words (min/med/max) | ASCII % | Digit % | Punct % | Avg `(...)` | dist-1 | dist-2 | dist-3 |",
+        "|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        _fmt_corpus_row("Prompts", p_dist),
+        _fmt_corpus_row("DB Labels", td["db_record_labels"]),
+        "",
+        f"- **Prompt Duplicates (non-twin)**: exact=`{dups['exact_duplicate_rate']:.2%}` (`{dups['exact_duplicate_pairs']}` pairs), "
+        f"near (`Jaccard >= 0.8`)=`{dups['near_duplicate_rate']:.2%}` (`{dups['near_duplicate_pairs']}` pairs), "
+        f"twin pairs excluded=`{dups['twin_pairs_excluded']}`",
+        f"- **Top Prompt Content Unigrams**: {_fmt_top_list(p_dist['top_25_content_unigrams'], 'token', 8)}",
+        f"- **Top Prompt Content Bigrams**: {_fmt_top_list(p_dist['top_20_content_bigrams'], 'bigram', 8)}",
+        f"- **Top Prompt Opener 3-grams**: {_fmt_top_list(p_dist.get('top_10_opener_3grams', ()), 'ngram', 5)}",
+        f"- **Top Prompt Opener 4-grams**: {_fmt_top_list(p_dist.get('top_10_opener_4grams', ()), 'ngram', 5)}",
+        "",
+        "## 3. Theme, Domain & Structural Distributions",
+        "",
+        f"- **Domains**: `{dom['unique_domains']}` unique across `{dom['unique_worlds']}` worlds (`entropy={dom['normalized_entropy']:.4f}`)",
+        f"- **Native App Reuse**: `{app_r['unique_count']}/{app_r['total_count']}` unique (`reuse_rate={app_r['reuse_rate']:.2%}`)",
+        f"- **Native Table Reuse**: `{tbl_r['unique_count']}/{tbl_r['total_count']}` unique (`reuse_rate={tbl_r['reuse_rate']:.2%}`)",
+        f"- **Table Row Counts**: `{rows_d['table_count']}` tables, min=`{rows_d['min']}`, median=`{rows_d['median']}`, max=`{rows_d['max']}`, in `10-25` band=`{rows_d['share_in_target_band_10_25']:.1%}`",
+        "",
+        "### Task-Level Dimensions",
+        "",
+        "| Dimension | Unique | Norm Entropy | Counts |",
+        "|---|---:|---:|---|",
+        *(
+            f"| `{dk}` | {dv['unique_count']} | {dv['normalized_entropy']:.4f} | "
+            f"{', '.join(f'`{k}`: {v}' for k, v in list(dv['counts'].items())[:8]) or 'none'} |"
+            for dk, dv in sd["task_distributions"].items()
+        ),
+        "",
+        "## 4. Suggested Avoid-List Tokens",
+        "",
+        f"- **First Names**: {avoid['first_names'] or 'none'}",
+        f"- **Full Names**: {avoid['full_names'] or 'none'}",
+        f"- **Qualifiers**: {avoid['qualifier_tags'] or 'none'}",
+        f"- **Content Bigrams**: {avoid['content_bigrams'] or 'none'}",
         "",
     ]
-
-    if health["flags"]:
-        lines.extend(["## Health Warnings", ""])
-        for flg in health["flags"]:
-            lines.append(f"- **`{flg['code']}`**: {flg['message']}")
-        lines.append("")
-
-    lines.extend(
-        [
-            "## 1. Entity & Name Concentration (Deduplicated per Unique World)",
-            "",
-            "| Bucket | Unique | Total | Unique Ratio | Norm Entropy | Max Share | Top Items |",
-            "|---|---:|---:|---:|---:|---:|---|",
-        ]
-    )
-    for label, key in (
-        ("First Names", "first_names"),
-        ("Last Names", "last_names"),
-        ("Full Names", "full_names"),
-        ("Org / Email Domains", "org_email_domains"),
-        ("Record Titles", "record_titles"),
-        ("Qualifiers (`(...)` / U1 / U2)", "qualifier_tags"),
-        ("F4 Missing Capabilities", "f4_missing_capabilities"),
-    ):
-        b = ec[key]
-        lines.append(
-            f"| {label} | {b['unique_count']} | {b['total_count']} | {b['unique_ratio']:.4f} | "
-            f"{b['normalized_entropy']:.4f} | {b['max_share']:.2%} | {_fmt_top_list(b['top_10'])} |"
-        )
-
-    p_dist = td["prompts"]
-    l_dist = td["db_record_labels"]
-    dups = td["prompt_duplicates"]
-    lines.extend(
-        [
-            "",
-            "## 2. Word, N-gram & Character Distributions",
-            "",
-            "| Corpus | Count | Chars (min/med/max) | Words (min/med/max) | ASCII % | Digit % | Punct % | Avg `(...)` | dist-1 | dist-2 | dist-3 |",
-            "|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
-            (
-                f"| Prompts | {p_dist['count']} | "
-                f"{p_dist['char_length']['min']}/{p_dist['char_length']['median']}/{p_dist['char_length']['max']} | "
-                f"{p_dist['word_length']['min']}/{p_dist['word_length']['median']}/{p_dist['word_length']['max']} | "
-                f"{p_dist['char_classes']['ascii_only_pct']:.1f}% | {p_dist['char_classes']['digit_pct']:.1f}% | "
-                f"{p_dist['char_classes']['punctuation_pct']:.1f}% | {p_dist['char_classes']['avg_parenthetical_count']:.2f} | "
-                f"{p_dist['distinct_1']:.4f} | {p_dist['distinct_2']:.4f} | {p_dist['distinct_3']:.4f} |"
-            ),
-            (
-                f"| DB Labels | {l_dist['count']} | "
-                f"{l_dist['char_length']['min']}/{l_dist['char_length']['median']}/{l_dist['char_length']['max']} | "
-                f"{l_dist['word_length']['min']}/{l_dist['word_length']['median']}/{l_dist['word_length']['max']} | "
-                f"{l_dist['char_classes']['ascii_only_pct']:.1f}% | {l_dist['char_classes']['digit_pct']:.1f}% | "
-                f"{l_dist['char_classes']['punctuation_pct']:.1f}% | {l_dist['char_classes']['avg_parenthetical_count']:.2f} | "
-                f"{l_dist['distinct_1']:.4f} | {l_dist['distinct_2']:.4f} | {l_dist['distinct_3']:.4f} |"
-            ),
-            "",
-            f"- **Prompt Duplicates (non-twin)**: exact=`{dups['exact_duplicate_rate']:.2%}` (`{dups['exact_duplicate_pairs']}` pairs), "
-            f"near (`Jaccard >= 0.8`)=`{dups['near_duplicate_rate']:.2%}` (`{dups['near_duplicate_pairs']}` pairs), "
-            f"twin pairs excluded=`{dups['twin_pairs_excluded']}`",
-            f"- **Top Prompt Content Unigrams**: {_fmt_top_list(p_dist['top_25_content_unigrams'], 'token', 8)}",
-            f"- **Top Prompt Content Bigrams**: {_fmt_top_list(p_dist['top_20_content_bigrams'], 'bigram', 8)}",
-            f"- **Top Prompt Opener 3-grams**: {_fmt_top_list(p_dist.get('top_10_opener_3grams', ()), 'ngram', 5)}",
-            f"- **Top Prompt Opener 4-grams**: {_fmt_top_list(p_dist.get('top_10_opener_4grams', ()), 'ngram', 5)}",
-        ]
-    )
-
-    dom = sd["domains"]
-    app_r = sd["app_name_reuse"]
-    tbl_r = sd["table_name_reuse"]
-    rows_d = sd["table_row_counts"]
-    lines.extend(
-        [
-            "",
-            "## 3. Theme, Domain & Structural Distributions",
-            "",
-            f"- **Domains**: `{dom['unique_domains']}` unique across `{dom['unique_worlds']}` worlds (`entropy={dom['normalized_entropy']:.4f}`)",
-            f"- **Native App Reuse**: `{app_r['unique_count']}/{app_r['total_count']}` unique (`reuse_rate={app_r['reuse_rate']:.2%}`)",
-            f"- **Native Table Reuse**: `{tbl_r['unique_count']}/{tbl_r['total_count']}` unique (`reuse_rate={tbl_r['reuse_rate']:.2%}`)",
-            f"- **Table Row Counts**: `{rows_d['table_count']}` tables, min=`{rows_d['min']}`, median=`{rows_d['median']}`, max=`{rows_d['max']}`, in `10-25` band=`{rows_d['share_in_target_band_10_25']:.1%}`",
-            "",
-            "### Task-Level Dimensions",
-            "",
-            "| Dimension | Unique | Norm Entropy | Counts |",
-            "|---|---:|---:|---|",
-        ]
-    )
-    for dim_key, dim_val in sd["task_distributions"].items():
-        counts_str = ", ".join(f"`{k}`: {v}" for k, v in list(dim_val["counts"].items())[:8]) or "none"
-        lines.append(
-            f"| `{dim_key}` | {dim_val['unique_count']} | {dim_val['normalized_entropy']:.4f} | {counts_str} |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## 4. Suggested Avoid-List Tokens",
-            "",
-            f"- **First Names**: {avoid['first_names'] or 'none'}",
-            f"- **Full Names**: {avoid['full_names'] or 'none'}",
-            f"- **Qualifiers**: {avoid['qualifier_tags'] or 'none'}",
-            f"- **Content Bigrams**: {avoid['content_bigrams'] or 'none'}",
-            "",
-        ]
-    )
     return "\n".join(lines)
 
 
@@ -1355,24 +1047,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Evaluate entity concentration, lexical n-grams, and structural diversity offline ($0)."
     )
-    parser.add_argument(
-        "--input",
-        type=Path,
-        required=True,
-        help="Input exported Arrow JSONL file or directory of task_*.json files.",
-    )
-    parser.add_argument(
-        "--json-out",
-        type=Path,
-        default=None,
-        help="Optional path to write full JSON diversity report.",
-    )
-    parser.add_argument(
-        "--md-out",
-        type=Path,
-        default=None,
-        help="Optional path to write formatted Markdown diversity report.",
-    )
+    parser.add_argument("--input", type=Path, required=True, help="Exported Arrow JSONL or task_*.json directory.")
+    parser.add_argument("--json-out", type=Path, default=None, help="Optional path to write full JSON report.")
+    parser.add_argument("--md-out", type=Path, default=None, help="Optional path to write Markdown report.")
     parser.add_argument(
         "--min-worlds-for-flags",
         type=int,
@@ -1385,15 +1062,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run offline diversity evaluation from CLI arguments."""
     args = parse_args(argv)
-    records = load_dataset_records(args.input)
-    report = evaluate_dataset_diversity(records, min_worlds_for_flags=args.min_worlds_for_flags)
+    report = evaluate_dataset_diversity(
+        load_dataset_records(args.input), min_worlds_for_flags=args.min_worlds_for_flags
+    )
+    payload = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        args.json_out.write_text(payload, encoding="utf-8")
     if args.md_out is not None:
         args.md_out.parent.mkdir(parents=True, exist_ok=True)
         args.md_out.write_text(format_markdown_report(report), encoding="utf-8")
-    sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    sys.stdout.write(payload)
     return 0
 
 
