@@ -198,6 +198,11 @@ providers:
     api_key_env: "OPENROUTER_API_KEY"
     secret_file: "openrouter.key"
     keyless: false
+    decisions_url: "https://openrouter.ai/api/alpha/decisions"
+    decision_model: "liquid/d1.3-ultra"
+    decision_min_confidence: 0.85
+    decision_timeout_s: 30.0
+    decision_max_cost_usd_per_1m_in: 0.042
     models:
       world_codegen: "deepseek/deepseek-chat-v3-0324"
       task_codegen: "deepseek/deepseek-chat-v3-0324"

@@ -36,6 +36,8 @@ _ALL_IR_JARGON_LOWER: tuple[str, ...] = tuple(
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _ISO_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+-]+)?\b")
+_RAW_ISO_TIME_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?\b")
+_RAW_PROG_COMP_RE = re.compile(r"(?:>=|<=|!=|==)")
 _COMP_NUM_RE = re.compile(r"(?:<=|>=|<|>)\s*(\d+(?:\.\d+)?)")
 _QUOTED_OR_ADDR_RE = re.compile(
     r"'[^'\n]*'|\"[^\"\n]*\"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+"
@@ -301,6 +303,7 @@ def lint_compiled_task(
     for tok in task.coarse_prompt.required_verbatim_tokens:
         if tok and tok.lower() not in prompt.lower():
             report.add("DROPPED_VERBATIM_TOKEN", f"Prompt dropped required verbatim token {tok!r}.")
+    prompt_no_commas = re.sub(r"(?<=\d),(?=\d{3}\b)", "", prompt)
     if task.coarse_prompt.constraint_intents:
         for intent in task.coarse_prompt.constraint_intents:
             if not isinstance(intent, dict):
@@ -308,7 +311,7 @@ def lint_compiled_task(
             if intent.get("kind") == "confirm_if_metric_gte":
                 thresh = str(intent.get("threshold") or "").strip()
                 comp = str(intent.get("comparator") or ">=").strip()
-                if thresh and not re.search(rf"(?<![0-9.]){re.escape(thresh)}(?![0-9.])", prompt):
+                if thresh and not re.search(rf"(?<![0-9.]){re.escape(thresh)}(?![0-9.])", prompt_no_commas):
                     report.add(
                         "DROPPED_VERBATIM_TOKEN",
                         f"Prompt dropped threshold/number {thresh!r} from confirm_if_metric_gte intent.",
@@ -463,7 +466,12 @@ def lint_compiled_task(
                 f"Prompt omits required write target literal {fld}={val!r}; blind agents cannot guess this value.",
             )
 
-    # 3d. Hard DB/prompt purpose-leak & U2 partial-ref presence gates
+    # 3d. Hard DB/prompt purpose-leak, naturalness (no raw ISO/comparators), & U2 partial-ref presence gates
+    if task.coarse_prompt.constraint_intents and _RAW_PROG_COMP_RE.search(prompt):
+        report.add(
+            "RAW_COMPARATOR_IN_PROMPT",
+            "Prompt contains raw programming comparator (>=, <=, !=, ==); use natural English instead.",
+        )
     _check_purpose_leaks(task, prompt, post_6b_world_ir, report)
     _check_u2_partial_ref_in_prompt(task, prompt, report)
 

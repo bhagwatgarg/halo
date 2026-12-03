@@ -45,6 +45,7 @@ from projects.appworld_ul.compiler.prose import (
     hydrate_db_prose_6b,
     phrase_knowledge_6c,
     repair_prompt_identifiers,
+    validate_and_repair_prompt_6a,
     write_prompt_6a,
 )
 from projects.appworld_ul.compiler.providers import BudgetExceededError
@@ -1103,6 +1104,7 @@ def _finalize_with_prose_and_lint(
     shared_prompt: str | None = None,
     prompt_cache: dict[tuple[Any, ...], str] | None = None,
     prompt_cache_lock: Any | None = None,
+    decision_validator: Any | None = None,
 ) -> CompiledTaskSpec:
     sig = _coarse_prompt_signature(cand)
     cached_prompt: str | None = None
@@ -1121,6 +1123,10 @@ def _finalize_with_prose_and_lint(
         if funnel is not None:
             funnel.inc("prose_6a_attempted")
         prompt_text = write_prompt_6a(cand.coarse_prompt, active_prose_llm)
+        if decision_validator is not None:
+            prompt_text = validate_and_repair_prompt_6a(
+                prompt_text, cand.coarse_prompt, active_prose_llm, decision_validator
+            )
         if funnel is not None:
             funnel.inc("prose_6a_passed")
         if prompt_cache is not None:
@@ -1140,7 +1146,10 @@ def _finalize_with_prose_and_lint(
         schema_identifiers=schema_idents,
         preserve_tokens=preserve_toks,
     )
-    prompt_text = ensure_required_write_literals_in_prompt(prompt_text, cand.coarse_prompt.required_write_literals)
+    date_style = str((cand.coarse_prompt.persona_context or {}).get("date_style") or "MM/DD/YYYY")
+    prompt_text = ensure_required_write_literals_in_prompt(
+        prompt_text, cand.coarse_prompt.required_write_literals, date_style=date_style
+    )
     prompt_text = ensure_required_verbatim_tokens_in_prompt(prompt_text, cand.coarse_prompt.required_verbatim_tokens)
 
     verifier_summary = {

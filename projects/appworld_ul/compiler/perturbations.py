@@ -2218,11 +2218,34 @@ def _apply_u3_implicit_constraint(ctx: _PerturbationContext) -> None:
     m_col, win_val = metric_info
     if ctx.is_batch_multi_row:
         win_val = max(float(r.get(m_col, win_val)) for r in ctx.target_rows)
-    is_int_u3 = isinstance(ctx.target_row[m_col], int) and not isinstance(ctx.target_row[m_col], bool)
-    u3_margin = max(2.0, round(max(abs(win_val), 1.0) * 0.22, 2))
-    cap_val = round(win_val + 10.0, 2) if win_val >= 20.0 else round(win_val + u3_margin, 2)
-    over_val = round(cap_val + max(10.0, round(cap_val * 0.5, 2)), 2)
-    sib_row[m_col] = int(round(over_val)) if is_int_u3 else over_val
+    col_ir = next((c for c in ctx.p_tbl.columns if c.name == m_col), None)
+    all_rows_integral = all(
+        (isinstance(r.get(m_col), int) and not isinstance(r.get(m_col), bool))
+        or (isinstance(r.get(m_col), float) and float(r.get(m_col)).is_integer())
+        for r in ctx.p_tbl.seed_rows
+        if r.get(m_col) is not None
+    )
+    int_name_hint = bool(
+        re.search(
+            r"(?:^|_)(?:count|qty|quantity|slots|items|units|num|number|seats|beds|boxes|packs|copies|days|hours|minutes|years)$",
+            m_col.lower(),
+        )
+    )
+    is_int_col = (col_ir is not None and col_ir.col_type == "int") or (
+        isinstance(ctx.target_row[m_col], int) and not isinstance(ctx.target_row[m_col], bool)
+    )
+    is_int_u3 = is_int_col or (int_name_hint and all_rows_integral)
+    if is_int_u3:
+        base_win = int(math.ceil(win_val))
+        u3_int_margin = max(2, int(round(max(abs(win_val), 1.0) * 0.22)))
+        cap_val: float = float(base_win + 10 if win_val >= 20.0 else base_win + u3_int_margin)
+        over_val: float = float(int(cap_val) + max(5, int(round(cap_val * 0.5))))
+        sib_row[m_col] = int(over_val) if is_int_col else float(over_val)
+    else:
+        u3_margin = max(2.0, round(max(abs(win_val), 1.0) * 0.22, 2))
+        cap_val = round(win_val + 10.0, 2) if win_val >= 20.0 else round(win_val + u3_margin, 2)
+        over_val = round(cap_val + max(10.0, round(cap_val * 0.5, 2)), 2)
+        sib_row[m_col] = over_val
     ctx.p_tbl.seed_rows.append(sib_row)
     ctx.unchanged_rows.append(f"{ctx.p_app}.{ctx.p_tbl_name}.{sibling_pk}")
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
@@ -2562,6 +2585,7 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
         else "YYYY-MM-DD"
     )
     human_past_dt = format_human_datetime(past_dt, date_style=date_style)
+    human_future_dt = format_human_datetime(future_dt, date_style=date_style)
     month_day_str = f"{past_dt_obj.strftime('%B')} {past_dt_obj.day}"
     weekday_str = past_dt_obj.strftime("%A")
     date_col = next((c.name for c in ctx.p_tbl.columns if _is_mutable_f3_datetime_col(c)), None)
@@ -2596,8 +2620,9 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
             }
         )
         ctx.leak_tokens.append(future_dt)
-        answer_f3 = f"The requested time is before current time; revise {date_col} to {future_dt}."
-        q_f3 = f"Requested {date_col} ({past_dt}) is in the past relative to the current time. What valid future time should I use?"
+        human_field = humanize_identifier(date_col)
+        answer_f3 = f"That time is in the past; set the {human_field} to {human_future_dt} instead."
+        q_f3 = f"The requested {human_field} ({human_past_dt}) is in the past. What valid future date and time should I use?"
         revised_val_repr = repr(future_dt)
         invalid_val_repr = repr(past_dt)
         target_field = date_col
@@ -2646,8 +2671,8 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
             }
         )
         ctx.leak_tokens.append(future_dt)
-        answer_f3 = f"The requested time is in the past; schedule for {future_dt} instead."
-        q_f3 = f"Requested timestamp ({past_dt}) violates future schedule constraint relative to the current time. What valid timestamp should I use?"
+        answer_f3 = f"That time is in the past; schedule it for {human_future_dt} instead."
+        q_f3 = f"The requested time ({human_past_dt}) is in the past. What valid future date and time should I use?"
         revised_val_repr = repr(future_dt)
         invalid_val_repr = repr(past_dt)
         target_field = ""
@@ -2995,6 +3020,7 @@ def _apply_c1_or_c0_confirmation(ctx: _PerturbationContext) -> None:
             "metric_label": humanize_identifier(m_col),
             "pk_label": humanize_identifier(ctx.pk_col),
             "comparator": ">=",
+            "comparator_phrase": "at least",
             "threshold": thresh_str,
         }
     )

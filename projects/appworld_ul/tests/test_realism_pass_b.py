@@ -16,6 +16,7 @@ except ImportError:
 
 from projects.appworld_ul.compiler.axes import get_region_specs
 from projects.appworld_ul.compiler.consistency import validate_world_ir
+from projects.appworld_ul.compiler.decision_validator import OpenRouterDecisionValidator
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
 from projects.appworld_ul.compiler.linter import LintReport, _check_locked_db_columns, lint_compiled_task
 from projects.appworld_ul.compiler.llm_codegen import (
@@ -36,16 +37,20 @@ from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.prose import (
     OfflineTemplateLLM,
+    _find_missing_6a_requirements,
     _preserves_k_answer_contract,
     _strip_em_dashes,
+    ensure_required_write_literals_in_prompt,
     format_human_datetime,
     hydrate_db_prose_6b,
     phrase_knowledge_6c,
+    prompt_contains_write_literal,
     prompt_satisfies_schedule_intent,
     render_constraint_intents_offline,
+    validate_and_repair_prompt_6a,
     write_prompt_6a,
 )
-from projects.appworld_ul.compiler.providers import resolve_provider_config
+from projects.appworld_ul.compiler.providers import CallBudgetTracker, resolve_provider_config
 from projects.appworld_ul.compiler.runtime import compiled_spec_to_perturbed_task_spec
 from projects.appworld_ul.compiler.schema import (
     AppIR,
@@ -1437,3 +1442,164 @@ def test_usersim_no_missing_evidence_leak_and_stops_oversharing() -> None:
     )
     assert set(both_asked.matched_item_ids) == {"k_u3", "k_f4"}
     assert "—" not in both_asked.text
+
+
+def test_humanized_iso_write_literals_never_append_raw_iso_strings() -> None:
+    iso_val = "2025-06-01T10:00:00+01:00"
+    natural_prompt = "Reschedule shipment SHP-401 to June 1, 2025 at 10:00 AM."
+    assert prompt_contains_write_literal(natural_prompt, iso_val)
+    unchanged = ensure_required_write_literals_in_prompt(natural_prompt, [("scheduled_at", iso_val)])
+    assert unchanged == natural_prompt
+    assert "2025-06-01T10:00" not in unchanged
+
+    # Even when the date is omitted, the fallback appends humanized English, NEVER raw ISO
+    missing_prompt = "Reschedule shipment SHP-401."
+    repaired = ensure_required_write_literals_in_prompt(
+        missing_prompt, [("scheduled_at", iso_val)], date_style="MM/DD/YYYY"
+    )
+    assert "2025-06-01T10:00" not in repaired
+    assert "June 1, 2025 at 10:00 AM" in repaired
+    assert prompt_contains_write_literal(repaired, iso_val)
+
+
+def test_raw_comparator_and_iso_flagged_by_naturalness_lint_and_6a_repair() -> None:
+    world, plan = _make_two_app_world()
+    base = compile_task_plan(world, plan)
+    c1 = apply_perturbations(base, ("C1_conditional_trigger_positive",), seed=5)
+    thresh = str(c1.coarse_prompt.constraint_intents[0]["threshold"])
+
+    # Raw >= fails naturalness lint; comma-formatted natural English passes
+    raw_comp_task = c1.model_copy(
+        update={"prompt": f"Approve shipment SHP-401. If cost total >= {thresh}, check with me first."}
+    )
+    rep_raw = lint_compiled_task(raw_comp_task, rerun_oracle=False)
+    assert any(i.code == "RAW_COMPARATOR_IN_PROMPT" for i in rep_raw.issues)
+
+    # _find_missing_6a_requirements flags both raw ISO timestamps and >= operators for 6A repair
+    _, _, missing_comps = _find_missing_6a_requirements(
+        f"Approve SHP-401 on 2025-06-01T10:00:00+01:00 if cost >= {thresh}.",
+        c1.coarse_prompt,
+    )
+    assert any("ISO timestamp" in m for m in missing_comps)
+    assert any("comparator operator" in m for m in missing_comps)
+
+    # Live 6A repair pass rewrites raw >= into plain English
+    calls: list[dict[str, Any]] = []
+
+    class _Repairing6ALLM:
+        def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+            del system, json_mode
+            payload = json.loads(user)
+            calls.append(payload)
+            if payload.get("stage") == "6A_PROMPT_WRITER":
+                return json.dumps({"prompt": f"Approve shipment SHP-401. If cost >= {thresh}, check with me first."})
+            return json.dumps(
+                {"prompt": f"Approve shipment SHP-401. If the cost is at least {thresh}, check with me first."}
+            )
+
+    final_prompt = write_prompt_6a(c1.coarse_prompt, _Repairing6ALLM())
+    assert len(calls) == 2
+    assert ">=" not in final_prompt
+    assert f"at least {thresh}" in final_prompt
+
+
+def test_u3_integer_column_cutoff_rounds_to_whole_integer() -> None:
+    world, plan = _make_two_app_world()
+    ship_tbl = world.apps[1].tables[0]
+    int_tbl = ship_tbl.model_copy(
+        update={
+            "columns": [
+                *(c for c in ship_tbl.columns if c.name != "cost_total"),
+                ColumnIR(name="item_count", col_type="int"),
+            ],
+            "seed_rows": [
+                {k: v for k, v in r.items() if k != "cost_total"} | {"item_count": 10 + idx * 3}
+                for idx, r in enumerate(ship_tbl.seed_rows)
+            ],
+        }
+    )
+    int_world = world.model_copy(
+        update={"apps": [world.apps[0], world.apps[1].model_copy(update={"tables": [int_tbl]})]}
+    )
+    base = compile_task_plan(int_world, plan)
+    u3 = apply_perturbations(base, ("U3_missing_implicit_constraint",), seed=7)
+    ans = u3.k_allowed[0].answer
+    assert "up to " in ans
+    # Cutoff must be a clean whole integer (no ".2" or ".18" decimals)
+    cap_tok = ans.rsplit("up to ", 1)[1].rstrip(".")
+    assert "." not in cap_tok and cap_tok.isdigit(), f"Expected integer cutoff, got {ans!r}"
+    assert run_proof_gate(u3).passed
+    assert lint_compiled_task(u3, rerun_oracle=True).ok
+
+
+def test_openrouter_decision_validator_mocked_http_budget_and_keyless_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    world, plan = _make_two_app_world()
+    base = compile_task_plan(world, plan)
+    c1 = apply_perturbations(base, ("C1_conditional_trigger_positive",), seed=5)
+
+    # 1. Keyless / missing-secret fallback skips gracefully with zero network calls
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    keyless_val = OpenRouterDecisionValidator(secrets_dir=tmp_path)
+    assert keyless_val.available is False
+    rep_skip = keyless_val.validate_turn1_prompt("Approve shipment SHP-401.", c1.coarse_prompt)
+    assert rep_skip.skipped is True and rep_skip.passed is True
+
+    # 2. Mocked HTTP call parses 4 parallel noul verdicts and records exact cost into CallBudgetTracker
+    captured_payloads: list[dict[str, Any]] = []
+    budget = CallBudgetTracker(max_calls=10, max_cost_usd=1.0)
+    trace_file = tmp_path / "decision_trace.jsonl"
+    validator = OpenRouterDecisionValidator(
+        api_key="or-test-key-dummy",
+        min_confidence=0.85,
+        budget=budget,
+        trace_path=trace_file,
+    )
+
+    def _fake_post(payload: dict[str, Any]) -> dict[str, Any]:
+        captured_payloads.append(payload)
+        return {
+            "answers": {
+                "preserves_required_facts": {"noul": 0.96, "abstain": False},
+                "sounds_like_real_human": {"noul": 0.42, "abstain": False},
+                "no_trap_telegraphing": {"noul": 0.93, "abstain": False},
+                "approval_gate_clear": {"noul": 0.91, "abstain": False},
+            },
+            "usage": {"input_tokens": 250, "cost": 0.0000105},
+        }
+
+    monkeypatch.setattr(validator, "_post_decisions", _fake_post)
+    rep = validator.validate_turn1_prompt("Approve SHP-401 >= 150.", c1.coarse_prompt)
+    assert rep.skipped is False
+    assert rep.passed is False
+    assert rep.failed_checks == ("sounds_like_real_human",)
+    assert len(captured_payloads) == 1
+    assert set(captured_payloads[0]["questions"].keys()) == {
+        "preserves_required_facts",
+        "sounds_like_real_human",
+        "no_trap_telegraphing",
+        "approval_gate_clear",
+    }
+    assert budget.calls == 1
+    assert budget.estimated_cost_usd == pytest.approx(0.0000105, rel=1e-3)
+    assert trace_file.exists()
+
+    # 3. Wired into validate_and_repair_prompt_6a triggers one targeted rewrite on failed check
+    llm_calls: list[dict[str, Any]] = []
+    thresh = str(c1.coarse_prompt.constraint_intents[0]["threshold"])
+
+    class _RewriteOnDecisionLLM:
+        def complete(self, *, system: str, user: str, json_mode: bool = False) -> str:
+            del system, json_mode
+            p = json.loads(user)
+            llm_calls.append(p)
+            return json.dumps(
+                {"prompt": f"Please approve shipment SHP-401, checking with me first if cost is {thresh} or more."}
+            )
+
+    draft = f"Approve shipment SHP-401. If cost is at least {thresh}, check with me first."
+    rewritten = validate_and_repair_prompt_6a(draft, c1.coarse_prompt, _RewriteOnDecisionLLM(), validator)
+    assert len(llm_calls) == 1
+    assert llm_calls[0]["failed_checks"] == ["sounds_like_real_human"]
+    assert "or more" in rewritten

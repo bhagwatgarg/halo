@@ -19,6 +19,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from projects.appworld_ul.appworld_ul.runtime import load_held_out_task_ids, resolve_appworld_data_root  # noqa: E402
+from projects.appworld_ul.compiler.decision_validator import OpenRouterDecisionValidator  # noqa: E402
 from projects.appworld_ul.compiler.distribution import (  # noqa: E402
     Phase2DistributionScheduler,
     build_realized_distribution_summary,
@@ -165,6 +166,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-attempts", type=int, default=3, help="Max repair attempts per WorldIR / TaskPlanIR.")
     parser.add_argument("--seed", type=int, default=2025, help="Deterministic RNG seed.")
     parser.add_argument("--split", default="train_phase2", help="Split tag written into generated tasks.")
+    parser.add_argument(
+        "--enable-decision-validator",
+        action="store_true",
+        help="Validate Turn-1 prompts semantically via OpenRouter Decision Model (config-driven in providers.yaml).",
+    )
+    parser.add_argument(
+        "--decision-min-confidence",
+        type=float,
+        default=None,
+        help="Optional override for decision_min_confidence from providers.yaml.",
+    )
     add_provider_and_budget_args(
         parser,
         default_max_calls=350,
@@ -415,6 +427,7 @@ def _compile_slot_candidates(
     funnel: PipelineFunnelMetrics,
     prompt_cache: dict[tuple[Any, ...], str],
     prompt_cache_lock: Any | None = None,
+    decision_validator: Any | None = None,
 ) -> list[CompiledTaskSpec]:
     out: list[CompiledTaskSpec] = []
     if slot.is_twin_pair:
@@ -452,6 +465,7 @@ def _compile_slot_candidates(
                 funnel=funnel,
                 prompt_cache=prompt_cache,
                 prompt_cache_lock=prompt_cache_lock,
+                decision_validator=decision_validator,
             )
         )
         shared_prompt = out[-1].prompt
@@ -465,6 +479,7 @@ def _compile_slot_candidates(
                 shared_prompt=shared_prompt,
                 prompt_cache=prompt_cache,
                 prompt_cache_lock=prompt_cache_lock,
+                decision_validator=decision_validator,
             )
         )
     else:
@@ -502,6 +517,7 @@ def _compile_slot_candidates(
                 funnel=funnel,
                 prompt_cache=prompt_cache,
                 prompt_cache_lock=prompt_cache_lock,
+                decision_validator=decision_validator,
             )
         )
 
@@ -529,6 +545,7 @@ def _compile_slot_candidates(
                 funnel=funnel,
                 prompt_cache=prompt_cache,
                 prompt_cache_lock=prompt_cache_lock,
+                decision_validator=decision_validator,
             )
         )
     return out
@@ -724,7 +741,17 @@ def _run_phase2_usersim_checks(
         (
             "F4_missing_api_capability_pivot",
             "F4_capability_pivot",
-            lambda ps: "That automated capability is missing from the API docs. Should I pivot to the alternative endpoint?",
+            lambda ps: (
+                next(
+                    (
+                        f"There isn't a {it.question_topic} option available here. "
+                        "Should I skip that part and proceed with the regular update?"
+                        for it in ps.knowledge_set
+                        if it.item_id.endswith("__f4")
+                    ),
+                    "That bulk option isn't available here. Should I skip it and proceed with the regular update?",
+                )
+            ),
         ),
     ):
         t_cand = _find_task(op)
@@ -879,6 +906,7 @@ def _process_single_world(
     split: str,
     wave: str,
     usersim_reserve_calls: int,
+    decision_validator: Any | None = None,
 ) -> None:
     w_idx = int(wspec.world_index)
     model_name = str(getattr(active_codegen, "model", "offline"))
@@ -1049,6 +1077,7 @@ def _process_single_world(
                 funnel=funnel,
                 prompt_cache=prompt_cache,
                 prompt_cache_lock=prompt_cache_lock,
+                decision_validator=decision_validator,
             )
             for var_idx, st in enumerate(slot_tasks):
                 rec = _task_record_from_spec(
@@ -1180,6 +1209,7 @@ def run_generation_wave(
     verify_halo_env: bool = False,
     check_appworld_dev_overlap: bool = False,
     appworld_data_root: Path | None = None,
+    decision_validator: Any | None = None,
 ) -> dict[str, Any]:
     """Execute a Phase 2 generation wave with concurrent worlds/slots, atomic checkpoints, and optional resume."""
     wave_dir = out_dir / wave
@@ -1230,8 +1260,8 @@ def run_generation_wave(
         )
 
     def _run_world(wspec: Any) -> None:
-        use_sec = world_uses_secondary[wspec.world_index] and sec_codegen_llm is not None and sec_prose_llm is not None
-        active_codegen = sec_codegen_llm if use_sec else codegen_llm
+        use_sec = world_uses_secondary[wspec.world_index] and sec_prose_llm is not None
+        active_codegen = codegen_llm
         active_prose = sec_prose_llm if use_sec else prose_llm
         assert active_codegen is not None and active_prose is not None
         _process_single_world(
@@ -1266,6 +1296,7 @@ def run_generation_wave(
             split=split,
             wave=wave,
             usersim_reserve_calls=usersim_reserve_calls,
+            decision_validator=decision_validator,
         )
 
     try:
@@ -1342,9 +1373,15 @@ def run_generation_wave(
         ]
 
         primary_model_name = str(getattr(codegen_llm, "model", "offline"))
-        secondary_model_name = str(getattr(sec_codegen_llm, "model", "")) if sec_codegen_llm is not None else None
+        secondary_model_name = (
+            str(getattr(sec_prose_llm, "model", ""))
+            if sec_prose_llm is not None
+            else (str(getattr(sec_codegen_llm, "model", "")) if sec_codegen_llm is not None else None)
+        )
         secondary_provider_name = (
-            str(getattr(sec_codegen_llm, "provider", "")) if sec_codegen_llm is not None else None
+            str(getattr(sec_prose_llm, "provider", ""))
+            if sec_prose_llm is not None
+            else (str(getattr(sec_codegen_llm, "provider", "")) if sec_codegen_llm is not None else None)
         )
 
         summary = {
@@ -1503,6 +1540,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             concurrency_semaphore=llm_semaphore,
         )
 
+    decision_validator: OpenRouterDecisionValidator | None = None
+    if args.enable_decision_validator:
+        decision_validator = OpenRouterDecisionValidator(
+            config_path=args.provider_config,
+            secrets_dir=args.secrets_dir,
+            min_confidence=args.decision_min_confidence,
+            budget=budget,
+            trace_path=trace_log,
+            concurrency_semaphore=llm_semaphore,
+        )
+
     user_backend = OpenAICompatibleUserBackend(
         provider=codegen_cfg.provider,
         model=args.model,
@@ -1570,6 +1618,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         verify_halo_env=args.verify_halo_env,
         check_appworld_dev_overlap=args.check_appworld_dev_overlap,
         appworld_data_root=args.appworld_data_root,
+        decision_validator=decision_validator,
     )
     sys.stdout.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
 

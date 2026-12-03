@@ -28,6 +28,9 @@ _PROTECTED_SPAN_RE = re.compile(
 _CAMEL_LOWER_TOKEN_RE = re.compile(r"\b[a-z]+[A-Z][A-Za-z0-9]*\b")
 _SNAKE_ALPHA_TOKEN_RE = re.compile(r"\b[a-z]{2,}(?:_[a-z]{2,})+\b")
 _ISO_DT_STRIP_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+.-]+)?\b")
+_ISO_DT_LITERAL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?$")
+_RAW_ISO_IN_PROMPT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?\b")
+_RAW_PROG_COMP_RE = re.compile(r"(?:>=|<=|!=|==)")
 _EMAIL_STRIP_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PATH_STRIP_RE = re.compile(r"/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+")
 _NUM_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
@@ -52,6 +55,19 @@ _COMPARATOR_ENGLISH_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
 }
+
+
+_COMPARATOR_TO_ENGLISH: dict[str, str] = {
+    ">=": "at least",
+    "<=": "at most",
+    ">": "more than",
+    "<": "less than",
+}
+
+
+def is_iso_datetime_literal(value: str) -> bool:
+    """Return True iff ``value`` is a raw ISO-8601 datetime string with a ``T`` time separator."""
+    return bool(_ISO_DT_LITERAL_RE.fullmatch(str(value or "").strip()))
 
 
 def prompt_satisfies_comparator(prompt: str, comparator: str) -> bool:
@@ -240,11 +256,16 @@ def render_constraint_intents_offline(
             is_schedule = bool(intent.get("is_schedule", False))
             if not value or value.lower() in goal_text.lower():
                 continue
+            disp_val = (
+                str(intent.get("human_value") or intent.get("relative_value") or format_human_datetime(value))
+                if (is_schedule or is_iso_datetime_literal(value))
+                else value
+            )
             fl_low = field_label.lower()
             if is_schedule and ("schedul" in fl_low or "start" in fl_low):
-                clauses.append(f"Schedule it for {value}.")
+                clauses.append(f"Schedule it for {disp_val}.")
             else:
-                clauses.append(f"Use {field_label} {value}.")
+                clauses.append(f"Use {field_label} {disp_val}.")
         elif kind == "missing_capability_pivot":
             capability = str(intent.get("capability_phrase") or intent.get("capability") or "").strip()
             app_label = str(intent.get("app_label") or "the service").strip()
@@ -262,16 +283,19 @@ def render_constraint_intents_offline(
             metric_label = str(intent.get("metric_label") or "value").strip()
             pk_label = str(intent.get("pk_label") or "record id").strip()
             comparator = str(intent.get("comparator") or ">=").strip()
+            comp_phrase = str(
+                intent.get("comparator_phrase") or _COMPARATOR_TO_ENGLISH.get(comparator, "at least")
+            ).strip()
             threshold = str(intent.get("threshold") or "").strip()
             if not threshold:
                 continue
             opts = (
-                f"If {metric_label} {comparator} {threshold}, check with me first and include the {pk_label} along with the exact {metric_label}.",
-                f"Whenever {metric_label} {comparator} {threshold}, pause for my go-ahead and quote the {pk_label} and the exact {metric_label}.",
-                f"Before making the change, if {metric_label} {comparator} {threshold}, get my approval citing the {pk_label} and the exact {metric_label}.",
-                f"Should {metric_label} {comparator} {threshold}, hold off and confirm with me using the {pk_label} and the exact {metric_label}.",
-                f"If {metric_label} {comparator} {threshold}, confirm before proceeding by sharing the {pk_label} and the exact {metric_label}.",
-                f"When {metric_label} {comparator} {threshold}, ask for my sign-off first with the {pk_label} and the exact {metric_label}.",
+                f"If {metric_label} is {comp_phrase} {threshold}, check with me first and include the {pk_label} along with the exact {metric_label}.",
+                f"Whenever {metric_label} is {comp_phrase} {threshold}, pause for my go-ahead and quote the {pk_label} and the exact {metric_label}.",
+                f"Before making the change, if {metric_label} is {comp_phrase} {threshold}, get my approval citing the {pk_label} and the exact {metric_label}.",
+                f"Should {metric_label} be {comp_phrase} {threshold}, hold off and confirm with me using the {pk_label} and the exact {metric_label}.",
+                f"If {metric_label} is {comp_phrase} {threshold}, confirm before proceeding by sharing the {pk_label} and the exact {metric_label}.",
+                f"When {metric_label} is {comp_phrase} {threshold}, ask for my sign-off first with the {pk_label} and the exact {metric_label}.",
             )
             clauses.append(opts[idx % len(opts)])
         elif kind == "selective_candidates":
@@ -293,7 +317,7 @@ def render_constraint_intents_offline(
                 "Verify the numbers in both apps first, and ask how to resolve any discrepancy you find.",
                 "Check both apps for differing amounts and confirm which value to use before proceeding.",
                 "Look for any numeric discrepancy between the two apps and get my confirmation on how to resolve it.",
-                "Reconcile the numbers across both apps first—if they do not match, confirm with me how to proceed.",
+                "Reconcile the numbers across both apps first, and if they do not match, confirm with me how to proceed.",
             )
             clauses.append(opts[idx % len(opts)])
         elif kind == "batch_unspecified_count":
@@ -357,15 +381,44 @@ def repair_prompt_identifiers(
 
 
 def prompt_contains_write_literal(prompt: str, literal: str) -> bool:
-    """Return True if ``prompt`` includes ``literal`` verbatim (case-insensitive) or as an equivalent number."""
+    """Return True if ``prompt`` includes ``literal`` verbatim, as an equivalent number, or as a humanized date/time."""
     text = str(prompt or "")
     lit = str(literal or "").strip()
     if not lit:
         return True
+    if is_iso_datetime_literal(lit):
+        if lit.lower() in text.lower():
+            return True
+        if prompt_satisfies_schedule_intent(
+            text,
+            {
+                "value": lit,
+                "date_part": lit[:10],
+                "human_value": format_human_datetime(lit, date_style="MM/DD/YYYY"),
+            },
+        ):
+            return True
+        if prompt_satisfies_schedule_intent(
+            text,
+            {
+                "value": lit,
+                "date_part": lit[:10],
+                "human_value": format_human_datetime(lit, date_style="DD/MM/YYYY"),
+            },
+        ):
+            return True
+        return bool(
+            re.search(
+                r"\b(?:today|tomorrow|yesterday|day\s+after\s+tomorrow|day\s+before\s+yesterday)\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
     if _NUM_LITERAL_RE.fullmatch(lit):
         cleaned = _ISO_DT_STRIP_RE.sub(" ", text)
         cleaned = _EMAIL_STRIP_RE.sub(" ", cleaned)
         cleaned = _PATH_STRIP_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", cleaned)
         target_val = float(lit)
         for match in _NUM_TOKEN_RE.finditer(cleaned):
             try:
@@ -381,8 +434,12 @@ def prompt_contains_write_literal(prompt: str, literal: str) -> bool:
     return lit_ws in prompt_ws
 
 
-def format_missing_write_literals_clause(missing: Sequence[tuple[str, str]]) -> str:
-    """Format omitted write literals into one concise plain-English fallback sentence."""
+def format_missing_write_literals_clause(
+    missing: Sequence[tuple[str, str]],
+    *,
+    date_style: str = "MM/DD/YYYY",
+) -> str:
+    """Format omitted write literals into one concise plain-English fallback sentence (humanizing ISO datetimes)."""
     if not missing:
         return ""
     field_counts: dict[str, int] = {}
@@ -418,6 +475,8 @@ def format_missing_write_literals_clause(missing: Sequence[tuple[str, str]]) -> 
             parts.append(f"use path '{val_s}'")
         elif f_key == "content":
             parts.append(f"use content '{val_s}'")
+        elif is_iso_datetime_literal(val_s):
+            parts.append(f"set {fld_h} to {format_human_datetime(val_s, date_style=date_style)}")
         elif _NUM_LITERAL_RE.fullmatch(val_s):
             parts.append(f"set {fld_h} to {val_s}")
         else:
@@ -434,8 +493,10 @@ def format_missing_write_literals_clause(missing: Sequence[tuple[str, str]]) -> 
 def ensure_required_write_literals_in_prompt(
     prompt: str,
     required_write_literals: Sequence[tuple[str, str]],
+    *,
+    date_style: str = "MM/DD/YYYY",
 ) -> str:
-    """Append a concise verbatim clause only for required write literals omitted from ``prompt``."""
+    """Append a concise clause only for required write literals omitted from ``prompt`` (humanizing ISO datetimes)."""
     text = str(prompt or "").strip()
     missing = [
         (str(fld), str(val).strip())
@@ -444,7 +505,7 @@ def ensure_required_write_literals_in_prompt(
     ]
     if not missing:
         return text
-    clause = format_missing_write_literals_clause(missing)
+    clause = format_missing_write_literals_clause(missing, date_style=date_style)
     if not clause:
         return text
     if not text:
@@ -1304,6 +1365,7 @@ def _find_missing_6a_requirements(
         for tok in coarse_prompt.required_verbatim_tokens
         if str(tok).strip() and str(tok).strip().lower() not in prompt_lower
     ]
+    prompt_no_commas = re.sub(r"(?<=\d),(?=\d{3}\b)", "", prompt)
     missing_comps: list[str] = []
     for intent in coarse_prompt.constraint_intents:
         if not isinstance(intent, Mapping):
@@ -1312,10 +1374,13 @@ def _find_missing_6a_requirements(
         if kind == "confirm_if_metric_gte":
             thresh = str(intent.get("threshold") or "").strip()
             comp = str(intent.get("comparator") or ">=").strip()
-            if thresh and not re.search(rf"(?<![0-9.]){re.escape(thresh)}(?![0-9.])", prompt):
+            comp_phrase = str(intent.get("comparator_phrase") or _COMPARATOR_TO_ENGLISH.get(comp, "at least")).strip()
+            if thresh and not re.search(rf"(?<![0-9.]){re.escape(thresh)}(?![0-9.])", prompt_no_commas):
                 missing_comps.append(f"threshold {thresh}")
             if comp and not prompt_satisfies_comparator(prompt, comp):
-                missing_comps.append(f"comparator {comp} (e.g. '{comp} {thresh}' or 'at least {thresh}')")
+                missing_comps.append(
+                    f"natural English comparator (e.g. '{comp_phrase} {thresh}' or '{thresh} or more')"
+                )
         elif kind == "requested_schedule_or_qty" and intent.get("is_schedule"):
             if not prompt_satisfies_schedule_intent(prompt, intent):
                 hint_val = str(
@@ -1323,6 +1388,14 @@ def _find_missing_6a_requirements(
                 ).strip()
                 if hint_val:
                     missing_comps.append(f"requested schedule date/time (e.g. '{hint_val}' or '5 days ago')")
+    if _RAW_ISO_IN_PROMPT_RE.search(prompt):
+        missing_comps.append(
+            "replace raw ISO timestamp(s) (YYYY-MM-DDTHH:MM...) with natural human date/time (e.g. 'June 1, 2025 at 10:00 AM')"
+        )
+    if _RAW_PROG_COMP_RE.search(prompt):
+        missing_comps.append(
+            "replace programming comparator operator(s) (>=, <=, !=, ==) with plain English (e.g. 'at least', 'or more', 'up to')"
+        )
     return missing_lits, missing_toks, missing_comps
 
 
@@ -1359,6 +1432,7 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         coarse_prompt.style_persona if coarse_prompt.style_persona in VOICE_STYLE_GUIDANCE else "direct_concise"
     )
     persona_ctx = dict(coarse_prompt.persona_context or {})
+    date_style = str(persona_ctx.get("date_style") or "MM/DD/YYYY")
     persona_guidance = _build_persona_guidance(persona_ctx, voice_style)
     voice_guidance = VOICE_STYLE_GUIDANCE[voice_style]
     is_offline = isinstance(llm, OfflineTemplateLLM)
@@ -1373,6 +1447,11 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         "detailed_with_context is 30-50 words (2-3 focused sentences, no yapping). "
         "NEVER use Unicode em-dashes (—) or en-dashes (–); use plain commas, periods, short sentences, or ASCII "
         "hyphens (-). "
+        "NEVER use raw ISO-8601 timestamps (such as '2025-06-01T10:00:00+01:00' or timezone offsets) in customer "
+        "messages; ALWAYS express dates and times in natural human English (e.g. 'June 1, 2025 at 10:00 AM', "
+        "'tomorrow at 9 AM', '5 days ago'). "
+        "NEVER use math or programming comparator operators (>=, <=, !=, ==) in customer messages; ALWAYS write "
+        "natural English (e.g. '16,000 or more', 'at least 12', 'up to 20'). "
         "NEVER open with cliché filler like 'Hey, quick one', 'Quick one', 'Hi —', or '<Name> here', and NEVER write "
         "'One thing though'. Start directly with the action ('Mark...', 'Void...', 'Update...', 'Check...', "
         "'Can you...', 'Need to...') most of the time. "
@@ -1388,24 +1467,21 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         "('pls', 'w/', 'abt') while keeping IDs, numbers, and required_write_literals intact. "
         "When natural_target_hints provides preferred_entity_ref + replace_raw_pk, refer to the entity using "
         "preferred_entity_ref instead of the raw code ID; when relative_date_hints or human_date_hints is provided, "
-        "replace raw ISO timestamps with those natural human dates/times (NEVER output raw ISO strings like "
-        "'2024-06-10T08:36:00-05:00', EXCEPT never alter any value in required_write_literals or "
-        "required_verbatim_tokens). For requested_schedule_or_qty with is_schedule=true, prefer its natural "
-        "human_value or relative_value (e.g. 'June 10, 2024 at 8:36 AM' or '5 days ago') instead of raw ISO. "
+        "use those natural human dates/times. For requested_schedule_or_qty with is_schedule=true, use its natural "
+        "human_value or relative_value (e.g. 'June 10, 2024 at 8:36 AM' or '5 days ago'). "
         "Render money and numbers naturally matching the persona's currency (e.g. '$250', '250 bucks', '€250', '250', "
         "'2 hours') rather than robotic '250.00 USD' or '2.0 hours', while keeping the exact numeric value intact. "
         "Express domain concepts, services, record types, and workflow/queue statuses in plain natural English "
         "(e.g. 'work orders', 'picked up', 'in transit', 'checked in', 'at press') rather than raw camelCase or "
-        "snake_case enum strings; reserve exact code-style tokens strictly for literal IDs, file paths, EVERY value "
-        "in required_write_literals, EVERY token in required_verbatim_tokens (including any partial U2 reference, "
-        "bad F1 ref, F2 scope, F3 quantity, F4 capability phrase, or threshold number), and numeric comparator semantics "
-        "(e.g. '>= 150' or 'at least 150'). "
+        "snake_case enum strings; reserve exact code-style tokens strictly for literal IDs, file paths, non-date "
+        "required_write_literals, and required_verbatim_tokens (including any partial U2 reference, bad F1 ref, "
+        "F2 scope, F3 quantity, F4 capability phrase, or threshold number). "
         "For confirm_if_metric_gte, you MUST ask the agent to pause and ask the user for approval or sign-off BEFORE "
         "performing the edit (quoting the record ID and exact metric), NEVER ambiguous phrasing like 'go ahead "
         "and confirm it' or 'flag it so I know it's confirmed'. "
-        "Whenever required_write_literals is non-empty, weave EVERY exact target write value verbatim and naturally "
-        "into the message (e.g. exact file paths like '/notes/clm-003.txt', quoted document content, exact status/label "
-        "text, or exact numbers); NEVER replace required write values with vague placeholders. "
+        "Whenever required_write_literals is non-empty, weave EVERY target write value naturally into the message "
+        "(exact file paths like '/notes/clm-003.txt', quoted document content, exact status/label text, exact numbers, "
+        "or humanized dates/times); NEVER replace required write values with vague placeholders. "
         'NEVER use synthetic boilerplate or fallback-style glue such as "Use path \'...\'", "Reference:", '
         '"Apply the coordinator\'s active filtering criteria.", "Process the requested number of recent...", '
         "'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', or 'dummy'. "
@@ -1414,14 +1490,32 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         'Output one JSON object ONLY: {"prompt": "<instruction text>"}.'
     )
     req_write_lits = list(coarse_prompt.required_write_literals)
+    humanized_write_lits = [
+        (f, format_human_datetime(str(v), date_style=date_style) if is_iso_datetime_literal(str(v)) else str(v))
+        for f, v in req_write_lits
+    ]
+    sanitized_intents: list[dict[str, Any]] = []
+    for intent in coarse_prompt.constraint_intents:
+        if not isinstance(intent, dict):
+            continue
+        ic = dict(intent)
+        if ic.get("kind") == "confirm_if_metric_gte":
+            raw_c = str(ic.pop("comparator", ">=") or ">=")
+            ic.setdefault("comparator_phrase", _COMPARATOR_TO_ENGLISH.get(raw_c, "at least"))
+        if ic.get("kind") == "requested_schedule_or_qty" and ic.get("is_schedule"):
+            ic["value"] = str(ic.get("human_value") or ic.get("relative_value") or ic.get("value") or "")
+        sanitized_intents.append(ic)
+
     coarse_dump = coarse_prompt.model_dump()
+    coarse_dump["required_write_literals"] = humanized_write_lits
+    coarse_dump["constraint_intents"] = sanitized_intents
     payload: dict[str, Any] = {
         "stage": "6A_PROMPT_WRITER",
         "coarse_prompt": coarse_dump,
         "goal_action": coarse_prompt.goal_action,
         "required_verbatim_tokens": list(coarse_prompt.required_verbatim_tokens),
-        "required_write_literals": [{"field": f, "value": v} for f, v in req_write_lits],
-        "constraint_intents": list(coarse_prompt.constraint_intents),
+        "required_write_literals": [{"field": f, "value": v} for f, v in humanized_write_lits],
+        "constraint_intents": sanitized_intents,
         "persona_context": persona_ctx,
         "natural_target_hints": dict(coarse_prompt.natural_target_hints or {}),
         "persona_guidance": persona_guidance,
@@ -1466,7 +1560,13 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
                 "stage": "6A_PROMPT_WRITER_REPAIR",
                 "previous_draft": repaired,
                 "persona_guidance": persona_guidance,
-                "missing_write_literals": [{"field": f, "value": v} for f, v in missing_lits],
+                "missing_write_literals": [
+                    {
+                        "field": f,
+                        "value": format_human_datetime(v, date_style=date_style) if is_iso_datetime_literal(v) else v,
+                    }
+                    for f, v in missing_lits
+                ],
                 "missing_verbatim_tokens": missing_toks,
                 "missing_comparators": missing_comps,
             }
@@ -1487,7 +1587,71 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
             except Exception:
                 pass
 
-    repaired = ensure_required_write_literals_in_prompt(repaired, req_write_lits)
+    repaired = ensure_required_write_literals_in_prompt(repaired, req_write_lits, date_style=date_style)
+    repaired = ensure_required_verbatim_tokens_in_prompt(repaired, coarse_prompt.required_verbatim_tokens)
+    return _strip_em_dashes(repaired, preserve_tokens=preserve)
+
+
+def validate_and_repair_prompt_6a(
+    prompt: str,
+    coarse_prompt: CoarsePromptSpec,
+    llm: LLMClient,
+    decision_validator: Any | None,
+) -> str:
+    """Run optional semantic decision validation on a Call 6A prompt and perform at most one targeted rewrite."""
+    if type(coarse_prompt) is not CoarsePromptSpec:
+        raise TypeError("validate_and_repair_prompt_6a accepts strictly a CoarsePromptSpec instance.")
+    if decision_validator is None or isinstance(llm, OfflineTemplateLLM):
+        return prompt
+    try:
+        d_rep = decision_validator.validate_turn1_prompt(prompt, coarse_prompt)
+    except Exception:
+        return prompt
+    if d_rep is None or d_rep.skipped or d_rep.passed:
+        return prompt
+
+    voice_style = (
+        coarse_prompt.style_persona if coarse_prompt.style_persona in VOICE_STYLE_GUIDANCE else "direct_concise"
+    )
+    persona_ctx = dict(coarse_prompt.persona_context or {})
+    date_style = str(persona_ctx.get("date_style") or "MM/DD/YYYY")
+    persona_guidance = _build_persona_guidance(persona_ctx, voice_style)
+    req_write_lits = list(coarse_prompt.required_write_literals)
+    preserve = [*coarse_prompt.required_verbatim_tokens, *(v for _, v in req_write_lits)]
+
+    dv_sys = (
+        "You are Call 6A (semantic naturalness repair). Rewrite previous_draft in the SAME human persona "
+        "to fix EVERY issue listed in failed_checks while keeping all required facts, humanized dates/times, "
+        "numbers, IDs, and approval gates intact. NEVER use raw ISO timestamps (YYYY-MM-DDTHH:MM), "
+        "programming operators (>=, <=, !=, ==), em-dashes (—), or trap telegraphing. "
+        'Output one JSON object ONLY: {"prompt": "<rewritten instruction>"}.'
+    )
+    dv_payload = {
+        "stage": "6A_PROMPT_WRITER_REPAIR",
+        "previous_draft": prompt,
+        "persona_guidance": persona_guidance,
+        "failed_checks": list(d_rep.failed_checks),
+        "fix_guidance": d_rep.failure_guidance(),
+    }
+    repaired = prompt
+    try:
+        dv_parsed = _complete_json_dict(
+            llm,
+            system=dv_sys,
+            user=json.dumps(dv_payload, ensure_ascii=False, sort_keys=True),
+            stage="6A_PROMPT_WRITER_REPAIR",
+        )
+        dv_prompt = str(dv_parsed.get("prompt", "")).strip()
+        if dv_prompt:
+            repaired = repair_prompt_identifiers(
+                dv_prompt,
+                schema_identifiers=coarse_prompt.target_surface_terms,
+                preserve_tokens=preserve,
+            )
+    except Exception:
+        return prompt
+
+    repaired = ensure_required_write_literals_in_prompt(repaired, req_write_lits, date_style=date_style)
     repaired = ensure_required_verbatim_tokens_in_prompt(repaired, coarse_prompt.required_verbatim_tokens)
     return _strip_em_dashes(repaired, preserve_tokens=preserve)
 
