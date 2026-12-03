@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import get_args
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, _matches_banlist
-from projects.appworld_ul.compiler.prose import prompt_contains_write_literal
+from projects.appworld_ul.compiler.prose import prompt_contains_write_literal, prompt_satisfies_comparator
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec, KnowledgePairSpec, PerturbationOp, WorldIR
 from projects.appworld_ul.compiler.schema_helpers import PURPOSE_LEAK_PATTERNS
@@ -264,19 +264,37 @@ def lint_compiled_task(
         report.add("EMPTY_PROMPT", "Task prompt after Call 6A is empty.")
         return report
 
-    # 1. Verbatim contract tokens & comparator clauses
+    # 1. Verbatim contract tokens & comparator clauses / structured constraint intents
     for tok in task.coarse_prompt.required_verbatim_tokens:
         if tok and tok.lower() not in prompt.lower():
             report.add("DROPPED_VERBATIM_TOKEN", f"Prompt dropped required verbatim token {tok!r}.")
-    for clause in task.coarse_prompt.required_verbatim_clauses:
-        for comp in re.findall(r"(>=|<=|>|<)", clause):
-            if comp not in prompt:
-                report.add("DROPPED_VERBATIM_TOKEN", f"Prompt dropped comparator {comp!r} from clause {clause!r}.")
-        for num in re.findall(r"(?<![0-9.])\d+(?:\.\d+)?(?![0-9.])", clause):
-            if not re.search(rf"(?<![0-9.]){re.escape(num)}(?![0-9.])", prompt):
-                report.add(
-                    "DROPPED_VERBATIM_TOKEN", f"Prompt dropped threshold/number {num!r} from clause {clause!r}."
-                )
+    if task.coarse_prompt.constraint_intents:
+        for intent in task.coarse_prompt.constraint_intents:
+            if not isinstance(intent, dict):
+                continue
+            if intent.get("kind") == "confirm_if_metric_gte":
+                thresh = str(intent.get("threshold") or "").strip()
+                comp = str(intent.get("comparator") or ">=").strip()
+                if thresh and not re.search(rf"(?<![0-9.]){re.escape(thresh)}(?![0-9.])", prompt):
+                    report.add(
+                        "DROPPED_VERBATIM_TOKEN",
+                        f"Prompt dropped threshold/number {thresh!r} from confirm_if_metric_gte intent.",
+                    )
+                if comp and not prompt_satisfies_comparator(prompt, comp):
+                    report.add(
+                        "DROPPED_VERBATIM_TOKEN",
+                        f"Prompt dropped comparator {comp!r} (or natural English equivalent) from confirm_if_metric_gte intent.",
+                    )
+    else:
+        for clause in task.coarse_prompt.required_verbatim_clauses:
+            for comp in re.findall(r"(>=|<=|>|<)", clause):
+                if comp not in prompt:
+                    report.add("DROPPED_VERBATIM_TOKEN", f"Prompt dropped comparator {comp!r} from clause {clause!r}.")
+            for num in re.findall(r"(?<![0-9.])\d+(?:\.\d+)?(?![0-9.])", clause):
+                if not re.search(rf"(?<![0-9.]){re.escape(num)}(?![0-9.])", prompt):
+                    report.add(
+                        "DROPPED_VERBATIM_TOKEN", f"Prompt dropped threshold/number {num!r} from clause {clause!r}."
+                    )
 
     # 2. Winning-row distinguishing attribute & K leak guard
     allowed_surface = {t.lower() for t in task.coarse_prompt.required_verbatim_tokens} | {

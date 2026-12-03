@@ -569,6 +569,9 @@ class CoarsePromptSpec(_StrictModel):
     style_persona: str = "concise_operator"
     style_clarity: str = "direct"
     style_noise: str = "clean"
+    constraint_intents: list[dict[str, Any]] = Field(default_factory=list)
+    persona_context: dict[str, Any] = Field(default_factory=dict)
+    natural_target_hints: dict[str, Any] = Field(default_factory=dict)
 
 
 class CompiledTaskSpec(_StrictModel):

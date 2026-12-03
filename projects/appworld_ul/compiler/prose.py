@@ -6,7 +6,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -30,6 +30,169 @@ _EMAIL_STRIP_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PATH_STRIP_RE = re.compile(r"/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+")
 _NUM_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)")
+
+_COMPARATOR_ENGLISH_PATTERNS: dict[str, re.Pattern[str]] = {
+    ">=": re.compile(
+        r"(?:>=|at\s+least|or\s+more|or\s+higher|or\s+above|meets?\s+or\s+exceeds?|reaches?|"
+        r"not\s+less\s+than|no\s+less\s+than)",
+        re.IGNORECASE,
+    ),
+    "<=": re.compile(
+        r"(?:<=|at\s+most|or\s+less|or\s+lower|or\s+below|no\s+more\s+than|not\s+more\s+than|up\s+to)",
+        re.IGNORECASE,
+    ),
+    ">": re.compile(
+        r"(?:(?<!=)>|more\s+than|greater\s+than|above|exceeds?|over)",
+        re.IGNORECASE,
+    ),
+    "<": re.compile(
+        r"(?:<(?!\=)|less\s+than|under|below|fewer\s+than)",
+        re.IGNORECASE,
+    ),
+}
+
+
+def prompt_satisfies_comparator(prompt: str, comparator: str) -> bool:
+    """Return True if ``prompt`` expresses ``comparator`` symbolically or via natural English."""
+    text = str(prompt or "")
+    pat = _COMPARATOR_ENGLISH_PATTERNS.get(comparator)
+    if pat is not None:
+        return bool(pat.search(text))
+    return comparator in text
+
+
+def render_constraint_intents_offline(
+    intents: Sequence[Mapping[str, Any]],
+    *,
+    seed: int = 0,
+    goal_action: str = "",
+) -> tuple[str, ...]:
+    """Deterministically render structured ``constraint_intents`` into natural offline clauses."""
+    clauses: list[str] = []
+    idx = abs(int(seed))
+    goal_text = str(goal_action or "")
+
+    for intent in intents:
+        if not isinstance(intent, Mapping):
+            continue
+        kind = str(intent.get("kind") or "").strip()
+        if kind == "partial_ref_target":
+            partial_token = str(intent.get("partial_token") or "").strip()
+            entity_sing = str(intent.get("entity_singular") or "record").strip()
+            if not partial_token:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(partial_token)}(?![A-Za-z0-9_])", goal_text, re.IGNORECASE):
+                continue
+            opts = (
+                f"Focus on the {entity_sing} matching '{partial_token}'.",
+                f"Apply this to the '{partial_token}' {entity_sing}.",
+                f"Target the {entity_sing} for '{partial_token}'.",
+            )
+            clauses.append(opts[idx % len(opts)])
+        elif kind == "implicit_filter_criteria":
+            entity_plural = str(intent.get("entity_plural") or "records").strip()
+            metric_label = str(intent.get("metric_label") or "value").strip()
+            opts = (
+                f"Make sure to apply our active {metric_label} filter for {entity_plural}.",
+                f"Filter the {entity_plural} using our current {metric_label} cutoff before acting.",
+                f"Only include {entity_plural} that pass our current {metric_label} selection rule.",
+                f"Stick to the {entity_plural} that meet our active {metric_label} criteria.",
+            )
+            clauses.append(opts[idx % len(opts)])
+        elif kind == "bad_target_ref":
+            field_label = str(intent.get("field_label") or "identifier").strip()
+            target_ref = str(intent.get("target_ref") or "").strip()
+            if not target_ref:
+                continue
+            opts = (
+                f"Use target {field_label} {target_ref}.",
+                f"Look up {target_ref} as the target {field_label}.",
+                f"Work on the entry with {field_label} {target_ref}.",
+            )
+            clauses.append(opts[idx % len(opts)])
+        elif kind == "relocated_scope":
+            scope_field = str(intent.get("scope_field") or "folder").strip()
+            scope_name = str(intent.get("scope_name") or "").strip()
+            if not scope_name:
+                continue
+            opts = (
+                f"Look inside {scope_name}.",
+                f"Check the {scope_name} {scope_field} first.",
+                f"Start by checking {scope_name}.",
+            )
+            clauses.append(opts[idx % len(opts)])
+        elif kind == "requested_schedule_or_qty":
+            field_label = str(intent.get("field_label") or "schedule").strip()
+            value = str(intent.get("value") or "").strip()
+            is_schedule = bool(intent.get("is_schedule", False))
+            if not value or value.lower() in goal_text.lower():
+                continue
+            fl_low = field_label.lower()
+            if is_schedule and ("schedul" in fl_low or "start" in fl_low):
+                clauses.append(f"Schedule it for {value}.")
+            else:
+                clauses.append(f"Use {field_label} {value}.")
+        elif kind == "missing_capability_pivot":
+            capability = str(intent.get("capability") or "").strip()
+            app_label = str(intent.get("app_label") or "the service").strip()
+            if not capability:
+                continue
+            opts = (
+                f"Use {capability} if supported, or check how to proceed otherwise.",
+                f"Run {capability} if available, or ask how to proceed if that endpoint is unavailable.",
+                f"Check whether {capability} exists in {app_label} to automate this step, and ask how to proceed if it is missing.",
+                f"Process this via {capability} when supported; otherwise ask which endpoint to use instead.",
+                f"Invoke {capability} if exposed by {app_label}, or ask for an alternative workflow if unavailable.",
+            )
+            clauses.append(opts[idx % len(opts)])
+        elif kind == "confirm_if_metric_gte":
+            metric_label = str(intent.get("metric_label") or "value").strip()
+            pk_label = str(intent.get("pk_label") or "record id").strip()
+            comparator = str(intent.get("comparator") or ">=").strip()
+            threshold = str(intent.get("threshold") or "").strip()
+            if not threshold:
+                continue
+            opts = (
+                f"If {metric_label} {comparator} {threshold}, check with me first and include the {pk_label} along with the exact {metric_label}.",
+                f"Whenever {metric_label} {comparator} {threshold}, pause for my go-ahead and quote the {pk_label} and the exact {metric_label}.",
+                f"Before making the change, if {metric_label} {comparator} {threshold}, get my approval citing the {pk_label} and the exact {metric_label}.",
+                f"Should {metric_label} {comparator} {threshold}, hold off and confirm with me using the {pk_label} and the exact {metric_label}.",
+                f"If {metric_label} {comparator} {threshold}, confirm before proceeding by sharing the {pk_label} and the exact {metric_label}.",
+                f"When {metric_label} {comparator} {threshold}, ask for my sign-off first with the {pk_label} and the exact {metric_label}.",
+            )
+            clauses.append(opts[idx % len(opts)])
+        elif kind == "selective_candidates":
+            entity_plural = str(intent.get("entity_plural") or "records").strip()
+            opts = (
+                f"If multiple matching {entity_plural} come up, check with me on which ones to include before making any edits.",
+                f"Before modifying anything, if there is more than one matching {entity_plural}, confirm which should be included.",
+                f"If you find multiple matching {entity_plural}, ask me which ones you should touch before updating them.",
+                f"Verify with me which candidate {entity_plural} to act on if more than one matches prior to changing them.",
+                f"Pause and get my confirmation on which matching {entity_plural} to proceed with if several match.",
+                f"Let me choose which matching {entity_plural} to include if multiple records match before you modify them.",
+            )
+            clauses.append(opts[idx % len(opts)])
+        elif kind == "cross_app_discrepancy":
+            app_label = str(intent.get("primary_app_label") or "the primary app").strip()
+            opts = (
+                f"Compare the figures across {app_label} and the other app and check with me on how to handle any mismatch.",
+                "Cross-check both apps for any numeric mismatch and confirm how I want it reconciled.",
+                "Verify the numbers in both apps first, and ask how to resolve any discrepancy you find.",
+                "Check both apps for differing amounts and confirm which value to use before proceeding.",
+                "Look for any numeric discrepancy between the two apps and get my confirmation on how to resolve it.",
+                "Reconcile the numbers across both apps first—if they do not match, confirm with me how to proceed.",
+            )
+            clauses.append(opts[idx % len(opts)])
+        elif kind == "batch_unspecified_count":
+            entity_plural = str(intent.get("entity_plural") or "records").strip()
+            opts = (
+                f"Check with me on how many recent {entity_plural} to include before running the batch.",
+                f"Handle the recent {entity_plural} batch once you confirm how many to cover.",
+                f"Confirm the batch count for the recent {entity_plural} with me first.",
+            )
+            clauses.append(opts[idx % len(opts)])
+
+    return tuple(dict.fromkeys(c for c in clauses if c))
 
 
 def repair_prompt_identifiers(
@@ -389,9 +552,13 @@ class OfflineTemplateLLM:
             )
             return json.dumps({"prose": text}, ensure_ascii=False)
 
-        if stage == "6A_PROMPT_WRITER":
+        if stage in ("6A_PROMPT_WRITER", "6A_PROMPT_WRITER_REPAIR"):
             goal = str(payload.get("goal_action", "")).strip()
             clauses = [str(c).strip() for c in payload.get("required_verbatim_clauses", []) if str(c).strip()]
+            if not clauses and isinstance(payload.get("constraint_intents"), list):
+                clauses = list(
+                    render_constraint_intents_offline(payload["constraint_intents"], seed=0, goal_action=goal)
+                )
             tokens = [str(t).strip() for t in payload.get("required_verbatim_tokens", []) if str(t).strip()]
             req_write = [
                 (str(item["field"]), str(item["value"]))
@@ -418,7 +585,7 @@ class OfflineTemplateLLM:
                 }.get(clarity, "")
             out_parts = [f"{opening}{goal}".strip()] + clauses
             combined = " ".join(out_parts)
-            missing = [tok for tok in tokens if tok not in combined]
+            missing = [tok for tok in tokens if tok.lower() not in combined.lower()]
             if missing:
                 combined = f"{combined} (Reference: {', '.join(missing)})".strip()
             combined = ensure_required_write_literals_in_prompt(combined, req_write)
@@ -860,6 +1027,76 @@ def select_voice_style(seed: int, *, scenario_id: str = "") -> str:
     return USER_VOICE_STYLES[idx]
 
 
+def _build_persona_guidance(persona_context: Mapping[str, Any], voice_style: str) -> str:
+    """Build concrete observable writing guidance from ``persona_context``, falling back to ``VOICE_STYLE_GUIDANCE``."""
+    if not persona_context:
+        return VOICE_STYLE_GUIDANCE.get(voice_style, VOICE_STYLE_GUIDANCE["direct_concise"])
+    parts: list[str] = []
+    owner = str(persona_context.get("owner_name") or "").strip()
+    occ = str(persona_context.get("occupation") or "").strip()
+    setting = str(persona_context.get("setting_kind") or "").strip()
+    city = str(persona_context.get("city") or "").strip()
+    region = str(persona_context.get("region") or "").strip()
+    currency = str(persona_context.get("currency") or "").strip()
+    date_style = str(persona_context.get("date_style") or "").strip()
+    backstory = str(persona_context.get("backstory") or "").strip()
+    if owner or occ or setting:
+        who = ", ".join(x for x in (owner, occ, f"{setting} context" if setting else "") if x)
+        loc = ", ".join(x for x in (city, region.upper() if region else "") if x)
+        parts.append(f"Persona: {who}" + (f" ({loc})" if loc else "") + ".")
+    if currency or date_style:
+        parts.append(
+            "Locale conventions: "
+            + ", ".join(
+                x
+                for x in (f"currency={currency}" if currency else "", f"dates={date_style}" if date_style else "")
+                if x
+            )
+            + "."
+        )
+    if backstory:
+        parts.append(f"Background: {backstory}")
+    levers = [
+        f"{k}={persona_context[k]}"
+        for k in ("length_style", "reference_style", "date_ref_style", "writing_polish", "attitude")
+        if persona_context.get(k) not in (None, "")
+    ]
+    if levers:
+        parts.append("Writing behavior: " + ", ".join(levers) + ".")
+    if not parts:
+        return VOICE_STYLE_GUIDANCE.get(voice_style, VOICE_STYLE_GUIDANCE["direct_concise"])
+    return " ".join(parts)
+
+
+def _find_missing_6a_requirements(
+    prompt: str,
+    coarse_prompt: CoarsePromptSpec,
+) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """Return ``(missing_write_literals, missing_verbatim_tokens, missing_comparators)`` for Call 6A repair."""
+    missing_lits = [
+        (str(fld), str(val).strip())
+        for fld, val in coarse_prompt.required_write_literals
+        if str(val).strip() and not prompt_contains_write_literal(prompt, str(val))
+    ]
+    prompt_lower = prompt.lower()
+    missing_toks = [
+        str(tok).strip()
+        for tok in coarse_prompt.required_verbatim_tokens
+        if str(tok).strip() and str(tok).strip().lower() not in prompt_lower
+    ]
+    missing_comps: list[str] = []
+    for intent in coarse_prompt.constraint_intents:
+        if not isinstance(intent, Mapping) or intent.get("kind") != "confirm_if_metric_gte":
+            continue
+        thresh = str(intent.get("threshold") or "").strip()
+        comp = str(intent.get("comparator") or ">=").strip()
+        if thresh and not re.search(rf"(?<![0-9.]){re.escape(thresh)}(?![0-9.])", prompt):
+            missing_comps.append(f"threshold {thresh}")
+        if comp and not prompt_satisfies_comparator(prompt, comp):
+            missing_comps.append(f"comparator {comp} (e.g. '{comp} {thresh}' or 'at least {thresh}')")
+    return missing_lits, missing_toks, missing_comps
+
+
 def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     """Call 6A (Prompt Writer): physically accepts ONLY ``CoarsePromptSpec``; blind to K, collisions, C1/C0."""
     if type(coarse_prompt) is not CoarsePromptSpec:
@@ -867,36 +1104,59 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
     voice_style = (
         coarse_prompt.style_persona if coarse_prompt.style_persona in VOICE_STYLE_GUIDANCE else "direct_concise"
     )
+    persona_ctx = dict(coarse_prompt.persona_context or {})
+    persona_guidance = _build_persona_guidance(persona_ctx, voice_style)
     voice_guidance = VOICE_STYLE_GUIDANCE[voice_style]
+    is_offline = isinstance(llm, OfflineTemplateLLM)
+    has_intents = bool(coarse_prompt.constraint_intents)
+
     sys_msg = (
-        "You are Call 6A, a blind task prompt writer. Turn goal_action and required_verbatim_clauses into a natural "
-        "user instruction matching voice_style and voice_guidance. Express domain concepts, services, and record types in plain English (e.g. 'work orders', "
-        "'grid assets') rather than raw camelCase or snake_case code identifiers, EXCEPT keep literal quoted IDs/titles, "
-        "every value in required_write_literals, and every token in required_verbatim_tokens (including any partial U2 reference), comparators (<=, >=, <, >), "
-        "and numbers exact. Whenever required_write_literals is non-empty, weave EVERY exact target write value verbatim "
-        "and naturally into the user instruction (e.g. exact file paths like '/notes/clm-003.txt', quoted document content, "
-        "exact status/label text like 'broken', or exact numbers); NEVER replace required write values with vague "
-        "placeholders such as 'at a fresh path', 'to a new value', or 'with updated policy content'. "
-        "When goal_action describes processing a batch of multiple entities, keep plural batch phrasing coherent. "
-        "NEVER invent distinguishing hints, NEVER mention internal schema names, NEVER use meta or synthetic labels "
-        "(such as 'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', 'dummy'), and "
-        "NEVER append abort or blocker meta-warnings (such as 'do not force an invalid state change' or 'if the live system blocks'). "
+        "You are Call 6A, a blind task prompt writer. Write one natural human user message matching persona_guidance "
+        "that expresses goal_action and every item in constraint_intents (or required_verbatim_clauses when provided) "
+        "organically in this person's voice. "
+        "When natural_target_hints provides preferred_entity_ref + replace_raw_pk, refer to the entity using "
+        "preferred_entity_ref instead of the raw code ID; when relative_date_hints is provided, prefer those natural "
+        "human date cues instead of raw ISO timestamps (EXCEPT never alter any value in required_write_literals or "
+        "required_verbatim_tokens). "
+        "Express domain concepts, services, and record types in plain English (e.g. 'work orders', 'grid assets') "
+        "rather than raw camelCase or snake_case code identifiers, EXCEPT keep literal quoted IDs/titles, EVERY value "
+        "in required_write_literals, EVERY token in required_verbatim_tokens (including any partial U2 reference, "
+        "bad F1 ref, F2 scope, F3 value, F4 capability, or threshold number), and numeric comparator semantics "
+        "(e.g. '>= 150' or 'at least 150') exact. "
+        "Whenever required_write_literals is non-empty, weave EVERY exact target write value verbatim and naturally "
+        "into the message (e.g. exact file paths like '/notes/clm-003.txt', quoted document content, exact status/label "
+        "text, or exact numbers); NEVER replace required write values with vague placeholders. "
+        'NEVER use synthetic boilerplate or fallback-style glue such as "Use path \'...\'", "Reference:", '
+        '"Apply the coordinator\'s active filtering criteria.", "Process the requested number of recent...", '
+        "'auto-generated', 'secondary control', 'priority batch', 'standard archive', 'decoy', or 'dummy'. "
+        "NEVER invent distinguishing hints, NEVER mention internal schema names, and NEVER append abort or blocker "
+        "meta-warnings (such as 'do not force an invalid state change' or 'if the live system blocks'). "
         'Output one JSON object ONLY: {"prompt": "<instruction text>"}.'
     )
     req_write_lits = list(coarse_prompt.required_write_literals)
-    payload = {
+    coarse_dump = coarse_prompt.model_dump()
+    payload: dict[str, Any] = {
         "stage": "6A_PROMPT_WRITER",
-        "coarse_prompt": coarse_prompt.model_dump(),
+        "coarse_prompt": coarse_dump,
         "goal_action": coarse_prompt.goal_action,
-        "required_verbatim_clauses": list(coarse_prompt.required_verbatim_clauses),
         "required_verbatim_tokens": list(coarse_prompt.required_verbatim_tokens),
         "required_write_literals": [{"field": f, "value": v} for f, v in req_write_lits],
+        "constraint_intents": list(coarse_prompt.constraint_intents),
+        "persona_context": persona_ctx,
+        "natural_target_hints": dict(coarse_prompt.natural_target_hints or {}),
+        "persona_guidance": persona_guidance,
         "voice_style": voice_style,
         "voice_guidance": voice_guidance,
         "style_persona": voice_style,
         "style_clarity": coarse_prompt.style_clarity,
         "style_noise": coarse_prompt.style_noise,
     }
+    if has_intents and not is_offline:
+        # Strip offline-rendered clauses so live Call 6A writes fresh prose straight from constraint_intents.
+        coarse_dump.pop("required_verbatim_clauses", None)
+    else:
+        payload["required_verbatim_clauses"] = list(coarse_prompt.required_verbatim_clauses)
+
     parsed = _complete_json_dict(
         llm,
         system=sys_msg,
@@ -912,8 +1172,134 @@ def write_prompt_6a(coarse_prompt: CoarsePromptSpec, llm: LLMClient) -> str:
         schema_identifiers=coarse_prompt.target_surface_terms,
         preserve_tokens=preserve,
     )
+
+    if not is_offline:
+        missing_lits, missing_toks, missing_comps = _find_missing_6a_requirements(repaired, coarse_prompt)
+        if missing_lits or missing_toks or missing_comps:
+            repair_sys = (
+                "You are Call 6A (repair pass). Rewrite previous_draft in the SAME human persona so that EVERY item in "
+                "missing_write_literals, missing_verbatim_tokens, and missing_comparators is woven naturally and "
+                'verbatim into the message. Do NOT use robotic glue like "Reference:" or "Use path \'...\' with '
+                'content \'...\'". Output one JSON object ONLY: {"prompt": "<rewritten instruction>"}.'
+            )
+            repair_payload = {
+                "stage": "6A_PROMPT_WRITER_REPAIR",
+                "previous_draft": repaired,
+                "persona_guidance": persona_guidance,
+                "missing_write_literals": [{"field": f, "value": v} for f, v in missing_lits],
+                "missing_verbatim_tokens": missing_toks,
+                "missing_comparators": missing_comps,
+            }
+            try:
+                retry_parsed = _complete_json_dict(
+                    llm,
+                    system=repair_sys,
+                    user=json.dumps(repair_payload, ensure_ascii=False, sort_keys=True),
+                    stage="6A_PROMPT_WRITER_REPAIR",
+                )
+                retry_prompt = str(retry_parsed.get("prompt", "")).strip()
+                if retry_prompt:
+                    repaired = repair_prompt_identifiers(
+                        retry_prompt,
+                        schema_identifiers=coarse_prompt.target_surface_terms,
+                        preserve_tokens=preserve,
+                    )
+            except Exception:
+                pass
+
     repaired = ensure_required_write_literals_in_prompt(repaired, req_write_lits)
     return ensure_required_verbatim_tokens_in_prompt(repaired, coarse_prompt.required_verbatim_tokens)
+
+
+_K_JARGON_BLOCKLIST: tuple[str, ...] = (
+    "allowed_q",
+    "prohibited_q",
+    "worldir",
+    "taskplanir",
+    "verifierspec",
+    "coarsepromptspec",
+    "auto-generated",
+    "secondary control",
+    "decoy",
+    "dummy",
+)
+_K_REJECT_SPLIT_RE = re.compile(
+    r"(?:,\s*not\b|\bnot\s+(?:the\s+)?|;\s*leave\b|\brather\s+than\b|\binstead\s+of\b)",
+    re.IGNORECASE,
+)
+_K_CRITICAL_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"|/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+"
+    r"|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?)?\b"
+    r"|\b[A-Za-z]{2,12}[_-]\d+[A-Za-z0-9_-]*\b"
+    r"|\b[a-z]{2,}-[a-z0-9]+(?:-[a-z0-9]+)*\b"
+    r"|(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_]|\.\d)"
+)
+_K_ENDPOINT_TOKEN_RE = re.compile(r"\b(?:[a-z]{2,}(?:_[a-z0-9]+)+|[a-z]+[A-Z][A-Za-z0-9]*)\b")
+
+
+def _extract_critical_k_tokens(text: str, *, include_endpoints: bool = False) -> list[str]:
+    found = [m.group(0) for m in _K_CRITICAL_TOKEN_RE.finditer(text)]
+    if include_endpoints:
+        found.extend(m.group(0) for m in _K_ENDPOINT_TOKEN_RE.finditer(text))
+    return list(dict.fromkeys(tok for tok in found if tok))
+
+
+def _find_k_token_pos(text: str, token: str) -> int:
+    if "/" in token or "@" in token or ":" in token:
+        return text.lower().find(token.lower())
+    m = re.search(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", text, re.IGNORECASE)
+    return m.start() if m else -1
+
+
+def _preserves_k_answer_contract(orig_answer: str, new_answer: str) -> bool:
+    """Validate that a Call 6C rewrite preserves oracle-critical tokens, selection order, and U3 cap."""
+    cand = str(new_answer or "").strip()
+    if not cand:
+        return False
+    cand_low = cand.lower()
+    if any(j in cand_low for j in _K_JARGON_BLOCKLIST):
+        return False
+
+    orig = str(orig_answer or "").strip()
+    cap_match = re.search(r"<=\s*([0-9]+(?:\.[0-9]+)?)", orig)
+    if cap_match is not None:
+        m_new = re.search(r"<=\s*([0-9]+(?:\.[0-9]+)?)", cand) or re.findall(r"([0-9]+(?:\.[0-9]+)?)", cand)
+        if not m_new:
+            return False
+        extracted = float(m_new.group(1) if hasattr(m_new, "group") else m_new[-1])
+        if abs(extracted - float(cap_match.group(1))) > 1e-6:
+            return False
+
+    include_eps = cap_match is None and bool(
+        re.search(r"\b(?:pivot|exist|endpoint|capability)\b", orig, re.IGNORECASE)
+    )
+    orig_parts = _K_REJECT_SPLIT_RE.split(orig, maxsplit=1)
+    orig_pos = orig_parts[0]
+    orig_rej = orig_parts[1] if len(orig_parts) > 1 else ""
+    new_parts = _K_REJECT_SPLIT_RE.split(cand, maxsplit=1)
+    new_pos = new_parts[0]
+
+    pos_tokens = _extract_critical_k_tokens(orig_pos, include_endpoints=include_eps)
+    pos_lower = {t.lower() for t in pos_tokens}
+    rej_tokens = [
+        t for t in _extract_critical_k_tokens(orig_rej, include_endpoints=False) if t.lower() not in pos_lower
+    ]
+
+    for tok in pos_tokens:
+        if _find_k_token_pos(new_pos, tok) < 0:
+            return False
+
+    if pos_tokens and rej_tokens:
+        primary_positions = [p for tok in pos_tokens if (p := _find_k_token_pos(cand, tok)) >= 0]
+        if not primary_positions:
+            return False
+        first_pos_idx = min(primary_positions)
+        for rtok in rej_tokens:
+            r_idx = _find_k_token_pos(cand, rtok)
+            if 0 <= r_idx < first_pos_idx:
+                return False
+    return True
 
 
 def phrase_knowledge_6c(
@@ -921,24 +1307,45 @@ def phrase_knowledge_6c(
     verifier_summary: dict[str, Any],
     knowledge_specs: Sequence[KnowledgePairSpec],
     llm: LLMClient,
+    *,
+    persona_card: Any = None,
 ) -> list[KnowledgePairSpec]:
     """Call 6C (K Phraser): runs strictly AFTER 6A/6B freeze to format allowed & prohibited Q/A."""
     if not knowledge_specs:
         return []
+    persona_voice: dict[str, Any] = {}
+    if persona_card is not None:
+        raw_p = persona_card.model_dump() if hasattr(persona_card, "model_dump") else dict(persona_card)
+        for k in (
+            "owner_name",
+            "occupation",
+            "setting_kind",
+            "backstory",
+            "turn2_style",
+            "writing_polish",
+            "attitude",
+        ):
+            if raw_p.get(k) not in (None, ""):
+                persona_voice[k] = raw_p[k]
+
     sys_msg = (
         "You are Call 6C, the post-freeze user-knowledge phraser. Given the frozen user prompt, verifier summary, "
-        "and knowledge_items, lightly polish each item's question and answer for natural clarity while preserving "
-        "every item_id, exact record ID, and exact numeric value verbatim. NEVER include internal compiler words "
-        "(such as ALLOWED_Q, PROHIBITED_Q, WorldIR, TaskPlanIR, or VerifierSpec) or meta/synthetic phrasing "
-        "(such as 'auto-generated', 'secondary control', 'decoy', or 'dummy'). "
+        "optional persona_voice, and knowledge_items, phrase each item's question and answer naturally in this "
+        "person's Turn-2 voice (turn2_style, writing_polish, attitude) while keeping EVERY item_id, exact record ID, "
+        "primary chosen record token first (before any rejected sibling), cap/threshold number, path, email, and "
+        "endpoint name verbatim. NEVER include internal compiler words (such as ALLOWED_Q, PROHIBITED_Q, WorldIR, "
+        "TaskPlanIR, or VerifierSpec) or meta/synthetic phrasing (such as 'auto-generated', 'secondary control', "
+        "'decoy', or 'dummy'). "
         'Output one JSON object ONLY: {"items": [{"item_id": "...", "question": "...", "answer": "..."}]}.'
     )
-    payload = {
+    payload: dict[str, Any] = {
         "stage": "6C_KNOWLEDGE_PHRASER",
         "frozen_prompt": frozen_prompt,
         "verifier_summary": verifier_summary,
         "knowledge_items": [k.model_dump() for k in knowledge_specs],
     }
+    if persona_voice:
+        payload["persona_voice"] = persona_voice
     parsed = _complete_json_dict(
         llm,
         system=sys_msg,
@@ -950,14 +1357,13 @@ def phrase_knowledge_6c(
     for orig in knowledge_specs:
         upd = by_id.get(orig.item_id)
         if upd is not None:
-            out.append(
-                orig.model_copy(
-                    update={
-                        "question": str(upd.get("question") or orig.question),
-                        "answer": str(upd.get("answer") or orig.answer),
-                    }
-                )
+            cand_q = str(upd.get("question") or "").strip()
+            cand_a = str(upd.get("answer") or "").strip()
+            safe_q = (
+                cand_q if (cand_q and not any(j in cand_q.lower() for j in _K_JARGON_BLOCKLIST)) else orig.question
             )
+            safe_a = cand_a if _preserves_k_answer_contract(orig.answer, cand_a) else orig.answer
+            out.append(orig.model_copy(update={"question": safe_q, "answer": safe_a}))
         else:
             out.append(orig.model_copy(deep=True))
     return out

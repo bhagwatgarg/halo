@@ -1056,6 +1056,9 @@ def _coarse_prompt_signature(cand: CompiledTaskSpec) -> tuple[Any, ...]:
         cp.style_persona,
         cp.style_clarity,
         cp.style_noise,
+        json.dumps(cp.constraint_intents, sort_keys=True),
+        json.dumps(cp.persona_context, sort_keys=True),
+        json.dumps(cp.natural_target_hints, sort_keys=True),
     )
 
 
@@ -1103,8 +1106,15 @@ def _finalize_with_prose_and_lint(
     combined_k = [*cand.k_allowed, *cand.k_prohibited]
     if funnel is not None and combined_k:
         funnel.prose_6c_attempted += 1
+    persona_6c = {
+        **cand.world_ir.persona_card.model_dump(),
+        **(cand.coarse_prompt.persona_context or {}),
+        "owner_name": cand.world_ir.owner_profile.name,
+    }
     phrased_all = (
-        phrase_knowledge_6c(prompt_text, verifier_summary, combined_k, active_prose_llm) if combined_k else []
+        phrase_knowledge_6c(prompt_text, verifier_summary, combined_k, active_prose_llm, persona_card=persona_6c)
+        if combined_k
+        else []
     )
     n_allowed = len(cand.k_allowed)
     k_allowed_phrased = phrased_all[:n_allowed]

@@ -1,7 +1,8 @@
 """Knowledge-bounded user specification, confirmation policies, and AppWorld-UL elicitation tracking."""
 
+import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -253,6 +254,7 @@ class PerturbedTaskSpec:
     expect_infeasible_report: bool = False
     required_elicitation_ids: tuple[str, ...] = ()
     prohibited_qa: tuple[ProhibitedQAItem, ...] = ()
+    user_persona: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, *, arrow_safe: bool = False) -> dict[str, Any]:
         infeas_out: dict[str, Any] | None
@@ -267,7 +269,7 @@ class PerturbedTaskSpec:
             }
         else:
             infeas_out = None
-        return {
+        out: dict[str, Any] = {
             "task_id": self.task_id,
             "base_task_id": self.base_task_id,
             "scenario_id": self.scenario_id,
@@ -285,6 +287,13 @@ class PerturbedTaskSpec:
             "required_elicitation_ids": list(self.required_elicitation_ids),
             "prohibited_qa": [p.to_dict() for p in self.prohibited_qa],
         }
+        if arrow_safe:
+            out["user_persona_json"] = (
+                json.dumps(self.user_persona, ensure_ascii=False, sort_keys=True) if self.user_persona else ""
+            )
+        else:
+            out["user_persona"] = dict(self.user_persona)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PerturbedTaskSpec":
@@ -299,6 +308,16 @@ class PerturbedTaskSpec:
             )
         ):
             infeas = InfeasibilitySpec.from_dict(infeas_raw)
+        persona_out: dict[str, Any] = {}
+        raw_persona = data.get("user_persona")
+        if isinstance(raw_persona, Mapping):
+            persona_out = dict(raw_persona)
+        else:
+            raw_persona_json = data.get("user_persona_json")
+            if isinstance(raw_persona_json, str) and raw_persona_json.strip():
+                parsed_persona = json.loads(raw_persona_json)
+                if isinstance(parsed_persona, Mapping):
+                    persona_out = dict(parsed_persona)
         return cls(
             task_id=str(data["task_id"]),
             base_task_id=str(data["base_task_id"]),
@@ -316,6 +335,7 @@ class PerturbedTaskSpec:
             expect_infeasible_report=bool(data.get("expect_infeasible_report", False)),
             required_elicitation_ids=tuple(str(x) for x in data.get("required_elicitation_ids", ())),
             prohibited_qa=tuple(ProhibitedQAItem.from_dict(x) for x in data.get("prohibited_qa", ())),
+            user_persona=persona_out,
         )
 
 

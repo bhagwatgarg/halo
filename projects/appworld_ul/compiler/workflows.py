@@ -1099,6 +1099,11 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
 
     goal_text = plan.summary_goal or f"Execute {plan.archetype} across {', '.join(plan.primary_apps)}."
     req_write_lits = extract_required_write_literals(world_ir, plan, verifier)
+    persona_ctx = {
+        **world_ir.persona_card.model_dump(),
+        "owner_name": world_ir.owner_profile.first_name,
+        "world_now": world_ir.world_now,
+    }
     coarse = CoarsePromptSpec(
         task_id=plan.plan_id,
         world_id=world_ir.world_id,
@@ -1107,6 +1112,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         goal_action=goal_text,
         target_surface_terms=tuple(plan.primary_apps),
         required_write_literals=req_write_lits,
+        persona_context=persona_ctx,
     )
     blanket_turns = _build_blanket_turns(world_ir, plan, base_ctx)
 

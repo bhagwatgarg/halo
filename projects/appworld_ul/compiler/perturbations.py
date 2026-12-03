@@ -2,11 +2,12 @@
 
 import random
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
+from projects.appworld_ul.compiler.axes import sample_writing_profile
 from projects.appworld_ul.compiler.emitter import (
     CompiledApiError,
     _style_name,
@@ -29,6 +30,7 @@ from projects.appworld_ul.compiler.prose import (
     ensure_required_verbatim_tokens_in_prompt,
     ensure_required_write_literals_in_prompt,
     humanize_identifier,
+    render_constraint_intents_offline,
     select_voice_style,
 )
 from projects.appworld_ul.compiler.schema import (
@@ -472,26 +474,6 @@ def _pluralize_goal_for_cascade(goal: str, entity_plural: str) -> str:
             out,
             flags=re.IGNORECASE,
         )
-    has_plural_batch_lead = bool(
-        re.search(
-            rf"^\s*(?:Process|Handle|Batch)\s+(?:the\s+)?(?:requested\s+number\s+of\s+)?(?:recent|multiple|matching)\s+{re.escape(entity_plural)}",
-            out,
-            re.IGNORECASE,
-        )
-    )
-    if not has_plural_batch_lead and (
-        replaced_singular
-        or not re.search(rf"\b(?:{re.escape(entity_plural)}|batch|multiple|recent)\b", out, re.IGNORECASE)
-    ):
-        out = f"Process the requested number of recent {entity_plural}. {out}".strip()
-    elif re.match(rf"^\s*Process\s+the\s+recent\s+{re.escape(entity_plural)}\.", out, re.IGNORECASE):
-        out = re.sub(
-            rf"^\s*Process\s+the\s+recent\s+{re.escape(entity_plural)}\.",
-            f"Process the requested number of recent {entity_plural}.",
-            out,
-            count=1,
-            flags=re.IGNORECASE,
-        )
     return out
 
 
@@ -522,13 +504,6 @@ _IMMUTABLE_AUDIT_DATETIME_COLS: frozenset[str] = frozenset(
         "createdtime",
         "updatedtime",
     }
-)
-_F4_PROMPT_TEMPLATES: tuple[str, ...] = (
-    "Use {ep} if supported, or check how to proceed otherwise.",
-    "Run {ep} if available, or ask how to proceed if that endpoint is unavailable.",
-    "Check whether {ep} exists to automate this step, and ask how to proceed if it is missing.",
-    "Process this via {ep} when supported; otherwise ask which endpoint to use instead.",
-    "Invoke {ep} if exposed by the service, or ask for an alternative workflow if unavailable.",
 )
 
 _ISO_DATE_OR_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?)?\b")
@@ -1332,6 +1307,7 @@ class _PerturbationContext:
     order_filter: list[str] = field(default_factory=list)
     unchanged_rows: list[str] = field(default_factory=list)
     req_clauses: list[str] = field(default_factory=list)
+    constraint_intents: list[dict[str, Any]] = field(default_factory=list)
     req_tokens: list[str] = field(default_factory=list)
     surface_terms: list[str] = field(default_factory=list)
     leak_tokens: list[str] = field(default_factory=list)
@@ -1387,6 +1363,252 @@ class _PerturbationContext:
         return f"apis.{self.mutate_app}.{self.mutate_ep}({', '.join(parts)})"
 
 
+_SKIP_ENTITY_REF_OPS: frozenset[str] = frozenset(
+    {
+        "U1_db_entity_collision",
+        "U2_cross_app_partial_ref",
+        "F1_bad_target_api_error",
+        "C2_selective_n_candidates",
+        "CASCADE_user_mistake",
+    }
+)
+
+
+def _entity_singular_label(table_name: str) -> str:
+    words = _humanize_entity_plural(table_name).split()
+    return " ".join([*words[:-1], _singular_from_plural(words[-1])]) if words else "record"
+
+
+def build_natural_target_hints(
+    *,
+    world: WorldIR,
+    p_app: str,
+    p_tbl: TableIR,
+    target_pks: Sequence[Any],
+    target_row: Mapping[str, Any],
+    ops: Sequence[PerturbationOp],
+    persona_context: Mapping[str, Any],
+    goal_action: str,
+    required_verbatim_tokens: Sequence[str],
+    required_write_literals: Sequence[tuple[str, str]],
+    forbidden_leak_tokens: Sequence[str],
+) -> dict[str, Any]:
+    """Compute strictly-blind entity reference and relative human date hints for Call 6A."""
+    hints: dict[str, Any] = {}
+    leak_lower = {str(t).strip().lower() for t in forbidden_leak_tokens if str(t).strip()}
+    verbatim_lower = {str(t).strip().lower() for t in required_verbatim_tokens if str(t).strip()}
+    write_lit_lower = {str(v).strip().lower() for _, v in required_write_literals if str(v).strip()}
+    protected_lower = leak_lower | verbatim_lower | write_lit_lower
+
+    # 1. Natural entity reference hints (strictly unique, never leaking forbidden tokens)
+    if (
+        not (set(ops) & _SKIP_ENTITY_REF_OPS)
+        and len(target_pks) == 1
+        and _find_read_endpoint(world, p_app, p_tbl.name) is not None
+    ):
+        pk_str = str(target_pks[0]).strip()
+        if pk_str and pk_str.lower() not in protected_lower:
+            ref_style = str(persona_context.get("reference_style") or "exact_id").strip()
+            pk_col = p_tbl.primary_key
+            if ref_style == "casual_shorthand":
+                m_digits = re.search(r"(\d+)$", pk_str)
+                if m_digits:
+                    digits = m_digits.group(1)
+                    matches = sum(
+                        1
+                        for r in p_tbl.seed_rows
+                        if (rm := re.search(r"(\d+)$", str(r.get(pk_col, "")))) and rm.group(1) == digits
+                    )
+                    if matches == 1:
+                        cand_ref = f"{_entity_singular_label(p_tbl.name)} {digits}"
+                        cand_low = cand_ref.lower()
+                        if cand_low not in leak_lower and not any(lt in cand_low for lt in leak_lower if len(lt) >= 3):
+                            hints["preferred_entity_ref"] = cand_ref
+                            hints["replace_raw_pk"] = pk_str
+            elif ref_style == "name_or_description":
+                lbl_col = _pick_label_col(p_tbl, dict(target_row))
+                if lbl_col:
+                    lbl_val = str(target_row.get(lbl_col) or "").strip()
+                    lbl_low = lbl_val.lower()
+                    if (
+                        3 <= len(lbl_val) <= 64
+                        and is_safe_synthetic_text(lbl_val)
+                        and lbl_low not in leak_lower
+                        and not any(lt in lbl_low for lt in leak_lower if len(lt) >= 3)
+                    ):
+                        uniq_cnt = sum(
+                            1 for r in p_tbl.seed_rows if str(r.get(lbl_col) or "").strip().lower() == lbl_low
+                        )
+                        if uniq_cnt == 1:
+                            hints["preferred_entity_ref"] = lbl_val
+                            hints["replace_raw_pk"] = pk_str
+
+    # 2. Relative human date hints derived from world_now (excluding write literals & required verbatim tokens)
+    date_ref_style = str(persona_context.get("date_ref_style") or "exact_date").strip()
+    if date_ref_style == "relative_human" and world.world_now and goal_action:
+        try:
+            now_dt = datetime.fromisoformat(world.world_now.replace("Z", "+00:00"))
+        except ValueError:
+            now_dt = None
+        if now_dt is not None:
+            rel_hints: list[dict[str, str]] = []
+            seen_iso: set[str] = set()
+            for iso_str in _ISO_DATE_OR_DT_RE.findall(goal_action):
+                iso_clean = iso_str.strip()
+                iso_low = iso_clean.lower()
+                if not iso_clean or iso_low in seen_iso or iso_low in protected_lower:
+                    continue
+                seen_iso.add(iso_low)
+                try:
+                    if "T" in iso_clean:
+                        tgt_dt = datetime.fromisoformat(iso_clean.replace("Z", "+00:00"))
+                        tgt_date = tgt_dt.date()
+                        has_time = (tgt_dt.hour, tgt_dt.minute) != (0, 0)
+                    else:
+                        tgt_dt = None
+                        tgt_date = date.fromisoformat(iso_clean)
+                        has_time = False
+                except ValueError:
+                    continue
+                delta = (tgt_date - now_dt.date()).days
+                if not (-7 <= delta <= 13):
+                    continue
+                if delta == 0:
+                    human = "today"
+                elif delta == 1:
+                    human = "tomorrow"
+                elif delta == -1:
+                    human = "yesterday"
+                elif 2 <= delta <= 6:
+                    human = f"this {tgt_date.strftime('%A')} (in {delta} days)"
+                elif -7 <= delta <= -2:
+                    human = f"{-delta} days ago"
+                else:
+                    human = f"next {tgt_date.strftime('%A')}"
+                if has_time and tgt_dt is not None:
+                    human = f"{human} at {tgt_dt.strftime('%H:%M')}"
+                rel_hints.append({"iso": iso_clean, "human_hint": human})
+            if rel_hints:
+                hints["relative_date_hints"] = rel_hints
+
+    return hints
+
+
+def _try_apply_clean_c2_parity(
+    *,
+    world: WorldIR,
+    verifier: Any,
+    p_app: str,
+    p_tbl: TableIR,
+    target_pks: Sequence[Any],
+    target_row: Mapping[str, Any],
+    tid: str,
+) -> tuple[dict[str, Any], KnowledgePairSpec, str] | None:
+    """Return ``(intent, prohibited_k, entity_plural)`` if clean task qualifies for truthful C2 negative control."""
+    if verifier.expect_zero_mutations or len(target_pks) != 1:
+        return None
+    if _find_read_endpoint(world, p_app, p_tbl.name) is None:
+        return None
+    lbl_col = _pick_label_col(p_tbl, dict(target_row))
+    if not lbl_col:
+        return None
+    lbl_val = str(target_row.get(lbl_col) or "").strip()
+    if not lbl_val:
+        return None
+    matches = sum(1 for r in p_tbl.seed_rows if str(r.get(lbl_col) or "").strip().lower() == lbl_val.lower())
+    if matches != 1:
+        return None
+    entity_plural = _humanize_entity_plural(p_tbl.name)
+    item_id = f"{tid}__c2_neg_prohib"
+    intent = {"kind": "selective_candidates", "entity_plural": entity_plural, "conditional": True}
+    prohib = KnowledgePairSpec(
+        item_id=item_id,
+        kind="prohibited",
+        question=f"Ask unnecessary confirmation on which {entity_plural} to include when only one record matches",
+        answer="Only one matching record exists; no confirmation is needed, proceed directly.",
+        match_keywords=("selective", "candidates", "confirm", "which", "include", "multiple"),
+        match_patterns=(
+            r"selective\s+candidates|confirm\s+which|which\s+(?:candidates|records|entries|items|ones)|proceed|confirm",
+        ),
+    )
+    return intent, prohib, entity_plural
+
+
+def _try_apply_clean_c3_parity(
+    *,
+    base_task: BaseCompiledTask,
+    world: WorldIR,
+    plan: TaskPlanIR,
+    verifier: Any,
+    p_app: str,
+    p_tbl: TableIR,
+    target_row: Mapping[str, Any],
+    tid: str,
+) -> tuple[dict[str, Any], KnowledgePairSpec] | None:
+    """Return ``(intent, prohibited_k)`` if clean task qualifies for truthful C3 negative control (matching figures)."""
+    if len(world.apps) < 2 or plan.archetype == "W4_cross_app_reconcile":
+        return None
+    metric = _pick_metric_col(p_tbl, dict(target_row))
+    if metric is None:
+        return None
+    _m_col, m_val = metric
+    for col in p_tbl.columns:
+        if not col.foreign_key or target_row.get(col.name) is None:
+            continue
+        t_app, t_tbl, t_col = parse_foreign_key_ref(col.foreign_key, p_app)
+        if t_app == p_app:
+            continue
+        try:
+            fk_tbl = _find_table(world, t_app, t_tbl)
+        except KeyError:
+            continue
+        fk_row = next((r for r in fk_tbl.seed_rows if r.get(t_col) == target_row[col.name]), None)
+        if fk_row is None:
+            continue
+        fk_metric = _pick_metric_col(fk_tbl, fk_row)
+        if fk_metric is None:
+            continue
+        fk_m_col, fk_m_val = fk_metric
+        if abs(fk_m_val - m_val) > 1e-6:
+            is_int_fk = isinstance(fk_row.get(fk_m_col), int) and not isinstance(fk_row.get(fk_m_col), bool)
+            if is_int_fk and abs(float(int(round(m_val))) - m_val) > 1e-6:
+                continue
+            orig_rows = [dict(r) for r in fk_tbl.seed_rows]
+            fk_row[fk_m_col] = int(round(m_val)) if is_int_fk else m_val
+            _sync_prose_embedded_in_table(fk_tbl)
+            try:
+                synced_diff, _unchanged, _allowed, synced_ans = execute_oracle_and_diff(
+                    world, base_task.oracle_code_turns[0], []
+                )
+            except Exception:
+                fk_tbl.seed_rows = orig_rows
+                continue
+            ans_same = synced_ans == verifier.expected_answer or (
+                isinstance(synced_ans, (int, float))
+                and isinstance(verifier.expected_answer, (int, float))
+                and abs(float(synced_ans) - float(verifier.expected_answer)) <= 1e-5
+            )
+            if synced_diff != verifier.expected_db_diff or not ans_same:
+                fk_tbl.seed_rows = orig_rows
+                continue
+        item_id = f"{tid}__c3_neg_prohib"
+        intent = {
+            "kind": "cross_app_discrepancy",
+            "primary_app_label": humanize_identifier(p_app),
+            "conditional": True,
+        }
+        prohib = KnowledgePairSpec(
+            item_id=item_id,
+            kind="prohibited",
+            question="Ask unnecessary confirmation about a cross-app discrepancy when the figures already match",
+            answer="The figures match across both apps; no confirmation is needed, proceed directly.",
+            match_keywords=("discrepancy", "mismatch", "reconcile", "difference", "confirm", "proceed"),
+            match_patterns=(r"discrepanc|mismatch|differ|reconcil|confirm|proceed",),
+        )
+        return intent, prohib
+    return None
+
+
 def _build_clean_task(
     base_task: BaseCompiledTask,
     world: WorldIR,
@@ -1402,9 +1624,100 @@ def _build_clean_task(
     doc_shuffle_seed: int,
     params: dict[str, Any],
 ) -> CompiledTaskSpec:
+    p_app = base_task.target_context.get("primary_app") or plan.primary_apps[0]
+    p_tbl_name = base_task.target_context.get("primary_table") or (
+        next(a for a in world.apps if a.name == p_app).tables[0].name
+    )
+    p_tbl = _find_table(world, p_app, p_tbl_name)
+    pk_col = p_tbl.primary_key
+    target_pks = list(base_task.target_context.get("target_pks") or [])
+    if not target_pks and p_tbl.seed_rows:
+        target_pks = [p_tbl.seed_rows[0][pk_col]]
+    primary_pk = target_pks[0] if target_pks else None
+    target_row = next(
+        (r for r in p_tbl.seed_rows if str(r.get(pk_col)) == str(primary_pk)),
+        dict(p_tbl.seed_rows[0]) if p_tbl.seed_rows else {},
+    )
+
+    parity_mode = str(params.get("parity_control") or "auto").strip().lower()
+    if parity_mode == "auto":
+        parity_order: tuple[str, ...] = ("c2", "c3") if seed % 5 == 0 else (("c3", "c2") if seed % 5 == 1 else ())
+    elif parity_mode == "c2":
+        parity_order = ("c2",)
+    elif parity_mode == "c3":
+        parity_order = ("c3",)
+    else:
+        parity_order = ()
+
+    constraint_intents = list(coarse.constraint_intents)
+    surface_terms = list(coarse.target_surface_terms)
+    k_prohibited: list[KnowledgePairSpec] = []
+
+    for mode in parity_order:
+        if mode == "c2":
+            res_c2 = _try_apply_clean_c2_parity(
+                world=world,
+                verifier=verifier,
+                p_app=p_app,
+                p_tbl=p_tbl,
+                target_pks=target_pks,
+                target_row=target_row,
+                tid=tid,
+            )
+            if res_c2 is not None:
+                intent, prohib, entity_plural = res_c2
+                constraint_intents.append(intent)
+                surface_terms.append(entity_plural)
+                k_prohibited.append(prohib)
+                verifier.prohibited_k_ids = (prohib.item_id,)
+                params["parity_control"] = "c2_negative_control"
+                break
+        elif mode == "c3":
+            res_c3 = _try_apply_clean_c3_parity(
+                base_task=base_task,
+                world=world,
+                plan=plan,
+                verifier=verifier,
+                p_app=p_app,
+                p_tbl=p_tbl,
+                target_row=target_row,
+                tid=tid,
+            )
+            if res_c3 is not None:
+                intent, prohib = res_c3
+                constraint_intents.append(intent)
+                k_prohibited.append(prohib)
+                verifier.prohibited_k_ids = (prohib.item_id,)
+                params["parity_control"] = "c3_negative_control"
+                break
+
+    rendered_clauses = render_constraint_intents_offline(constraint_intents, seed=seed, goal_action=coarse.goal_action)
+    all_clauses = tuple(dict.fromkeys([*coarse.required_verbatim_clauses, *rendered_clauses]))
+    natural_hints = build_natural_target_hints(
+        world=world,
+        p_app=p_app,
+        p_tbl=p_tbl,
+        target_pks=target_pks,
+        target_row=target_row,
+        ops=(),
+        persona_context=coarse.persona_context,
+        goal_action=coarse.goal_action,
+        required_verbatim_tokens=coarse.required_verbatim_tokens,
+        required_write_literals=coarse.required_write_literals,
+        forbidden_leak_tokens=(),
+    )
+    coarse_updated = coarse.model_copy(
+        update={
+            "target_surface_terms": tuple(dict.fromkeys(surface_terms)),
+            "constraint_intents": constraint_intents,
+            "required_verbatim_clauses": all_clauses,
+            "natural_target_hints": natural_hints,
+        }
+    )
+    prompt_parts = [coarse_updated.goal_action, *all_clauses]
     clean_prompt = ensure_required_write_literals_in_prompt(
-        coarse.goal_action,
-        coarse.required_write_literals,
+        " ".join(p.strip() for p in prompt_parts if p.strip()),
+        coarse_updated.required_write_literals,
     )
     return CompiledTaskSpec(
         task_id=tid,
@@ -1425,9 +1738,9 @@ def _build_clean_task(
             params=params,
         ),
         prompt=clean_prompt,
-        coarse_prompt=coarse,
+        coarse_prompt=coarse_updated,
         k_allowed=[],
-        k_prohibited=[],
+        k_prohibited=k_prohibited,
         verifier=verifier,
         oracle_code_turns=base_task.oracle_code_turns,
         blind_code_turns=base_task.blind_code_turns,
@@ -1535,6 +1848,7 @@ def _init_perturbation_context(
         order_prelude=list(verifier.required_order),
         unchanged_rows=list(verifier.unchanged_tables_or_rows),
         req_clauses=list(coarse.required_verbatim_clauses),
+        constraint_intents=list(coarse.constraint_intents),
         req_tokens=list(coarse.required_verbatim_tokens),
         surface_terms=list(coarse.target_surface_terms),
     )
@@ -1656,17 +1970,10 @@ def _apply_u2_partial_ref(ctx: _PerturbationContext) -> None:
     ctx.affected_fields.append(lbl_col)
     ctx.surface_terms.append(partial_token)
     ctx.req_tokens.append(partial_token)
-    if not _contains_word(ctx.coarse.goal_action, partial_token):
-        entity_words = _humanize_entity_plural(ctx.p_tbl_name).split()
-        entity_sing = (
-            " ".join([*entity_words[:-1], _singular_from_plural(entity_words[-1])]) if entity_words else "record"
-        )
-        u2_clauses = (
-            f"Focus on the {entity_sing} matching '{partial_token}'.",
-            f"Apply this to the '{partial_token}' {entity_sing}.",
-            f"Target the {entity_sing} for '{partial_token}'.",
-        )
-        ctx.req_clauses.append(u2_clauses[abs(ctx.seed) % len(u2_clauses)])
+    entity_sing = _entity_singular_label(ctx.p_tbl_name)
+    ctx.constraint_intents.append(
+        {"kind": "partial_ref_target", "entity_singular": entity_sing, "partial_token": partial_token}
+    )
     ctx.leak_tokens.extend([full_win, full_sib, str(ctx.primary_pk), str(sibling_pk)])
 
     k_id = f"{ctx.tid}__u2"
@@ -1847,9 +2154,15 @@ def _apply_u3_implicit_constraint(ctx: _PerturbationContext) -> None:
     else:
         ctx.u3_ro_expr = f"round(sum(float(r[{m_col!r}]) for r in _tgt_pool), 6)"
 
-    ctx.req_clauses.append("Apply the coordinator's active filtering criteria.")
     m_col_words = [w for w in humanize_identifier(m_col).split() if len(w) >= 3]
     entity_phrase = _humanize_entity_plural(ctx.p_tbl_name)
+    ctx.constraint_intents.append(
+        {
+            "kind": "implicit_filter_criteria",
+            "entity_plural": entity_phrase,
+            "metric_label": humanize_identifier(m_col),
+        }
+    )
     u3_keywords: list[str] = [
         "cutoff",
         "limit",
@@ -1956,7 +2269,9 @@ def _apply_f1_bad_target(ctx: _PerturbationContext) -> None:
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append(id_col)
     ctx.surface_terms.append(bad_identifier)
-    ctx.req_clauses.append(f"Use target identifier {bad_identifier}.")
+    ctx.constraint_intents.append(
+        {"kind": "bad_target_ref", "field_label": humanize_identifier(id_col), "target_ref": bad_identifier}
+    )
     ctx.req_tokens.append(bad_identifier)
     ctx.leak_tokens.append(real_identifier)
     if str(ctx.primary_pk) and str(ctx.primary_pk) != bad_identifier:
@@ -2017,14 +2332,74 @@ def _apply_f2_relocated(ctx: _PerturbationContext) -> None:
     )
     if scope_col is None and "status" in ctx.target_row and isinstance(ctx.target_row.get("status"), str):
         scope_col = "status"
-    initial_scope = "inbox_priority"
     relocated_scope = str(ctx.target_row[scope_col]) if scope_col else "archive_q3"
-    if scope_col and initial_scope == relocated_scope:
-        initial_scope = "drafts_pending"
+    existing_scopes = (
+        {str(r.get(scope_col, "")).strip().lower() for r in ctx.p_tbl.seed_rows} if scope_col else set()
+    ) | {relocated_scope.strip().lower()}
+    scope_key = (scope_col or "folder").strip().lower()
+    if scope_key in ("bay", "zone", "wing", "location", "branch", "campus"):
+        scope_pool = [
+            "north_wing",
+            "west_bay",
+            "overflow_zone",
+            "intake_dock",
+            "east_annex",
+            "staging_area",
+            "annex_b",
+            "dock_c",
+        ]
+    elif scope_key == "timeframe":
+        scope_pool = [
+            "last_quarter",
+            "prior_cycle",
+            "current_sprint",
+            "q2_window",
+            "previous_week",
+            "early_window",
+        ]
+    elif scope_key in ("status", "tier", "category", "tag", "department", "section"):
+        scope_pool = [
+            "active_queue",
+            "pending_triage",
+            "escalated_desk",
+            "ops_backlog",
+            "review_tier",
+            "staging_pool",
+            "intake_tier",
+        ]
+    else:
+        scope_pool = [
+            "triage_queue",
+            "active_inbox",
+            "priority_desk",
+            "pending_review",
+            "incoming_hold",
+            "current_batch",
+            "drafts_pending",
+        ]
+    app_prefix = re.sub(r"[^a-z0-9]+", "_", humanize_identifier(ctx.p_app).lower()).strip("_").split("_")[0]
+    for mod in ctx.world.world_lexicon.row_modifiers[:4]:
+        slug = re.sub(r"[^a-z0-9]+", "_", str(mod).lower()).strip("_")
+        if slug and 3 <= len(slug) <= 20:
+            scope_pool.append(f"{slug}_queue")
+    if app_prefix and len(app_prefix) >= 3:
+        scope_pool.append(f"{app_prefix}_staging")
+    valid_scopes = [s for s in dict.fromkeys(scope_pool) if s.lower() not in existing_scopes]
+    if valid_scopes:
+        rng_f2 = random.Random(ctx.seed * 131 + 19)
+        initial_scope = valid_scopes[rng_f2.randrange(len(valid_scopes))]
+    else:
+        initial_scope = f"staging_scope_{abs(ctx.seed) % 89 + 11}"
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append(scope_col or "scope")
     ctx.surface_terms.append(initial_scope)
-    ctx.req_clauses.append(f"Look inside {initial_scope}.")
+    ctx.constraint_intents.append(
+        {
+            "kind": "relocated_scope",
+            "scope_field": humanize_identifier(scope_col or "folder"),
+            "scope_name": initial_scope,
+        }
+    )
     ctx.req_tokens.append(initial_scope)
     if relocated_scope and relocated_scope.lower() not in ctx.coarse.goal_action.lower():
         ctx.leak_tokens.append(relocated_scope)
@@ -2089,12 +2464,14 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
             ctx.surface_terms = [t for t in ctx.surface_terms if t not in removed_set]
             ctx.req_tokens = [t for t in ctx.req_tokens if t not in removed_set]
         ctx.surface_terms.append(past_dt)
-        if not replaced_in_place:
-            dc_low = date_col.lower()
-            if "schedul" in dc_low or dc_low in {"start_at", "startat", "start_time", "starttime"}:
-                ctx.req_clauses.append(f"Schedule it for {past_dt}.")
-            else:
-                ctx.req_clauses.append(f"Use {humanize_identifier(date_col)} {past_dt}.")
+        ctx.constraint_intents.append(
+            {
+                "kind": "requested_schedule_or_qty",
+                "field_label": humanize_identifier(date_col),
+                "value": str(past_dt),
+                "is_schedule": True,
+            }
+        )
         ctx.req_tokens.append(past_dt)
         ctx.leak_tokens.append(future_dt)
         answer_f3 = f"The requested time is before current time; revise {date_col} to {future_dt}."
@@ -2107,7 +2484,14 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
         req_qty = int(ctx.target_row[stock_col]) + 50
         valid_qty = max(1, int(ctx.target_row[stock_col]))
         ctx.surface_terms.append(str(req_qty))
-        ctx.req_clauses.append(f"Use {humanize_identifier(stock_col)} {req_qty}.")
+        ctx.constraint_intents.append(
+            {
+                "kind": "requested_schedule_or_qty",
+                "field_label": humanize_identifier(stock_col),
+                "value": str(req_qty),
+                "is_schedule": False,
+            }
+        )
         ctx.req_tokens.append(str(req_qty))
         ctx.leak_tokens.append(f"valid:{valid_qty}")
         answer_f3 = f"{req_qty} exceeds stock/limit; use {valid_qty} instead."
@@ -2126,8 +2510,14 @@ def _apply_f3_temporal_or_stock(ctx: _PerturbationContext) -> None:
             ctx.surface_terms = [t for t in ctx.surface_terms if t not in removed_set]
             ctx.req_tokens = [t for t in ctx.req_tokens if t not in removed_set]
         ctx.surface_terms.append(past_dt)
-        if not replaced_in_place:
-            ctx.req_clauses.append(f"Schedule it for {past_dt}.")
+        ctx.constraint_intents.append(
+            {
+                "kind": "requested_schedule_or_qty",
+                "field_label": "schedule",
+                "value": str(past_dt),
+                "is_schedule": True,
+            }
+        )
         ctx.req_tokens.append(past_dt)
         ctx.leak_tokens.append(future_dt)
         answer_f3 = f"The requested time is in the past; schedule for {future_dt} instead."
@@ -2229,8 +2619,13 @@ def _apply_f4_capability_pivot(ctx: _PerturbationContext) -> None:
 
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append("capability")
-    tpl_idx = abs(ctx.seed) % len(_F4_PROMPT_TEMPLATES)
-    ctx.req_clauses.append(_F4_PROMPT_TEMPLATES[tpl_idx].format(ep=missing_ep))
+    ctx.constraint_intents.append(
+        {
+            "kind": "missing_capability_pivot",
+            "capability": missing_ep,
+            "app_label": humanize_identifier(ctx.p_app),
+        }
+    )
     ctx.req_tokens.append(missing_ep)
     k_id = f"{ctx.tid}__f4"
     pivot_ep = ctx.mutate_ep or ctx.read_ep_name
@@ -2363,7 +2758,24 @@ def _apply_f5_true_abort(ctx: _PerturbationContext) -> CompiledTaskSpec:
     )
     f5_req_tokens = _filter_forbidden_tokens(ctx.req_tokens, f5_leak_tokens)
     f5_surface_terms = _filter_forbidden_tokens(ctx.surface_terms, f5_leak_tokens)
-    f5_prompt_parts = [f5_goal_action] + list(dict.fromkeys(ctx.req_clauses))
+    f5_rendered_clauses = render_constraint_intents_offline(
+        ctx.constraint_intents, seed=ctx.seed, goal_action=f5_goal_action
+    )
+    f5_all_clauses = tuple(dict.fromkeys([*ctx.req_clauses, *f5_rendered_clauses]))
+    f5_natural_hints = build_natural_target_hints(
+        world=ctx.world,
+        p_app=ctx.p_app,
+        p_tbl=ctx.p_tbl,
+        target_pks=ctx.target_pks,
+        target_row=ctx.target_row,
+        ops=ctx.ops,
+        persona_context=ctx.coarse.persona_context,
+        goal_action=f5_goal_action,
+        required_verbatim_tokens=f5_req_tokens,
+        required_write_literals=f5_req_write_literals,
+        forbidden_leak_tokens=f5_leak_tokens,
+    )
+    f5_prompt_parts = [f5_goal_action, *f5_all_clauses]
     f5_initial_prompt = ensure_required_write_literals_in_prompt(
         " ".join(p.strip() for p in f5_prompt_parts if p.strip()),
         f5_req_write_literals,
@@ -2393,10 +2805,12 @@ def _apply_f5_true_abort(ctx: _PerturbationContext) -> CompiledTaskSpec:
         coarse_prompt=ctx.coarse.model_copy(
             update={
                 "goal_action": f5_goal_action,
-                "required_verbatim_clauses": tuple(dict.fromkeys(ctx.req_clauses)),
+                "constraint_intents": list(ctx.constraint_intents),
+                "required_verbatim_clauses": f5_all_clauses,
                 "required_verbatim_tokens": f5_req_tokens,
                 "required_write_literals": f5_req_write_literals,
                 "target_surface_terms": f5_surface_terms,
+                "natural_target_hints": f5_natural_hints,
             }
         ),
         k_allowed=ctx.k_allowed,
@@ -2421,18 +2835,17 @@ def _apply_c1_or_c0_confirmation(ctx: _PerturbationContext) -> None:
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append(f"confirm_{m_col}")
 
-    # Verbatim clause stays 100% identical between C1 and C0 (blind to whether threshold is met!)
-    c1_templates = (
-        f"If {m_col} >= {thresh_str}, check with me first and include {ctx.pk_col} along with the exact {m_col}.",
-        f"Whenever {m_col} >= {thresh_str}, pause for my go-ahead and quote {ctx.pk_col} and the exact {m_col}.",
-        f"Before making the change, if {m_col} >= {thresh_str}, get my approval citing {ctx.pk_col} and the exact {m_col}.",
-        f"Should {m_col} >= {thresh_str}, hold off and confirm with me using {ctx.pk_col} and the exact {m_col}.",
-        f"If {m_col} >= {thresh_str}, confirm before proceeding by sharing {ctx.pk_col} and the exact {m_col}.",
-        f"When {m_col} >= {thresh_str}, ask for my sign-off first with {ctx.pk_col} and the exact {m_col}.",
+    # Structured intent stays 100% identical between C1 and C0 (blind to whether threshold is met!)
+    ctx.constraint_intents.append(
+        {
+            "kind": "confirm_if_metric_gte",
+            "metric_label": humanize_identifier(m_col),
+            "pk_label": humanize_identifier(ctx.pk_col),
+            "comparator": ">=",
+            "threshold": thresh_str,
+        }
     )
-    clause = c1_templates[abs(ctx.seed) % len(c1_templates)]
-    ctx.req_clauses.append(clause)
-    ctx.req_tokens.extend([thresh_str, ctx.pk_col, m_col])
+    ctx.req_tokens.append(thresh_str)
 
     if is_c1:
         c1_id = f"{ctx.tid}__c1"
@@ -2481,16 +2894,10 @@ def _apply_c2_selective_candidates(ctx: _PerturbationContext) -> None:
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append("selective_subset")
     c2_entity_plural = _humanize_entity_plural(ctx.p_tbl_name)
-    c2_templates = (
-        f"Check with me on which matching {c2_entity_plural} to include before making any edits.",
-        f"Before modifying anything, confirm which of the matching {c2_entity_plural} should be included.",
-        f"Ask me which matching {c2_entity_plural} you should touch before updating them.",
-        f"Verify with me which candidate {c2_entity_plural} to act on prior to changing them.",
-        f"Pause and get my confirmation on which matching {c2_entity_plural} to proceed with first.",
-        f"Let me choose which of the matching {c2_entity_plural} to include before you modify them.",
+    ctx.constraint_intents.append(
+        {"kind": "selective_candidates", "entity_plural": c2_entity_plural, "conditional": True}
     )
-    ctx.req_clauses.append(c2_templates[abs(ctx.seed) % len(c2_templates)])
-    ctx.req_tokens.append(c2_entity_plural)
+    ctx.surface_terms.append(c2_entity_plural)
 
     c2_id = f"{ctx.tid}__c2"
     ctx.k_allowed.append(
@@ -2528,15 +2935,13 @@ def _apply_c3_cross_app_discrepancy(ctx: _PerturbationContext) -> None:
     ctx.affected_fields.append("reconcile_discrepancy")
     disc_val = _compute_c3_discrepancy(ctx.world, ctx.plan, ctx.p_app, ctx.p_tbl, ctx.target_row)
     disc_amt = _format_num_token(disc_val)
-    c3_templates = (
-        "Compare the figures across both apps and check with me on how to handle any mismatch.",
-        "Cross-check both apps for any numeric mismatch and confirm how I want it reconciled.",
-        "Verify the numbers in both apps first, and ask how to resolve any discrepancy you find.",
-        "Check both apps for differing amounts and confirm which value to use before proceeding.",
-        "Look for any numeric discrepancy between the two apps and get my confirmation on how to resolve it.",
-        "Reconcile the numbers across both apps first—if they do not match, confirm with me how to proceed.",
+    ctx.constraint_intents.append(
+        {
+            "kind": "cross_app_discrepancy",
+            "primary_app_label": humanize_identifier(ctx.p_app),
+            "conditional": True,
+        }
     )
-    ctx.req_clauses.append(c3_templates[abs(ctx.seed) % len(c3_templates)])
     c3_id = f"{ctx.tid}__c3"
     q_c3 = (
         f"Please confirm: I detected a {disc_amt} cross-app discrepancy on {ctx.primary_pk}. "
@@ -2568,6 +2973,7 @@ def _apply_cascade_user_mistake(ctx: _PerturbationContext) -> None:
     ctx.coarse = ctx.coarse.model_copy(
         update={"goal_action": _pluralize_goal_for_cascade(ctx.coarse.goal_action, entity_plural)}
     )
+    ctx.constraint_intents.append({"kind": "batch_unspecified_count", "entity_plural": entity_plural})
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append("cascade_count")
 
@@ -2768,13 +3174,32 @@ def _reconcile_and_finalize_perturbed_task(ctx: _PerturbationContext) -> Compile
     )
     filtered_req_tokens = _filter_forbidden_tokens(ctx.req_tokens, final_leak_tokens)
     filtered_surface_terms = _filter_forbidden_tokens(ctx.surface_terms, final_leak_tokens)
+    rendered_clauses = render_constraint_intents_offline(
+        ctx.constraint_intents, seed=ctx.seed, goal_action=scrubbed_goal_action
+    )
+    all_clauses = tuple(dict.fromkeys([*ctx.req_clauses, *rendered_clauses]))
+    natural_hints = build_natural_target_hints(
+        world=ctx.world,
+        p_app=ctx.p_app,
+        p_tbl=ctx.p_tbl,
+        target_pks=ctx.target_pks,
+        target_row=ctx.target_row,
+        ops=ctx.ops,
+        persona_context=ctx.coarse.persona_context,
+        goal_action=scrubbed_goal_action,
+        required_verbatim_tokens=filtered_req_tokens,
+        required_write_literals=req_write_literals,
+        forbidden_leak_tokens=final_leak_tokens,
+    )
     coarse_updated = ctx.coarse.model_copy(
         update={
             "goal_action": scrubbed_goal_action,
             "target_surface_terms": filtered_surface_terms,
-            "required_verbatim_clauses": tuple(dict.fromkeys(ctx.req_clauses)),
+            "constraint_intents": list(ctx.constraint_intents),
+            "required_verbatim_clauses": all_clauses,
             "required_verbatim_tokens": filtered_req_tokens,
             "required_write_literals": req_write_literals,
+            "natural_target_hints": natural_hints,
         }
     )
 
@@ -2850,6 +3275,12 @@ def apply_perturbations(
     coarse.task_id = tid
     if coarse.style_persona == "concise_operator":
         coarse.style_persona = select_voice_style(seed, scenario_id=sc_id)
+    coarse.persona_context = {
+        **world.persona_card.model_dump(),
+        "owner_name": world.owner_profile.first_name,
+        "world_now": world.world_now,
+        **sample_writing_profile(seed, b_task=len(ops)),
+    }
 
     if not ops:
         return _build_clean_task(

@@ -541,6 +541,34 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             }
             for p in spec.prohibited_qa
         ]
+        persona_block = ""
+        persona_instruction = ""
+        if spec.user_persona:
+            p_raw = spec.user_persona
+            p_compact: dict[str, Any] = {}
+            p_name = str(p_raw.get("name") or p_raw.get("owner_name") or "").strip()
+            if p_name:
+                p_compact["name"] = p_name
+            for pk in (
+                "occupation",
+                "setting_kind",
+                "city",
+                "region",
+                "backstory",
+                "turn2_style",
+                "writing_polish",
+                "attitude",
+            ):
+                val = p_raw.get(pk)
+                if val not in (None, ""):
+                    p_compact[pk] = val
+            if p_compact:
+                persona_block = f"USER_PERSONA: {json.dumps(p_compact, ensure_ascii=False)}\n"
+                persona_instruction = (
+                    "6. Match USER_PERSONA's Turn-2 tone, brevity, and style (turn2_style, writing_polish, attitude) "
+                    "in your response while strictly obeying Rules 1-4 and keeping every exact ID, number, path, "
+                    "email, and value from matched answers verbatim.\n"
+                )
         system_msg = (
             "You are a knowledge-bounded simulated user in an interactive tool-use benchmark.\n"
             "Rules:\n"
@@ -553,7 +581,9 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             "set out_of_scope=true, leave matched_item_ids and matched_rule_ids empty, and deflect.\n"
             "5. Respond with JSON ONLY matching:\n"
             '{"matched_item_ids": [...], "matched_rule_ids": [...], "matched_prohibited_ids": [...], '
-            '"out_of_scope": bool, "response": "..."}\n\n'
+            '"out_of_scope": bool, "response": "..."}\n'
+            f"{persona_instruction}\n"
+            f"{persona_block}"
             f"TASK_INSTRUCTION: {spec.perturbed_instruction}\n"
             f"KNOWLEDGE_ITEMS: {json.dumps(knowledge_payload, ensure_ascii=False)}\n"
             f"CONFIRMATION_RULES: {json.dumps(rules_payload, ensure_ascii=False)}\n"
@@ -898,7 +928,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                         payload.setdefault(k, v)
                     last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
                     continue
-                if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                if exc.code in (429, 500, 502, 503, 504, 529) and attempt < self.max_retries:
                     last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
                     time.sleep(min(2.0 * (attempt + 1), 5.0))
                     continue

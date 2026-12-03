@@ -371,7 +371,9 @@ def test_u3_preserves_upstream_status_filter_and_adds_cues() -> None:
     u3 = apply_perturbations(base, ["U3_missing_implicit_constraint"], seed=2163)
     # Upstream status="overdue" filter must be preserved so expected_answer is 1 (not 3).
     assert u3.verifier.expected_answer == 1
-    assert "active filtering criteria" in u3.prompt.lower()
+    assert any(i.get("kind") == "implicit_filter_criteria" for i in u3.coarse_prompt.constraint_intents)
+    assert any(tok in u3.prompt.lower() for tok in ("filter", "cutoff", "criteria", "selection rule"))
+    assert "apply the coordinator's active filtering criteria" not in u3.prompt.lower()
     assert run_proof_gate(u3).passed is True
 
     # Verify CASCADE cue.
@@ -396,7 +398,9 @@ def test_u3_preserves_upstream_status_filter_and_adds_cues() -> None:
         ],
     )
     cas = apply_perturbations(compile_task_plan(w_desk, cas_plan), ["CASCADE_user_mistake"], seed=11)
-    assert "requested number of recent" in cas.prompt.lower()
+    assert any(i.get("kind") == "batch_unspecified_count" for i in cas.coarse_prompt.constraint_intents)
+    assert "recent purchase orders" in cas.prompt.lower()
+    assert "process the requested number of recent" not in cas.prompt.lower()
 
     # F3 on update endpoint without datetime/stock columns must raise PerturbationConflictError.
     no_dt_w = _make_world(

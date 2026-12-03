@@ -488,6 +488,11 @@ def compiled_spec_to_perturbed_task_spec(spec: CompiledTaskSpec) -> PerturbedTas
             required_explanation_keywords=spec.verifier.infeasible_keywords,
         )
     req_ids = tuple(dict.fromkeys([*spec.verifier.required_k_ids, *(k.item_id for k in spec.k_allowed)]))
+    user_persona = {
+        **spec.world_ir.persona_card.model_dump(),
+        **(spec.coarse_prompt.persona_context or {}),
+        "owner_name": spec.world_ir.owner_profile.name,
+    }
     return PerturbedTaskSpec(
         task_id=spec.task_id,
         base_task_id=spec.scenario_id,
@@ -505,6 +510,7 @@ def compiled_spec_to_perturbed_task_spec(spec: CompiledTaskSpec) -> PerturbedTas
         expect_infeasible_report=spec.verifier.expect_infeasible_report,
         required_elicitation_ids=req_ids,
         prohibited_qa=tuple(prohibited_items),
+        user_persona=user_persona,
     )
 
 

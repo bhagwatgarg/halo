@@ -810,6 +810,24 @@ def _collect_structural_distributions(records: Sequence[dict[str, Any]]) -> dict
     in_band = sum(10 <= n <= 25 for n in row_counts)
     dom_s = domain_c.summarize(top_k=10)
     target_page_dist = _compute_target_page_distribution(records)
+    clean_parity = {"c2_negative_control": 0, "c3_negative_control": 0, "plain_clean": 0}
+    intent_non_empty = 0
+    for rec in records:
+        spec_d = rec.get("spec") if isinstance(rec.get("spec"), Mapping) else {}
+        coarse_d = spec_d.get("coarse_prompt") if isinstance(spec_d.get("coarse_prompt"), Mapping) else {}
+        if coarse_d.get("constraint_intents"):
+            intent_non_empty += 1
+        if rec.get("category") == "normal":
+            pert_d = spec_d.get("perturbation") if isinstance(spec_d.get("perturbation"), Mapping) else {}
+            params_d = pert_d.get("params") if isinstance(pert_d.get("params"), Mapping) else {}
+            pc = str(params_d.get("parity_control") or "").strip()
+            if pc == "c2_negative_control":
+                clean_parity["c2_negative_control"] += 1
+            elif pc == "c3_negative_control":
+                clean_parity["c3_negative_control"] += 1
+            else:
+                clean_parity["plain_clean"] += 1
+    constraint_intents_share = round(intent_non_empty / len(records), 4) if records else 0.0
     return {
         "domains": {
             "unique_worlds": len(by_world),
@@ -842,6 +860,8 @@ def _collect_structural_distributions(records: Sequence[dict[str, Any]]) -> dict
             "mixed_app_dialect_world_share": round(mixed_app_worlds / len(by_world), 4) if by_world else 0.0,
             **{k: _summarize_categorical(vals) for k, vals in app_dialects.items()},
         },
+        "clean_parity_controls": clean_parity,
+        "constraint_intents_share": constraint_intents_share,
         "task_distributions": {
             "archetype": _summarize_categorical([r["archetype"] for r in records]),
             "category": _summarize_categorical([r["category"] for r in records]),
@@ -1007,9 +1027,17 @@ def evaluate_dataset_diversity(
     entity_concentration = {
         k: v.summarize(top_k=10) if isinstance(v, _CanonicalCounter) else v for k, v in raw_counters.items()
     }
-    prompt_dist, prompt_bi = _analyze_text_corpus([r["prompt"] for r in norm_records], include_openers=True)
+    prompt_texts = [r["prompt"] for r in norm_records]
+    prompt_dist, prompt_bi = _analyze_text_corpus(prompt_texts, include_openers=True)
     db_label_dist, _ = _analyze_text_corpus(db_label_texts, include_openers=False)
     prompt_dups = _compute_prompt_duplicates(norm_records)
+    robotic_glue_phrases = (
+        "Use path '",
+        "Reference:",
+        "Apply the coordinator's active filtering criteria",
+        "Process the requested number of recent",
+    )
+    robotic_glue_hits = sum(1 for p in prompt_texts if any(g in p for g in robotic_glue_phrases))
     structural = _collect_structural_distributions(norm_records)
     health, suggested_avoid = _evaluate_health_and_avoid_list(
         unique_worlds=unique_worlds,
@@ -1036,6 +1064,7 @@ def evaluate_dataset_diversity(
             "prompts": prompt_dist,
             "db_record_labels": db_label_dist,
             "prompt_duplicates": prompt_dups,
+            "robotic_glue_hits": robotic_glue_hits,
         },
         "structural_distributions": structural,
         "health": health,
@@ -1134,6 +1163,9 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
         f"settings={pdist.get('setting_kind', {}).get('counts', {})}",
         f"- **Per-App Dialect Spread**: mixed-dialect worlds=`{app_d.get('worlds_with_mixed_app_dialects', 0)}` "
         f"(`{app_d.get('mixed_app_dialect_world_share', 0.0):.1%}`)",
+        f"- **Prompt Realism Telemetry**: constraint_intents_share=`{sd.get('constraint_intents_share', 0.0):.1%}`, "
+        f"robotic_glue_hits=`{td.get('robotic_glue_hits', 0)}`, "
+        f"clean_parity_controls={sd.get('clean_parity_controls', {})}",
         "",
         "### Task-Level Dimensions",
         "",
