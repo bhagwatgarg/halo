@@ -50,6 +50,9 @@ _ORG_NOISE_WORDS: frozenset[str] = frozenset(
     "figli fils sons group groep gruppe holding holdings".split()
 )
 _RESERVED_NAMES: frozenset[str] = APPWORLD_BANLIST | frozenset({"dana", "whitfield", "northgate"})
+_SURNAME_PARTICLES: frozenset[str] = frozenset(
+    "van von de da del della der den di du la le dos das st san mc mac ten ter te".split()
+)
 _TRAILING_PARENS_RE = re.compile(r"(?:\s*\([^()]*\))+\s*$")
 _WORD_ALPHA_RE = re.compile(r"[A-Za-z]{2,}")
 
@@ -116,11 +119,17 @@ def is_safe_synthetic_text(text: Any) -> bool:
     return "dana whitfield" not in low and "northgate" not in low
 
 
-def _clean_name_token(raw: str) -> str:
+def _clean_name_token(raw: str, *, skip_particles: bool = False) -> str:
     tokens = [t for t in _WORD_ALPHA_RE.findall(to_ascii_text(raw)) if len(t) >= 2]
     if not tokens:
         return ""
-    tok = tokens[0]
+    if skip_particles:
+        non_particles = [t for t in tokens if t.lower() not in _SURNAME_PARTICLES]
+        if not non_particles:
+            return ""
+        tok = non_particles[-1]
+    else:
+        tok = tokens[0]
     return tok[0].upper() + tok[1:].lower()
 
 
@@ -130,7 +139,7 @@ def fake_person_name(seed: int, *, existing: Collection[str] = ()) -> str:
     for attempt in range(64):
         fk = _seeded_faker(seed * 997 + attempt * 37)
         first = _clean_name_token(fk.first_name())
-        last = _clean_name_token(fk.last_name())
+        last = _clean_name_token(fk.last_name(), skip_particles=True)
         if not first or not last or first.lower() == last.lower():
             continue
         cand = f"{first} {last}"
@@ -139,7 +148,7 @@ def fake_person_name(seed: int, *, existing: Collection[str] = ()) -> str:
     fk_a = _seeded_faker(seed * 997 + 1009)
     fk_b = _seeded_faker(seed * 997 + 2017)
     first = _clean_name_token(fk_a.first_name()) or "Jordan"
-    last = _clean_name_token(fk_b.last_name()) or "Patel"
+    last = _clean_name_token(fk_b.last_name(), skip_particles=True) or "Patel"
     return f"{first} {last}"
 
 
@@ -149,7 +158,7 @@ def fake_surname_pair(seed: int, *, avoid_text: str = "") -> tuple[str, str]:
     seen_lower: set[str] = set()
     for attempt in range(64):
         fk = _seeded_faker(seed * 991 + attempt * 43 + len(picked) * 7)
-        last = _clean_name_token(fk.last_name())
+        last = _clean_name_token(fk.last_name(), skip_particles=True)
         if not last or len(last) < 3 or last.lower() in seen_lower:
             continue
         if _contains_word_ci(avoid_text, last) or not is_safe_synthetic_text(last):

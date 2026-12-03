@@ -538,7 +538,7 @@ class OpenAICompatibleLLM:
                         payload.setdefault(k, v)
                     last_exc = RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}")
                     continue
-                if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                if exc.code in (429, 500, 502, 503, 504, 529) and attempt < self.max_retries:
                     last_exc = RuntimeError(f"OpenAICompatibleLLM HTTP {exc.code}: {safe_detail}")
                     time.sleep(min(2.0 * (attempt + 1), 5.0))
                     continue

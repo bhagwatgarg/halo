@@ -593,6 +593,211 @@ def _sanitize_goal_for_f3_date(
     return cleaned, replaced_in_place, list(dict.fromkeys(removed))
 
 
+_GENERIC_ID_ENTITY_NOUNS: tuple[str, ...] = (
+    "record",
+    "records",
+    "item",
+    "items",
+    "entry",
+    "entries",
+    "row",
+    "rows",
+    "entity",
+    "entities",
+    "unit",
+    "units",
+    "object",
+    "objects",
+    "case",
+    "cases",
+    "ticket",
+    "tickets",
+    "order",
+    "orders",
+    "job",
+    "jobs",
+    "task",
+    "tasks",
+    "survey",
+    "surveys",
+    "board",
+    "boards",
+    "milestone",
+    "milestones",
+    "audit",
+    "audits",
+    "request",
+    "requests",
+    "alert",
+    "alerts",
+    "issue",
+    "issues",
+    "project",
+    "projects",
+    "plan",
+    "plans",
+    "shift",
+    "shifts",
+    "lot",
+    "lots",
+    "batch",
+    "batches",
+    "route",
+    "routes",
+    "run",
+    "runs",
+    "report",
+    "reports",
+    "review",
+    "reviews",
+    "check",
+    "checks",
+    "booking",
+    "bookings",
+    "event",
+    "events",
+    "session",
+    "sessions",
+    "invoice",
+    "invoices",
+    "shipment",
+    "shipments",
+    "account",
+    "accounts",
+    "member",
+    "members",
+    "asset",
+    "assets",
+    "device",
+    "devices",
+    "number",
+    "no",
+)
+
+
+def _collect_entity_nouns(world: WorldIR, table_name: str, pk_col: str) -> tuple[str, ...]:
+    nouns: list[str] = list(_GENERIC_ID_ENTITY_NOUNS)
+    raw_names = [table_name, pk_col, *(t.name for a in world.apps for t in a.tables)]
+    for raw in raw_names:
+        human = humanize_identifier(raw).strip().lower()
+        if not human:
+            continue
+        words = [w for w in human.split() if w and w not in {"id", "pk", "code"}]
+        if words:
+            nouns.append(" ".join(words))
+            for w in words:
+                nouns.append(w)
+                sing = _singular_from_plural(w)
+                if sing and sing != w:
+                    nouns.append(sing)
+    return tuple(sorted({n for n in nouns if len(n) >= 2}, key=len, reverse=True))
+
+
+def _scrub_forbidden_tokens_from_goal(
+    goal_action: str,
+    forbidden_tokens: Sequence[str],
+    *,
+    world: WorldIR,
+    table_name: str,
+    pk_col: str,
+    protected_literals: Sequence[str] = (),
+) -> str:
+    """Scrub forbidden PK/identifying tokens from ``goal_action`` without mangling dates or write literals."""
+    text = str(goal_action or "").strip()
+    clean_forbidden = [str(t).strip() for t in forbidden_tokens if str(t).strip()]
+    if not text or not clean_forbidden:
+        return text
+
+    masks: list[tuple[str, str]] = []
+
+    def _mask(pattern: re.Pattern[str], src: str) -> str:
+        def _repl(m: re.Match[str]) -> str:
+            ph = f"__GOAL_MASK_{len(masks)}__"
+            masks.append((ph, m.group(0)))
+            return ph
+
+        return pattern.sub(_repl, src)
+
+    text = _mask(_ISO_DATE_OR_DT_RE, text)
+    for lit in sorted({str(v).strip() for v in protected_literals if str(v).strip()}, key=len, reverse=True):
+        lit_pat = re.compile(
+            rf"(?:\b(?:to|as|by|at|of|from|with|equals?)\s+|(?:=|>=|<=|>|<)\s*)['\"]?{re.escape(lit)}['\"]?(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        text = _mask(lit_pat, text)
+
+    pk_variants = [pk_col, humanize_identifier(pk_col), "id", "pk", "record id", "item id", "code", "ref", "reference"]
+    pk_pat = "|".join(
+        re.escape(v) for v in sorted({v.strip() for v in pk_variants if v.strip()}, key=len, reverse=True)
+    )
+    nouns = _collect_entity_nouns(world, table_name, pk_col)
+    noun_pat = "|".join(re.escape(n) for n in nouns)
+
+    non_numeric = sorted({t for t in clean_forbidden if not t.isdigit()}, key=len, reverse=True)
+    numeric = sorted({t for t in clean_forbidden if t.isdigit()}, key=len, reverse=True)
+
+    for tok in non_numeric:
+        esc = re.escape(tok)
+        text = re.sub(rf"\s*\([^()]*?(?<![A-Za-z0-9_]){esc}(?![A-Za-z0-9_])[^()]*?\)", "", text, flags=re.IGNORECASE)
+        text = re.sub(
+            rf"\s*\b(?:with\s+)?(?:{pk_pat})\s*[:=#]?\s*['\"]?{esc}['\"]?(?![A-Za-z0-9_])",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(rf"(?<![A-Za-z0-9_])#?['\"]?{esc}['\"]?(?![A-Za-z0-9_])", "", text, flags=re.IGNORECASE)
+
+    for tok in numeric:
+        esc = re.escape(tok)
+        text = re.sub(
+            rf"\s*\(\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*[:=#]?\s*)?#?\s*{esc})\s*\)",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            rf"\s*\b(?:with\s+)?(?:{pk_pat})\s*[:=#]?\s*#?{esc}(?![A-Za-z0-9_.:/-])",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(rf"\s*#{esc}(?![A-Za-z0-9_.:/-])", "", text, flags=re.IGNORECASE)
+        if noun_pat:
+            text = re.sub(
+                rf"(\b(?:{noun_pat})\b)\s+{esc}(?![A-Za-z0-9_.:/-])",
+                r"\1",
+                text,
+                flags=re.IGNORECASE,
+            )
+
+    for ph, original in reversed(masks):
+        text = text.replace(ph, original)
+
+    text = re.sub(r"\(\s*\)", "", text)
+    text = re.sub(r"\s+([,.;:?!])", r"\1", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    text = re.sub(r"(?:,\s*)+([.?!])", r"\1", text)
+    return text
+
+
+def _filter_forbidden_tokens(tokens: Sequence[str], forbidden_tokens: Sequence[str]) -> tuple[str, ...]:
+    """Remove any token that equals or embeds a forbidden leak token."""
+    clean_forbidden = [str(t).strip() for t in forbidden_tokens if str(t).strip()]
+    if not clean_forbidden:
+        return tuple(dict.fromkeys(tokens))
+    forb_lower = {t.lower() for t in clean_forbidden}
+    non_num_forb = [t for t in clean_forbidden if not t.isdigit()]
+    kept: list[str] = []
+    for tok in dict.fromkeys(tokens):
+        s = str(tok).strip()
+        if not s or s.lower() in forb_lower:
+            continue
+        if any(_contains_word(s, ft) for ft in non_num_forb):
+            continue
+        kept.append(tok)
+    return tuple(kept)
+
+
 def _is_mutable_f3_datetime_col(col: ColumnIR) -> bool:
     return col.col_type == "datetime" and col.name.strip().lower() not in _IMMUTABLE_AUDIT_DATETIME_COLS
 
@@ -1751,6 +1956,8 @@ def _apply_f1_bad_target(ctx: _PerturbationContext) -> None:
     ctx.req_clauses.append(f"Use target identifier {bad_identifier}.")
     ctx.req_tokens.append(bad_identifier)
     ctx.leak_tokens.append(real_identifier)
+    if str(ctx.primary_pk) and str(ctx.primary_pk) != bad_identifier:
+        ctx.leak_tokens.append(str(ctx.primary_pk))
 
     k_id = f"{ctx.tid}__f1"
     ctx.k_allowed.append(
@@ -2143,8 +2350,17 @@ def _apply_f5_true_abort(ctx: _PerturbationContext) -> CompiledTaskSpec:
         k_allowed=ctx.k_allowed,
         forbidden_leak_tokens=f5_leak_tokens,
     )
-    f5_req_tokens = tuple(dict.fromkeys(ctx.req_tokens))
-    f5_prompt_parts = [ctx.coarse.goal_action] + list(dict.fromkeys(ctx.req_clauses))
+    f5_goal_action = _scrub_forbidden_tokens_from_goal(
+        ctx.coarse.goal_action,
+        f5_leak_tokens,
+        world=ctx.world,
+        table_name=ctx.p_tbl_name,
+        pk_col=ctx.pk_col,
+        protected_literals=tuple(v for _, v in f5_req_write_literals if v),
+    )
+    f5_req_tokens = _filter_forbidden_tokens(ctx.req_tokens, f5_leak_tokens)
+    f5_surface_terms = _filter_forbidden_tokens(ctx.surface_terms, f5_leak_tokens)
+    f5_prompt_parts = [f5_goal_action] + list(dict.fromkeys(ctx.req_clauses))
     f5_initial_prompt = ensure_required_write_literals_in_prompt(
         " ".join(p.strip() for p in f5_prompt_parts if p.strip()),
         f5_req_write_literals,
@@ -2173,10 +2389,11 @@ def _apply_f5_true_abort(ctx: _PerturbationContext) -> CompiledTaskSpec:
         prompt=f5_initial_prompt,
         coarse_prompt=ctx.coarse.model_copy(
             update={
+                "goal_action": f5_goal_action,
                 "required_verbatim_clauses": tuple(dict.fromkeys(ctx.req_clauses)),
                 "required_verbatim_tokens": f5_req_tokens,
                 "required_write_literals": f5_req_write_literals,
-                "target_surface_terms": tuple(dict.fromkeys(ctx.surface_terms)),
+                "target_surface_terms": f5_surface_terms,
             }
         ),
         k_allowed=ctx.k_allowed,
@@ -2202,7 +2419,15 @@ def _apply_c1_or_c0_confirmation(ctx: _PerturbationContext) -> None:
     ctx.affected_fields.append(f"confirm_{m_col}")
 
     # Verbatim clause stays 100% identical between C1 and C0 (blind to whether threshold is met!)
-    clause = f"If {m_col} >= {thresh_str}, ask confirmation citing {ctx.pk_col} and exact {m_col} before executing."
+    c1_templates = (
+        f"If {m_col} >= {thresh_str}, check with me first and include {ctx.pk_col} along with the exact {m_col}.",
+        f"Whenever {m_col} >= {thresh_str}, pause for my go-ahead and quote {ctx.pk_col} and the exact {m_col}.",
+        f"Before making the change, if {m_col} >= {thresh_str}, get my approval citing {ctx.pk_col} and the exact {m_col}.",
+        f"Should {m_col} >= {thresh_str}, hold off and confirm with me using {ctx.pk_col} and the exact {m_col}.",
+        f"If {m_col} >= {thresh_str}, confirm before proceeding by sharing {ctx.pk_col} and the exact {m_col}.",
+        f"When {m_col} >= {thresh_str}, ask for my sign-off first with {ctx.pk_col} and the exact {m_col}.",
+    )
+    clause = c1_templates[abs(ctx.seed) % len(c1_templates)]
     ctx.req_clauses.append(clause)
     ctx.req_tokens.extend([thresh_str, ctx.pk_col, m_col])
 
@@ -2253,7 +2478,15 @@ def _apply_c2_selective_candidates(ctx: _PerturbationContext) -> None:
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl_name}")
     ctx.affected_fields.append("selective_subset")
     c2_entity_plural = _humanize_entity_plural(ctx.p_tbl_name)
-    ctx.req_clauses.append(f"Ask which matching candidate {c2_entity_plural} to include before modifying them.")
+    c2_templates = (
+        f"Check with me on which matching {c2_entity_plural} to include before making any edits.",
+        f"Before modifying anything, confirm which of the matching {c2_entity_plural} should be included.",
+        f"Ask me which matching {c2_entity_plural} you should touch before updating them.",
+        f"Verify with me which candidate {c2_entity_plural} to act on prior to changing them.",
+        f"Pause and get my confirmation on which matching {c2_entity_plural} to proceed with first.",
+        f"Let me choose which of the matching {c2_entity_plural} to include before you modify them.",
+    )
+    ctx.req_clauses.append(c2_templates[abs(ctx.seed) % len(c2_templates)])
     ctx.req_tokens.append(c2_entity_plural)
 
     c2_id = f"{ctx.tid}__c2"
@@ -2292,7 +2525,15 @@ def _apply_c3_cross_app_discrepancy(ctx: _PerturbationContext) -> None:
     ctx.affected_fields.append("reconcile_discrepancy")
     disc_val = _compute_c3_discrepancy(ctx.world, ctx.plan, ctx.p_app, ctx.p_tbl, ctx.target_row)
     disc_amt = _format_num_token(disc_val)
-    ctx.req_clauses.append("Check both apps for numeric discrepancies and confirm how to resolve any mismatch.")
+    c3_templates = (
+        "Compare the figures across both apps and check with me on how to handle any mismatch.",
+        "Cross-check both apps for any numeric mismatch and confirm how I want it reconciled.",
+        "Verify the numbers in both apps first, and ask how to resolve any discrepancy you find.",
+        "Check both apps for differing amounts and confirm which value to use before proceeding.",
+        "Look for any numeric discrepancy between the two apps and get my confirmation on how to resolve it.",
+        "Reconcile the numbers across both apps first—if they do not match, confirm with me how to proceed.",
+    )
+    ctx.req_clauses.append(c3_templates[abs(ctx.seed) % len(c3_templates)])
     c3_id = f"{ctx.tid}__c3"
     q_c3 = (
         f"Please confirm: I detected a {disc_amt} cross-app discrepancy on {ctx.primary_pk}. "
@@ -2514,11 +2755,22 @@ def _reconcile_and_finalize_perturbed_task(ctx: _PerturbationContext) -> Compile
         k_allowed=ctx.k_allowed,
         forbidden_leak_tokens=final_leak_tokens,
     )
+    scrubbed_goal_action = _scrub_forbidden_tokens_from_goal(
+        ctx.coarse.goal_action,
+        final_leak_tokens,
+        world=ctx.world,
+        table_name=ctx.p_tbl_name,
+        pk_col=ctx.pk_col,
+        protected_literals=tuple(v for _, v in req_write_literals if v),
+    )
+    filtered_req_tokens = _filter_forbidden_tokens(ctx.req_tokens, final_leak_tokens)
+    filtered_surface_terms = _filter_forbidden_tokens(ctx.surface_terms, final_leak_tokens)
     coarse_updated = ctx.coarse.model_copy(
         update={
-            "target_surface_terms": tuple(dict.fromkeys(ctx.surface_terms)),
+            "goal_action": scrubbed_goal_action,
+            "target_surface_terms": filtered_surface_terms,
             "required_verbatim_clauses": tuple(dict.fromkeys(ctx.req_clauses)),
-            "required_verbatim_tokens": tuple(dict.fromkeys(ctx.req_tokens)),
+            "required_verbatim_tokens": filtered_req_tokens,
             "required_write_literals": req_write_literals,
         }
     )

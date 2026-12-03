@@ -47,6 +47,30 @@ _GROUPING_COLUMN_LOWER = frozenset(
     "wing folder tag queue bay section bucket currency unit method role level group grade timeframe "
     "shift severity team".split()
 )
+_CODE_LOC_TAGS: tuple[str, ...] = (
+    "NORTH",
+    "SOUTH",
+    "EAST",
+    "WEST",
+    "CORE",
+    "BAY",
+    "DOCK",
+    "WING",
+    "HUB",
+    "DECK",
+    "ANNEX",
+    "VAULT",
+    "LOFT",
+    "HALL",
+    "YARD",
+    "GATE",
+)
+_CODE_PREFIX_NUM_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*)([-_])(\d+)$")
+_CODE_PREFIX_LETNUM_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*)([-_])([A-Za-z]{1,2})(\d+)$")
+_CODE_PREFIX_LET_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*)([-_])([A-Za-z]{1,2})$")
+_CODE_ALNUM_SEP_WORD_RE = re.compile(r"^([A-Za-z]+)(\d+)([-_])([A-Za-z][A-Za-z0-9]*)$")
+_CODE_GENERIC_SEP_RE = re.compile(r"^([A-Za-z0-9]{1,10})([-_])([A-Za-z0-9]{1,10})$")
+_CODE_COMPACT_NUM_RE = re.compile(r"^([A-Za-z]{1,5})(\d+)$")
 
 
 @dataclass
@@ -70,6 +94,7 @@ class _TableExpandState:
     unique_set: set[str]
     unique_seen: dict[str, set[Any]]
     str_existing: dict[str, set[str]]
+    code_seed_vals: dict[str, tuple[str, ...]]
     grouping_pools: dict[str, list[str]]
     fk_parent_pools: dict[str, list[dict[str, Any]]]
     membership_queue: list[tuple[Any, Any]]
@@ -199,6 +224,103 @@ def _next_unique_path(base_path: str, existing_paths: set[str], idx: int) -> str
     cand_num = idx + 1
     while (cand := f"{stem}-{cand_num}{suffix}") in existing_paths:
         cand_num += 1
+    return cand
+
+
+def _is_code_col(col_name: str) -> bool:
+    """Return True for identifier/code columns such as ``bike_code``, ``zoneCode``, or ``code``."""
+    name = col_name.strip()
+    low = name.lower()
+    return low == "code" or low.endswith("_code") or (len(name) > 4 and name.endswith("Code"))
+
+
+def _synthesize_code_value(
+    seed_vals: tuple[str, ...],
+    existing_vals: set[str],
+    *,
+    col_name: str,
+    row_idx: int,
+    rng: random.Random,
+) -> str:
+    """Synthesize a unique short alphanumeric code matching the seed column's shape."""
+    clean_seeds = [s.strip() for s in seed_vals if s and s.strip() and " " not in s.strip() and "(" not in s]
+    sample = clean_seeds[row_idx % len(clean_seeds)] if clean_seeds else ""
+
+    if m := _CODE_PREFIX_NUM_RE.match(sample):
+        prefix, sep, digits = m.groups()
+        width = len(digits)
+        nums = [
+            int(sm.group(3)) for s in clean_seeds if (sm := _CODE_PREFIX_NUM_RE.match(s)) and sm.group(1) == prefix
+        ]
+        n = (max(nums) if nums else int(digits)) + 1
+        while (cand := f"{prefix}{sep}{n:0{width}d}").lower() in existing_vals:
+            n += 1
+        return cand
+
+    if m := _CODE_PREFIX_LETNUM_RE.match(sample):
+        prefix, sep, let_part, digits = m.groups()
+        width = len(digits)
+        is_upper = let_part.isupper()
+        for offset in range(1, 260):
+            letter = chr(ord("A") + ((ord(let_part[0].upper()) - ord("A") + offset + row_idx) % 26))
+            if not is_upper:
+                letter = letter.lower()
+            num = ((int(digits) + offset) % (10**width - 1)) + 1 if width <= 2 else int(digits) + offset
+            cand = f"{prefix}{sep}{letter}{num:0{width}d}"
+            if cand.lower() not in existing_vals:
+                return cand
+
+    if m := _CODE_PREFIX_LET_RE.match(sample):
+        prefix, sep, let_part = m.groups()
+        is_upper = let_part.isupper()
+        for offset in range(1, 27):
+            letter = chr(ord("A") + ((ord(let_part[0].upper()) - ord("A") + offset + row_idx) % 26))
+            if not is_upper:
+                letter = letter.lower()
+            cand = f"{prefix}{sep}{letter}"
+            if cand.lower() not in existing_vals:
+                return cand
+        for num in range(1, 100):
+            letter = chr(ord("A") + ((row_idx + num) % 26))
+            cand = f"{prefix}{sep}{letter if is_upper else letter.lower()}{num}"
+            if cand.lower() not in existing_vals:
+                return cand
+
+    if m := _CODE_ALNUM_SEP_WORD_RE.match(sample):
+        let_part, digits, sep, word_part = m.groups()
+        is_upper = word_part.isupper()
+        base_num = int(digits)
+        tags = (word_part.upper(), *_CODE_LOC_TAGS)
+        for offset in range(1, 128):
+            num = base_num + ((offset - 1) // len(tags)) + (1 if offset <= len(tags) else 0)
+            tag = tags[(row_idx + offset) % len(tags)]
+            cand = f"{let_part}{num}{sep}{tag if is_upper else tag.capitalize()}"
+            if cand.lower() not in existing_vals:
+                return cand
+
+    if m := _CODE_GENERIC_SEP_RE.match(sample):
+        head, sep, tail = m.groups()
+        is_upper = sample.upper() == sample
+        for offset in range(1, 200):
+            suf = f"{chr(ord('A') + ((row_idx + offset) % 26))}{(offset % 9) + 1}"
+            cand = f"{head}{sep}{suf if is_upper else suf.lower()}"
+            if cand.lower() not in existing_vals:
+                return cand
+
+    if m := _CODE_COMPACT_NUM_RE.match(sample):
+        prefix, digits = m.groups()
+        width = len(digits)
+        n = int(digits) + row_idx + 1
+        while (cand := f"{prefix}{n:0{width}d}").lower() in existing_vals:
+            n += 1
+        return cand
+
+    stem = re.sub(r"(_code|Code)$", "", col_name.strip())
+    alpha = re.sub(r"[^A-Za-z]", "", stem).upper()
+    prefix = alpha[:2] if len(alpha) >= 2 else "CD"
+    n = 100 + ((row_idx * 17 + rng.randint(1, 89)) % 899)
+    while (cand := f"{prefix}-{n:03d}").lower() in existing_vals:
+        n += 1
     return cand
 
 
@@ -451,6 +573,20 @@ def _populate_string_columns(state: _TableExpandState, row: dict[str, Any], row_
             email_cand = fake_email(chosen_person, state.email_domain, suffix=str(row_idx))
             state.str_existing.setdefault(col.name, set()).add(email_cand.lower())
             row[col.name] = email_cand
+        elif _is_code_col(col.name):
+            existing_vals = state.str_existing.setdefault(col.name, set())
+            seed_vals = state.code_seed_vals.get(col.name) or ((cur_val,) if cur_val else ())
+            new_code = _synthesize_code_value(
+                seed_vals,
+                existing_vals,
+                col_name=col.name,
+                row_idx=row_idx,
+                rng=state.rng,
+            )
+            existing_vals.add(new_code.lower())
+            if col.name in state.unique_set:
+                state.unique_seen.setdefault(col.name, set()).add(new_code)
+            row[col.name] = new_code
         elif col.name in state.unique_set:
             u_seen = state.unique_seen.setdefault(col.name, set())
             base_u = re.sub(r"-\d+$", "", cur_val or col.name).strip()
@@ -546,6 +682,13 @@ def _expand_single_table(
             c.name: {str(r.get(c.name, "")).strip().lower() for r in tbl.seed_rows if r.get(c.name) is not None}
             for c in tbl.columns
             if c.col_type == "str"
+        },
+        code_seed_vals={
+            c.name: tuple(
+                str(r[c.name]).strip() for r in orig_rows if isinstance(r.get(c.name), str) and str(r[c.name]).strip()
+            )
+            for c in tbl.columns
+            if c.col_type == "str" and _is_code_col(c.name)
         },
         grouping_pools=grouping_pools,
         fk_parent_pools=fk_parent_pools,

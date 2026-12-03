@@ -63,12 +63,13 @@ _FAILOVER_DETAIL_MARKERS: tuple[str, ...] = (
     "invalid_api_key",
     "payment required",
     "exceeded",
+    "overloaded",
 )
 
 
 def should_failover_http(status_code: int, detail: str = "") -> bool:
-    """Return True when an HTTP auth/billing/quota/rate-limit failure warrants provider failover."""
-    if int(status_code) in (401, 402, 403, 429):
+    """Return True when an HTTP auth/billing/quota/rate-limit/overload failure warrants provider failover."""
+    if int(status_code) in (401, 402, 403, 429, 529):
         return True
     low = (detail or "").lower()
     return any(marker in low for marker in _FAILOVER_DETAIL_MARKERS)

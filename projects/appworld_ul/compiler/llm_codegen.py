@@ -323,10 +323,88 @@ def generate_world_persona(seed: int, domain_hint: str = "") -> dict[str, Any]:
     }
 
 
-def normalize_world_lexicon(raw: Any) -> dict[str, Any]:
+_GENERIC_STATUS_QUALIFIERS: frozenset[str] = frozenset(
+    {
+        "queued",
+        "dispatched",
+        "draft",
+        "submitted",
+        "approved",
+        "rejected",
+        "open",
+        "closed",
+        "pending",
+        "active",
+        "inactive",
+        "cancelled",
+        "canceled",
+        "completed",
+        "in_progress",
+        "in progress",
+        "triaged",
+        "in_repair",
+        "in repair",
+        "planned",
+        "en_route",
+        "en route",
+        "logged",
+        "verified",
+        "resolved",
+        "scrapped",
+        "delivered",
+        "aborted",
+        "scheduled",
+        "passed",
+        "failed",
+    }
+)
+
+
+def _collect_world_status_terms(raw_world: Any) -> set[str]:
+    """Collect all StateMachineIR state names from a raw WorldIR dict for qualifier filtering."""
+    statuses: set[str] = set()
+    if not isinstance(raw_world, dict):
+        return statuses
+    for app in raw_world.get("apps") or ():
+        if not isinstance(app, dict):
+            continue
+        for sm in app.get("state_machines") or ():
+            if not isinstance(sm, dict):
+                continue
+            for key in ("states", "initial_states", "terminal_states"):
+                for st in sm.get(key) or ():
+                    if isinstance(st, str) and st.strip():
+                        statuses.add(st.strip().lower())
+            for tr in sm.get("transitions") or ():
+                if not isinstance(tr, dict):
+                    continue
+                for key in ("from_state", "to_state"):
+                    val = tr.get(key)
+                    if isinstance(val, str) and val.strip():
+                        statuses.add(val.strip().lower())
+    return statuses
+
+
+def _is_status_qualifier(text: str, blocked_statuses: frozenset[str]) -> bool:
+    norm_space = re.sub(r"[_\-\s]+", " ", text.strip().lower()).strip()
+    norm_snake = norm_space.replace(" ", "_")
+    if norm_space in blocked_statuses or norm_snake in blocked_statuses:
+        return True
+    return any(tok in blocked_statuses for tok in norm_space.split())
+
+
+def normalize_world_lexicon(raw: Any, *, forbidden_statuses: Sequence[str] | set[str] = ()) -> dict[str, Any]:
     """Sanitize and normalize optional ``world_lexicon`` output from Call 1 into a strict WorldLexiconIR dict."""
     if not isinstance(raw, dict):
         return {"record_titles": [], "row_modifiers": [], "qualifier_pairs": [], "missing_capabilities": []}
+
+    blocked_statuses = set(_GENERIC_STATUS_QUALIFIERS)
+    for st in forbidden_statuses:
+        clean_st = re.sub(r"[_\-\s]+", " ", str(st or "").strip().lower()).strip()
+        if clean_st:
+            blocked_statuses.add(clean_st)
+            blocked_statuses.add(clean_st.replace(" ", "_"))
+    blocked_frozen = frozenset(blocked_statuses)
 
     def _clean_list(items: Any, *, max_items: int, strip_parens: bool = False, snake: bool = False) -> list[str]:
         if not isinstance(items, (list, tuple)):
@@ -364,6 +442,8 @@ def normalize_world_lexicon(raw: Any) -> dict[str, Any]:
                 continue
             if not (is_safe_synthetic_text(a) and is_safe_synthetic_text(b)):
                 continue
+            if _is_status_qualifier(a, blocked_frozen) or _is_status_qualifier(b, blocked_frozen):
+                continue
             key = (a.lower(), b.lower())
             if key in seen_pairs or (key[1], key[0]) in seen_pairs:
                 continue
@@ -399,7 +479,10 @@ _WORLD_IR_SYSTEM_MSG = (
     "owner_profile (copy world_persona.owner_profile {name, email, handle, role, timezone}), response_dialect, error_dialect, api_messiness, page_size (int in [3,5,8,10]), "
     "naming_style ('snake_case'|'camelCase'), id_style ('prefixed'|'numeric'|'slug'), apps (3 compact AppIR items), "
     "world_lexicon ({record_titles: ~12 domain-authentic record titles, row_modifiers: ~10 domain-authentic branch/tier/location/shift modifiers, "
-    "qualifier_pairs: ~6 contrasting [a, b] 2-tuples for disambiguation, missing_capabilities: ~4 plausible domain-native snake_case missing capability verbs/prefixes}).\n"
+    "qualifier_pairs: ~6 contrasting [a, b] 2-tuples of entity/location/segment/shift qualifiers for disambiguation "
+    "(e.g. ['East Dock', 'West Dock'], ['Commercial', 'Residential'], ['Morning Crew', 'Night Crew']; "
+    "NEVER workflow or state-machine statuses like open/closed/pending/approved/completed/queued/dispatched), "
+    "missing_capabilities: ~4 plausible domain-native snake_case missing capability verbs/prefixes}).\n"
     "Exact AppIR fields: {name, description, domain_tags, requires_login (bool), tables (1-2 concise tables/app), state_machines, endpoints (<= 6 if 1 table, <= 8 if 2 tables)}.\n"
     "Exact ColumnIR: {name, col_type ('str'|'int'|'float'|'bool'|'datetime'|'enum'), nullable (bool), enum_values ([] unless enum; NEVER null), foreign_key (null or 'table.col'|'app.table.col'), default}.\n"
     "Exact TableIR: {name, primary_key, columns (5-7 concise columns), owner_column ('owner_email' MUST be in columns, or null), prose_columns ([] unless world_features.require_prose_embedded), prose_embedded_fields ([] unless world_features.require_prose_embedded), prose_target_column (null unless prose_columns non-empty), seed_rows (3 compact rows)}.\n"
@@ -658,7 +741,10 @@ def generate_world_ir(
             )
             raw_dict = extract_json_dict(raw_text)
             if "world_lexicon" in raw_dict:
-                raw_dict["world_lexicon"] = normalize_world_lexicon(raw_dict.get("world_lexicon"))
+                raw_dict["world_lexicon"] = normalize_world_lexicon(
+                    raw_dict.get("world_lexicon"),
+                    forbidden_statuses=_collect_world_status_terms(raw_dict),
+                )
             world_ir = WorldIR.model_validate(raw_dict)
             if funnel is not None:
                 funnel.worlds_schema_valid += 1
