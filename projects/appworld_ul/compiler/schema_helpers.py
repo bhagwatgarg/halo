@@ -250,7 +250,10 @@ SIBLING_SLUG_SUFFIXES: tuple[str, ...] = ("-east", "-north", "-west", "-south", 
 
 PERSON_LABEL_EXCLUDE_WORDS: frozenset[str] = frozenset(
     "email id code handle phone title subject memo department route item product org company "
-    "vendor account plan project policy service asset facility".split()
+    "vendor account plan project policy service asset facility variety brand dish recipe plant "
+    "strain song track album file folder venue hotel store shop pet course room tool model app "
+    "event trip task list group team city country zone station device sensor part material color "
+    "category tag tier package bundle".split()
 )
 
 PERSON_LABEL_INCLUDE_WORDS: frozenset[str] = frozenset(

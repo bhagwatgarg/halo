@@ -43,8 +43,11 @@ _CALL_A_SYSTEM_PROMPT = (
     "- batch_scope_mode: when 'unspecified_criteria' (or when implicit_filter_cue is present), refer to 'qualifying' or 'eligible' items without giving a count and NEVER say 'all', 'every', or 'recent'; when 'unspecified_recent', refer to 'recent' items without giving a count and NEVER say 'all' or 'every'.\n"
     "- confirm_if_metric_gte / confirm_before_selective_action / cross_app_discrepancy: obey confirmation_style!\n"
     "  * Always anchor confirm_if_metric_gte thresholds to the record's CURRENT/EXISTING value in the system, NEVER to a newly written value.\n"
+    "  * When confirm_if_metric_gte has batch_scope == true, express the threshold across ALL matching records (e.g., 'every matching pending handoff should still have fewer than 22 vials' / 'none of those pending handoffs should be 22 or above') and NEVER single out one record ID.\n"
     "  * When confirmation_style == 'implicit': for confirm_if_metric_gte, state the limit as a user belief / expectation about the current value (e.g., 'it should still be under <threshold>', 'expecting its current <metric> is still under <threshold>', 'pretty sure the current <metric> is still below <threshold>') — NEVER as a conditional skip clause like 'go ahead as long as...' or 'only if...'. For singular target ('update my pending <entity>') or cross-app goal, state it naturally WITHOUT writing 'check with me', 'confirm first', 'ask me before editing', or 'get my approval'.\n"
     "  * When confirmation_style == 'explicit': naturally include an explicit conditional check-before-editing approval rule asking the assistant to check/confirm with you BEFORE mutating (for confirm_before_selective_action, NEVER mention an exact record ID).\n"
+    "- missing_supervisor_choice: ask naturally to use a saved address or payment card on file WITHOUT naming which specific saved address ('Home'/'Work') or card brand/digits to pick.\n"
+    "- interaction_plan: if provided, obey turn_1_visible strictly and NEVER hint at or reveal anything listed in gated_later_rounds_hidden.\n"
     "- cross_app_discrepancy / missing_capability_request / relocated_scope:\n"
     "  * cross_app_discrepancy: mention both apps naturally when referencing the reconciliation or action.\n"
     "  * missing_capability_request: ask naturally for the requested capability to be run or enabled alongside the main request with zero hedging ('if supported') — NEVER say 'there is no built-in...' or 'so just do the updates'.\n"
@@ -106,10 +109,18 @@ def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]
             if str(it["value"]).lower() not in " ".join(parts).lower():
                 parts.append(f"Use {it['value']}.")
         elif k == "confirm_if_metric_gte":
-            if it.get("confirmation_style") == "implicit":
+            if it.get("batch_scope"):
+                if it.get("confirmation_style") == "implicit":
+                    parts.append(f"Every matching record should still have {it['metric']} under {it['threshold']}.")
+                else:
+                    parts.append(f"If any matching record has {it['metric']} at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
+            elif it.get("confirmation_style") == "implicit":
                 parts.append(f"Its current {it['metric']} should still be under {it['threshold']}.")
             else:
                 parts.append(f"If its current {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
+        elif k == "missing_supervisor_choice":
+            noun = "saved address" if it.get("choice_kind") == "address" else "saved payment card"
+            parts.append(f"Use one of my {noun}s on file for {it['field']}.")
         elif k == "confirm_before_selective_action":
             if it.get("confirmation_style") == "implicit":
                 parts.append(f"Update my matching {it.get('surface_term') or it['entity_plural']}.")
@@ -150,9 +161,11 @@ def author_turn1_prompt(
     fix_guidance: Sequence[str] = (),
     previous_draft: str | None = None,
     temperature: float | None = None,
+    interaction_plan: dict[str, Any] | None = None,
 ) -> str:
     """Call A: generate a natural, persona-aligned Turn-1 message strictly blind to hidden ``K``."""
-    pctx = persona.persona_context_dict() if persona is not None else dict(coarse.persona_context or {})
+    base_pctx = dict(coarse.persona_context or {})
+    pctx = {**base_pctx, **persona.persona_context_dict()} if persona is not None else base_pctx
     intents, writes = _humanize_intents(coarse, pctx)
     if client is None:
         return _deterministic_prompt(coarse, intents, writes, pctx)
@@ -171,6 +184,7 @@ def author_turn1_prompt(
         "has_confirmation_gate": coarse.confirmation_mode != "none",
         "batch_scope_mode": coarse.batch_scope_mode,
         "constraint_intents": intents,
+        **({"interaction_plan": interaction_plan} if interaction_plan else {}),
         "persona_context": {
             k: pctx[k]
             for k in ("owner_name", "occupation", "setting_kind", "city", "patience_and_tone", "disclosure", "writing_noise")
@@ -216,7 +230,10 @@ def author_hidden_knowledge(
 ) -> CompiledTaskSpec:
     """Call B: format K_allowed/K_prohibited in persona voice and attach ``drip_hints`` when ``disclosure=='drip_half_info'``."""
     backstory = task.world_ir.persona_card.backstory if task.world_ir and task.world_ir.persona_card else ""
-    pctx = persona.persona_context_dict(backstory=backstory) if persona is not None else dict(task.coarse_prompt.persona_context or {})
+    base_pctx = dict(task.coarse_prompt.persona_context or {})
+    pctx = {**base_pctx, **persona.persona_context_dict(backstory=backstory)} if persona is not None else base_pctx
+    if task.task_plan_ir.app_topology and "app_topology" not in pctx:
+        pctx["app_topology"] = task.task_plan_ir.app_topology
     disclosure = str(pctx.get("disclosure") or "direct")
     all_items = [*task.k_allowed, *task.k_prohibited]
     drip_hints: dict[str, str] = {}
@@ -361,12 +378,37 @@ def author_and_gate_task(
         return None, list(pg0.failures)
 
     backstory = task.world_ir.persona_card.backstory if task.world_ir and task.world_ir.persona_card else ""
-    pctx = persona.persona_context_dict(backstory=backstory) if persona is not None else dict(task.coarse_prompt.persona_context or {})
+    base_pctx = dict(task.coarse_prompt.persona_context or {})
+    pctx = {**base_pctx, **persona.persona_context_dict(backstory=backstory)} if persona is not None else base_pctx
     cur = author_hidden_knowledge(task, llm_client, persona)
     if llm_client is not None and (task.k_allowed or task.k_prohibited):
         pg_b = run_proof_gate(cur)
         if not pg_b.passed:
             cur = cur.model_copy(update={"k_allowed": task.k_allowed, "k_prohibited": task.k_prohibited})
+
+    by_id = {k.item_id: k.depends_on_id for k in cur.k_allowed}
+
+    def _chain_len(iid: str, seen: set[str]) -> int:
+        dep = by_id.get(iid)
+        if not dep or dep not in by_id or dep in seen:
+            return 1
+        return 1 + _chain_len(dep, seen | {iid})
+
+    target_rounds = min(3, max((_chain_len(k.item_id, set()) for k in cur.k_allowed), default=0))
+    gated_hidden = [
+        "later-round answers, fallback values, Plan-B siblings, and whether conditional confirmations trigger"
+    ]
+    if target_rounds >= 2:
+        gated_hidden.append("do NOT hint at multi-step follow-ups, retries, or later-round choices in Turn 1")
+    interaction_plan: dict[str, Any] = {
+        "target_rounds": target_rounds,
+        "turn_1_visible": {
+            "entity_ref_mode": cur.coarse_prompt.entity_ref_mode,
+            "omitted_write_fields": [_humanize_omitted_field(f) for f in cur.coarse_prompt.omitted_write_fields],
+            "has_confirmation_gate": cur.coarse_prompt.confirmation_mode != "none",
+        },
+        "gated_later_rounds_hidden": gated_hidden,
+    }
 
     expected_checks = list((cur.perturbation.params or {}).get("expected_checks") or ())
     fix_hints: list[str] = []
@@ -381,6 +423,7 @@ def author_and_gate_task(
             fix_guidance=fix_hints,
             previous_draft=prev_draft,
             temperature=retry_temps[min(attempt, len(retry_temps) - 1)],
+            interaction_plan=interaction_plan,
         )
         cand = cur.model_copy(update={"prompt": prompt})
         gate1_errs = run_prompt_gate(cand)

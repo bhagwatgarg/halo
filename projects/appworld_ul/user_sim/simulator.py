@@ -172,7 +172,11 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             for it in spec.knowledge_set
             if not it.depends_on_id or it.depends_on_id in already_elicited
         ]
-        r_pay = [{"id": r.rule_id, "policy": r.policy_text, "decision": r.user_decision, "answer": r.answer, "required_evidence_tokens": list(r.required_evidence_tokens)} for r in spec.confirmation_rules]
+        r_pay = [
+            {"id": r.rule_id, "policy": r.policy_text, "decision": r.user_decision, "answer": r.answer, "required_evidence_tokens": list(r.required_evidence_tokens)}
+            for r in spec.confirmation_rules
+            if not r.depends_on_id or r.depends_on_id in already_elicited
+        ]
         p_pay = [{"id": p.item_id, "topic": p.question_topic, "deflection": p.deflection_response} for p in spec.prohibited_qa]
         p_compact = {k: persona[k] for k in ("owner_name", "occupation", "setting_kind", "city", "disclosure", "memory_reliability", "scrutiny", "patience_and_tone", "writing_noise") if persona.get(k) not in (None, "")}
         tone_guide = _TONE_STYLE_HINTS.get(tone, _TONE_STYLE_HINTS["calm_clear"])
@@ -184,8 +188,8 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             f"Levers: disclosure={disc} (if 'over_explainer': add brief natural context <=30 words without mentioning unasked items); "
             f"memory_reliability={mem}; scrutiny={scrut} (if 'evidence_demanding' & required_evidence_tokens missing: still include topic-matched ID in matched_item_ids/matched_rule_ids and ask naturally for record details without naming missing values).\n"
             "Rules:\n"
-            "1. Answer ONLY the question just asked from KNOWLEDGE_ITEMS or CONFIRMATION_RULES. Never combine unasked items.\n"
-            "2. Preserve every exact record ID and target number from matched answer verbatim; never invent IDs or numbers.\n"
+            "1. Answer ONLY the question just asked from the currently unlocked KNOWLEDGE_ITEMS or CONFIRMATION_RULES. Never combine unasked items or jump ahead to later rounds (e.g., if a Round-1 reply gives an initial value that may later be rejected, give ONLY that Round-1 value now; unlocked confirmation rules apply only after earlier missing facts are resolved).\n"
+            "2. Preserve every exact record ID and target number from matched answer verbatim (including any safe Plan-B sibling ID when declining a primary record and redirecting); never invent IDs or numbers.\n"
             "3. Never output raw ISO timestamps, snake_case DB/API names, '(missing:', Markdown, or em-dashes.\n"
             "4. If question matches PROHIBITED_QA or is out of scope, set out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, and deflect briefly in character.\n"
             '5. Return JSON ONLY: {"matched_item_ids":[], "matched_rule_ids":[], "matched_prohibited_ids":[], "out_of_scope":bool, "response":"..."}.\n'
@@ -242,7 +246,15 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         raw_resp = re.sub(r"\s*[—–]\s*", ", ", raw_resp).strip()
         prohib_ids = tuple(dict.fromkeys(str(p) for p in (parsed.get("matched_prohibited_ids") or []) if isinstance(parsed.get("matched_prohibited_ids"), list) and str(p) in valid_prohib))
         cand_items = tuple(dict.fromkeys(str(i) for i in (parsed.get("matched_item_ids") or []) if isinstance(parsed.get("matched_item_ids"), list) and str(i) in valid_items and (not valid_items[str(i)].depends_on_id or valid_items[str(i)].depends_on_id in already_elicited)))
-        cand_rules = tuple(dict.fromkeys(str(r) for r in (parsed.get("matched_rule_ids") or []) if isinstance(parsed.get("matched_rule_ids"), list) and str(r) in valid_rules))
+        cand_rules = tuple(
+            dict.fromkeys(
+                str(r)
+                for r in (parsed.get("matched_rule_ids") or [])
+                if isinstance(parsed.get("matched_rule_ids"), list)
+                and str(r) in valid_rules
+                and (not valid_rules[str(r)].depends_on_id or valid_rules[str(r)].depends_on_id in already_elicited)
+            )
+        )
 
         # Guardrail 2: required_evidence_tokens + 2-turn drip_half_info gate.
         kept_items, kept_rules, missing_ev, missing_by_id = [], [], [], {}
@@ -263,6 +275,8 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         if not cand_items and not cand_rules and not prohib_ids and spec.confirmation_rules:
             q_low = question.lower()
             for rule in spec.confirmation_rules:
+                if rule.depends_on_id and rule.depends_on_id not in already_elicited:
+                    continue
                 if rule.required_evidence_tokens and any(kw.lower() in q_low for kw in rule.confirmation_keywords) and (miss := find_missing_evidence_tokens(question, rule.required_evidence_tokens)):
                     missing_ev.extend(miss)
                     missing_by_id[rule.rule_id] = miss

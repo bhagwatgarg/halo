@@ -22,13 +22,25 @@ from projects.appworld_ul.datagen.personas import (
 )
 
 DEFAULT_SETTING_TARGETS: dict[str, float] = {"personal": 0.65, "work": 0.35}
+DEFAULT_APP_TOPOLOGY_TARGETS: dict[str, float] = {
+    "single_app_deep": 0.20,
+    "cross_app_read_act": 0.25,
+    "two_app_write": 0.30,
+    "three_app_chain": 0.25,
+}
+DEFAULT_INTERACTION_ROUNDS_TARGETS: dict[str, float] = {
+    "rounds_0": 0.20,
+    "rounds_1": 0.50,
+    "rounds_2": 0.25,
+    "rounds_3": 0.05,
+}
 DEFAULT_ACTION_KIND_TARGETS: dict[str, float] = {
-    "update": 0.35,
+    "update": 0.28,
     "state_transition": 0.20,
-    "create": 0.15,
+    "create": 0.17,
     "delete": 0.10,
-    "collection_membership": 0.10,
-    "blob_store": 0.10,
+    "collection_membership": 0.13,
+    "blob_store": 0.12,
 }
 DEFAULT_CATEGORY_TARGETS: dict[str, float] = {
     "underspecified": 0.25,
@@ -52,7 +64,7 @@ DEFAULT_ARCHETYPE_TARGETS: dict[str, float] = {
 }
 MULTI_APP_PERSONAL_TARGET = 0.35
 PERSONAL_MULTI_APP_WORLD_TARGET = 0.70
-SUPERVISOR_DETAILS_TARGET = 0.20
+SUPERVISOR_DETAILS_TARGET = 0.22
 
 
 def extract_task_action_kind(task: CompiledTaskSpec) -> str:
@@ -74,10 +86,60 @@ def task_uses_supervisor_details(task: CompiledTaskSpec) -> bool:
     pctx = task.coarse_prompt.persona_context or {}
     if pctx.get("uses_supervisor_details"):
         return True
+    if any(s.op == "read_supervisor" for s in task.task_plan_ir.steps):
+        return True
     oracle = "\n".join(task.oracle_code_turns)
     if "show_addresses" in oracle or "show_payment_cards" in oracle:
         return True
     return any(tok in oracle for tok in ("prof['phone_number']", 'prof["phone_number"]', "prof['birthday']", 'prof["birthday"]'))
+
+
+def extract_app_topology(task: CompiledTaskSpec) -> str:
+    """Return the canonical app topology for ``task`` (honoring ``task_plan_ir.app_topology`` when set)."""
+    if task.task_plan_ir.app_topology:
+        return str(task.task_plan_ir.app_topology)
+    steps = task.task_plan_ir.steps
+    mut_apps = {s.app for s in steps if s.op == "mutate" and s.app}
+    if not mut_apps and task.verifier.expected_db_diff:
+        mut_apps = {ft.split(".", 1)[0] for ft in task.verifier.expected_db_diff if "." in ft}
+    touched_domain_apps = {
+        s.app for s in steps if s.op in ("scan_all", "mutate", "aggregate") and s.app
+    }
+    has_sup = any(s.op == "read_supervisor" for s in steps) or task_uses_supervisor_details(task)
+    total_touched = len(touched_domain_apps) + (1 if has_sup else 0)
+    if (len(mut_apps) >= 2 and total_touched >= 3) or len(touched_domain_apps) >= 3:
+        return "three_app_chain"
+    if len(mut_apps) >= 2:
+        return "two_app_write"
+    if len(mut_apps) <= 1 and (total_touched >= 2 or len(task.task_plan_ir.primary_apps) >= 2):
+        return "cross_app_read_act"
+    return "single_app_deep"
+
+
+def extract_interaction_rounds(task: CompiledTaskSpec) -> str:
+    """Return ``rounds_0``..``rounds_3`` from the longest ``depends_on_id`` chain in ``task.k_allowed``."""
+    if not task.k_allowed:
+        return "rounds_0"
+    by_id = {k.item_id: k.depends_on_id for k in task.k_allowed}
+    memo: dict[str, int] = {}
+
+    def _depth(iid: str, seen: set[str]) -> int:
+        if iid in memo:
+            return memo[iid]
+        dep = by_id.get(iid)
+        if not dep or dep not in by_id or dep in seen:
+            memo[iid] = 1
+            return 1
+        d = 1 + _depth(dep, seen | {iid})
+        memo[iid] = d
+        return d
+
+    max_len = max((_depth(k.item_id, set()) for k in task.k_allowed), default=1)
+    if max_len >= 3:
+        return "rounds_3"
+    if max_len == 2:
+        return "rounds_2"
+    return "rounds_1"
 
 
 def task_is_multi_app_personal(task: CompiledTaskSpec) -> bool:
@@ -179,11 +241,25 @@ class DiversityBalancer:
             for k, v in (cfg.get("setting_mix") or DEFAULT_SETTING_TARGETS).items()
         }
         self.archetype_targets: dict[str, float] = dict(DEFAULT_ARCHETYPE_TARGETS)
-        self.action_kind_targets: dict[str, float] = dict(action_kind_targets or DEFAULT_ACTION_KIND_TARGETS)
+        self.action_kind_targets: dict[str, float] = {
+            str(k): float(v)
+            for k, v in (action_kind_targets or dg.get("action_kind_weights") or DEFAULT_ACTION_KIND_TARGETS).items()
+        }
         self.category_targets: dict[str, float] = {
             str(k): float(v)
             for k, v in (dg.get("category_quotas") or DEFAULT_CATEGORY_TARGETS).items()
         }
+        self.app_topology_targets: dict[str, float] = {
+            str(k): float(v)
+            for k, v in (dg.get("app_topology_weights") or DEFAULT_APP_TOPOLOGY_TARGETS).items()
+        }
+        self.interaction_rounds_targets: dict[str, float] = {
+            str(k): float(v)
+            for k, v in (dg.get("interaction_rounds_weights") or DEFAULT_INTERACTION_ROUNDS_TARGETS).items()
+        }
+        self.supervisor_details_target: float = float(
+            dg.get("supervisor_details_target", SUPERVISOR_DETAILS_TARGET)
+        )
 
         self._lock = threading.Lock()
         self._domain_cat_counts: Counter[str] = Counter()
@@ -192,6 +268,8 @@ class DiversityBalancer:
         self._archetype_counts: Counter[str] = Counter()
         self._action_kind_counts: Counter[str] = Counter()
         self._category_counts: Counter[str] = Counter()
+        self._app_topology_counts: Counter[str] = Counter()
+        self._interaction_rounds_counts: Counter[str] = Counter()
         self._total_tasks = 0
         self._multi_app_personal_tasks = 0
         self._supervisor_details_tasks = 0
@@ -229,6 +307,8 @@ class DiversityBalancer:
         dcat = str(pctx.get("domain_category") or (task.world_ir.domain_tags[0] if task.world_ir.domain_tags else "unknown"))
         setting = str(pctx.get("setting_kind") or task.world_ir.persona_card.setting_kind or "personal")
         action_kind = extract_task_action_kind(task)
+        app_topo = extract_app_topology(task)
+        int_rounds = extract_interaction_rounds(task)
         is_map = task_is_multi_app_personal(task)
         uses_sup = task_uses_supervisor_details(task)
         with self._lock:
@@ -239,6 +319,8 @@ class DiversityBalancer:
             if action_kind in self.action_kind_targets:
                 self._action_kind_counts[action_kind] += 1
             self._category_counts[task.category] += 1
+            self._app_topology_counts[app_topo] += 1
+            self._interaction_rounds_counts[int_rounds] += 1
             if is_map:
                 self._multi_app_personal_tasks += 1
             if uses_sup:
@@ -341,13 +423,76 @@ class DiversityBalancer:
             self._category_counts[pick] += 1
             return pick
 
+    def pick_app_topology(
+        self,
+        native_app_count: int,
+        has_cross_app_links: bool,
+        archetype: str,
+        seed: int,
+    ) -> str:
+        """Pick an eligible app topology by highest deficit relative to ``app_topology_targets``."""
+        elig: list[str] = ["single_app_deep"]
+        if native_app_count >= 2:
+            elig.append("cross_app_read_act")
+            if archetype != "W8_readonly_analytical_qa":
+                elig.append("two_app_write")
+        if native_app_count >= 3 and archetype != "W8_readonly_analytical_qa":
+            elig.append("three_app_chain")
+        # When cross-app links exist and single_app_deep is already over-represented, let deficit pick naturally.
+        _ = has_cross_app_links
+        with self._lock:
+            pick = _pick_highest_deficit(elig, self.app_topology_targets, self._app_topology_counts, seed)
+            self._app_topology_counts[pick] += 1
+            return pick
+
+    def needs_supervisor_details(self) -> bool:
+        """Return True if realized supervisor-detail share is below ``supervisor_details_target``."""
+        with self._lock:
+            if self._total_tasks == 0:
+                return self.supervisor_details_target > 0.0
+            return (self._supervisor_details_tasks / self._total_tasks) < self.supervisor_details_target
+
+    def pick_interaction_rounds(self, base_task: Any, seed: int) -> int:
+        """Pick an eligible interaction round depth (0, 1, 2, or 3) by highest deficit."""
+        is_readonly = bool(getattr(getattr(base_task, "verifier", None), "expect_zero_mutations", False))
+        tc = getattr(base_task, "target_context", None) or {}
+        if is_readonly:
+            plan = getattr(base_task, "task_plan_ir", None)
+            pk_col = str(tc.get("pk_col") or "")
+            steps = getattr(plan, "steps", ()) or ()
+            has_agg = any(
+                getattr(s, "op", "") == "aggregate"
+                and (
+                    bool(getattr(s, "endpoint", ""))
+                    or str((getattr(s, "params", None) or {}).get("mode") or "sum")
+                    in ("avg", "sum", "count", "top_k_list", "group_argmax", "group_argmin")
+                )
+                for s in steps
+            )
+            filters_pk = any(
+                getattr(s, "op", "") == "filter"
+                and pk_col
+                and pk_col in dict((getattr(s, "params", None) or {}).get("where") or {})
+                for s in steps
+            )
+            elig_rounds = [0] if (has_agg and not filters_pk) else [0, 1]
+        else:
+            is_batch = bool(tc.get("is_batch"))
+            is_pure_create = str(tc.get("mutate_ep_kind") or "") == "create" and not bool(tc.get("row_arg_map"))
+            elig_rounds = [0, 1, 2] if is_batch or is_pure_create else [0, 1, 2, 3]
+        elig_keys = [f"rounds_{r}" for r in elig_rounds]
+        with self._lock:
+            pick = _pick_highest_deficit(elig_keys, self.interaction_rounds_targets, self._interaction_rounds_counts, seed)
+            self._interaction_rounds_counts[pick] += 1
+            return int(pick.split("_", 1)[1])
+
     def should_include_supervisor_lookup(self, setting_kind: str, seed: int) -> bool:
-        """Return True when a personal task should exercise supervisor address/card/profile details."""
+        """Return True when a task should exercise supervisor address/card/profile details."""
         if setting_kind != "personal":
             return False
         with self._lock:
             share = (self._supervisor_details_tasks / self._total_tasks) if self._total_tasks > 0 else 0.0
-            if share < SUPERVISOR_DETAILS_TARGET:
+            if share < self.supervisor_details_target:
                 return (abs(seed) % 3) != 2  # ~67% lift until target share is reached
             return (abs(seed) % 5) == 0
 
@@ -366,6 +511,8 @@ class DiversityBalancer:
         arches: Counter[str] = Counter()
         actions: Counter[str] = Counter()
         cats: Counter[str] = Counter()
+        topos: Counter[str] = Counter()
+        rounds: Counter[str] = Counter()
         map_cnt = 0
         sup_cnt = 0
         mut_total = 0
@@ -378,6 +525,8 @@ class DiversityBalancer:
             settings[setting] += 1
             arches[t.archetype] += 1
             cats[t.category] += 1
+            topos[extract_app_topology(t)] += 1
+            rounds[extract_interaction_rounds(t)] += 1
             ak = extract_task_action_kind(t)
             if ak != "readonly":
                 actions[ak] += 1
@@ -387,20 +536,24 @@ class DiversityBalancer:
             if task_uses_supervisor_details(t):
                 sup_cnt += 1
 
+        sup_summary = {
+            "target_share": round(self.supervisor_details_target, 4),
+            "actual_count": sup_cnt,
+            "actual_share": round(sup_cnt / n, 4) if n > 0 else 0.0,
+        }
         return {
             "domain_category": _coverage_table(self.domain_targets, d_cats, n),
             "setting_kind": _coverage_table(self.setting_targets, settings, n),
             "archetype": _coverage_table(self.archetype_targets, arches, n),
             "mutate_action_kind": _coverage_table(self.action_kind_targets, actions, mut_total),
             "category": _coverage_table(self.category_targets, cats, n),
+            "app_topology": _coverage_table(self.app_topology_targets, topos, n),
+            "interaction_rounds": _coverage_table(self.interaction_rounds_targets, rounds, n),
             "multi_app_personal_share": {
                 "target_share": MULTI_APP_PERSONAL_TARGET,
                 "actual_count": map_cnt,
                 "actual_share": round(map_cnt / n, 4) if n > 0 else 0.0,
             },
-            "supervisor_details_share": {
-                "target_share": SUPERVISOR_DETAILS_TARGET,
-                "actual_count": sup_cnt,
-                "actual_share": round(sup_cnt / n, 4) if n > 0 else 0.0,
-            },
+            "supervisor_details_share": sup_summary,
+            "supervisor_details": sup_summary,
         }

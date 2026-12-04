@@ -115,9 +115,9 @@ presets:
 
 datagen:
   native_app_count:
-    1: 0.15
+    1: 0.10
     2: 0.25
-    3: 0.30
+    3: 0.35
     4: 0.20
     5: 0.10
   distractor_app_count:
@@ -130,6 +130,24 @@ datagen:
     readonly_qa: 0.20
     medium_multi_hop: 0.30
     hard_compositional: 0.35
+  app_topology_weights:
+    single_app_deep: 0.20
+    cross_app_read_act: 0.25
+    two_app_write: 0.30
+    three_app_chain: 0.25
+  supervisor_details_target: 0.22
+  interaction_rounds_weights:
+    rounds_0: 0.20
+    rounds_1: 0.50
+    rounds_2: 0.25
+    rounds_3: 0.05
+  action_kind_weights:
+    update: 0.28
+    state_transition: 0.20
+    create: 0.17
+    delete: 0.10
+    collection_membership: 0.13
+    blob_store: 0.12
   domain_category_weights:
     consumer_everyday: 0.35
     personal_finance_hobbies: 0.12

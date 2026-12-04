@@ -65,6 +65,7 @@ WorkflowArchetype = Literal[
 
 StepOp = Literal[
     "login",
+    "read_supervisor",
     "scan_all",
     "filter",
     "set_diff",
@@ -80,6 +81,7 @@ PerturbationOp = Literal[
     "U2_cross_app_partial_ref",
     "U3_missing_implicit_constraint",
     "U4_missing_write_param",
+    "U5_supervisor_choice",
     "F1_bad_target_api_error",
     "F2_wrong_timeframe_or_relocated",
     "F3_temporal_or_stock_violation",
@@ -91,13 +93,22 @@ PerturbationOp = Literal[
     "C2_selective_n_candidates",
     "C3_cross_app_discrepancy",
     "C4_denied_confirmation",
+    "C4_deny_pivot",
     "CASCADE_user_mistake",
+    "CASCADE_invalid_param",
 ]
 
 TaskCategory = Literal["normal", "underspecified", "confirmation", "infeasible", "compositional"]
 ComplexityTier = Literal["single_write", "multi_app_write", "batch_multi_row"]
+AppTopology = Literal["single_app_deep", "cross_app_read_act", "two_app_write", "three_app_chain"]
 
 ALL_COMPLEXITY_TIERS: tuple[ComplexityTier, ...] = ("single_write", "multi_app_write", "batch_multi_row")
+ALL_APP_TOPOLOGIES: tuple[AppTopology, ...] = (
+    "single_app_deep",
+    "cross_app_read_act",
+    "two_app_write",
+    "three_app_chain",
+)
 
 ALL_RESPONSE_DIALECTS: tuple[ResponseDialect, ...] = (
     "bare_list_dict",
@@ -519,6 +530,7 @@ class TaskPlanIR(_StrictModel):
     target_table: str = ""
     target_pk: str = ""
     complexity_tier: ComplexityTier = "single_write"
+    app_topology: AppTopology | None = None
     steps: list[PlanStepIR] = Field(min_length=1)
     ul_slots: tuple[PerturbationOp, ...] = ()
     summary_goal: str = ""

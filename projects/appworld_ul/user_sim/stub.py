@@ -111,6 +111,8 @@ class DeterministicMockUserBackend(UserSimulatorBackend):
 
         has_confirm = bool(_CONFIRM_INTENT_RE.search(cleaned))
         for rule in spec.confirmation_rules:
+            if rule.depends_on_id and rule.depends_on_id not in already_elicited:
+                continue
             if has_confirm and _kw_match(cleaned, q_tokens, _rule_keywords(rule), rule.match_patterns):
                 if rule.required_evidence_tokens and (miss := find_missing_evidence_tokens(cleaned, rule.required_evidence_tokens)):
                     missing_ev.extend(miss)

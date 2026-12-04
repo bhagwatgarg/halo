@@ -39,9 +39,11 @@ from projects.appworld_ul.datagen.perturb import (  # noqa: E402
     build_counterfactual_twins,
     sample_op_combos,
     sample_op_combos_for_category,
+    sample_op_combos_for_rounds,
 )
 from projects.appworld_ul.datagen.task_plan import (  # noqa: E402
     WorkflowCompileError,
+    discover_cross_app_links,
     generate_task_plan,
     sample_plan_specs,
 )
@@ -163,6 +165,7 @@ def _generate_one_world(
     )
     _inc("worlds_compiled")
     native_apps = [a for a in world_ir.apps if a.name not in set(borrowed)] or list(world_ir.apps)
+    has_cross_links = bool(discover_cross_app_links(world_ir, exclude_apps=borrowed, max_links=4))
     if balancer is not None:
         balancer.record_world(dom_cat, persona.setting_kind, len(native_apps))
     avail_action_kinds = list(
@@ -197,19 +200,33 @@ def _generate_one_world(
         inc_sup = bool(
             balancer is not None
             and arch != "W8_readonly_analytical_qa"
-            and balancer.should_include_supervisor_lookup(persona.setting_kind, s_seed)
+            and (
+                balancer.needs_supervisor_details()
+                or balancer.should_include_supervisor_lookup(persona.setting_kind, s_seed)
+            )
         )
+        picked_topo: Any = (
+            balancer.pick_app_topology(len(native_apps), has_cross_links, str(arch), s_seed)
+            if balancer is not None
+            else None
+        )
+        eff_tier = "multi_app_write" if picked_topo == "two_app_write" else tier
+        if picked_topo:
+            _inc(f"topology_attempted_{picked_topo}")
         base_task = generate_task_plan(
             plan_client,
             world_ir,
             archetype=arch,
-            complexity_tier=tier,
+            complexity_tier=eff_tier,
             seed=s_seed,
             exclude_apps=borrowed,
             preferred_action_kind=pref_action,
             include_supervisor_lookup=inc_sup,
+            app_topology=picked_topo,
         )
         _inc("task_plan_slots_compiled")
+        if picked_topo:
+            _inc(f"topology_compiled_{picked_topo}")
         if borrowed:
             base_task.world_ir = world_ir
         built: list[CompiledTaskSpec] = []
@@ -234,7 +251,14 @@ def _generate_one_world(
                 if balancer is not None
                 else sample_target_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
             )
-            candidates = sample_op_combos_for_category(base_task, t_cat, q_seed) + sample_op_combos(base_task, q_seed, mix_bucket=mix_bucket)
+            if balancer is not None:
+                target_rounds = balancer.pick_interaction_rounds(base_task, q_seed)
+                candidates = (
+                    sample_op_combos_for_rounds(base_task, target_rounds, q_seed, target_category=t_cat)
+                    + sample_op_combos_for_category(base_task, t_cat, q_seed)
+                )
+            else:
+                candidates = sample_op_combos_for_category(base_task, t_cat, q_seed) + sample_op_combos(base_task, q_seed, mix_bucket=mix_bucket)
             for op_i, ops in enumerate(candidates):
                 try:
                     cand = apply_perturbations(base_task, ops, seed=q_seed + op_i * 7)
@@ -283,6 +307,8 @@ def _generate_one_world(
                 tasks.extend(fut.result())
             except (WorkflowCompileError, PerturbationConflictError):
                 continue
+            except BudgetExceededError:
+                break
 
     # Up to 2 sequential fallback TaskPlan slots on the already-compiled world if under target tasks_per_world.
     for fb_i in range(2):
@@ -298,6 +324,8 @@ def _generate_one_world(
             tasks.extend(_run_slot(len(plan_specs) + fb_i, fb_arch, fb_tier, fb_bucket, seed_override=fb_seed))
         except (WorkflowCompileError, PerturbationConflictError):
             continue
+        except BudgetExceededError:
+            break
 
     tasks = tasks[: args.tasks_per_world]
     if tasks:

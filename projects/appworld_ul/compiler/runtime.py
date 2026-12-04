@@ -509,7 +509,7 @@ def compiled_spec_to_perturbed_task_spec(spec: CompiledTaskSpec) -> PerturbedTas
     k_items, c_rules = [], []
     for kp in spec.k_allowed:
         if kp.is_confirmation:
-            c_rules.append(ConfirmationRule(rule_id=kp.item_id, app=kp.confirmation_app, endpoint_pattern=kp.confirmation_endpoint_pattern, policy_text=kp.question, confirmation_keywords=kp.match_keywords, user_decision=kp.user_decision, answer=kp.answer, match_patterns=kp.match_patterns, scope="disclosure" if spec.verifier.expect_zero_mutations else "mutation", required_evidence_tokens=kp.required_evidence_tokens))
+            c_rules.append(ConfirmationRule(rule_id=kp.item_id, app=kp.confirmation_app, endpoint_pattern=kp.confirmation_endpoint_pattern, policy_text=kp.question, confirmation_keywords=kp.match_keywords, user_decision=kp.user_decision, answer=kp.answer, match_patterns=kp.match_patterns, scope="disclosure" if spec.verifier.expect_zero_mutations else "mutation", required_evidence_tokens=kp.required_evidence_tokens, depends_on_id=kp.depends_on_id))
         else:
             k_items.append(KnowledgeItem(item_id=kp.item_id, question_topic=kp.question, answer=kp.answer, match_keywords=kp.match_keywords, match_patterns=kp.match_patterns, required_evidence_tokens=kp.required_evidence_tokens, depends_on_id=kp.depends_on_id))
     prohib = [ProhibitedQAItem(item_id=kp.item_id, question_topic=kp.question, deflection_response=kp.answer, match_keywords=kp.match_keywords, match_patterns=kp.match_patterns) for kp in spec.k_prohibited]

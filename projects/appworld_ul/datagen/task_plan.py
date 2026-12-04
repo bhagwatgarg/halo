@@ -16,6 +16,7 @@ from projects.appworld_ul.compiler.runtime import _build_supervisor_addresses, _
 from projects.appworld_ul.compiler.sandbox import _build_frozen_datetime_module
 from projects.appworld_ul.compiler.schema import (
     ALL_WORKFLOW_ARCHETYPES,
+    AppTopology,
     CoarsePromptSpec,
     ComplexityTier,
     EndpointIR,
@@ -26,7 +27,11 @@ from projects.appworld_ul.compiler.schema import (
     WorkflowArchetype,
     WorldIR,
 )
-from projects.appworld_ul.compiler.schema_helpers import humanize_identifier, is_person_label_col
+from projects.appworld_ul.compiler.schema_helpers import (
+    humanize_identifier,
+    is_person_label_col,
+    parse_foreign_key_ref,
+)
 from projects.appworld_ul.datagen.personas import sample_complexity_bucket
 from projects.appworld_ul.llm.client import ChatClient
 
@@ -40,36 +45,46 @@ _BATCH_GOAL_RE = re.compile(r"\b(?:all|every|each|batch|multiple|remaining|both|
 _PLAN_SYSTEM_PROMPT = (
     "You are TaskPlanner for AppWorld-UL. Output ONE valid JSON object matching TaskPlanIR.\n"
     "Fields: plan_id, archetype (exact requested), complexity_tier ('single_write'|'multi_app_write'|'batch_multi_row'), "
+    "app_topology (exact requested if provided: 'single_app_deep'|'cross_app_read_act'|'two_app_write'|'three_app_chain'), "
     "primary_apps (list[str]), target_table, target_pk (exact PK from sample_rows), ul_slots ([]), "
     "summary_goal (1 concise plain-English sentence naming concrete write values, zero snake_case/camelCase identifiers), steps (list[PlanStepIR]).\n"
-    "PlanStepIR: {step_id, op, app, endpoint, table, params, depends_on}.\n"
-    "Ops: login; scan_all(out_var,filter); filter(in_var,out_var,where,optional gt/lt/gte/lte/after_now_col/before_now_col/sort_by/limit); "
-    "set_diff(out_var,left_var,right_var,left_key,right_key); "
-    "aggregate(out_var,in_var,mode:'count'|'sum'|'avg'|'min'|'max'|'reconcile_diff'|'top_k_list'|'group_argmax'|'group_argmin',"
-    "field,sort_by,limit,descending,group_by,metric_field,return_rows,other_var,other_field); "
-    "parse_prose(in_var,out_var,prose_column,patterns); mutate(in_var,row_arg_map,static_args,out_var); complete(answer:null|'$var:v'|'$len:v',status:'success').\n"
+    "PlanStepIR: {step_id, op, app, endpoint, table, params, depends_on}. IMPORTANT: put ALL step arguments (out_var, in_var, where, join_var, left_key, right_key, static_args, row_arg_map, var_arg_map, mode, field, answer, status, single) INSIDE params:{}, NEVER at top level!\n"
+    "Ops: login; read_supervisor(params:{endpoint:'show_addresses'|'show_payment_cards'|'show_profile',where,single:true,pick_index,out_var}); "
+    "scan_all(params:{out_var,filter}); filter(params:{in_var,out_var,where,optional join_var/left_key/right_key/gt/lt/gte/lte/after_now_col/before_now_col/sort_by/limit}); "
+    "set_diff(params:{out_var,left_var,right_var,left_key,right_key}); "
+    "aggregate(params:{out_var,in_var,mode:'count'|'sum'|'avg'|'min'|'max'|'reconcile_diff'|'top_k_list'|'group_argmax'|'group_argmin',"
+    "field,sort_by,limit,descending,group_by,metric_field,return_rows,other_var,other_field}); "
+    "parse_prose(params:{in_var,out_var,prose_column,patterns}); mutate(params:{in_var,row_arg_map,var_arg_map,static_args,out_var}); complete(params:{answer:null|'$var:v'|'$len:v',status:'success'}).\n"
+    "Compact examples:\n"
+    "- Scan: {step_id:'s1',op:'scan_all',app:'orders',endpoint:'list_orders',table:'orders',params:{out_var:'orders'}}\n"
+    "- Cross-app join: {step_id:'s3',op:'filter',params:{in_var:'orders',join_var:'sub_paused',left_key:'merchant_id',right_key:'merchant_id',out_var:'matched'}}\n"
+    "- Supervisor lookup: {step_id:'s0',op:'read_supervisor',endpoint:'show_addresses',params:{where:{name:'Work'},single:true,out_var:'work_addr'}} -> mutate(params:{...,var_arg_map:{'shipping_address':'work_addr.street_address'}})\n"
+    "- Cross-app scalar: {step_id:'s2',op:'aggregate',params:{in_var:'a_rows',mode:'sum',field:'amount',out_var:'tot'}} -> mutate(params:{...,var_arg_map:{'amount':'tot'}})\n"
     "Rules:\n"
     "1. Never mutate all rows of a table (keep >=1 mutable sibling untouched). Never use ask_user.\n"
     "2. If a mutate step affects >1 row, summary_goal MUST specify the batch criteria (e.g. 'all pending ...'); for single_write, filter to exactly 1 row.\n"
-    "3. For update steps, static_args MUST change at least one field to a NEW value different from the target row's existing seed value (no no-op writes).\n"
-    "4. In multi-app plans, NEVER say 'its active <entity>' unless a foreign_key links table 1 to table 2; name each target record's actual lookup identifier explicitly.\n"
+    "3. For update steps, static_args (or var_arg_map/row_arg_map) MUST change at least one field to a NEW value different from the target row's existing seed value (no no-op writes).\n"
+    "4. In multi-app plans, prefer verified pairs from world_summary.cross_app_links for joins; NEVER say 'its active <entity>' unless a foreign_key links table 1 to table 2; name each target record's actual lookup identifier explicitly.\n"
     "5. For state_transition, filter ONLY rows matching from_state and include action_name in static_args.\n"
     "6. For W8_readonly_analytical_qa, emit ZERO mutate steps, bind ONE final scalar/string aggregate output directly into complete(answer='$var:<out_var>') (NEVER a list or scan_all dict!), "
     "and write a concrete summary_goal naming the exact metric/ranking/grouping (e.g. 'List the top 3 highest-fee charter bookings by boat name', 'Find the average fee of confirmed bookings', or 'Count pending bookings for ...'; NEVER vague 'Answer an analytical question'). "
     "Use diverse modes: 'top_k_list', 'group_argmax'/'group_argmin', 'avg'/'min'/'max'/'sum' — NOT just counts!\n"
-    "7. For multi_app_write, emit 2 mutate steps across 2 distinct apps/tables with non-empty diffs.\n"
+    "7. Obey app_topology when provided:\n"
+    "   * single_app_deep: focus on 1 core app.\n"
+    "   * cross_app_read_act: read/join from >=2 distinct apps (or >=1 domain app + read_supervisor), then execute 1 mutate (or read-only QA).\n"
+    "   * two_app_write: execute SQLite-verified mutations across 2 DISTINCT apps with reconciled/linked records (2 distinct apps in expected_db_diff).\n"
+    "   * three_app_chain: touch >=3 distinct apps across steps in a real causal chain (e.g. scan App A -> join/verify App B -> mutate App C, OR scan App A -> mutate App B & App C; read_supervisor may act as 1 helper app alongside >=2 domain apps).\n"
     "8. For batch_multi_row, multi_app_write, or W6_container_lifecycle, prefer derived create/blob_store/collection_membership batch transforms "
     "using row_arg_map and aggregate(mode='group_argmax', return_rows=True) to feed per-group winning rows into downstream mutate steps.\n"
     "9. For W7_prose_extraction_action, ALWAYS scan a table with prose_embedded_fields, run parse_prose, and pass an extracted field into mutate (set target_pk to an actual row PK value, not a column name). "
     "IMPORTANT: seed_rows['body'] ALREADY embeds that row's existing prose_embedded_field value, so NEVER write an extracted prose_embedded_field back into the SAME column on the SAME row (that produces a 0-byte no-op!). "
-    "Instead, write the extracted value to a DIFFERENT writable column or a DIFFERENT target row/table, OR include an additional real change in static_args so the DB diff is always non-empty. "
-    "Example: scan_all(out_var:'notes') -> parse_prose(in_var:'notes',out_var:'parsed',prose_column:'body',patterns:{'ref_code':'([A-Z]+-\\d+)'}) -> filter(in_var:'parsed',out_var:'picked',where:{pk:'ROW_1'}) -> mutate(in_var:'picked',row_arg_map:{pk:pk,'other_writable_col':'ref_code'},static_args:{}) -> complete(answer:null).\n"
+    "Instead, write the extracted value to a DIFFERENT writable column or a DIFFERENT target row/table, OR include an additional real change in static_args so the DB diff is always non-empty.\n"
     "10. When preferred_action_kind is provided and an endpoint of that kind exists, use it for the primary mutate step! "
-    "For 'create' endpoints, supply required_fields in static_args/row_arg_map (NO in_var, NO primary_key in static_args unless writable). "
+    "For 'create' endpoints, supply required_fields in static_args/row_arg_map/var_arg_map (NO in_var, NO primary_key in static_args unless writable). "
     "Canonical create example: scan_all(out_var:'rows') -> filter(in_var:'rows',out_var:'picked',where:{...}) -> mutate(endpoint:'create_*',in_var:null,static_args:{...},row_arg_map:{}) -> complete(answer:null). "
     "Canonical collection_membership example: scan_all(endpoint:'list_*',params:{filter:{container_fk:'ID'}},out_var:'links') -> filter(in_var:'links',out_var:'picked',where:{...}) -> mutate(endpoint:'add_*'|'remove_*',static_args:{container_fk:'ID',member_fk:'M_ID'}) -> complete(answer:null). "
     "For 'delete' endpoints, pass the target row's primary key via row_arg_map. "
-    "When supervisor_details is provided, you may reference a concrete owner address/payment-card/phone field from apis.supervisor in a note, order, or billing write."
+    "When supervisor_preview is provided, use read_supervisor(endpoint='show_addresses'|'show_payment_cards'|'show_profile', single=True) and pass a real field via var_arg_map into a mutate step."
 )
 
 
@@ -167,6 +182,19 @@ def _repl_preamble(world_ir: WorldIR, apps_to_login: list[str]) -> str:
         "        try: return typ(float(s)) if typ is int else typ(s)",
         "        except ValueError: return val",
         "    return val",
+        "def _resolve_var_expr(expr):",
+        "    if '.' in expr:",
+        "        vn, fn = expr.split('.', 1)",
+        "        v = vars_[vn]",
+        "        if isinstance(v, list):",
+        "            if not v: raise ValueError('Empty list for var_arg_map: ' + expr)",
+        "            v = v[0]",
+        "        if isinstance(v, dict):",
+        "            if fn in v: return v[fn]",
+        "            alias = {'label': 'name', 'brand': 'card_name', 'street': 'street_address'}.get(fn)",
+        "            if alias and alias in v: return v[alias]",
+        "        return v[fn]",
+        "    return vars_[expr]",
         "vars_ = {}",
     ])
     return "\n".join(lines)
@@ -177,6 +205,27 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
     if op == "login":
         return []
     out_v = p.get("out_var", step.step_id)
+    if op == "read_supervisor":
+        sup_ep = str(step.endpoint or p.get("endpoint") or "show_addresses").strip()
+        if sup_ep not in ("show_addresses", "show_payment_cards", "show_profile"):
+            raise WorkflowCompileError(f"Unsupported read_supervisor endpoint {sup_ep!r}.")
+        if sup_ep == "show_profile":
+            return [f"vars_[{out_v!r}] = apis.supervisor.show_profile()"]
+        lines = [f"_sup = list(apis.supervisor.{sup_ep}())"]
+        if p.get("where"):
+            alias_map = {"label": "name", "brand": "card_name", "street": "street_address"}
+            norm_where = {alias_map.get(str(k), str(k)): v for k, v in dict(p["where"]).items()}
+            lines.append(
+                f"_sup = [r for r in _sup if all(str(r.get(k, '')).strip().lower() == str(v).strip().lower() for k, v in {norm_where!r}.items())]"
+            )
+        if p.get("pick_index") is not None:
+            idx = int(p["pick_index"])
+            lines.extend([f"if len(_sup) <= {idx}: raise ValueError('read_supervisor {sup_ep} index {idx} out of range')", f"vars_[{out_v!r}] = _sup[{idx}]"])
+        elif bool(p.get("single", False)):
+            lines.extend([f"if not _sup: raise ValueError('read_supervisor {sup_ep} matched zero entries')", f"vars_[{out_v!r}] = _sup[0]"])
+        else:
+            lines.append(f"vars_[{out_v!r}] = _sup")
+        return lines
     if op == "scan_all":
         ep = _find_ep(world_ir, step.app, step.endpoint)
         if ep.kind == "get_by_id":
@@ -191,8 +240,15 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
                 raise WorkflowCompileError("scan_all on collection_membership 'list' requires container_fk filter.")
             return [f"vars_[{out_v!r}] = _unwrap_list(apis.{step.app}.{step.endpoint}(**_ak({step.app!r}), **{fkw!r}))[0]"]
         if ep.kind == "blob_store" and ep.blob_spec and ep.blob_spec.action == "list_path":
-            return [f"vars_[{out_v!r}] = _unwrap_list(apis.{step.app}.{step.endpoint}(**_ak({step.app!r}), **{fkw!r}))[0]"]
-        return [f"vars_[{out_v!r}] = _scan_all({step.app!r}, {step.endpoint!r}, **{fkw!r})"]
+            scan_line = f"vars_[{out_v!r}] = _unwrap_list(apis.{step.app}.{step.endpoint}(**_ak({step.app!r}), **{fkw!r}))[0]"
+        else:
+            scan_line = f"vars_[{out_v!r}] = _scan_all({step.app!r}, {step.endpoint!r}, **{fkw!r})"
+        out_lines = [scan_line]
+        if "out_var" not in p:
+            out_lines.append(f"vars_[{f'{step.step_id}_rows'!r}] = vars_[{out_v!r}]")
+            if step.table:
+                out_lines.append(f"vars_.setdefault({step.table!r}, vars_[{out_v!r}])")
+        return out_lines
     if op == "filter":
         lines = [f"_src = list(vars_[{p['in_var']!r}])"]
         if p.get("join_var") and p.get("left_key") and p.get("right_key"):
@@ -273,10 +329,16 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
                 ct = col_types.get(ea)
                 val_expr = f"_coerce_num(_r[{rc!r}], int)" if ct == "int" else (f"_coerce_num(_r[{rc!r}], float)" if ct == "float" else f"_r[{rc!r}]")
                 lines.append(f"    _kw[{ea!r}] = {val_expr}")
-            lines.extend(f"    _kw[{ea!r}] = vars_[{ve!r}]" for ea, ve in vm.items())
+            for ea, ve in vm.items():
+                ct = col_types.get(ea)
+                v_expr = f"_coerce_num(_resolve_var_expr({ve!r}), int)" if ct == "int" else (f"_coerce_num(_resolve_var_expr({ve!r}), float)" if ct == "float" else f"_resolve_var_expr({ve!r})")
+                lines.append(f"    _kw[{ea!r}] = {v_expr}")
             return [*lines, f"    _m_out.append(_unwrap_obj(apis.{step.app}.{step.endpoint}(**_kw)))", f"vars_[{out_v!r}] = _m_out"]
         lines = [f"_kw = {{**_ak({step.app!r}), **{sa!r}}}"]
-        lines.extend(f"_kw[{ea!r}] = vars_[{ve!r}]" for ea, ve in vm.items())
+        for ea, ve in vm.items():
+            ct = col_types.get(ea)
+            v_expr = f"_coerce_num(_resolve_var_expr({ve!r}), int)" if ct == "int" else (f"_coerce_num(_resolve_var_expr({ve!r}), float)" if ct == "float" else f"_resolve_var_expr({ve!r})")
+            lines.append(f"_kw[{ea!r}] = {v_expr}")
         return [*lines, f"vars_[{out_v!r}] = _unwrap_obj(apis.{step.app}.{step.endpoint}(**_kw))"]
     if op == "complete":
         ans, st = p.get("answer"), p.get("status", "success")
@@ -405,11 +467,17 @@ def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> dict[str, t
     ep_tbl = {(a.name, e.name): e.table for a in world_ir.apps for e in a.endpoints if e.table}
     for s in plan.steps:
         p = s.params or {}
-        referenced.update(p[k] for k in ("in_var", "left_var", "right_var", "other_var") if isinstance(p.get(k), str) and p[k])
+        referenced.update(p[k] for k in ("in_var", "join_var", "left_var", "right_var", "other_var") if isinstance(p.get(k), str) and p[k])
+        for ve in (p.get("var_arg_map") or {}).values():
+            if isinstance(ve, str) and ve:
+                referenced.add(ve.split(".", 1)[0])
         if isinstance(p.get("answer"), str) and p["answer"].startswith("$") and ":" in p["answer"]:
             referenced.add(p["answer"].split(":", 1)[1])
         ov, tn = str(p.get("out_var") or s.step_id), s.table or ep_tbl.get((s.app, s.endpoint), "")
-        if s.op == "scan_all" and s.app and tn:
+        if s.op == "read_supervisor":
+            sup_ep = str(s.endpoint or p.get("endpoint") or "show_addresses").strip()
+            var_source[ov] = ("supervisor", sup_ep)
+        elif s.op == "scan_all" and s.app and tn:
             var_source[ov] = (s.app, tn)
         elif s.op in ("filter", "parse_prose") or (s.op == "aggregate" and bool(p.get("return_rows"))):
             if src := var_source.get(str(p.get("in_var", ""))):
@@ -483,6 +551,27 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     if plan.archetype == "W8_readonly_analytical_qa" and expected_diff:
         raise WorkflowCompileError("W8_readonly_analytical_qa must not mutate DB tables.")
 
+    # Enforce requested app_topology invariants when explicitly specified.
+    if plan.app_topology:
+        mut_apps = {ft.split(".", 1)[0] for ft in expected_diff if "." in ft}
+        touched_domain_apps = {s.app for s in plan.steps if s.op in ("scan_all", "mutate", "aggregate") and s.app}
+        has_sup_step = any(s.op == "read_supervisor" for s in plan.steps)
+        total_touched = len(touched_domain_apps) + (1 if has_sup_step else 0)
+        if plan.app_topology == "two_app_write" and len(mut_apps) < 2:
+            raise WorkflowCompileError(
+                f"app_topology='two_app_write' requires verified mutations in 2 distinct apps (got {sorted(mut_apps)})."
+            )
+        if plan.app_topology == "three_app_chain" and not (
+            len(touched_domain_apps) >= 3 or (len(touched_domain_apps) >= 2 and has_sup_step)
+        ):
+            raise WorkflowCompileError(
+                f"app_topology='three_app_chain' requires >=3 distinct apps in steps (or >=2 domain apps + read_supervisor); got domain_apps={sorted(touched_domain_apps)}, has_supervisor={has_sup_step}."
+            )
+        if plan.app_topology == "cross_app_read_act" and total_touched < 2:
+            raise WorkflowCompileError(
+                f"app_topology='cross_app_read_act' requires >=2 distinct apps touched (or >=1 domain app + read_supervisor); got {sorted(touched_domain_apps)}."
+            )
+
     # Bug 2 guards: reject batch-vs-singular mismatch AND no-op update writes.
     has_batch_ep = any(_find_ep(world_ir, ms.app, ms.endpoint).kind == "batch_from_collection" for ms in mut_steps)
     max_mut_per_tbl = max((len(pks) for pks in expected_diff.values()), default=0)
@@ -495,7 +584,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         ft = f"{ms.app}.{ep.table}" if ep.table else ""
         tbl_diff = expected_diff.get(ft, {}) if ft else {}
         if ep.kind == "update" and ep.table and (sa := ms.params.get("static_args")):
-            if not tbl_diff or not any(k in row_d for row_d in tbl_diff.values() for k in sa):
+            if not tbl_diff or not any(k in row_d for row_d in tbl_diff.values() for k in {*sa.keys(), *(ms.params.get("var_arg_map") or {}).keys()}):
                 raise WorkflowCompileError(f"Update step {ms.step_id!r} on {ft} is a no-op (static_args already match seed values).")
         elif ep.kind == "state_transition" and ep.table:
             app_i = next(a for a in world_ir.apps if a.name == ms.app)
@@ -600,6 +689,16 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     else:
         blanket_turns = ("```python\napis.supervisor.complete_task(status='success')\n```",)
 
+    sup_steps = [s for s in plan.steps if s.op == "read_supervisor"]
+    uses_sup_details = any(
+        str(s.endpoint or (s.params or {}).get("endpoint") or "show_addresses") in ("show_addresses", "show_payment_cards")
+        for s in sup_steps
+    ) or any(
+        isinstance(ve, str) and any(tok in ve for tok in ("phone_number", "birthday"))
+        for s in plan.steps
+        if s.op == "mutate"
+        for ve in ((s.params or {}).get("var_arg_map") or {}).values()
+    )
     m_ep_accepted = sorted(
         set(m_ep_ir.required_fields) | set(m_ep_ir.optional_fields) | set(m_ep_ir.writable_fields)
     ) if m_ep_ir else []
@@ -610,25 +709,132 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         "mutate_ep_accepted_params": m_ep_accepted,
         "static_args": dict(mut_steps[-1].params.get("static_args", {})) if mut_steps else {},
         "row_arg_map": dict(mut_steps[-1].params.get("row_arg_map", {})) if mut_steps else {},
+        "var_arg_map": dict(mut_steps[-1].params.get("var_arg_map", {})) if mut_steps else {},
         "last_mutate_in_var": str(mut_steps[-1].params.get("in_var") or "") if mut_steps else "",
         "last_mutate_step_op": mut_steps[-1].op if mut_steps else "",
         "last_mutate_params": dict(mut_steps[-1].params) if mut_steps else {},
         "is_readonly": is_readonly, "is_batch": len(t_rows) > 1 or plan.complexity_tier == "batch_multi_row",
+        "uses_supervisor_details": uses_sup_details,
+        "supervisor_steps": [s.model_dump() for s in sup_steps],
         "preamble": preamble, "pre_mutate_lines": pre_m, "earlier_mutate_lines": earlier_m, "post_mutate_lines": post_m,
         "bound_secondary_pairs": bound_pairs, "var_rows": var_rows,
         "active_where": {k: v for s in plan.steps if s.op == "filter" for k, v in (s.params.get("where") or {}).items() if k != tbl_ir.primary_key},
     }
+    p_ctx = world_ir.persona_card.model_dump()
+    if uses_sup_details:
+        p_ctx["uses_supervisor_details"] = True
+    if plan.app_topology:
+        p_ctx["app_topology"] = plan.app_topology
     coarse = CoarsePromptSpec(
         task_id=f"{world_ir.world_id}__{plan.plan_id}", world_id=world_ir.world_id, archetype=plan.archetype,
         owner_name=world_ir.owner_profile.name, goal_action=plan.summary_goal or f"Complete the {humanize_identifier(plan.archetype)} task.",
         target_surface_terms=(primary_pk,) if primary_pk else (), required_write_literals=_extract_write_literals(world_ir, plan),
-        persona_context=world_ir.persona_card.model_dump(),
+        persona_context=p_ctx,
         natural_target_hints={"target_entity_kind": humanize_identifier(tbl_ir.name)},
     )
     return BaseCompiledTask(world_ir=world_ir, task_plan_ir=plan, verifier=verifier, coarse_prompt=coarse, oracle_code_turns=oracle_turns, blind_code_turns=blind_turns, blanket_mutate_code_turns=blanket_turns, target_context=tc)
 
 
-def _summarize_world(world_ir: WorldIR, *, exclude_apps: Sequence[str] = ()) -> dict[str, Any]:
+_GENERIC_JOIN_EXCLUDE = frozenset({"status", "state", "priority", "active", "enabled", "deleted", "created_at", "updated_at", "notes", "note", "body", "description"})
+
+
+def discover_cross_app_links(world_ir: WorldIR, *, exclude_apps: Sequence[str] = (), max_links: int = 8) -> list[dict[str, Any]]:
+    """Discover verified cross-app foreign keys and non-empty shared-value join columns across distinct apps."""
+    excl = set(exclude_apps)
+    apps = [a for a in world_ir.apps if a.name not in excl][:5]
+    links: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    tmap = {(a.name, t.name): t for a in apps for t in a.tables}
+
+    # 1. Explicit cross-app foreign_key references.
+    for a in apps:
+        for t in a.tables:
+            for c in t.columns:
+                if not c.foreign_key:
+                    continue
+                ta, tt, tc = parse_foreign_key_ref(c.foreign_key, a.name)
+                if ta == a.name or (ta, tt) not in tmap:
+                    continue
+                lhs, rhs = f"{a.name}.{t.name}.{c.name}", f"{ta}.{tt}.{tc}"
+                key = (min(lhs, rhs), max(lhs, rhs))
+                if key in seen:
+                    continue
+                s1 = {r.get(c.name) for r in t.seed_rows if r.get(c.name) not in (None, "")}
+                s2 = {r.get(tc) for r in tmap[(ta, tt)].seed_rows if r.get(tc) not in (None, "")}
+                shared = sorted((str(v) for v in (s1 & s2)), key=str)
+                if shared:
+                    seen.add(key)
+                    links.append({"left": lhs, "right": rhs, "kind": "fk", "sample_values": shared[:3]})
+                    if len(links) >= max_links:
+                        return links
+
+    # 2. Shared-value join columns across pairs of distinct apps.
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    for i, a1 in enumerate(apps):
+        for a2 in apps[i + 1 :]:
+            for t1 in a1.tables:
+                for c1 in t1.columns:
+                    if c1.col_type == "bool" or c1.name.lower() in _GENERIC_JOIN_EXCLUDE:
+                        continue
+                    s1 = {
+                        r.get(c1.name)
+                        for r in t1.seed_rows
+                        if r.get(c1.name) not in (None, "") and not isinstance(r.get(c1.name), bool)
+                    }
+                    if not s1:
+                        continue
+                    n1 = humanize_identifier(c1.name)
+                    for t2 in a2.tables:
+                        for c2 in t2.columns:
+                            if c2.col_type == "bool" or c2.name.lower() in _GENERIC_JOIN_EXCLUDE or c1.col_type != c2.col_type:
+                                continue
+                            lhs, rhs = f"{a1.name}.{t1.name}.{c1.name}", f"{a2.name}.{t2.name}.{c2.name}"
+                            key = (min(lhs, rhs), max(lhs, rhs))
+                            if key in seen:
+                                continue
+                            s2 = {
+                                r.get(c2.name)
+                                for r in t2.seed_rows
+                                if r.get(c2.name) not in (None, "") and not isinstance(r.get(c2.name), bool)
+                            }
+                            inter = s1 & s2
+                            if not inter:
+                                continue
+                            if c1.col_type == "str":
+                                inter = {v for v in inter if len(str(v).strip()) >= 3}
+                            if not inter:
+                                continue
+                            n2 = humanize_identifier(c2.name)
+                            same_name = n1 == n2 or c1.name.lower() == c2.name.lower()
+                            if not same_name and c1.col_type != "str":
+                                continue
+                            prio = 0 if same_name else 1
+                            seen.add(key)
+                            candidates.append(
+                                (
+                                    prio,
+                                    {
+                                        "left": lhs,
+                                        "right": rhs,
+                                        "kind": "shared_value",
+                                        "sample_values": sorted((str(v) for v in inter), key=str)[:3],
+                                    },
+                                )
+                            )
+    candidates.sort(key=lambda x: (x[0], x[1]["left"], x[1]["right"]))
+    for _, entry in candidates:
+        links.append(entry)
+        if len(links) >= max_links:
+            break
+    return links
+
+
+def _summarize_world(
+    world_ir: WorldIR,
+    *,
+    exclude_apps: Sequence[str] = (),
+    include_supervisor_preview: bool = False,
+) -> dict[str, Any]:
     excl = set(exclude_apps)
     apps_out = []
     for app in [a for a in world_ir.apps if a.name not in excl][:5]:
@@ -639,7 +845,19 @@ def _summarize_world(world_ir: WorldIR, *, exclude_apps: Sequence[str] = ()) -> 
             "endpoints": [{"name": e.name, "kind": e.kind, "table": e.table, "writable_fields": list(e.writable_fields), "required_fields": list(e.required_fields), "membership_spec": e.membership_spec.model_dump() if e.membership_spec else None, "blob_spec": e.blob_spec.model_dump() if e.blob_spec else None} for e in app.endpoints],
             "tables": [{"name": t.name, "primary_key": t.primary_key, "columns": [{"name": c.name, "col_type": c.col_type, "enum_values": list(c.enum_values), "foreign_key": c.foreign_key} for c in t.columns], "prose_columns": list(t.prose_columns), "prose_embedded_fields": list(t.prose_embedded_fields), "sample_rows": list(t.seed_rows[:2]) + list(t.seed_rows[ps : ps + 3])} for t in app.tables],
         })
-    return {"world_id": world_ir.world_id, "world_now": world_ir.world_now, "apps": apps_out}
+    out: dict[str, Any] = {
+        "world_id": world_ir.world_id,
+        "world_now": world_ir.world_now,
+        "apps": apps_out,
+        "cross_app_links": discover_cross_app_links(world_ir, exclude_apps=exclude_apps),
+    }
+    if include_supervisor_preview:
+        out["supervisor_preview"] = {
+            "owner_profile": world_ir.owner_profile.to_supervisor_dict(world_id=world_ir.world_id),
+            "show_addresses": _build_supervisor_addresses(world_ir),
+            "show_payment_cards": _build_supervisor_payment_cards(world_ir),
+        }
+    return out
 
 
 def sample_plan_specs(
@@ -714,15 +932,21 @@ def generate_task_plan(
     max_attempts: int = 3,
     preferred_action_kind: str | None = None,
     include_supervisor_lookup: bool = False,
+    app_topology: AppTopology | None = None,
 ) -> BaseCompiledTask:
     """Generate and compile a verified ``BaseCompiledTask`` via ``ChatClient`` with repair retries."""
-    summary, last_err = _summarize_world(world_ir, exclude_apps=exclude_apps), ""
+    summary = _summarize_world(
+        world_ir,
+        exclude_apps=exclude_apps,
+        include_supervisor_preview=include_supervisor_lookup,
+    )
+    last_err = ""
     sup_details: dict[str, Any] | None = None
     if include_supervisor_lookup:
         sup_details = {
             "owner_profile": world_ir.owner_profile.to_supervisor_dict(world_id=world_ir.world_id),
-            "saved_addresses": _build_supervisor_addresses(world_ir)[:1],
-            "saved_payment_cards": _build_supervisor_payment_cards(world_ir)[:1],
+            "saved_addresses": _build_supervisor_addresses(world_ir),
+            "saved_payment_cards": _build_supervisor_payment_cards(world_ir),
         }
     retry_temps = (0.2, 0.45, 0.65)
     for attempt in range(max_attempts):
@@ -732,6 +956,8 @@ def generate_task_plan(
             "archetype": archetype,
             "complexity_tier": complexity_tier,
         }
+        if app_topology is not None:
+            payload["app_topology"] = app_topology
         if preferred_action_kind and archetype != "W8_readonly_analytical_qa":
             payload["preferred_action_kind"] = preferred_action_kind
         if sup_details is not None:
@@ -740,30 +966,56 @@ def generate_task_plan(
             payload["previous_error"] = last_err
         call_sys = _PLAN_SYSTEM_PROMPT
         if last_err:
+            link_hint = ""
+            if summary.get("cross_app_links"):
+                link_hint = f" Verified cross_app_links: {json.dumps(summary['cross_app_links'][:4], ensure_ascii=False)}."
             call_sys = (
                 f"{_PLAN_SYSTEM_PROMPT}\n\n"
                 "[RETRY CORRECTION]\n"
                 f"Your previous TaskPlanIR failed compilation with: {last_err}\n"
-                "Fix the failing step/filter/mutation pattern directly (avoid no-op writes, ensure non-empty filter results, "
-                "use valid endpoint/column names) and output one valid TaskPlanIR JSON object."
+                f"Fix the failing step/filter/mutation/topology directly (avoid no-op writes, ensure non-empty filter results, "
+                f"use valid endpoint/column names, and satisfy app_topology={app_topology!r}).{link_hint} "
+                "Output one valid TaskPlanIR JSON object."
             )
         raw, _ = client.complete_json(
             [{"role": "system", "content": call_sys}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
             temperature=retry_temps[min(attempt, len(retry_temps) - 1)],
             stage="TASK_PLAN",
-            trace_meta={"world_id": world_ir.world_id, "archetype": archetype, "attempt": attempt + 1, "preferred_action_kind": preferred_action_kind},
+            trace_meta={
+                "world_id": world_ir.world_id,
+                "archetype": archetype,
+                "app_topology": app_topology,
+                "attempt": attempt + 1,
+                "preferred_action_kind": preferred_action_kind,
+            },
         )
         try:
-            compiled = compile_task_plan(world_ir, TaskPlanIR.model_validate(raw))
+            if isinstance(raw, dict) and isinstance(raw.get("steps"), list):
+                _STEP_KEYS = {"step_id", "op", "app", "endpoint", "table", "params", "depends_on"}
+                for st in raw["steps"]:
+                    if isinstance(st, dict):
+                        p_dict = dict(st.get("params") or {}) if isinstance(st.get("params"), dict) else {}
+                        for extra_k in [k for k in list(st.keys()) if k not in _STEP_KEYS]:
+                            p_dict.setdefault(extra_k, st.pop(extra_k))
+                        st["params"] = p_dict
+            plan_obj = TaskPlanIR.model_validate(raw)
+            if app_topology is not None and plan_obj.app_topology != app_topology:
+                plan_obj = plan_obj.model_copy(update={"app_topology": app_topology})
+            compiled = compile_task_plan(world_ir, plan_obj)
             if sup_details is not None:
                 oracle_str = "\n".join(compiled.oracle_code_turns)
                 goal_str = compiled.coarse_prompt.goal_action.lower()
-                addr0 = (sup_details["saved_addresses"][0] if sup_details["saved_addresses"] else {})
-                card0 = (sup_details["saved_payment_cards"][0] if sup_details["saved_payment_cards"] else {})
+                addr_toks = [
+                    str(a.get("street_address", ""))
+                    for a in sup_details["saved_addresses"]
+                ] + [str(a.get("zip_code", "")) for a in sup_details["saved_addresses"]]
+                card_toks = [
+                    str(c.get("card_number", ""))[-4:]
+                    for c in sup_details["saved_payment_cards"]
+                ]
                 sup_tokens = [
-                    str(addr0.get("street", "")),
-                    str(addr0.get("zip_code", "")),
-                    str(card0.get("card_number", ""))[-4:],
+                    *addr_toks,
+                    *card_toks,
                     str(sup_details["owner_profile"].get("phone_number", "")),
                 ]
                 if (
@@ -772,6 +1024,7 @@ def generate_task_plan(
                     or any(tok and len(tok) >= 4 and (tok.lower() in goal_str or tok in oracle_str) for tok in sup_tokens)
                 ):
                     compiled.coarse_prompt.persona_context["uses_supervisor_details"] = True
+                    compiled.target_context["uses_supervisor_details"] = True
             return compiled
         except (ValidationError, WorkflowCompileError, KeyError, TypeError, ValueError) as exc:
             last_err = str(exc)[:400]

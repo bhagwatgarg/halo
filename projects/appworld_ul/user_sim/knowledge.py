@@ -135,6 +135,7 @@ class ConfirmationRule:
     match_patterns: tuple[str, ...] = ()
     scope: Literal["mutation", "disclosure"] = "mutation"
     required_evidence_tokens: tuple[str, ...] = ()
+    depends_on_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -148,6 +149,7 @@ class ConfirmationRule:
             "match_patterns": list(self.match_patterns),
             "scope": self.scope,
             "required_evidence_tokens": list(self.required_evidence_tokens),
+            "depends_on_id": self.depends_on_id or "",
         }
 
     @classmethod
@@ -158,6 +160,7 @@ class ConfirmationRule:
         scope = str(data.get("scope", "mutation"))
         if scope not in ("mutation", "disclosure"):
             raise ValueError(f"Unsupported confirmation scope {scope!r}")
+        raw_dep = str(data.get("depends_on_id") or "").strip()
         return cls(
             rule_id=str(data["rule_id"]),
             app=str(data["app"]),
@@ -169,6 +172,7 @@ class ConfirmationRule:
             match_patterns=tuple(str(x) for x in data.get("match_patterns", ())),
             scope=scope,  # type: ignore[arg-type]
             required_evidence_tokens=tuple(str(x) for x in data.get("required_evidence_tokens", ())),
+            depends_on_id=raw_dep or None,
         )
 
 
@@ -356,6 +360,10 @@ class ElicitationTracker:
     @property
     def elicited_ids(self) -> frozenset[str]:
         return frozenset(self.elicited_item_ids | self.elicited_rule_ids)
+
+    def is_unlocked(self, depends_on_id: str | None) -> bool:
+        """Return True when an item or confirmation rule's prerequisite has been elicited."""
+        return not depends_on_id or depends_on_id in self.elicited_ids
 
     @property
     def missing_required_ids(self) -> tuple[str, ...]:

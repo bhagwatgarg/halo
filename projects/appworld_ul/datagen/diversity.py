@@ -9,7 +9,13 @@ from typing import Any
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec
-from projects.appworld_ul.datagen.balancer import DiversityBalancer, extract_task_action_kind
+from projects.appworld_ul.datagen.balancer import (
+    DiversityBalancer,
+    extract_app_topology,
+    extract_interaction_rounds,
+    extract_task_action_kind,
+    task_uses_supervisor_details,
+)
 
 _TOK_RE = re.compile(r"[a-z0-9']+")
 
@@ -88,6 +94,9 @@ def audit_dataset_diversity(
     entity_ref_modes: Counter[str] = Counter()
     domain_categories: Counter[str] = Counter()
     action_kinds: Counter[str] = Counter()
+    app_topologies: Counter[str] = Counter()
+    interaction_rounds: Counter[str] = Counter()
+    sup_details_cnt = 0
     levers: dict[str, Counter[str]] = {
         "disclosure": Counter(),
         "memory_reliability": Counter(),
@@ -108,6 +117,10 @@ def audit_dataset_diversity(
         cats[task.category] += 1
         arches[task.archetype] += 1
         action_kinds[extract_task_action_kind(task)] += 1
+        app_topologies[extract_app_topology(task)] += 1
+        interaction_rounds[extract_interaction_rounds(task)] += 1
+        if task_uses_supervisor_details(task):
+            sup_details_cnt += 1
         tiers[task.task_plan_ir.complexity_tier] += 1
         for op in task.perturbation.ops:
             ops[op] += 1
@@ -168,6 +181,9 @@ def audit_dataset_diversity(
         "entity_ref_mode_counts": dict(entity_ref_modes),
         "domain_category_counts": dict(domain_categories),
         "mutate_action_kind_counts": dict(action_kinds),
+        "app_topology_counts": dict(app_topologies),
+        "interaction_rounds_counts": dict(interaction_rounds),
+        "supervisor_details_share": round(sup_details_cnt / len(tasks), 4),
         "distribution_coverage": DiversityBalancer().coverage_report(tasks),
         "distinct_2": round(len(set(all_2g)) / len(all_2g), 4) if all_2g else 0.0,
         "distinct_3": round(len(set(all_3g)) / len(all_3g), 4) if all_3g else 0.0,
@@ -190,6 +206,9 @@ def format_diversity_markdown(audit: dict[str, Any]) -> str:
         "## Breakdowns",
         f"- **Categories:** `{audit.get('category_counts', {})}`",
         f"- **Archetypes:** `{audit.get('archetype_counts', {})}`",
+        f"- **App Topologies:** `{audit.get('app_topology_counts', {})}`",
+        f"- **Interaction Rounds:** `{audit.get('interaction_rounds_counts', {})}`",
+        f"- **Supervisor Details Share:** {audit.get('supervisor_details_share', 0.0):.1%}",
         f"- **Operators:** `{audit.get('op_counts', {})}`",
         f"- **Persona Presets:** `{audit.get('persona_preset_counts', {})}`",
         f"- **Persona Levers:** `{audit.get('lever_distributions', {})}`",
