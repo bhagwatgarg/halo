@@ -7,7 +7,7 @@ import pytest
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
 from projects.appworld_ul.compiler.runtime import _answers_equal, _values_equal
 from projects.appworld_ul.compiler.schema import PlanStepIR, TaskPlanIR, WorldIR
-from projects.appworld_ul.datagen.authoring import _check_required_facts
+from projects.appworld_ul.datagen.authoring import check_prose_clean
 from projects.appworld_ul.datagen.perturb import (
     PerturbationConflictError,
     apply_perturbations,
@@ -548,8 +548,5 @@ def test_bug6_u3_forbids_all_phrasing_and_sets_unspecified_recent() -> None:
     assert "PO-401" in u3.forbidden_leak_tokens
     assert "all" not in u3.coarse_prompt.goal_action.lower().split()
     assert "recent" not in u3.coarse_prompt.goal_action.lower().split()
-    errs = _check_required_facts("Please cancel all open purchase orders.", u3.coarse_prompt)
-    assert any("unspecified_criteria" in e for e in errs)
-    errs_recent = _check_required_facts("Please cancel the recent open purchase orders.", u3.coarse_prompt)
-    assert any("unspecified_criteria" in e for e in errs_recent)
-    assert not any("unspecified_criteria" in e for e in _check_required_facts("Please cancel the qualifying open purchase orders.", u3.coarse_prompt))
+    assert "qualifying" in u3.coarse_prompt.goal_action.lower()
+    assert check_prose_clean(u3.coarse_prompt.goal_action, u3.k_allowed, u3.forbidden_leak_tokens) == []

@@ -311,6 +311,7 @@ def test_pass4b_stage1_structured_ledger_and_keyless_skip() -> None:
                 "preserves_required_facts": {"noul": 0.96},
                 "sounds_like_real_human": {"noul": 0.95},
                 "prompt_matches_hidden_trigger": {"noul": 0.94},
+                "no_self_contradiction": {"noul": 0.95},
             },
             "usage": {"input_tokens": 200, "cost": 0.00001},
         }
@@ -413,7 +414,7 @@ def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
     assert "Nadia Solis" in u4.coarse_prompt.goal_action
     assert "neurology" not in u4.coarse_prompt.goal_action.lower()
 
-    # BUG-1: W8 analytical goal + F1 preserves analytical intent ('Count') rather than 'List ...'
+    # BUG-1: W8 single-PK analytical goal + F1 preserves analytical intent ('Count') rather than 'List ...'
     w = _hydrate_world_cleanly(build_deskops_studio_world())
     w8_plan = TaskPlanIR(
         plan_id="w8_f1_preserve",
@@ -422,11 +423,11 @@ def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
         primary_apps=("desk_procure",),
         target_table="purchase_orders",
         target_pk="PO-401",
-        summary_goal="Count all open purchase orders matching PO-401.",
+        summary_goal="Count line items for purchase order PO-401.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
             PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "open_pos"}),
             PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "n"}),
             PlanStepIR(step_id="s5", op="complete", params={"answer_var": "n"}),
         ],
@@ -519,8 +520,8 @@ def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
     # BUG-6 & BUG-2: Stage-1 per-question thresholds (0.72 style vs 0.85 hard) and Stage-2 min_confidence=0.70
     coarse = CoarsePromptSpec(task_id="t_cal", world_id="w1", archetype="W1_multi_hop_join_mutate", owner_name="Alex", goal_action="Update visit.")
     g_cal = _MockDecisionGate([
-        {"answers": {"preserves_required_facts": {"noul": 0.92}, "sounds_like_real_human": {"noul": 0.75}, "prompt_matches_hidden_trigger": {"noul": 0.91}}},
-        {"answers": {"preserves_required_facts": {"noul": 0.78}, "sounds_like_real_human": {"noul": 0.95}, "prompt_matches_hidden_trigger": {"noul": 0.95}}},
+        {"answers": {"preserves_required_facts": {"noul": 0.92}, "sounds_like_real_human": {"noul": 0.75}, "prompt_matches_hidden_trigger": {"noul": 0.91}, "no_self_contradiction": {"noul": 0.93}}},
+        {"answers": {"preserves_required_facts": {"noul": 0.78}, "sounds_like_real_human": {"noul": 0.95}, "prompt_matches_hidden_trigger": {"noul": 0.95}, "no_self_contradiction": {"noul": 0.95}}},
         {"answers": {"grounded_in_hidden_truth": {"noul": 0.74}, "no_unasked_leak_or_premature_approval": {"noul": 0.90}, "in_character_human_voice": {"noul": 0.88}, "appropriate_oos_or_evidence_handling": {"noul": 0.73}}},
     ])
     assert g_cal.validate_turn1("hey pls updat visit", coarse).passed is True

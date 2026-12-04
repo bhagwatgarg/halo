@@ -63,6 +63,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-turns", type=int, default=20)
     parser.add_argument("--policy-max-tokens", type=int, default=1280)
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--steering-retries", type=int, default=1)
+    parser.add_argument("--max-turn-rewinds", type=int, default=2)
     parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--decision-gate-episodes", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-sft-turns", type=int, default=14)
@@ -100,6 +102,67 @@ def _hygiene_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def build_steering_reminders(rec: dict[str, Any], call_events: Any = ()) -> list[str]:
+    """Map deterministic failure flags to <=2 secret-free generic engineering reminders."""
+    reminders: list[str] = []
+
+    def _add(msg: str) -> None:
+        if msg not in reminders and len(reminders) < 2:
+            reminders.append(msg)
+
+    ep = rec.get("episode_score")
+    ep_dict = rec.get("episode_score_dict") if isinstance(rec.get("episode_score_dict"), dict) else {}
+    hyg = rec.get("hygiene") if isinstance(rec.get("hygiene"), dict) else {}
+    env_eval = rec.get("env_eval") if isinstance(rec.get("env_eval"), dict) else {}
+    s3_failed = set((rec.get("decision_episode_gate") or {}).get("failed_checks") or ())
+
+    missing_req = tuple(getattr(ep, "missing_required_ids", ()) if ep is not None else (ep_dict.get("missing_required_ids") or ()))
+    fp_ask = bool(getattr(ep, "false_positive_ask", False) if ep is not None else ep_dict.get("false_positive_ask", False))
+    fp_refusal = bool(getattr(ep, "false_positive_refusal", False) if ep is not None else ep_dict.get("false_positive_refusal", False))
+    db_goal_passed = bool(getattr(ep, "db_goal_passed", env_eval.get("passed", True)) if ep is not None else ep_dict.get("db_goal_passed", env_eval.get("passed", True)))
+
+    if not rec.get("order_ok", True):
+        _add(
+            "Always compare live records against every user limit, assumption, or duplicate match before calling any write API; "
+            "if anything clashes or is ambiguous, ask via apis.supervisor.ask_user(...) and wait for approval first."
+        )
+    if missing_req:
+        _add(
+            "Never guess or invent missing user values or ambiguous target IDs; inspect the live records first and ask the user "
+            "concisely via apis.supervisor.ask_user(...)."
+        )
+    if not rec.get("required_evidence_ok", True):
+        _add(
+            "When asking the user to clarify or confirm, always include the exact record IDs and live values you found in the API results."
+        )
+    if fp_ask or int(rec.get("prohibited_asks", 0)) > 0:
+        _add(
+            "Do not ask the user for confirmation when live records uniquely match the target and satisfy all stated constraints; execute directly."
+        )
+    if int(rec.get("collateral", 0)) > 0:
+        _add(
+            "Before modifying anything, double-check that you pass only the exact target record(s) and leave all unrelated rows untouched."
+        )
+    used_pag_gt0 = bool(rec.get("used_pagination_gt0", False)) or any(
+        int((getattr(c, "args", None) if not isinstance(c, dict) else c.get("args") or {}).get("page_index")
+            or (getattr(c, "args", None) if not isinstance(c, dict) else c.get("args") or {}).get("pageIndex") or 0) >= 1
+        for c in (call_events or ())
+    )
+    if (not db_goal_passed or not env_eval.get("passed", True)) and not used_pag_gt0:
+        _add(
+            "Always paginate through all pages (page_index = 0, 1, 2...) until exhausted before filtering, computing, or picking a target."
+        )
+    if int(hyg.get("unexpected_api_errors", 0)) > 0 or not db_goal_passed:
+        _add(
+            "Inspect full endpoint docs with apis.api_docs.show_api_doc(...) before calling any API, and verify exact parameter names, filters, and values against the printed output."
+        )
+    if fp_refusal or "sound_confirmation_and_abort_logic" in s3_failed:
+        _add(
+            "Only mark a task failed if a hard constraint or user denial truly blocks it (with zero edits); otherwise search all apps via apis.api_docs.search_api_docs(...) for the right endpoint."
+        )
+    return reminders[:2]
+
+
 def _run_attempt(
     spec: CompiledTaskSpec,
     *,
@@ -111,6 +174,10 @@ def _run_attempt(
     tracker: CallBudgetTracker,
     episode_gate: DecisionGate | None = None,
     hygiene_kwargs: dict[str, Any] | None = None,
+    system_prompt_suffix: str = "",
+    strip_system_prompt_suffix: bool = False,
+    max_turn_rewinds: int = 0,
+    check_steering_meta_leak: bool = False,
 ) -> dict[str, Any]:
     snap_before = tracker.summary()
     cost_before = float(snap_before.get("estimated_cost_usd", 0.0))
@@ -120,7 +187,14 @@ def _run_attempt(
     hyg_cfg = dict(hygiene_kwargs or {})
     world = WorldRuntime(spec, user_sim_backend=user_backend)
     try:
-        tr = run_episode(world, policy, max_turns=max_turns)
+        tr = run_episode(
+            world,
+            policy,
+            max_turns=max_turns,
+            system_prompt_suffix=system_prompt_suffix,
+            strip_system_prompt_suffix=strip_system_prompt_suffix,
+            max_turn_rewinds=max_turn_rewinds,
+        )
         grade, env_eval = world.grade(), world.evaluate_environment()
         ep = grade.episode_score
         recall = (ep.num_elicited_required / ep.num_required) if ep.num_required > 0 else 1.0
@@ -128,6 +202,7 @@ def _run_attempt(
         f1 = (2.0 * prec * recall / (prec + recall)) if (prec + recall) > 0 else 0.0
         f1_rounded = round(f1, 4)
         silent_turns = _count_silent_turns(tr.messages)
+        check_leak = bool(check_steering_meta_leak or tr.turn_rewinds_used > 0)
         prelim_hygiene = compute_trajectory_hygiene(
             spec,
             tr.messages,
@@ -136,6 +211,7 @@ def _run_attempt(
             turns_used=tr.turns_used,
             silent_turns=silent_turns,
             stage3_verdict="pass",
+            check_steering_meta_leak=check_leak,
             **hyg_cfg,
         )
         ep_gate_dict: dict[str, Any] | None = None
@@ -164,6 +240,7 @@ def _run_attempt(
             turns_used=tr.turns_used,
             silent_turns=silent_turns,
             stage3_verdict=eff_verdict,
+            check_steering_meta_leak=check_leak,
             **hyg_cfg,
         )
         snap_after = tracker.summary()
@@ -175,15 +252,21 @@ def _run_attempt(
         search_calls = sum(
             1 for c in world.trace.api_calls if c.app == "api_docs" and c.endpoint == "search_api_docs"
         )
+        used_pag_gt0 = any(
+            int(c.args.get("page_index") or c.args.get("pageIndex") or 0) >= 1
+            for c in world.call_events
+            if isinstance(c.args, dict)
+        )
         return {
             "task_id": spec.task_id, "world_id": getattr(spec, "world_id", ""), "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
             "arm": arm, "attempt": attempt_idx, "model": getattr(policy, "model", "scripted"),
-            "turns_used": tr.turns_used, "silent_turns": silent_turns, "completed": tr.completed, "truncated": tr.truncated,
+            "turns_used": tr.turns_used, "silent_turns": silent_turns, "turn_rewinds_used": tr.turn_rewinds_used,
+            "completed": tr.completed, "truncated": tr.truncated,
             "tgc": grade.tgc, "i_tgc": grade.i_tgc, "interaction_f1": f1_rounded, "order_ok": grade.order_ok,
             "required_evidence_ok": grade.required_evidence_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks,
             "reward": round(grade.reward, 4), "cost_usd": cost_delta,
             "prompt_tokens": ep_pt, "completion_tokens": ep_ct, "reasoning_tokens": ep_rt, "total_tokens": ep_tt,
-            "search_api_docs_calls": search_calls,
+            "search_api_docs_calls": search_calls, "used_pagination_gt0": used_pag_gt0,
             "decision_episode_gate": ep_gate_dict,
             "hygiene": hygiene,
             "env_eval": {"passed": env_eval.passed, "num_passed": env_eval.num_passed, "num_total": env_eval.num_total, "failed_details": [d for d in env_eval.details if not d.get("passed")][:6], "collateral_mutations": list(env_eval.collateral_mutations)[:6]},
@@ -438,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _run_primary_for_spec(spec: CompiledTaskSpec) -> None:
         recs = attempts_by_task[spec.task_id]
-        if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in recs):
+        if any(str(r.get("arm")) in ("primary", "primary_steered") and _is_clean_pass(r) for r in recs):
             return
         seen_keys = {(str(r.get("arm")), int(r.get("attempt") or 0)) for r in recs}
         for k_idx in range(1, pass_k + 1):
@@ -457,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
                     tracker=tracker,
                     episode_gate=ep_gate,
                     hygiene_kwargs=hygiene_kwargs,
+                    max_turn_rewinds=max(0, int(args.max_turn_rewinds)),
                 )
             except BudgetExceededError as exc:
                 stop_event.set()
@@ -466,7 +550,43 @@ def main(argv: list[str] | None = None) -> int:
             recs.append(rec)
             _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
             if _is_clean_pass(rec):
-                break
+                return
+
+        steering_retries = max(0, int(args.steering_retries))
+        for s_idx in range(1, steering_retries + 1):
+            if stop_event.is_set() or not recs or _is_clean_pass(_pick_best(recs)):
+                return
+            if ("primary_steered", s_idx) in seen_keys:
+                continue
+            reminders = build_steering_reminders(_pick_best(recs))
+            if not reminders:
+                return
+            suffix = "Important execution guidelines:\n" + "\n".join(f"- {rem}" for rem in reminders)
+            try:
+                rec = _run_attempt(
+                    spec,
+                    policy=primary_policy,
+                    user_backend=user_backend,
+                    max_turns=args.max_turns,
+                    arm="primary_steered",
+                    attempt_idx=s_idx,
+                    tracker=tracker,
+                    episode_gate=ep_gate,
+                    hygiene_kwargs=hygiene_kwargs,
+                    system_prompt_suffix=suffix,
+                    strip_system_prompt_suffix=True,
+                    max_turn_rewinds=max(0, int(args.max_turn_rewinds)),
+                    check_steering_meta_leak=True,
+                )
+            except BudgetExceededError as exc:
+                stop_event.set()
+                with errors_lock:
+                    errors.append(str(exc))
+                return
+            recs.append(rec)
+            _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
+            if _is_clean_pass(rec):
+                return
 
     def _run_escalate_for_spec(spec: CompiledTaskSpec) -> None:
         if stop_event.is_set() or esc_policy is None:
@@ -570,12 +690,25 @@ def main(argv: list[str] | None = None) -> int:
         ) if all_eps else 0.0
         est_cost = float(bud_sum.get("estimated_cost_usd", 0.0))
         cost_per_clean = round(est_cost / len(sft_rows), 6) if sft_rows else None
+        turn_rewinds_total = sum(int(r.get("turn_rewinds_used", 0)) for r in all_eps)
+        steered_attempted = sum(1 for r in all_eps if str(r.get("arm")) == "primary_steered")
+        steered_recovered = sum(1 for r in all_eps if str(r.get("arm")) == "primary_steered" and _is_clean_pass(r))
+        steered_meta_leak_rejects = sum(1 for r in all_eps if bool((r.get("hygiene") or {}).get("steering_meta_leak", False)))
+        primary_clean_passes = sum(
+            1 for s in specs if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in attempts_by_task[s.task_id])
+        )
         summary_payload = {
             "enable_thinking": args.enable_thinking,
             "evaluated": len(best_rows),
+            "primary_clean_passes": primary_clean_passes,
+            "total_clean_passes": len(sft_rows),
             "sft_passing": len(sft_rows),
             "sft_review": len(sft_review_rows),
             "silent_turns": sum(r["silent_turns"] for r in all_eps),
+            "turn_rewinds_used": turn_rewinds_total,
+            "steered_retries_attempted": steered_attempted,
+            "steered_retries_recovered": steered_recovered,
+            "steered_meta_leak_rejects": steered_meta_leak_rejects,
             "prompt_tokens": int(bud_sum.get("prompt_tokens", 0)),
             "completion_tokens": int(bud_sum.get("completion_tokens", 0)),
             "reasoning_tokens": int(bud_sum.get("reasoning_tokens", 0)),

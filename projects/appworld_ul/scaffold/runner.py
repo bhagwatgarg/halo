@@ -12,6 +12,7 @@ from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.scaffold.protocol import (
     DEFAULT_MAX_OBSERVATION_CHARS,
     build_system_prompt,
+    count_code_blocks,
     extract_code_block,
     format_execution_observation,
     strip_think_blocks,
@@ -44,6 +45,7 @@ class EpisodeTranscript:
     completion: CompletionRecord | None
     trace: EpisodeTrace
     env_eval: EnvironmentEvalResult
+    turn_rewinds_used: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +58,7 @@ class EpisodeTranscript:
             "completion": self.completion.to_dict() if self.completion else None,
             "trace": self.trace.to_dict(),
             "env_eval": self.env_eval.to_dict(),
+            "turn_rewinds_used": self.turn_rewinds_used,
         }
 
 
@@ -149,23 +152,51 @@ def run_episode(
     *,
     max_turns: int = 20,
     max_observation_chars: int = DEFAULT_MAX_OBSERVATION_CHARS,
+    system_prompt_suffix: str = "",
+    strip_system_prompt_suffix: bool = False,
+    max_turn_rewinds: int = 0,
+    turn_check_fn: Callable[[str], str | None] | None = None,
 ) -> EpisodeTranscript:
     """Run a complete multi-turn Code Agent episode on any ``CodeWorldBackend``."""
     if max_turns < 1:
         raise ValueError(f"max_turns must be >= 1, got {max_turns}")
-    system_prompt = build_system_prompt(world.app_descriptions, world.supervisor_profile)
+    clean_system_prompt = build_system_prompt(world.app_descriptions, world.supervisor_profile)
+    live_system_prompt = (
+        f"{clean_system_prompt}\n\n{system_prompt_suffix.strip()}"
+        if system_prompt_suffix and system_prompt_suffix.strip()
+        else clean_system_prompt
+    )
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": system_prompt},
+        {"role": "system", "content": live_system_prompt},
         {"role": "user", "content": world.instruction},
     ]
     completed = False
     truncated = False
     turns_used = 0
+    turn_rewinds_used = 0
 
     for turn_idx in range(1, max_turns + 1):
         turns_used = turn_idx
         world.trace.current_turn = turn_idx
         assistant_text = policy.generate(list(messages))
+
+        if max_turn_rewinds > 0 and turn_rewinds_used < max_turn_rewinds:
+            reminder: str | None = None
+            if count_code_blocks(assistant_text) != 1:
+                reminder = (
+                    "Respond with 1-2 concise sentences followed by a single ```python ... ``` "
+                    "code block (never zero and never multiple blocks)."
+                )
+            elif turn_check_fn is not None:
+                custom_rem = turn_check_fn(assistant_text)
+                if custom_rem and custom_rem.strip():
+                    reminder = custom_rem.strip()
+            if reminder is not None:
+                turn_rewinds_used += 1
+                tmp_messages = [dict(m) for m in messages]
+                tmp_messages[0]["content"] = f"{tmp_messages[0]['content']}\n\n- {reminder}"
+                assistant_text = policy.generate(tmp_messages)
+
         messages.append({"role": "assistant", "content": assistant_text})
 
         code = extract_code_block(assistant_text)
@@ -187,6 +218,9 @@ def run_episode(
     else:
         truncated = not completed
 
+    if strip_system_prompt_suffix and system_prompt_suffix:
+        messages[0] = {"role": "system", "content": clean_system_prompt}
+
     env_eval = world.evaluate_environment()
     return EpisodeTranscript(
         task_id=world.task_id,
@@ -198,4 +232,5 @@ def run_episode(
         completion=world.trace.completion,
         trace=world.trace,
         env_eval=env_eval,
+        turn_rewinds_used=turn_rewinds_used,
     )

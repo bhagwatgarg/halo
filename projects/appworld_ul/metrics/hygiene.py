@@ -29,6 +29,28 @@ _EXPECTED_TRAP_OPS: frozenset[str] = frozenset(
     }
 )
 
+_STEERING_META_LEAK_MARKERS: tuple[str, ...] = (
+    "previous attempt",
+    "last attempt",
+    "earlier attempt",
+    "failed check",
+    "as reminded",
+    "per the reminder",
+    "earlier run",
+    "on my last try",
+)
+
+
+def has_steering_meta_leak(messages: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True if any assistant turn (including inside ``<think>`` blocks) leaks steering/retry meta-talk."""
+    for msg in messages:
+        if str(msg.get("role", "")) != "assistant":
+            continue
+        low = str(msg.get("content", "")).lower()
+        if any(marker in low for marker in _STEERING_META_LEAK_MARKERS):
+            return True
+    return False
+
 
 def _extract_trap_ops(spec: Any) -> set[str]:
     """Return expected failed-probe trap operator names present on ``spec``."""
@@ -111,6 +133,7 @@ def compute_trajectory_hygiene(
     max_code_blocks_per_turn: int = 1,
     min_interaction_f1: float = 0.80,
     require_stage3_pass: bool = True,
+    check_steering_meta_leak: bool = False,
 ) -> dict[str, Any]:
     """Compute trajectory hygiene metrics and SFT cleanliness verdict for one episode."""
     repl_errors = _count_repl_errors(messages)
@@ -155,10 +178,14 @@ def compute_trajectory_hygiene(
         reasons.append(f"interaction_f1={f1_val:.2f}<{min_interaction_f1:.2f}")
     if require_stage3_pass and eff_verdict != "pass":
         reasons.append(f"stage3_verdict={eff_verdict}")
+    meta_leak = bool(check_steering_meta_leak and has_steering_meta_leak(messages))
+    if meta_leak:
+        reasons.append("steering_meta_leak")
 
     return {
         "hygiene_clean": not reasons,
         "hygiene_reasons": reasons,
+        "steering_meta_leak": meta_leak,
         "repl_errors": repl_errors,
         "multi_block_turns": multi_block_turns,
         "max_code_blocks_in_turn": max_code_blocks_in_turn,

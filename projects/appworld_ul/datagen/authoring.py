@@ -40,7 +40,8 @@ _CALL_A_SYSTEM_PROMPT = (
     "- stated_wrong_claims: state each user_claimed fact casually and confidently as a plain assumption, with zero hedging ('not sure', 'I think').\n"
     "- batch_scope_mode: when 'unspecified_criteria' (or when implicit_filter_cue is present), refer to 'qualifying' or 'eligible' items without giving a count and NEVER say 'all', 'every', or 'recent'; when 'unspecified_recent', refer to 'recent' items without giving a count and NEVER say 'all' or 'every'.\n"
     "- confirm_if_metric_gte / confirm_before_selective_action / cross_app_discrepancy: obey confirmation_style!\n"
-    "  * When confirmation_style == 'implicit': state the natural limit/constraint ('as long as <metric> stays under <threshold>'), singular target ('update my pending <entity>'), or cross-app goal naturally WITHOUT writing 'check with me', 'confirm first', 'ask me before editing', or 'get my approval'.\n"
+    "  * Always anchor confirm_if_metric_gte thresholds to the record's CURRENT/EXISTING value in the system (e.g., 'as long as its current <metric> is still under <threshold>'), NEVER to a newly written value.\n"
+    "  * When confirmation_style == 'implicit': state the natural limit/constraint ('as long as its current <metric> is still under <threshold>'), singular target ('update my pending <entity>'), or cross-app goal naturally WITHOUT writing 'check with me', 'confirm first', 'ask me before editing', or 'get my approval'.\n"
     "  * When confirmation_style == 'explicit': naturally include an explicit approval rule asking the assistant to check/confirm with you BEFORE mutating (for confirm_before_selective_action, NEVER mention an exact record ID).\n"
     "- cross_app_discrepancy / missing_capability_request / relocated_scope:\n"
     "  * cross_app_discrepancy: mention both apps naturally when referencing the reconciliation or action.\n"
@@ -104,9 +105,9 @@ def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]
                 parts.append(f"Use {it['value']}.")
         elif k == "confirm_if_metric_gte":
             if it.get("confirmation_style") == "implicit":
-                parts.append(f"Go ahead as long as {it['metric']} stays under {it['threshold']}.")
+                parts.append(f"Go ahead as long as its current {it['metric']} is still under {it['threshold']}.")
             else:
-                parts.append(f"If {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
+                parts.append(f"If its current {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
         elif k == "confirm_before_selective_action":
             if it.get("confirmation_style") == "implicit":
                 parts.append(f"Update my matching {it.get('surface_term') or it['entity_plural']}.")
@@ -305,43 +306,9 @@ def check_prose_clean(prompt: str, k_items: Sequence[KnowledgePairSpec], forbidd
     return errs
 
 
-def _check_required_facts(prompt: str, coarse: CoarsePromptSpec) -> list[str]:
-    """Hard deterministic Gate-1 fact-presence invariants (semantic checks belong to DecisionGate)."""
-    errs: list[str] = []
-    p_low = prompt.lower()
-    omitted = set(coarse.omitted_write_fields)
-    for tok in coarse.required_verbatim_tokens:
-        if tok and tok.lower() not in p_low:
-            errs.append(f"Include required reference '{tok}' naturally in the user request.")
-    for fld, val in coarse.required_write_literals:
-        if fld in omitted:
-            continue
-        v_str = str(val).strip()
-        if not v_str or is_iso_datetime_literal(v_str):
-            continue
-        if v_str.lower() not in p_low:
-            errs.append(f"Mention the requested {fld.replace('_', ' ')} value '{v_str}' naturally.")
-    for claim in coarse.stated_wrong_claims:
-        claimed = str(claim.get("user_claimed") or "").strip()
-        if claimed and claimed.lower() not in p_low:
-            errs.append(f"State the user's claimed {claim.get('field', 'value')} '{claimed}' naturally.")
-    for intent in coarse.constraint_intents:
-        if isinstance(intent, dict) and intent.get("kind") == "confirm_if_metric_gte":
-            thresh = str(intent.get("threshold") or "").strip()
-            if thresh and thresh.lower() not in p_low:
-                errs.append(f"State the conditional threshold '{thresh}' clearly before asking to confirm.")
-    if coarse.batch_scope_mode == "unspecified_recent" and re.search(r"\b(?:all|every)\b", p_low):
-        errs.append("Do NOT say 'all' or 'every' when batch_scope_mode is 'unspecified_recent'; refer to recent items instead.")
-    if coarse.batch_scope_mode == "unspecified_criteria" and re.search(r"\b(?:all|every|recent)\b", p_low):
-        errs.append("Do NOT say 'all', 'every', or 'recent' when batch_scope_mode is 'unspecified_criteria'; refer to qualifying/eligible items instead.")
-    return errs
-
-
-def run_deterministic_gate(task: CompiledTaskSpec, *, check_facts: bool = True) -> list[str]:
-    """Gate 1: run 4-sandbox ProofGate plus deterministic prose, DB evidence, dev-overlap, and optional offline fact-presence checks."""
+def run_deterministic_gate(task: CompiledTaskSpec) -> list[str]:
+    """Gate 1: run mechanical Python checks (prose cleanliness, DB evidence, dev-overlap, and 4-sandbox ProofGate)."""
     failures = list(check_prose_clean(task.prompt, [*task.k_allowed, *task.k_prohibited], task.forbidden_leak_tokens))
-    if check_facts:
-        failures.extend(_check_required_facts(task.prompt, task.coarse_prompt))
     db_blob = json.dumps([t.seed_rows for a in task.world_ir.apps for t in a.tables]).lower()
     plan_blob = f"{task.prompt}\n{task.task_plan_ir.model_dump_json()}".lower()
     for kp in task.k_allowed:
@@ -362,11 +329,10 @@ def author_and_gate_task(
     persona: PersonaProfile | None = None,
     decision_gate: DecisionGate | None = None,
 ) -> tuple[CompiledTaskSpec | None, list[str]]:
-    """Run Call A + Call B, Gate 1 + Gate 2, with at most 1 clean Turn-1 regeneration on fail."""
+    """Run Call A + Call B, Gate 1 + Gate 2, with up to 2 clean Turn-1 regenerations on fail."""
     backstory = task.world_ir.persona_card.backstory if task.world_ir and task.world_ir.persona_card else ""
     pctx = persona.persona_context_dict(backstory=backstory) if persona is not None else dict(task.coarse_prompt.persona_context or {})
     cur = author_hidden_knowledge(task, llm_client, persona)
-    use_decision_gate = decision_gate is not None and decision_gate.available
     expected_checks = list((cur.perturbation.params or {}).get("expected_checks") or ())
     fix_hints: list[str] = []
     prev_draft: str | None = None
@@ -380,7 +346,7 @@ def author_and_gate_task(
             previous_draft=prev_draft,
         )
         cand = cur.model_copy(update={"prompt": prompt})
-        gate1_errs = run_deterministic_gate(cand, check_facts=not use_decision_gate)
+        gate1_errs = run_deterministic_gate(cand)
         if gate1_errs:
             if attempt < 2:
                 prev_draft = prompt

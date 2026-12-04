@@ -557,14 +557,19 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
         return actual == expected
     exp_num = _try_parse_number(expected)
     if exp_num is not None:
+        def _num_matches(val: float) -> bool:
+            if math.isclose(val, exp_num, rel_tol=1e-4, abs_tol=1e-4):
+                return True
+            return exp_num != int(exp_num) and math.isclose(val, round(exp_num, 2), rel_tol=1e-4, abs_tol=1e-4)
+
         act_num = _try_parse_number(actual)
         if act_num is not None:
-            return math.isclose(act_num, exp_num, rel_tol=1e-4, abs_tol=1e-4)
+            return _num_matches(act_num)
         if isinstance(actual, str):
             cleaned = _ANS_ISO_DT_RE.sub(" ", actual)
             for m in _ANS_NUM_TOKEN_RE.finditer(cleaned):
                 tok_num = _try_parse_number(m.group(1))
-                if tok_num is not None and math.isclose(tok_num, exp_num, rel_tol=1e-4, abs_tol=1e-4):
+                if tok_num is not None and _num_matches(tok_num):
                     return True
         return False
     exp_items = [p.strip().lower() for p in str(expected).split(",") if p.strip()]

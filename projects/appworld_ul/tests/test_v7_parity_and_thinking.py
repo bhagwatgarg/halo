@@ -10,17 +10,25 @@ from typing import Any
 import pytest
 
 from projects.appworld_ul.compiler.providers import CallBudgetTracker, ModelPricing
-from projects.appworld_ul.compiler.runtime import WorldRuntime
+from projects.appworld_ul.compiler.runtime import WorldRuntime, _answers_equal
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, PlanStepIR, TaskPlanIR
+from projects.appworld_ul.datagen import authoring as authoring_mod
 from projects.appworld_ul.datagen.authoring import _deterministic_prompt, _humanize_intents, author_and_gate_task
-from projects.appworld_ul.datagen.perturb import apply_perturbations, build_counterfactual_twins
+from projects.appworld_ul.datagen.perturb import (
+    PerturbationConflictError,
+    apply_perturbations,
+    build_counterfactual_twins,
+    sample_op_combos_for_category,
+)
 from projects.appworld_ul.datagen.task_plan import compile_task_plan
 from projects.appworld_ul.datagen.world_gen import AppPool
 from projects.appworld_ul.halo_env import AppWorldULStepDriver
 from projects.appworld_ul.llm.client import ChatClient, ChatResult
-from projects.appworld_ul.llm.decision import DecisionGate
+from projects.appworld_ul.llm.decision import _STAGE1_QUESTIONS, DecisionGate
+from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene, has_steering_meta_leak
 from projects.appworld_ul.scaffold.protocol import DEFAULT_MAX_OBSERVATION_CHARS, SYSTEM_PROMPT_TEMPLATE
-from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend
+from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, ScriptedPolicyBackend, run_episode
+from projects.appworld_ul.scripts.rollout import build_steering_reminders
 from projects.appworld_ul.scripts.rollout import parse_args as parse_rollout_args
 from projects.appworld_ul.scripts.run_eval import parse_args as parse_eval_args
 from projects.appworld_ul.tests.fixtures.reference_worlds import (
@@ -365,3 +373,141 @@ def test_v7_addendum_extra_params_max_api_calls_run_eval_turns_and_2retry_author
     assert seen_payloads[1]["previous_draft"] == "Draft 1 ,  with em dash"
     assert seen_payloads[2]["previous_draft"] == "Draft 2 still bad"
     assert seen_payloads[2].get("fix_guidance")
+
+
+def test_v71_rounding_plural_readonly_edited_metric_and_clean_gate() -> None:
+    """Verify 2-decimal rounding, plural W8 F1/U1 conflict, edited/coupled metric exclusion, and _check_required_facts removal."""
+    # 1. 2-decimal currency/float rounding
+    assert _answers_equal("19.66 AUD", 19.6575) is True
+    assert _answers_equal(19.66, 19.6575) is True
+    assert _answers_equal("19.6575", 19.6575) is True
+    assert _answers_equal("19.70 AUD", 19.6575) is False
+    assert _answers_equal("25.97", 19.6575) is False
+    assert _answers_equal("12.01", 12) is False
+
+    # 2. Plural read-only aggregate rejects F1 & U1 cleanly and falls back to [()]
+    w = build_deskops_studio_world()
+    plural_plan = TaskPlanIR(
+        plan_id="w8_plural_avg",
+        archetype="W8_readonly_analytical_qa",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Find the average total of all open purchase orders.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "avg_v"}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer_var": "avg_v"}),
+        ],
+    )
+    plural_base = compile_task_plan(w, plural_plan)
+    with pytest.raises(PerturbationConflictError):
+        apply_perturbations(plural_base, ("F1_bad_target_api_error",), seed=1)
+    with pytest.raises(PerturbationConflictError):
+        apply_perturbations(plural_base, ("U1_db_entity_collision",), seed=1)
+    assert sample_op_combos_for_category(plural_base, "infeasible", seed=1) == [()]
+    assert sample_op_combos_for_category(plural_base, "underspecified", seed=1) == [()]
+
+    # 3. _apply_c0_or_c1 excludes edited columns and coupled text-length metrics
+    edit_plan = TaskPlanIR(
+        plan_id="po_edit_total",
+        archetype="W1_multi_hop_join_mutate",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Cancel PO-401.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    edit_base = compile_task_plan(w, edit_plan)
+    # Mark every numeric metric column on purchase_orders as edited in static_args -> must raise PerturbationConflictError
+    po_tbl = next(t for a in w.apps if a.name == "desk_procure" for t in a.tables if t.name == "purchase_orders")
+    edit_base.target_context["static_args"] = {c.name: 999.0 for c in po_tbl.columns if c.col_type in ("int", "float")}
+    with pytest.raises(PerturbationConflictError):
+        apply_perturbations(edit_base, ("C1_conditional_trigger_positive",), seed=2)
+
+    # 4. _check_required_facts removed & no_self_contradiction present in Stage-1 DecisionGate
+    assert not hasattr(authoring_mod, "_check_required_facts")
+    assert "no_self_contradiction" in _STAGE1_QUESTIONS
+
+
+def test_v71_turn_rewind_prompt_stripping_and_steering_reminders() -> None:
+    """Verify Level A single-turn rewind, clean suffix stripping, Level B generic reminders, and meta-leak rejection."""
+    spec = _first_ref_task()
+    rt = WorldRuntime(spec)
+    try:
+        seen_sys: list[str] = []
+
+        def _policy_fn(msgs: list[dict[str, str]], idx: int) -> str:
+            seen_sys.append(msgs[0]["content"])
+            if idx == 0:
+                return "Oops no code block at all."
+            return "Finishing cleanly.\n```python\napis.supervisor.complete_task(status='success')\n```"
+
+        tr = run_episode(
+            rt,
+            ScriptedPolicyBackend(_policy_fn),
+            max_turns=4,
+            system_prompt_suffix="Important execution guidelines:\n- Always paginate.",
+            strip_system_prompt_suffix=True,
+            max_turn_rewinds=2,
+        )
+        assert tr.turn_rewinds_used == 1
+        assert tr.completed is True
+        # Bad 0-block turn was discarded; only clean regenerated assistant turn remains in messages
+        asst_msgs = [m["content"] for m in tr.messages if m["role"] == "assistant"]
+        assert len(asst_msgs) == 1
+        assert "Oops no code block" not in asst_msgs[0]
+        # Suffix was present during live call, then stripped cleanly from saved transcript
+        assert "Always paginate." in seen_sys[0]
+        assert "Always paginate." not in tr.messages[0]["content"]
+    finally:
+        rt.close()
+
+    # Level B generic reminders: <=2, secret-free, zero 'previous attempt' wording
+    rems = build_steering_reminders(
+        {
+            "order_ok": False,
+            "required_evidence_ok": False,
+            "collateral": 1,
+            "prohibited_asks": 0,
+            "hygiene": {"unexpected_api_errors": 2},
+            "env_eval": {"passed": False},
+        }
+    )
+    assert 1 <= len(rems) <= 2
+    for r in rems:
+        assert "previous attempt" not in r.lower()
+        assert "PO-401" not in r
+
+    # Meta-leak filter catches leaks even inside <think> blocks
+    leaked_msgs = [{"role": "assistant", "content": "<think>\nIn my previous attempt I forgot to ask.\n</think>\n```python\nprint(1)\n```"}]
+    clean_msgs = [{"role": "assistant", "content": "<think>\nLet me check the live records first.\n</think>\n```python\nprint(1)\n```"}]
+    assert has_steering_meta_leak(leaked_msgs) is True
+    assert has_steering_meta_leak(clean_msgs) is False
+    hyg = compute_trajectory_hygiene(
+        spec,
+        leaked_msgs,
+        (),
+        interaction_f1=1.0,
+        turns_used=1,
+        silent_turns=0,
+        check_steering_meta_leak=True,
+    )
+    assert hyg["hygiene_clean"] is False
+    assert hyg["steering_meta_leak"] is True
+    assert "steering_meta_leak" in hyg["hygiene_reasons"]
+
+    # Default rollout CLI flags have steering enabled by default
+    r_args = parse_rollout_args(["--dataset-jsonl", "x.jsonl"])
+    assert r_args.steering_retries == 1
+    assert r_args.max_turn_rewinds == 2

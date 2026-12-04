@@ -17,7 +17,6 @@ from projects.appworld_ul.compiler.schema import (
     TaskPlanIR,
 )
 from projects.appworld_ul.datagen.authoring import (
-    _check_required_facts,
     author_and_gate_task,
     author_turn1_prompt,
     check_prose_clean,
@@ -166,7 +165,7 @@ def test_fix2_no_parenthetical_tacking_and_clean_retry() -> None:
     retry_client = _ScriptedJsonClient(
         [
             {"items": [{"item_id": task.k_allowed[0].item_id, "question": task.k_allowed[0].question, "answer": task.k_allowed[0].answer}]},
-            {"prompt": "Please cancel my open purchase order."},  # Missing bad_id -> triggers retry
+            {"prompt": "Please cancel purchase order PO-401 right away."},  # Leaked secret primary_pk -> triggers Gate-1 retry
             {"prompt": f"Please cancel purchase order {bad_id} right away."},  # Clean retry succeeds
         ]
     )
@@ -494,27 +493,12 @@ def test_pass2_bug4_f2_never_emits_pending_triage() -> None:
 
 
 def test_pass2_bug5_u1_inverted_polarity_rejected() -> None:
-    """Hard deterministic Gate-1 fact-presence invariants (semantic polarity moved to DecisionGate in Pass 4B)."""
-    coarse = CoarsePromptSpec(
-        task_id="t_u1",
-        world_id="w1",
-        archetype="W1_multi_hop_join_mutate",
-        owner_name="Maya Lin",
-        goal_action="Approve invoice.",
-        required_verbatim_tokens=("INV-100",),
-        required_write_literals=(("budget", "500"), ("note", "hidden_note")),
-        omitted_write_fields=("note",),
-        stated_wrong_claims=({"field": "amount", "user_claimed": "90", "actual_db": "120"},),
-        constraint_intents=({"kind": "confirm_if_metric_gte", "metric": "total", "threshold": "200"},),
-    )
-    errs_bad = _check_required_facts("Please approve the open invoice.", coarse)
+    """Mechanical prose cleanliness gate rejects leaks/comparators/ISO; semantic fact checks live in DecisionGate."""
+    errs_bad = check_prose_clean("Approve INV-100 if total >= 200 on 2025-07-01T12:00:00Z.", (), ("INV-100",))
     assert any("INV-100" in e for e in errs_bad)
-    assert any("500" in e for e in errs_bad)
-    assert any("90" in e for e in errs_bad)
-    assert any("200" in e for e in errs_bad)
-    assert not any("hidden_note" in e for e in errs_bad)
-    errs_ok = _check_required_facts("Approve INV-100 (currently 90), set budget to 500, confirm if total >= 200.", coarse)
-    assert errs_ok == []
+    assert any("Comparator" in e for e in errs_bad)
+    assert any("Raw ISO" in e for e in errs_bad)
+    assert check_prose_clean("Approve the invoice and set budget to 500.", (), ("INV-100",)) == []
 
 
 def test_pass3_rc1_u1_u2_pk_leak_and_gate1_rejection() -> None:

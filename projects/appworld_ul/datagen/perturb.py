@@ -147,7 +147,33 @@ def _add_sibling(tbl: TableIR, base_row: dict[str, Any], seed: int, **overrides:
     return str(pk_val), sib
 
 
+_TEXT_EDIT_COLS = frozenset({"body", "note", "notes", "description", "content", "text", "message", "summary", "title"})
+_TEXT_LENGTH_METRICS = frozenset({"word_count", "char_count", "length", "len", "text_length", "body_length", "wordcount", "charcount"})
+_PLURAL_AGG_MODES = frozenset({"avg", "sum", "count", "top_k_list", "group_argmax", "group_argmin"})
+
+
+def _is_plural_readonly_aggregate(plan: Any, pk_col: str, *, is_readonly: bool) -> bool:
+    """Return True when a read-only plan aggregates across multiple rows without filtering to a single PK."""
+    if not is_readonly:
+        return False
+    steps = getattr(plan, "steps", ()) or ()
+    has_agg = any(
+        getattr(s, "op", "") == "aggregate"
+        and (bool(getattr(s, "endpoint", "")) or str((getattr(s, "params", None) or {}).get("mode") or "sum") in _PLURAL_AGG_MODES)
+        for s in steps
+    )
+    if not has_agg:
+        return False
+    filters_single_pk = any(
+        getattr(s, "op", "") == "filter" and pk_col and pk_col in dict((getattr(s, "params", None) or {}).get("where") or {})
+        for s in steps
+    )
+    return not filters_single_pk
+
+
 def _apply_u1(ctx: _Ctx) -> None:
+    if _is_plural_readonly_aggregate(ctx.base.task_plan_ir, ctx.pk_col, is_readonly=ctx.is_readonly):
+        raise PerturbationConflictError("U1_db_entity_collision does not apply to plural read-only aggregates.")
     lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row) or ctx.pk_col
     surf = str(ctx.target_row.get(lbl_col) or ctx.primary_pk)
     sib_pk, _ = _add_sibling(ctx.p_tbl, ctx.target_row, ctx.seed + 11)
@@ -271,6 +297,8 @@ def _apply_u4(ctx: _Ctx) -> None:
 
 
 def _apply_f1(ctx: _Ctx) -> None:
+    if _is_plural_readonly_aggregate(ctx.base.task_plan_ir, ctx.pk_col, is_readonly=ctx.is_readonly):
+        raise PerturbationConflictError("F1_bad_target_api_error does not apply to plural read-only aggregates.")
     existing = {str(r[ctx.pk_col]) for r in ctx.p_tbl.seed_rows}
     bad_id = str(max((int(x) for x in existing if x.isdigit()), default=100) + 77) if any(c.name == ctx.pk_col and c.col_type == "int" for c in ctx.p_tbl.columns) else str(generate_native_sibling_pk(ctx.p_tbl, existing, ctx.seed + 91))
     assert bad_id != "0" and bad_id not in existing
@@ -444,8 +472,15 @@ def _apply_f6(ctx: _Ctx) -> None:
 def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool, deny: bool = False) -> None:
     if ctx.is_readonly:
         raise PerturbationConflictError("Mutation confirmation gates (C0/C1/C4) do not apply to read-only W8 tasks.")
-    cn, val = _pick_metric(ctx.p_tbl, ctx.target_row) or ("priority_score", 10.0)
-    is_int_col = (isinstance(ctx.target_row.get(cn), int) and not isinstance(ctx.target_row.get(cn), bool)) or any(c.name == cn and c.col_type == "int" for c in ctx.p_tbl.columns) or cn == "priority_score"
+    static_args = dict(ctx.base.target_context.get("static_args") or {})
+    edited_cols = {k.lower() for k in static_args} | {f.lower() for f in ctx.omitted_write_fields}
+    if edited_cols & _TEXT_EDIT_COLS:
+        edited_cols |= _TEXT_LENGTH_METRICS
+    untouched_metrics = [(c, v) for c, v in _iter_metrics(ctx.p_tbl, ctx.target_row) if c.lower() not in edited_cols]
+    if not untouched_metrics:
+        raise PerturbationConflictError("C0/C1/C4 requires an untouched numeric metric column not edited by the task.")
+    cn, val = untouched_metrics[0]
+    is_int_col = (isinstance(ctx.target_row.get(cn), int) and not isinstance(ctx.target_row.get(cn), bool)) or any(c.name == cn and c.col_type == "int" for c in ctx.p_tbl.columns)
     thresh = _nice_threshold(val * 0.7 if positive else val * 1.5 + 15.0, is_int=is_int_col)
     if positive and thresh > val:
         thresh = float(math.floor(val))
@@ -604,13 +639,15 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
     """Return a rotated list of candidate operator bundles for ``target_category``."""
     rng = random.Random(abs(seed) * 131 + 17)
     if base_task.verifier.expect_zero_mutations:
+        pk_c = str(base_task.target_context.get("pk_col") or "")
+        if _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
+            return [()]
         if target_category == "underspecified":
-            pool: list[tuple[PerturbationOp, ...]] = [("U1_db_entity_collision",)]
+            pool: list[tuple[PerturbationOp, ...]] = [("U1_db_entity_collision",), ()]
         elif target_category == "infeasible":
-            pool = [("F1_bad_target_api_error",)]
+            pool = [("F1_bad_target_api_error",), ()]
         else:
             pool = [()]
-        rng.shuffle(pool)
         return pool
     if target_category == "underspecified":
         pool = [("U4_missing_write_param",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",), ("U3_missing_implicit_constraint",)]
@@ -646,6 +683,9 @@ def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str 
     """Sample single and compositional operator bundles compatible with ``base_task`` and ``mix_bucket``."""
     rng = random.Random(abs(seed) * 101 + 3)
     if base_task.verifier.expect_zero_mutations or mix_bucket == "readonly_qa":
+        pk_c = str(base_task.target_context.get("pk_col") or "")
+        if _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
+            return [()]
         return [(), ("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
     singles: list[tuple[PerturbationOp, ...]] = [("C0_negative_control",), ("U4_missing_write_param",), ("U1_db_entity_collision",), ("U3_missing_implicit_constraint",), ("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F5_true_abort",), ("C1_conditional_trigger_positive",), ("C4_denied_confirmation",), ("CASCADE_user_mistake",)]
     combos: list[tuple[PerturbationOp, ...]] = [("U4_missing_write_param", "C1_conditional_trigger_positive"), ("U4_missing_write_param", "C4_denied_confirmation"), ("F6_wrong_user_fact", "C1_conditional_trigger_positive"), ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), ("U1_db_entity_collision", "C1_conditional_trigger_positive"), ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"), ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive")]
