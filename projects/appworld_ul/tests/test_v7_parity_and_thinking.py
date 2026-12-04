@@ -28,16 +28,19 @@ from projects.appworld_ul.compiler.schema import (
     TransitionRule,
     WorldIR,
     WorldLexiconIR,
+    WorldPersonaCard,
 )
 from projects.appworld_ul.datagen import authoring as authoring_mod
 from projects.appworld_ul.datagen.authoring import (
+    _CALL_A_SYSTEM_PROMPT,
     _deterministic_prompt,
     _humanize_intents,
     _humanize_omitted_field,
     author_and_gate_task,
+    author_turn1_prompt,
     check_prose_clean,
 )
-from projects.appworld_ul.datagen.balancer import DiversityBalancer
+from projects.appworld_ul.datagen.balancer import DiversityBalancer, filter_action_kinds_for_archetype
 from projects.appworld_ul.datagen.diversity import audit_dataset_diversity
 from projects.appworld_ul.datagen.perturb import (
     PerturbationConflictError,
@@ -45,8 +48,18 @@ from projects.appworld_ul.datagen.perturb import (
     build_counterfactual_twins,
     sample_op_combos_for_category,
 )
-from projects.appworld_ul.datagen.task_plan import compile_task_plan
-from projects.appworld_ul.datagen.world_gen import AppPool, expand_world_rows, get_domains
+from projects.appworld_ul.datagen.task_plan import (
+    _PLAN_SYSTEM_PROMPT,
+    WorkflowCompileError,
+    compile_task_plan,
+)
+from projects.appworld_ul.datagen.world_gen import (
+    _NATURAL_QUALIFIERS,
+    DEFAULT_DOMAINS_PATH,
+    AppPool,
+    expand_world_rows,
+    get_domains,
+)
 from projects.appworld_ul.halo_env import AppWorldULStepDriver
 from projects.appworld_ul.llm.client import ChatClient, ChatResult
 from projects.appworld_ul.llm.decision import _STAGE1_QUESTIONS, DecisionGate
@@ -218,7 +231,8 @@ def test_v7_c2_empty_where_u3_criteria_and_implicit_confirmation_twins() -> None
             intents, writes = _humanize_intents(c1.coarse_prompt, {})
             p_txt = _deterministic_prompt(c1.coarse_prompt, intents, writes, {})
             assert "check with me" not in p_txt.lower()
-            assert "as long as" in p_txt.lower()
+            assert "should still be under" in p_txt.lower()
+    assert "as long as" not in p_txt.lower()
     assert 20 <= imp_count <= 38, f"Expected ~75% implicit confirmation across 40 seeds, got {imp_count}/40"
 
 
@@ -1117,3 +1131,353 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
     )
     assert rep.verdict == "reject"
     assert "sound_question_or_completion" in rep.failed_checks
+
+
+def test_v74_world_expansion_rotation_lexicon_and_chronology() -> None:
+    """Fix 1 & Fix 4: expand_world_rows rotates across all seed rows, uses record_titles, avoids corporate suffixes, and clamps chronology."""
+    world = WorldIR(
+        world_id="w_v74_expand",
+        domain="trail_camp_gear",
+        domain_tags=("outdoor", "gear"),
+        world_now="2025-05-10T12:00:00+00:00",
+        response_dialect="bare_list_dict",
+        error_dialect="helpful_hint",
+        api_messiness="clean",
+        page_size=5,
+        naming_style="snake_case",
+        id_style="prefixed",
+        owner_profile=OwnerProfileIR(name="Maya Lin", email="maya@example.com", handle="maya_lin", role="hiker", timezone="America/Los_Angeles"),
+        persona_card=WorldPersonaCard(setting_kind="personal"),
+        world_lexicon=WorldLexiconIR(
+            record_titles=(
+                "Alpine Tent Check",
+                "Camp Stove Tune-Up",
+                "River Filter Rinse",
+                "Trail First-Aid Refill",
+                "Sleeping Pad Patch",
+                "Headlamp Battery Swap",
+            ),
+        ),
+        apps=[
+            AppIR(
+                name="gear_log",
+                description="Track personal camping gear checks.",
+                domain_tags=("outdoor",),
+                requires_login=False,
+                tables=[
+                    TableIR(
+                        name="gear_checks",
+                        primary_key="check_id",
+                        owner_column="owner_email",
+                        columns=[
+                            ColumnIR(name="check_id", col_type="str"),
+                            ColumnIR(name="owner_email", col_type="str"),
+                            ColumnIR(name="title", col_type="str"),
+                            ColumnIR(name="zone", col_type="str"),
+                            ColumnIR(name="weight_g", col_type="int"),
+                            ColumnIR(name="created_at", col_type="datetime"),
+                            ColumnIR(name="updated_at", col_type="datetime"),
+                            ColumnIR(name="scheduled_at", col_type="datetime"),
+                        ],
+                        seed_rows=[
+                            {
+                                "check_id": "CK-1",
+                                "owner_email": "maya@example.com",
+                                "title": "Ridge Pole Inspection",
+                                "zone": "north_shelf",
+                                "weight_g": 450,
+                                # Intentionally broken chronology on initial seed row: updated_at > scheduled_at & > world_now
+                                "created_at": "2025-05-12T10:00:00+00:00",
+                                "updated_at": "2025-05-11T10:00:00+00:00",
+                                "scheduled_at": "2025-05-09T08:00:00+00:00",
+                            },
+                            {
+                                "check_id": "CK-2",
+                                "owner_email": "maya@example.com",
+                                "title": "Canister Valve Test",
+                                "zone": "garage_bin",
+                                "weight_g": 210,
+                                "created_at": "2025-05-01T09:00:00+00:00",
+                                "updated_at": "2025-05-05T10:00:00+00:00",
+                                "scheduled_at": "2025-05-04T08:00:00+00:00",
+                            },
+                            {
+                                "check_id": "CK-3",
+                                "owner_email": "maya@example.com",
+                                "title": "Rainfly Seam Seal",
+                                "zone": "closet_rack",
+                                "weight_g": 320,
+                                "created_at": "2025-05-02T09:00:00+00:00",
+                                "updated_at": "2025-05-03T10:00:00+00:00",
+                                "scheduled_at": "2025-05-15T08:00:00+00:00",
+                            },
+                            {
+                                "check_id": "CK-4",
+                                "owner_email": "maya@example.com",
+                                "title": "Lantern Wick Trim",
+                                "zone": "patio_crate",
+                                "weight_g": 180,
+                                "created_at": "2025-05-03T09:00:00+00:00",
+                                "updated_at": "2025-05-04T10:00:00+00:00",
+                                "scheduled_at": "2025-05-18T08:00:00+00:00",
+                            },
+                        ],
+                    )
+                ],
+                endpoints=[
+                    EndpointIR(name="list_checks", kind="list_paginated", table="gear_checks", requires_auth=False),
+                    EndpointIR(name="update_check", kind="update", table="gear_checks", requires_auth=False, writable_fields=["title", "weight_g"]),
+                ],
+            )
+        ],
+    )
+
+    expanded = expand_world_rows(world, seed=11, min_rows=14, max_rows=14)
+    rows = expanded.apps[0].tables[0].seed_rows
+    assert len(rows) == 14
+
+    # 1. Rotation across ALL 4 seed rows (zones should include all 4 original zones roughly evenly)
+    zones = {r["zone"] for r in rows}
+    assert zones == {"north_shelf", "garage_bin", "closet_rack", "patio_crate"}
+
+    # 2. Lexicon record_titles used first, and ZERO corporate suffix spam
+    titles = [str(r["title"]) for r in rows]
+    lex_hits = [t for t in titles if t in set(world.world_lexicon.record_titles)]
+    assert len(lex_hits) == len(world.world_lexicon.record_titles)
+    banned_quals = {"Metro", "Prime", "Express", "Core", "Direct", "Select", "Annex", "Lower", "Upper"}
+    assert not (banned_quals & set(_NATURAL_QUALIFIERS))
+    for t in titles:
+        assert not any(f" {q}" in t for q in banned_quals), f"Unexpected corporate suffix in {t!r}"
+
+    # 3. Zero chronological or historical-after-now violations across all seed + expanded rows
+    rep = validate_world_ir(expanded)
+    chrono_issues = [i for i in rep.issues if i.code in ("CHRONOLOGICAL_ORDER_VIOLATION", "HISTORICAL_DATE_AFTER_WORLD_NOW")]
+    assert not chrono_issues, f"Chronology issues remained: {chrono_issues}"
+
+
+def test_v74_task_plan_wrong_label_rejection_and_target_entity_kind() -> None:
+    """Fix 2: compile_task_plan rejects wrong-row label in summary_goal and passes target_entity_kind to Call A."""
+    world = WorldIR(
+        world_id="w_v74_lbl",
+        domain="camp_checks",
+        domain_tags=("parks",),
+        world_now="2025-05-10T12:00:00+00:00",
+        response_dialect="bare_list_dict",
+        error_dialect="helpful_hint",
+        api_messiness="clean",
+        page_size=5,
+        naming_style="snake_case",
+        id_style="prefixed",
+        owner_profile=OwnerProfileIR(name="Sam Rivera", email="sam@example.com", handle="sam_rivera", role="ranger", timezone="America/Denver"),
+        persona_card=WorldPersonaCard(setting_kind="work"),
+        apps=[
+            AppIR(
+                name="ranger_ops",
+                description="Campground safety checks.",
+                requires_login=False,
+                tables=[
+                    TableIR(
+                        name="safety_checks",
+                        primary_key="check_id",
+                        columns=[
+                            ColumnIR(name="check_id", col_type="str"),
+                            ColumnIR(name="label", col_type="str"),
+                            ColumnIR(name="score", col_type="int"),
+                        ],
+                        seed_rows=[
+                            {"check_id": "CHK-1", "label": "Spring fire-ring audit", "score": 80},
+                            {"check_id": "CHK-2", "label": "Pre-arrival safety sweep", "score": 70},
+                            {"check_id": "CHK-3", "label": "Trailhead signage review", "score": 90},
+                        ],
+                    )
+                ],
+                endpoints=[
+                    EndpointIR(name="list_checks", kind="list_paginated", table="safety_checks", requires_auth=False),
+                    EndpointIR(name="update_check", kind="update", table="safety_checks", requires_auth=False, writable_fields=["score"]),
+                ],
+            )
+        ],
+    )
+
+    bad_plan = TaskPlanIR(
+        plan_id="wrong_lbl",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("ranger_ops",),
+        target_table="safety_checks",
+        target_pk="CHK-2",
+        summary_goal="Update the Spring fire-ring audit check score to 95.",
+        steps=(
+            PlanStepIR(step_id="s1", op="scan_all", app="ranger_ops", endpoint="list_checks", table="safety_checks", params={"out_var": "rows"}),
+            PlanStepIR(step_id="s2", op="filter", params={"in_var": "rows", "out_var": "picked", "where": {"check_id": "CHK-2"}}),
+            PlanStepIR(step_id="s3", op="mutate", app="ranger_ops", endpoint="update_check", table="safety_checks", params={"in_var": "picked", "row_arg_map": {"check_id": "check_id"}, "static_args": {"score": 95}}),
+            PlanStepIR(step_id="s4", op="complete", params={"status": "success"}),
+        ),
+    )
+    with pytest.raises(WorkflowCompileError, match="wrong safety_checks label"):
+        compile_task_plan(world, bad_plan)
+
+    good_plan = bad_plan.model_copy(update={"plan_id": "good_lbl", "summary_goal": "Update the Pre-arrival safety sweep check score to 95."})
+    compiled = compile_task_plan(world, good_plan)
+    assert compiled.coarse_prompt.natural_target_hints.get("target_entity_kind") == "safety checks"
+
+    perturbed = apply_perturbations(compiled, (), seed=2)
+    assert perturbed.coarse_prompt.natural_target_hints.get("target_entity_kind") == "safety checks"
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _CapClient:
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], ChatResult]:
+            del kwargs
+            seen_payloads.append(json.loads(messages[-1]["content"]))
+            return {"prompt": "Please update the Pre-arrival safety sweep score to 95."}, ChatResult(content="{}")
+
+    author_turn1_prompt(perturbed.coarse_prompt, _CapClient())  # type: ignore[arg-type]
+    assert seen_payloads[0].get("target_entity_kind") == "safety checks"
+
+
+def test_v74_domains_recategorized_out_of_consumer_everyday() -> None:
+    """Fix 3: municipal_parks_campground_permits and university_course_advising belong in civic_education."""
+    data = json.loads(DEFAULT_DOMAINS_PATH.read_text(encoding="utf-8"))
+    by_id = {d["domain_id"]: d["category"] for d in data["train"]}
+    assert by_id["municipal_parks_campground_permits"] == "civic_education"
+    assert by_id["university_course_advising"] == "civic_education"
+
+
+def test_v74_plan_prompt_examples_and_smart_action_pairing() -> None:
+    """Fix 5: _PLAN_SYSTEM_PROMPT includes create & collection_membership examples; balancer pairs action kinds cleanly."""
+    assert "Canonical create example:" in _PLAN_SYSTEM_PROMPT
+    assert "in_var:null" in _PLAN_SYSTEM_PROMPT
+    assert "Canonical collection_membership example:" in _PLAN_SYSTEM_PROMPT
+    assert "container_fk" in _PLAN_SYSTEM_PROMPT
+
+    all_kinds = ["update", "state_transition", "create", "delete", "collection_membership", "blob_store"]
+    assert filter_action_kinds_for_archetype("W6_container_lifecycle", all_kinds) == ["collection_membership", "blob_store"]
+    assert "collection_membership" not in filter_action_kinds_for_archetype("W4_cross_app_reconcile", all_kinds)
+    assert "collection_membership" not in filter_action_kinds_for_archetype("W3_set_difference_gap", all_kinds)
+    assert "create" not in filter_action_kinds_for_archetype("W3_set_difference_gap", all_kinds)
+    assert "create" in filter_action_kinds_for_archetype("W1_multi_hop_join_mutate", all_kinds)
+    assert "create" in filter_action_kinds_for_archetype("W4_cross_app_reconcile", all_kinds)
+
+    bal = DiversityBalancer()
+    for s in range(10):
+        assert bal.pick_action_kind(all_kinds, s, archetype="W4_cross_app_reconcile") != "collection_membership"
+        assert bal.pick_action_kind(all_kinds, s, archetype="W3_set_difference_gap") not in ("collection_membership", "create")
+        assert bal.pick_action_kind(all_kinds, s, archetype="W6_container_lifecycle") in ("collection_membership", "blob_store")
+
+
+def test_v74_f2_excludes_state_machine_status_on_state_transition() -> None:
+    """Fix 6: _apply_f2 rejects state_machine.status_column on state_transition tasks, but allows separate folder/queue columns."""
+    def _make_st_world(*, with_folder: bool) -> WorldIR:
+        cols = [
+            ColumnIR(name="req_id", col_type="str"),
+            ColumnIR(name="title", col_type="str"),
+            ColumnIR(name="status", col_type="enum", enum_values=["requested", "approved", "archived"]),
+        ]
+        if with_folder:
+            cols.append(ColumnIR(name="folder", col_type="enum", enum_values=["inbox", "archive", "triage"]))
+        rows = [
+            {"req_id": "R-1", "title": "Camera Loan", "status": "requested", **({"folder": "inbox"} if with_folder else {})},
+            {"req_id": "R-2", "title": "Tripod Loan", "status": "requested", **({"folder": "inbox"} if with_folder else {})},
+            {"req_id": "R-3", "title": "Mic Loan", "status": "approved", **({"folder": "inbox"} if with_folder else {})},
+        ]
+        return WorldIR(
+            world_id="w_v74_f2",
+            domain="gear_loans",
+            domain_tags=("gear",),
+            world_now="2025-05-10T12:00:00+00:00",
+            response_dialect="bare_list_dict",
+            error_dialect="helpful_hint",
+            api_messiness="clean",
+            page_size=5,
+            naming_style="snake_case",
+            id_style="prefixed",
+            owner_profile=OwnerProfileIR(name="Alex Kim", email="alex@example.com", handle="alex_kim", role="coordinator", timezone="America/New_York"),
+            persona_card=WorldPersonaCard(setting_kind="work"),
+            apps=[
+                AppIR(
+                    name="loan_desk",
+                    description="Equipment loan requests.",
+                    requires_login=False,
+                    tables=[TableIR(name="loan_requests", primary_key="req_id", columns=cols, seed_rows=rows)],
+                    state_machines=[
+                        StateMachineIR(
+                            name="loan_sm",
+                            table="loan_requests",
+                            status_column="status",
+                            states=["requested", "approved", "archived"],
+                            initial_states=["requested"],
+                            terminal_states=["approved", "archived"],
+                            transitions=[TransitionRule(from_state="requested", to_state="approved", action_name="approve")],
+                        )
+                    ],
+                    endpoints=[
+                        EndpointIR(name="list_requests", kind="list_paginated", table="loan_requests", requires_auth=False),
+                        EndpointIR(name="transition_request", kind="state_transition", table="loan_requests", requires_auth=False, state_machine="loan_sm"),
+                    ],
+                )
+            ],
+        )
+
+    plan = TaskPlanIR(
+        plan_id="st_f2",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("loan_desk",),
+        target_table="loan_requests",
+        target_pk="R-1",
+        summary_goal="Approve the Camera Loan request.",
+        steps=(
+            PlanStepIR(step_id="s1", op="scan_all", app="loan_desk", endpoint="list_requests", table="loan_requests", params={"out_var": "rows"}),
+            PlanStepIR(step_id="s2", op="filter", params={"in_var": "rows", "out_var": "picked", "where": {"req_id": "R-1"}}),
+            PlanStepIR(step_id="s3", op="mutate", app="loan_desk", endpoint="transition_request", table="loan_requests", params={"in_var": "picked", "row_arg_map": {"req_id": "req_id"}, "static_args": {"action_name": "approve"}}),
+            PlanStepIR(step_id="s4", op="complete", params={"status": "success"}),
+        ),
+    )
+
+    # Without a separate folder/queue column, F2 must refuse to perturb state_machine.status_column
+    base_no_folder = compile_task_plan(_make_st_world(with_folder=False), plan)
+    with pytest.raises(PerturbationConflictError):
+        apply_perturbations(base_no_folder, ("F2_wrong_timeframe_or_relocated",), seed=3)
+
+    # With a separate folder column, F2 succeeds using 'folder' (never 'status')
+    base_with_folder = compile_task_plan(_make_st_world(with_folder=True), plan)
+    f2_task = apply_perturbations(base_with_folder, ("F2_wrong_timeframe_or_relocated",), seed=3)
+    assert "folder" in f2_task.perturbation.affected_fields
+    assert "status" not in f2_task.perturbation.affected_fields
+
+
+def test_v74_implicit_threshold_belief_phrasing() -> None:
+    """Fix 7: implicit confirm_if_metric_gte uses user-belief phrasing without 'as long as'; explicit stays conditional."""
+    assert "NEVER as a conditional skip clause like 'go ahead as long as...'" in _CALL_A_SYSTEM_PROMPT
+
+    coarse_imp = CoarsePromptSpec(
+        task_id="t_imp",
+        world_id="w_imp",
+        archetype="W2_paginated_scan_batch",
+        goal_action="Refuel kit 11.",
+        confirmation_mode="c1_approve",
+        constraint_intents=[
+            {
+                "kind": "confirm_if_metric_gte",
+                "metric": "fuel grams",
+                "threshold": "110",
+                "pk_field": "kit id",
+                "confirmation_style": "implicit",
+            }
+        ],
+    )
+    p_imp = author_turn1_prompt(coarse_imp, client=None)
+    assert "should still be under 110" in p_imp.lower()
+    assert "as long as" not in p_imp.lower()
+    assert "check with me" not in p_imp.lower()
+
+    coarse_exp = coarse_imp.model_copy(
+        update={
+            "task_id": "t_exp",
+            "constraint_intents": [{**coarse_imp.constraint_intents[0], "confirmation_style": "explicit"}],
+        }
+    )
+    p_exp = author_turn1_prompt(coarse_exp, client=None)
+    assert "check with me" in p_exp.lower()
+

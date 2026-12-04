@@ -145,6 +145,20 @@ def _coverage_table(
     return out
 
 
+def filter_action_kinds_for_archetype(archetype: str, available_kinds: Sequence[str]) -> list[str]:
+    """Filter candidate mutate action kinds so incompatible pairings are never forced onto an archetype."""
+    dedup = list(dict.fromkeys(available_kinds))
+    if archetype == "W8_readonly_analytical_qa":
+        return []
+    if archetype == "W6_container_lifecycle":
+        return [k for k in dedup if k in ("collection_membership", "blob_store")]
+    # Never force collection_membership onto non-W6 archetypes; avoid forcing create onto W3_set_difference_gap.
+    disallowed = {"collection_membership"}
+    if archetype == "W3_set_difference_gap":
+        disallowed.add("create")
+    return [k for k in dedup if k not in disallowed]
+
+
 class DiversityBalancer:
     """Thread-safe global deficit-guided balancer across worlds and tasks."""
 
@@ -302,9 +316,16 @@ class DiversityBalancer:
                 self._archetype_counts[pick] += 1
             return chosen
 
-    def pick_action_kind(self, available_kinds: Sequence[str], seed: int) -> str | None:
-        """Pick the most under-represented mutate action kind available in the world."""
-        elig = [k for k in dict.fromkeys(available_kinds) if k in self.action_kind_targets]
+    def pick_action_kind(
+        self,
+        available_kinds: Sequence[str],
+        seed: int,
+        *,
+        archetype: str | None = None,
+    ) -> str | None:
+        """Pick the most under-represented mutate action kind available in the world (and compatible with archetype)."""
+        filtered = filter_action_kinds_for_archetype(archetype, available_kinds) if archetype else list(available_kinds)
+        elig = [k for k in dict.fromkeys(filtered) if k in self.action_kind_targets]
         if not elig:
             return None
         with self._lock:

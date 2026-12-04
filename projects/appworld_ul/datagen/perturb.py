@@ -375,9 +375,27 @@ def _apply_f2(ctx: _Ctx) -> None:
     """State-first F2: pick a domain-native empty scope (enum value or clean status, never hardcoded 'pending triage')."""
     if ctx.is_readonly:
         raise PerturbationConflictError("F2_wrong_timeframe_or_relocated does not apply to read-only W8 tasks.")
-    scope_col_ir = next((c for c in ctx.p_tbl.columns if c.name in _F2_SCOPE_COLS and isinstance(ctx.target_row.get(c.name), str)), None)
+    app_ir = next((a for a in ctx.world.apps if a.name == ctx.p_app), None)
+    m_ep = next((e for e in app_ir.endpoints if e.name == ctx.mutate_ep), None) if (app_ir and ctx.mutate_ep) else None
+    is_state_transition = (
+        str(ctx.base.target_context.get("mutate_ep_kind") or "") == "state_transition"
+        or (m_ep is not None and m_ep.kind == "state_transition")
+    )
+    excluded_cols: set[str] = (
+        {sm.status_column for sm in app_ir.state_machines if sm.table == ctx.p_tbl.name}
+        if (is_state_transition and app_ir is not None)
+        else set()
+    )
+    scope_col_ir = next(
+        (
+            c
+            for c in ctx.p_tbl.columns
+            if c.name in _F2_SCOPE_COLS and c.name not in excluded_cols and isinstance(ctx.target_row.get(c.name), str)
+        ),
+        None,
+    )
     if scope_col_ir is None:
-        raise PerturbationConflictError("F2 requires a string folder/category/status column.")
+        raise PerturbationConflictError("F2 requires a string folder/category/status column distinct from state_machine.status_column.")
     sc = scope_col_ir.name
     if bool(ctx.base.target_context.get("is_batch")) and sc in dict(ctx.base.target_context.get("active_where") or {}):
         raise PerturbationConflictError(f"F2 cannot perturb batch filter scope column {sc!r} on a batch_multi_row task.")
@@ -973,6 +991,10 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
             "task_id": tid,
             "goal_action": final_goal,
             "target_surface_terms": clean_surf,
+            "natural_target_hints": {
+                **dict(base_task.coarse_prompt.natural_target_hints or {}),
+                "target_entity_kind": humanize_identifier(ctx.p_tbl.name),
+            },
             "required_verbatim_tokens": req_toks,
             "required_write_literals": tuple(ctx.required_write_literals),
             "constraint_intents": list(ctx.intents),

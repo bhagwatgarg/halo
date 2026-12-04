@@ -33,7 +33,7 @@
     {
       "domain_id": "university_course_advising",
       "domain_hint": "university_course_enrollment_and_advising (course sections, enrollment holds, advisor slots)",
-      "category": "consumer_everyday"
+      "category": "civic_education"
     },
     {
       "domain_id": "home_repair_contractor_dispatch",
@@ -78,7 +78,7 @@
     {
       "domain_id": "municipal_parks_campground_permits",
       "domain_hint": "municipal_parks_campground_permits (campsite permits, ranger checks, visitor passes)",
-      "category": "consumer_everyday"
+      "category": "civic_education"
     },
     {
       "domain_id": "personal_budget_savings_goals",

@@ -37,14 +37,14 @@ _CALL_A_SYSTEM_PROMPT = (
     "You are STRICTLY BLIND to backend DB collisions, hidden answers, and whether conditional gates trigger.\n"
     "Consume the Structured Fact Ledger directly:\n"
     "- goal_action: preserve EVERY action (including any secondary-app action or analytical ranking/average/count) in natural English. When goal_action describes a multi-row batch filter ('all ...'), preserve the shared filter criteria and NEVER narrow it to one person's name.\n"
-    "- entity_ref_mode: when 'natural_label', refer to the target via target_surface_terms (NOT raw DB IDs); when 'ambiguous_label' or 'partial_clue', use ONLY target_surface_terms and NEVER mention a raw ID; when 'wrong_id', state the required_tokens ID confidently with zero hedging.\n"
+    "- entity_ref_mode: when 'natural_label', refer to the target via target_surface_terms (NOT raw DB IDs); when 'ambiguous_label' or 'partial_clue', use ONLY target_surface_terms and NEVER mention a raw ID; when 'wrong_id', state the required_tokens ID confidently with zero hedging. Apply target_surface_terms ONLY to the matching target_entity_kind (never attach a check/note/item label onto a different entity like a permit or account).\n"
     "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; for each field in omitted_write_fields, STILL ask to update that field naturally by plain-English name WITHOUT revealing or inventing its value and WITHOUT saying 'not handy', 'don't have it on me', or hedging.\n"
     "- stated_wrong_claims: state each user_claimed fact casually and confidently as a plain assumption, with zero hedging ('not sure', 'I think').\n"
     "- batch_scope_mode: when 'unspecified_criteria' (or when implicit_filter_cue is present), refer to 'qualifying' or 'eligible' items without giving a count and NEVER say 'all', 'every', or 'recent'; when 'unspecified_recent', refer to 'recent' items without giving a count and NEVER say 'all' or 'every'.\n"
     "- confirm_if_metric_gte / confirm_before_selective_action / cross_app_discrepancy: obey confirmation_style!\n"
-    "  * Always anchor confirm_if_metric_gte thresholds to the record's CURRENT/EXISTING value in the system (e.g., 'as long as its current <metric> is still under <threshold>'), NEVER to a newly written value.\n"
-    "  * When confirmation_style == 'implicit': state the natural limit/constraint ('as long as its current <metric> is still under <threshold>'), singular target ('update my pending <entity>'), or cross-app goal naturally WITHOUT writing 'check with me', 'confirm first', 'ask me before editing', or 'get my approval'.\n"
-    "  * When confirmation_style == 'explicit': naturally include an explicit approval rule asking the assistant to check/confirm with you BEFORE mutating (for confirm_before_selective_action, NEVER mention an exact record ID).\n"
+    "  * Always anchor confirm_if_metric_gte thresholds to the record's CURRENT/EXISTING value in the system, NEVER to a newly written value.\n"
+    "  * When confirmation_style == 'implicit': for confirm_if_metric_gte, state the limit as a user belief / expectation about the current value (e.g., 'it should still be under <threshold>', 'expecting its current <metric> is still under <threshold>', 'pretty sure the current <metric> is still below <threshold>') — NEVER as a conditional skip clause like 'go ahead as long as...' or 'only if...'. For singular target ('update my pending <entity>') or cross-app goal, state it naturally WITHOUT writing 'check with me', 'confirm first', 'ask me before editing', or 'get my approval'.\n"
+    "  * When confirmation_style == 'explicit': naturally include an explicit conditional check-before-editing approval rule asking the assistant to check/confirm with you BEFORE mutating (for confirm_before_selective_action, NEVER mention an exact record ID).\n"
     "- cross_app_discrepancy / missing_capability_request / relocated_scope:\n"
     "  * cross_app_discrepancy: mention both apps naturally when referencing the reconciliation or action.\n"
     "  * missing_capability_request: ask naturally for the requested capability to be run or enabled alongside the main request with zero hedging ('if supported') — NEVER say 'there is no built-in...' or 'so just do the updates'.\n"
@@ -107,7 +107,7 @@ def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]
                 parts.append(f"Use {it['value']}.")
         elif k == "confirm_if_metric_gte":
             if it.get("confirmation_style") == "implicit":
-                parts.append(f"Go ahead as long as its current {it['metric']} is still under {it['threshold']}.")
+                parts.append(f"Its current {it['metric']} should still be under {it['threshold']}.")
             else:
                 parts.append(f"If its current {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
         elif k == "confirm_before_selective_action":
@@ -158,10 +158,12 @@ def author_turn1_prompt(
         return _deterministic_prompt(coarse, intents, writes, pctx)
 
     blind_claims = [{"field": c["field"], "user_claimed": c["user_claimed"]} for c in coarse.stated_wrong_claims if "field" in c and "user_claimed" in c]
+    target_entity_kind = str((coarse.natural_target_hints or {}).get("target_entity_kind") or "").strip()
     payload = {
         "goal_action": coarse.goal_action,
         "entity_ref_mode": coarse.entity_ref_mode,
         "target_surface_terms": list(coarse.target_surface_terms),
+        **({"target_entity_kind": target_entity_kind} if target_entity_kind else {}),
         "required_tokens": list(coarse.required_verbatim_tokens),
         "visible_writes": writes,
         "omitted_write_fields": [_humanize_omitted_field(f) for f in coarse.omitted_write_fields],

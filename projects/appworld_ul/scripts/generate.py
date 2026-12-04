@@ -21,7 +21,7 @@ from projects.appworld_ul.compiler.providers import BudgetExceededError, CallBud
 from projects.appworld_ul.compiler.runtime import export_arrow_jsonl, load_arrow_jsonl  # noqa: E402
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.datagen.authoring import author_and_gate_task  # noqa: E402
-from projects.appworld_ul.datagen.balancer import DiversityBalancer  # noqa: E402
+from projects.appworld_ul.datagen.balancer import DiversityBalancer, filter_action_kinds_for_archetype  # noqa: E402
 from projects.appworld_ul.datagen.diversity import (  # noqa: E402
     audit_dataset_diversity,
     format_diversity_markdown,
@@ -189,11 +189,11 @@ def _generate_one_world(
         s_seed = seed_override if seed_override is not None else (w_seed + slot_idx * 17)
         pref_action: str | None = None
         if arch != "W8_readonly_analytical_qa":
+            compat_kinds = filter_action_kinds_for_archetype(str(arch), avail_action_kinds)
             if arch == "W6_container_lifecycle":
-                cont_kinds = [k for k in avail_action_kinds if k in ("collection_membership", "blob_store")]
-                pref_action = balancer.pick_action_kind(cont_kinds, s_seed) if (balancer is not None and cont_kinds) else (cont_kinds[0] if cont_kinds else None)
-            elif balancer is not None and avail_action_kinds:
-                pref_action = balancer.pick_action_kind(avail_action_kinds, s_seed)
+                pref_action = balancer.pick_action_kind(compat_kinds, s_seed, archetype=str(arch)) if (balancer is not None and compat_kinds) else (compat_kinds[0] if compat_kinds else None)
+            elif balancer is not None and compat_kinds:
+                pref_action = balancer.pick_action_kind(compat_kinds, s_seed, archetype=str(arch))
         inc_sup = bool(
             balancer is not None
             and arch != "W8_readonly_analytical_qa"

@@ -6,6 +6,7 @@ import json
 import random
 import re
 import threading
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from projects.appworld_ul.compiler.schema_helpers import (
     humanize_identifier,
     is_person_label_col,
     parse_foreign_key_ref,
+    parse_iso_datetime,
 )
 from projects.appworld_ul.datagen.personas import (
     PersonaProfile,
@@ -50,12 +52,22 @@ _GROUP_COL_HINT = frozenset("category tag tags department tier region bay zone q
 _CODE_COL_HINT = frozenset("code sku serial plate shelf bin bay lot ref number num badge".split())
 _ORG_COL_HINT = frozenset("vendor supplier org organization company clinic shelter home studio facility branch".split())
 _NATURAL_QUALIFIERS = (
-    "North", "South", "East", "West", "Central", "Prime", "Express", "Core", "Direct", "Select",
-    "Standard", "Compact", "Annex", "Reserve", "Regional", "Field", "Main", "Upper", "Lower", "Metro",
+    "2", "3", "Spring", "Summer", "Autumn", "Winter", "Morning", "Evening",
+    "Weekend", "Backup", "Alt", "Updated", "Extra", "Draft", "Follow-up", "Copy",
 )
+_HIST_DT_HINTS = ("created", "updated", "sent")
+_FWD_DT_HINTS = ("scheduled", "due", "expires", "valid_until", "starts_at", "ends_at", "delivered")
 
 
-def _distinct_natural_label(base: str, col_name: str, idx: int, seed: int, locale: str, existing: set[str]) -> str:
+def _distinct_natural_label(
+    base: str,
+    col_name: str,
+    idx: int,
+    seed: int,
+    locale: str,
+    existing: set[str],
+    record_titles: Sequence[str] = (),
+) -> str:
     """Produce a realistic non-duplicated string value with zero mechanical '#idx' suffixes."""
     low = col_name.lower()
     words = set(humanize_identifier(col_name).split())
@@ -78,6 +90,11 @@ def _distinct_natural_label(base: str, col_name: str, idx: int, seed: int, local
         return cand
     if any(k in low for k in ("name", "owner", "member", "contact", "patron", "foster", "author", "diver", "driver", "client", "patient", "staff", "lead", "assignee")):
         return fake_person_name(seed + idx * 29, locale=locale, existing=existing)
+    if record_titles:
+        for off in range(len(record_titles)):
+            cand_t = str(record_titles[(idx + off + abs(seed)) % len(record_titles)] or "").strip()
+            if cand_t and cand_t.lower() not in existing and is_safe_synthetic_text(cand_t):
+                return cand_t
     clean_base = re.sub(r"\s+#\d+$", "", base).strip() or humanize_identifier(col_name).title()
     for q_off in range(len(_NATURAL_QUALIFIERS)):
         qual = _NATURAL_QUALIFIERS[(idx + q_off + abs(seed)) % len(_NATURAL_QUALIFIERS)]
@@ -86,16 +103,64 @@ def _distinct_natural_label(base: str, col_name: str, idx: int, seed: int, local
             return cand
     return f"{clean_base} {chr(65 + (idx % 26))}{chr(65 + ((idx // 26) % 26))}"
 
+
+def _normalize_row_chronology(tbl: TableIR, row: dict[str, Any], world_now_dt: datetime) -> None:
+    """Enforce created_at <= updated_at <= world_now and updated_at <= forward schedule/due/expiry timestamps."""
+    parsed: dict[str, datetime] = {}
+    for col in tbl.columns:
+        if col.col_type == "datetime" and (dt := parse_iso_datetime(row.get(col.name), default_tz=world_now_dt.tzinfo)):
+            parsed[col.name] = dt
+    if not parsed:
+        return
+
+    changed: set[str] = set()
+    hist_cap = world_now_dt - timedelta(minutes=15)
+    for cname, dt in list(parsed.items()):
+        low = cname.lower()
+        if any(h in low for h in _HIST_DT_HINTS) and dt > world_now_dt:
+            parsed[cname] = hist_cap - (timedelta(minutes=45) if "created" in low else timedelta(0))
+            changed.add(cname)
+
+    if "created_at" in parsed and "updated_at" in parsed and parsed["created_at"] > parsed["updated_at"]:
+        parsed["created_at"] = parsed["updated_at"] - timedelta(hours=1)
+        changed.add("created_at")
+
+    if "scheduled_at" in parsed and "delivered_at" in parsed and parsed["scheduled_at"] > parsed["delivered_at"]:
+        parsed["delivered_at"] = parsed["scheduled_at"] + timedelta(hours=2)
+        changed.add("delivered_at")
+    if "starts_at" in parsed and "ends_at" in parsed and parsed["starts_at"] > parsed["ends_at"]:
+        parsed["ends_at"] = parsed["starts_at"] + timedelta(hours=2)
+        changed.add("ends_at")
+
+    for cname, dt in list(parsed.items()):
+        low = cname.lower()
+        if any(h in low for h in _HIST_DT_HINTS):
+            continue
+        if any(h in low for h in _FWD_DT_HINTS):
+            if "updated_at" in parsed and dt < parsed["updated_at"]:
+                parsed["updated_at"] = dt
+                changed.add("updated_at")
+            if "created_at" in parsed and dt < parsed["created_at"]:
+                parsed["created_at"] = dt
+                changed.add("created_at")
+
+    if "created_at" in parsed and "updated_at" in parsed and parsed["created_at"] > parsed["updated_at"]:
+        parsed["created_at"] = parsed["updated_at"]
+        changed.add("created_at")
+
+    for cname in changed:
+        row[cname] = parsed[cname].isoformat()
+
 _WORLD_SYSTEM_PROMPT = (
     "You are WorldGen for a synthetic multi-app tool-use benchmark. Output ONE valid JSON object matching WorldIR.\n"
     "Required top-level fields: schema_version ('v2'), world_id, domain, domain_tags, world_now, owner_profile, "
     "response_dialect, error_dialect, api_messiness, page_size, naming_style ('snake_case'|'camelCase'), "
     "id_style ('prefixed'|'numeric'|'slug'), apps (EXACTLY {target_num_apps} domain-authentic apps), "
-    "world_lexicon ({record_titles: [], row_modifiers: [], qualifier_pairs: [], missing_capabilities: [1-2 AFFIRMATIVE concrete feature requests NOT supported by any API, e.g. 'automated PDF invoice export', 'SMS push reminders' — NEVER starting with 'no ', 'no built-in ', 'not ', 'cannot ', 'without ', or 'missing ']}), persona_card.\n"
+    "world_lexicon ({record_titles: [6-10 varied realistic domain-native record titles], row_modifiers: [], qualifier_pairs: [], missing_capabilities: [1-2 AFFIRMATIVE concrete feature requests NOT supported by any API, e.g. 'automated PDF invoice export', 'SMS push reminders' — NEVER starting with 'no ', 'no built-in ', 'not ', 'cannot ', 'without ', or 'missing ']}), persona_card.\n"
     "AppIR: {name, description, domain_tags, requires_login (bool), tables (1-2 tables/app), state_machines, endpoints}. "
     "Omit per-app dialect fields; NEVER emit an 'optional' key.\n"
     "TableIR: {name, primary_key, columns (5-7 columns; MUST include owner_column if non-null, and every prose_embedded_field), "
-    "owner_column ('owner_email' or null), prose_columns, prose_embedded_fields, prose_target_column, seed_rows (3-4 complete, natural rows)}.\n"
+    "owner_column ('owner_email' or null), prose_columns, prose_embedded_fields, prose_target_column, seed_rows (4-5 distinct, complete, natural rows)}.\n"
     "ColumnIR: {name, col_type ('str'|'int'|'float'|'bool'|'datetime'|'enum'), nullable (bool), "
     "enum_values ([] unless enum), foreign_key (null or 'table.col'|'app.table.col'), default}.\n"
     "StateMachineIR: {name, table, status_column, states, initial_states, terminal_states, "
@@ -255,6 +320,7 @@ def expand_world_rows(
         }
         for row in tbl.seed_rows:
             _hydrate_prose_fields(tbl, row, 0)
+            _normalize_row_chronology(tbl, row, world_now_dt)
 
         owned_fks: list[tuple[str, TableIR, str]] = []
         if tbl.owner_column:
@@ -290,9 +356,11 @@ def expand_world_rows(
                         if matching_parents:
                             row[fk_col] = matching_parents[0][tc]
 
+        base_rows = list(tbl.seed_rows)
+        lexicon_titles = list(copied.world_lexicon.record_titles or ())
         while len(tbl.seed_rows) < target_count:
             idx = len(tbl.seed_rows)
-            template = dict(tbl.seed_rows[idx % len(tbl.seed_rows)])
+            template = dict(base_rows[idx % len(base_rows)])
             template[tbl.primary_key] = _next_pk(tbl, existing_pks, idx)
             existing_pks.add(template[tbl.primary_key])
 
@@ -351,6 +419,8 @@ def expand_world_rows(
                         template[col.name] = created_dt.isoformat()
                     elif "updated" in low:
                         template[col.name] = updated_dt.isoformat()
+                    elif "delivered" in low:
+                        template[col.name] = (sched_dt + timedelta(hours=2)).isoformat()
                     else:
                         template[col.name] = sched_dt.isoformat()
                 elif col.col_type == "enum" and col.enum_values:
@@ -376,7 +446,7 @@ def expand_world_rows(
                     elif is_person_label_col(col.name, tbl_name):
                         template[col.name] = fake_person_name(seed + idx * 23, locale=locale, existing=existing_vals[col.name])
                     elif set(humanize_identifier(col.name).split()) & _GROUP_COL_HINT:
-                        seed_pool = [r.get(col.name) for r in tbl.seed_rows[:3] if r.get(col.name)]
+                        seed_pool = [r.get(col.name) for r in base_rows if r.get(col.name)]
                         if seed_pool:
                             template[col.name] = seed_pool[idx % len(seed_pool)]
                     elif set(humanize_identifier(col.name).split()) & _PROSE_COL_HINT:
@@ -384,7 +454,15 @@ def expand_world_rows(
                     elif col.name in ucols or not set(humanize_identifier(col.name).split()) & _METRIC_COL_HINT:
                         base_s = str(template.get(col.name) or humanize_identifier(tbl.name)).strip()
                         template[col.name] = (
-                            _distinct_natural_label(base_s, col.name, idx, seed, locale, existing_vals[col.name])
+                            _distinct_natural_label(
+                                base_s,
+                                col.name,
+                                idx,
+                                seed,
+                                locale,
+                                existing_vals[col.name],
+                                record_titles=lexicon_titles,
+                            )
                             if base_s.lower() in existing_vals[col.name]
                             else base_s
                         )
@@ -396,6 +474,7 @@ def expand_world_rows(
                     template[left_f] = int(rv) if isinstance(lv, int) else round(float(rv) * 0.8, 2)
 
             _hydrate_prose_fields(tbl, template, idx)
+            _normalize_row_chronology(tbl, template, world_now_dt)
             tbl.seed_rows.append(template)
 
         # Deterministically shuffle row order so target records also appear on Page 2+.

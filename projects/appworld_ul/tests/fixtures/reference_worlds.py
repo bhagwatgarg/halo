@@ -323,6 +323,12 @@ def build_deskops_studio_world() -> WorldIR:
                     ColumnIR(
                         name="status", col_type="enum", enum_values=("open", "approved", "fulfilled", "cancelled")
                     ),
+                    ColumnIR(
+                        name="queue",
+                        col_type="enum",
+                        enum_values=("active_orders", "backlog", "archive"),
+                        default="active_orders",
+                    ),
                     ColumnIR(name="budget_id", col_type="str", foreign_key="budgets.budget_id"),
                     ColumnIR(name="staff_id", col_type="str", foreign_key="desk_dir.staff.staff_id"),
                     ColumnIR(name="due_at", col_type="datetime"),
@@ -338,6 +344,7 @@ def build_deskops_studio_world() -> WorldIR:
                         "vendor_email": "priya.shah@apexdisplays.io",
                         "total": 310.0,
                         "status": "open",
+                        "queue": "active_orders",
                         "budget_id": "BUD-1",
                         "staff_id": "STF-10",
                         "due_at": "2025-07-21T17:00:00-04:00",
@@ -352,6 +359,7 @@ def build_deskops_studio_world() -> WorldIR:
                         "vendor_email": "orders@northwind.io",
                         "total": 140.0,
                         "status": "open",
+                        "queue": "active_orders",
                         "budget_id": "BUD-2",
                         "staff_id": "STF-11",
                         "due_at": "2025-07-24T17:00:00-04:00",
@@ -366,6 +374,7 @@ def build_deskops_studio_world() -> WorldIR:
                         "vendor_email": "sales@corenet.io",
                         "total": 420.0,
                         "status": "approved",
+                        "queue": "active_orders",
                         "budget_id": "BUD-1",
                         "staff_id": "STF-12",
                         "due_at": "2025-07-26T17:00:00-04:00",

@@ -65,7 +65,9 @@ _PLAN_SYSTEM_PROMPT = (
     "Instead, write the extracted value to a DIFFERENT writable column or a DIFFERENT target row/table, OR include an additional real change in static_args so the DB diff is always non-empty. "
     "Example: scan_all(out_var:'notes') -> parse_prose(in_var:'notes',out_var:'parsed',prose_column:'body',patterns:{'ref_code':'([A-Z]+-\\d+)'}) -> filter(in_var:'parsed',out_var:'picked',where:{pk:'ROW_1'}) -> mutate(in_var:'picked',row_arg_map:{pk:pk,'other_writable_col':'ref_code'},static_args:{}) -> complete(answer:null).\n"
     "10. When preferred_action_kind is provided and an endpoint of that kind exists, use it for the primary mutate step! "
-    "For 'create' endpoints, supply required_fields in static_args/row_arg_map (do NOT invent primary_key unless accepted). "
+    "For 'create' endpoints, supply required_fields in static_args/row_arg_map (NO in_var, NO primary_key in static_args unless writable). "
+    "Canonical create example: scan_all(out_var:'rows') -> filter(in_var:'rows',out_var:'picked',where:{...}) -> mutate(endpoint:'create_*',in_var:null,static_args:{...},row_arg_map:{}) -> complete(answer:null). "
+    "Canonical collection_membership example: scan_all(endpoint:'list_*',params:{filter:{container_fk:'ID'}},out_var:'links') -> filter(in_var:'links',out_var:'picked',where:{...}) -> mutate(endpoint:'add_*'|'remove_*',static_args:{container_fk:'ID',member_fk:'M_ID'}) -> complete(answer:null). "
     "For 'delete' endpoints, pass the target row's primary key via row_arg_map. "
     "When supervisor_details is provided, you may reference a concrete owner address/payment-card/phone field from apis.supervisor in a note, order, or billing write."
 )
@@ -537,6 +539,38 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
                 vals = {str(r.get(col.name) or "").strip() for r in t_rows if str(r.get(col.name) or "").strip()}
                 if len(vals) >= 2 and 0 < len(mentioned := [v for v in vals if v.lower() in sg_low]) < len(vals):
                     raise WorkflowCompileError(f"Batch plan mutates rows for {sorted(vals)} but summary_goal narrows scope to {mentioned}.")
+    elif len(t_rows) == 1 and plan.summary_goal:
+        sg_low = plan.summary_goal.lower()
+        lbl_col = next(
+            (
+                c.name
+                for c in tbl_ir.columns
+                if c.col_type == "str"
+                and c.name != tbl_ir.primary_key
+                and not c.foreign_key
+                and isinstance(t_rows[0].get(c.name), str)
+                and any(k in c.name.lower() for k in ("title", "subject", "name", "label"))
+            ),
+            None,
+        )
+        if lbl_col:
+            actual_lbl = str(t_rows[0].get(lbl_col) or "").strip()
+            if actual_lbl and actual_lbl.lower() not in sg_low:
+                other_lbls = sorted(
+                    {
+                        str(r.get(lbl_col) or "").strip()
+                        for r in tbl_ir.seed_rows
+                        if len(str(r.get(lbl_col) or "").strip()) >= 6
+                        and str(r.get(lbl_col) or "").strip().lower() != actual_lbl.lower()
+                    },
+                    key=len,
+                    reverse=True,
+                )
+                wrong_lbl = next((o for o in other_lbls if o.lower() in sg_low), None)
+                if wrong_lbl is not None:
+                    raise WorkflowCompileError(
+                        f"summary_goal names wrong {tbl_ir.name} label {wrong_lbl!r}; actual filtered row has {actual_lbl!r}."
+                    )
     primary_pk = str(t_rows[0][tbl_ir.primary_key]) if t_rows else ""
     read_ep = next((e.name for e in app_ir.endpoints if e.kind == "list_paginated" and e.table == p_tbl_name), "") or next((e.name for e in app_ir.endpoints if e.kind in ("search", "get_by_id") and e.table == p_tbl_name), "")
     mutate_ep = mut_steps[-1].endpoint if mut_steps else ""
@@ -589,6 +623,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         owner_name=world_ir.owner_profile.name, goal_action=plan.summary_goal or f"Complete the {humanize_identifier(plan.archetype)} task.",
         target_surface_terms=(primary_pk,) if primary_pk else (), required_write_literals=_extract_write_literals(world_ir, plan),
         persona_context=world_ir.persona_card.model_dump(),
+        natural_target_hints={"target_entity_kind": humanize_identifier(tbl_ir.name)},
     )
     return BaseCompiledTask(world_ir=world_ir, task_plan_ir=plan, verifier=verifier, coarse_prompt=coarse, oracle_code_turns=oracle_turns, blind_code_turns=blind_turns, blanket_mutate_code_turns=blanket_turns, target_context=tc)
 
