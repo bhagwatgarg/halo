@@ -277,7 +277,8 @@ class CallBudgetTracker:
 
     @property
     def total_tokens(self) -> int:
-        return self.prompt_tokens + self.completion_tokens
+        with self._lock:
+            return self.prompt_tokens + self.completion_tokens
 
     def check_before_call(self, *, stage: str = "", model: str = "") -> None:
         """Raise ``BudgetExceededError`` if another call would violate any configured cap."""

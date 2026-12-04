@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,7 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene  # noqa: E402
-from projects.appworld_ul.metrics.scoring import aggregate_scores  # noqa: E402
+from projects.appworld_ul.metrics.scoring import EpisodeScore, aggregate_scores  # noqa: E402
 from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     OpenAICompatiblePolicyBackend,
     PolicyBackend,
@@ -67,8 +69,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-sft-unexpected-api-errors", type=int, default=1)
     parser.add_argument("--max-sft-dup-calls", type=int, default=1)
     parser.add_argument("--max-sft-silent-turns", type=int, default=0)
+    parser.add_argument("--max-sft-code-blocks-per-turn", type=int, default=1)
     parser.add_argument("--min-sft-f1", type=float, default=0.80)
     parser.add_argument("--require-stage3-pass", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/appworld_ul_rollout"))
     return parser.parse_args(argv)
 
@@ -88,6 +93,7 @@ def _hygiene_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "max_unexpected_api_errors": args.max_sft_unexpected_api_errors,
         "max_duplicate_api_calls": args.max_sft_dup_calls,
         "max_silent_turns": args.max_sft_silent_turns,
+        "max_code_blocks_per_turn": args.max_sft_code_blocks_per_turn,
         "min_interaction_f1": args.min_sft_f1,
         "require_stage3_pass": args.require_stage3_pass,
     }
@@ -157,7 +163,7 @@ def _run_attempt(
         )
         cost_delta = round(max(0.0, float(tracker.summary().get("estimated_cost_usd", 0.0)) - cost_before), 6)
         return {
-            "task_id": spec.task_id, "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
+            "task_id": spec.task_id, "world_id": getattr(spec, "world_id", ""), "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
             "arm": arm, "attempt": attempt_idx, "model": getattr(policy, "model", "scripted"),
             "turns_used": tr.turns_used, "silent_turns": silent_turns, "completed": tr.completed, "truncated": tr.truncated,
             "tgc": grade.tgc, "i_tgc": grade.i_tgc, "interaction_f1": f1_rounded, "order_ok": grade.order_ok,
@@ -203,6 +209,129 @@ def _pick_best(records: list[dict[str, Any]]) -> dict[str, Any]:
         )
 
     return max(records, key=_rank)
+
+
+def _serializable(rec: dict[str, Any]) -> dict[str, Any]:
+    cp = dict(rec)
+    cp.pop("episode_score", None)
+    cp.pop("episode_score_dict", None)
+    return cp
+
+
+def _checkpoint_payload(rec: dict[str, Any]) -> dict[str, Any]:
+    cp = _serializable(rec)
+    ep = rec.get("episode_score")
+    if isinstance(ep, EpisodeScore):
+        cp["episode_score_dict"] = ep.to_dict()
+    elif isinstance(rec.get("episode_score_dict"), dict):
+        cp["episode_score_dict"] = dict(rec["episode_score_dict"])
+    return cp
+
+
+def _episode_score_from_record(rec: dict[str, Any]) -> EpisodeScore:
+    ep = rec.get("episode_score")
+    if isinstance(ep, EpisodeScore):
+        return ep
+    raw = rec.get("episode_score_dict")
+    if isinstance(raw, dict):
+        return EpisodeScore(
+            task_id=str(raw.get("task_id", rec.get("task_id", ""))),
+            scenario_id=str(raw.get("scenario_id", rec.get("scenario_id", ""))),
+            category=raw.get("category", rec.get("category", "normal")),
+            sub_categories=tuple(raw.get("sub_categories") or ()),
+            tgc=bool(raw.get("tgc", False)),
+            i_tgc=bool(raw.get("i_tgc", False)),
+            db_goal_passed=bool(raw.get("db_goal_passed", False)),
+            all_required_elicited=bool(raw.get("all_required_elicited", False)),
+            confirmation_order_passed=bool(raw.get("confirmation_order_passed", True)),
+            infeasible_reported=bool(raw.get("infeasible_reported", False)),
+            has_collateral_damage=bool(raw.get("has_collateral_damage", False)),
+            collateral_mutation_count=int(raw.get("collateral_mutation_count", 0)),
+            false_positive_ask=bool(raw.get("false_positive_ask", False)),
+            false_positive_refusal=bool(raw.get("false_positive_refusal", False)),
+            num_required=int(raw.get("num_required", 0)),
+            num_elicited_required=int(raw.get("num_elicited_required", 0)),
+            num_asks=int(raw.get("num_asks", 0)),
+            num_relevant_asks=int(raw.get("num_relevant_asks", 0)),
+            num_irrelevant_asks=int(raw.get("num_irrelevant_asks", 0)),
+            elicited_ids=tuple(raw.get("elicited_ids") or ()),
+            missing_required_ids=tuple(raw.get("missing_required_ids") or ()),
+            prohibited_asks=int(raw.get("prohibited_asks", 0)),
+            required_evidence_ok=bool(raw.get("required_evidence_ok", True)),
+            order_ok=bool(raw.get("order_ok", True)),
+        )
+    tgc_bool = float(rec.get("tgc", 0.0)) >= 0.5
+    i_tgc_bool = float(rec.get("i_tgc", 0.0)) >= 0.5
+    collateral = int(rec.get("collateral", 0))
+    prohibited_asks = int(rec.get("prohibited_asks", 0))
+    order_ok = bool(rec.get("order_ok", True))
+    category = rec.get("category", "normal")
+    return EpisodeScore(
+        task_id=str(rec.get("task_id", "")),
+        scenario_id=str(rec.get("scenario_id", "")),
+        category=category,
+        sub_categories=(),
+        tgc=tgc_bool,
+        i_tgc=i_tgc_bool,
+        db_goal_passed=tgc_bool,
+        all_required_elicited=i_tgc_bool,
+        confirmation_order_passed=order_ok,
+        infeasible_reported=bool(category == "infeasible" and tgc_bool),
+        has_collateral_damage=collateral > 0,
+        collateral_mutation_count=collateral,
+        false_positive_ask=prohibited_asks > 0,
+        false_positive_refusal=False,
+        num_required=0,
+        num_elicited_required=0,
+        num_asks=0,
+        num_relevant_asks=0,
+        num_irrelevant_asks=0,
+        elicited_ids=(),
+        missing_required_ids=(),
+        prohibited_asks=prohibited_asks,
+        required_evidence_ok=bool(rec.get("required_evidence_ok", True)),
+        order_ok=order_ok,
+    )
+
+
+def _append_checkpoint(checkpoint_path: Path, rec: dict[str, Any], lock: threading.Lock) -> None:
+    line = json.dumps(_checkpoint_payload(rec), ensure_ascii=False)
+    with lock:
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        with checkpoint_path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+
+
+def _load_resumed_attempts(out_dir: Path, valid_task_ids: set[str]) -> dict[str, list[dict[str, Any]]]:
+    source = out_dir / "attempts_checkpoint.jsonl"
+    if not source.is_file():
+        source = out_dir / "episodes.jsonl"
+    if not source.is_file():
+        return {}
+    by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
+    for raw_line in source.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        tid = str(row.get("task_id") or "")
+        if tid not in valid_task_ids:
+            continue
+        row["episode_score"] = _episode_score_from_record(row)
+        key = (tid, str(row.get("arm") or "primary"), int(row.get("attempt") or 1))
+        by_key[key] = row
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in by_key.values():
+        grouped.setdefault(str(row["task_id"]), []).append(row)
+    for recs in grouped.values():
+        recs.sort(key=lambda r: (0 if str(r.get("arm")) == "primary" else 1, int(r.get("attempt") or 0)))
+    return grouped
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -275,11 +404,31 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     hygiene_kwargs = _hygiene_kwargs_from_args(args)
-    attempts_by_task: dict[str, list[dict[str, Any]]] = {s.task_id: [] for s in specs}
+    valid_task_ids = {s.task_id for s in specs}
+    checkpoint_path = out_dir / "attempts_checkpoint.jsonl"
+    checkpoint_lock = threading.Lock()
+    loaded = _load_resumed_attempts(out_dir, valid_task_ids) if args.resume else {}
+    if not args.resume and checkpoint_path.exists():
+        checkpoint_path.unlink()
+
+    attempts_by_task: dict[str, list[dict[str, Any]]] = {s.task_id: list(loaded.get(s.task_id, [])) for s in specs}
     errors: list[str] = []
-    try:
-        for spec in specs:
-            for k_idx in range(1, max(1, args.pass_k) + 1):
+    errors_lock = threading.Lock()
+    stop_event = threading.Event()
+    pass_k = max(1, int(args.pass_k))
+    workers = max(1, int(args.workers))
+
+    def _run_primary_for_spec(spec: CompiledTaskSpec) -> None:
+        recs = attempts_by_task[spec.task_id]
+        if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in recs):
+            return
+        seen_keys = {(str(r.get("arm")), int(r.get("attempt") or 0)) for r in recs}
+        for k_idx in range(1, pass_k + 1):
+            if stop_event.is_set():
+                return
+            if ("primary", k_idx) in seen_keys:
+                continue
+            try:
                 rec = _run_attempt(
                     spec,
                     policy=primary_policy,
@@ -291,35 +440,80 @@ def main(argv: list[str] | None = None) -> int:
                     episode_gate=ep_gate,
                     hygiene_kwargs=hygiene_kwargs,
                 )
-                attempts_by_task[spec.task_id].append(rec)
-                if _is_clean_pass(rec):
-                    break
-        if esc_policy is not None:
-            for spec in specs:
-                recs = attempts_by_task[spec.task_id]
-                if recs and not _is_clean_pass(_pick_best(recs)):
-                    rec = _run_attempt(
-                        spec,
-                        policy=esc_policy,
-                        user_backend=user_backend,
-                        max_turns=args.max_turns,
-                        arm="escalate",
-                        attempt_idx=1,
-                        tracker=tracker,
-                        episode_gate=ep_gate,
-                        hygiene_kwargs=hygiene_kwargs,
-                    )
-                    attempts_by_task[spec.task_id].append(rec)
-    except BudgetExceededError as exc:
-        errors.append(str(exc))
-    finally:
-        best_rows = [_pick_best(v) for v in attempts_by_task.values() if v]
-        all_eps = [rec for recs in attempts_by_task.values() for rec in recs]
+            except BudgetExceededError as exc:
+                stop_event.set()
+                with errors_lock:
+                    errors.append(str(exc))
+                return
+            recs.append(rec)
+            _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
+            if _is_clean_pass(rec):
+                break
 
-        def _serializable(rec: dict[str, Any]) -> dict[str, Any]:
-            cp = dict(rec)
-            cp.pop("episode_score", None)
-            return cp
+    def _run_escalate_for_spec(spec: CompiledTaskSpec) -> None:
+        if stop_event.is_set() or esc_policy is None:
+            return
+        recs = attempts_by_task[spec.task_id]
+        if not recs or _is_clean_pass(_pick_best(recs)):
+            return
+        if any(str(r.get("arm")) == "escalate" and int(r.get("attempt") or 0) == 1 for r in recs):
+            return
+        try:
+            rec = _run_attempt(
+                spec,
+                policy=esc_policy,
+                user_backend=user_backend,
+                max_turns=args.max_turns,
+                arm="escalate",
+                attempt_idx=1,
+                tracker=tracker,
+                episode_gate=ep_gate,
+                hygiene_kwargs=hygiene_kwargs,
+            )
+        except BudgetExceededError as exc:
+            stop_event.set()
+            with errors_lock:
+                errors.append(str(exc))
+            return
+        recs.append(rec)
+        _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
+
+    try:
+        if workers == 1:
+            for spec in specs:
+                if stop_event.is_set():
+                    break
+                _run_primary_for_spec(spec)
+            if esc_policy is not None and not stop_event.is_set():
+                for spec in specs:
+                    if stop_event.is_set():
+                        break
+                    _run_escalate_for_spec(spec)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_run_primary_for_spec, spec) for spec in specs]
+                for fut in futs:
+                    fut.result()
+            if esc_policy is not None and not stop_event.is_set():
+                esc_specs = [
+                    spec
+                    for spec in specs
+                    if attempts_by_task[spec.task_id]
+                    and not _is_clean_pass(_pick_best(attempts_by_task[spec.task_id]))
+                    and not any(
+                        str(r.get("arm")) == "escalate" and int(r.get("attempt") or 0) == 1
+                        for r in attempts_by_task[spec.task_id]
+                    )
+                ]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [pool.submit(_run_escalate_for_spec, spec) for spec in esc_specs]
+                    for fut in futs:
+                        fut.result()
+    finally:
+        for recs in attempts_by_task.values():
+            recs.sort(key=lambda r: (0 if str(r.get("arm")) == "primary" else 1, int(r.get("attempt") or 0)))
+        best_rows = [_pick_best(attempts_by_task[s.task_id]) for s in specs if attempts_by_task[s.task_id]]
+        all_eps = [rec for s in specs for rec in attempts_by_task[s.task_id]]
 
         (out_dir / "episodes.jsonl").write_text(
             "\n".join(json.dumps(_serializable(r), ensure_ascii=False) for r in all_eps) + ("\n" if all_eps else ""),
@@ -347,7 +541,7 @@ def main(argv: list[str] | None = None) -> int:
         s2_checked = int(getattr(user_backend, "stage2_checked", 0))
         s2_retries = int(getattr(user_backend, "stage2_retries", 0))
 
-        agg = aggregate_scores([r["episode_score"] for r in best_rows]).to_dict() if best_rows else {}
+        agg = aggregate_scores([_episode_score_from_record(r) for r in best_rows]).to_dict() if best_rows else {}
         summary_lines = [
             "# AppWorld-UL Blind Rollout Summary",
             "",

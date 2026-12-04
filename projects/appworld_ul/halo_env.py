@@ -1,8 +1,9 @@
 """Halo 1.3.0 ``EnvironmentBase`` adapter and pure-Python episode driver for synthetic AppWorld-UL training."""
 
 import logging
+import os
 import threading
-from typing import Any
+from typing import Any, Literal, cast
 
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec
@@ -14,7 +15,7 @@ from projects.appworld_ul.scaffold.protocol import (
     format_execution_observation,
 )
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend
-from projects.appworld_ul.user_sim.simulator import UserSimulatorBackend
+from projects.appworld_ul.user_sim.simulator import UserSimulatorBackend, create_user_simulator_backend
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +136,90 @@ def _summarize_final_answer(trajectory: Any, world: CodeWorldBackend | None) -> 
     return None
 
 
+def _clean_opt_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _parse_opt_float(explicit: float | None, env_var: str) -> float | None:
+    if explicit is not None:
+        return float(explicit)
+    raw = os.environ.get(env_var, "").strip()
+    return float(raw) if raw else None
+
+
+def _parse_opt_int(explicit: int | None, env_var: str) -> int | None:
+    if explicit is not None:
+        return int(explicit)
+    raw = os.environ.get(env_var, "").strip()
+    return int(raw) if raw else None
+
+
+def resolve_user_sim_backend(
+    *,
+    user_sim_backend: UserSimulatorBackend | None = None,
+    user_sim_mode: str | None = None,
+    user_sim_base_url: str | None = None,
+    user_sim_model: str | None = None,
+    user_sim_provider: str | None = None,
+    user_sim_api_key: str | None = None,
+    user_sim_temperature: float | None = None,
+    user_sim_max_tokens: int | None = None,
+    user_sim_timeout: float | None = None,
+    user_sim_config_path: str | None = None,
+    user_sim_secrets_dir: str | None = None,
+) -> UserSimulatorBackend | None:
+    """Resolve optional LLM ``UserSimulatorBackend`` from explicit object, kwargs, or env vars."""
+    if user_sim_backend is not None:
+        return user_sim_backend
+
+    mode = _clean_opt_str(user_sim_mode) or _clean_opt_str(os.environ.get("APPWORLD_UL_USER_SIM_MODE"))
+    base_url = _clean_opt_str(user_sim_base_url) or _clean_opt_str(os.environ.get("APPWORLD_UL_USER_SIM_URL"))
+    provider = _clean_opt_str(user_sim_provider) or _clean_opt_str(os.environ.get("APPWORLD_UL_USER_SIM_PROVIDER"))
+    if mode is None and base_url is None and provider is None:
+        return None
+
+    if mode is None:
+        mode = "openai_compatible" if provider is not None and provider != "local_vllm" else "local_vllm"
+
+    if mode == "stub":
+        return create_user_simulator_backend("stub")
+
+    model = _clean_opt_str(user_sim_model) or _clean_opt_str(os.environ.get("APPWORLD_UL_USER_SIM_MODEL"))
+    api_key = _clean_opt_str(user_sim_api_key) or _clean_opt_str(os.environ.get("APPWORLD_UL_USER_SIM_API_KEY"))
+    temperature = _parse_opt_float(user_sim_temperature, "APPWORLD_UL_USER_SIM_TEMPERATURE")
+    max_tokens = _parse_opt_int(user_sim_max_tokens, "APPWORLD_UL_USER_SIM_MAX_TOKENS")
+    timeout = _parse_opt_float(user_sim_timeout, "APPWORLD_UL_USER_SIM_TIMEOUT")
+    config_path = _clean_opt_str(user_sim_config_path) or _clean_opt_str(os.environ.get("APPWORLD_UL_USER_SIM_CONFIG"))
+    secrets_dir = _clean_opt_str(user_sim_secrets_dir) or _clean_opt_str(
+        os.environ.get("APPWORLD_UL_USER_SIM_SECRETS_DIR")
+    )
+
+    kwargs: dict[str, Any] = {}
+    if base_url is not None:
+        kwargs["base_url"] = base_url
+    if model is not None:
+        kwargs["model"] = model
+    if api_key is not None:
+        kwargs["api_key"] = api_key
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if config_path is not None:
+        kwargs["config_path"] = config_path
+    if secrets_dir is not None:
+        kwargs["secrets_dir"] = secrets_dir
+    if mode == "openai_compatible" and provider is not None:
+        kwargs["provider"] = provider
+
+    return create_user_simulator_backend(cast(Literal["stub", "local_vllm", "openai_compatible"], mode), **kwargs)
+
+
 class AppWorldULStepDriver:
     """Thread-safe multi-turn episode driver for synthetic Code Agent episodes (host-testable without torch)."""
 
@@ -147,10 +232,32 @@ class AppWorldULStepDriver:
         max_turns: int | None = None,
         max_observation_chars: int = 8000,
         user_sim_backend: UserSimulatorBackend | None = None,
+        user_sim_mode: str | None = None,
+        user_sim_base_url: str | None = None,
+        user_sim_model: str | None = None,
+        user_sim_provider: str | None = None,
+        user_sim_api_key: str | None = None,
+        user_sim_temperature: float | None = None,
+        user_sim_max_tokens: int | None = None,
+        user_sim_timeout: float | None = None,
+        user_sim_config_path: str | None = None,
+        user_sim_secrets_dir: str | None = None,
     ) -> None:
         self.max_turns = self.DEFAULT_MAX_TURNS if max_turns is None else max_turns
         self.max_observation_chars = max_observation_chars
-        self.user_sim_backend = user_sim_backend
+        self.user_sim_backend = resolve_user_sim_backend(
+            user_sim_backend=user_sim_backend,
+            user_sim_mode=user_sim_mode,
+            user_sim_base_url=user_sim_base_url,
+            user_sim_model=user_sim_model,
+            user_sim_provider=user_sim_provider,
+            user_sim_api_key=user_sim_api_key,
+            user_sim_temperature=user_sim_temperature,
+            user_sim_max_tokens=user_sim_max_tokens,
+            user_sim_timeout=user_sim_timeout,
+            user_sim_config_path=user_sim_config_path,
+            user_sim_secrets_dir=user_sim_secrets_dir,
+        )
         self._lock = threading.RLock()
         self._worlds: dict[int, WorldRuntime] = {}
         self._specs: dict[int, CompiledTaskSpec] = {}
@@ -255,6 +362,16 @@ if HALO_AVAILABLE:
             max_turns: int | None = None,
             max_observation_chars: int = 8000,
             user_sim_backend: UserSimulatorBackend | None = None,
+            user_sim_mode: str | None = None,
+            user_sim_base_url: str | None = None,
+            user_sim_model: str | None = None,
+            user_sim_provider: str | None = None,
+            user_sim_api_key: str | None = None,
+            user_sim_temperature: float | None = None,
+            user_sim_max_tokens: int | None = None,
+            user_sim_timeout: float | None = None,
+            user_sim_config_path: str | None = None,
+            user_sim_secrets_dir: str | None = None,
             **kwargs: Any,
         ) -> None:
             super().__init__(max_turns=max_turns, max_observation_chars=max_observation_chars, **kwargs)
@@ -262,6 +379,16 @@ if HALO_AVAILABLE:
                 max_turns=self.max_turns,
                 max_observation_chars=self.max_observation_chars,
                 user_sim_backend=user_sim_backend,
+                user_sim_mode=user_sim_mode,
+                user_sim_base_url=user_sim_base_url,
+                user_sim_model=user_sim_model,
+                user_sim_provider=user_sim_provider,
+                user_sim_api_key=user_sim_api_key,
+                user_sim_temperature=user_sim_temperature,
+                user_sim_max_tokens=user_sim_max_tokens,
+                user_sim_timeout=user_sim_timeout,
+                user_sim_config_path=user_sim_config_path,
+                user_sim_secrets_dir=user_sim_secrets_dir,
             )
             self._driver_id_lock = threading.RLock()
             self._traj_to_driver_id: dict[int, int] = {}
@@ -381,6 +508,16 @@ else:
             max_turns: int | None = None,
             max_observation_chars: int = 8000,
             user_sim_backend: UserSimulatorBackend | None = None,
+            user_sim_mode: str | None = None,
+            user_sim_base_url: str | None = None,
+            user_sim_model: str | None = None,
+            user_sim_provider: str | None = None,
+            user_sim_api_key: str | None = None,
+            user_sim_temperature: float | None = None,
+            user_sim_max_tokens: int | None = None,
+            user_sim_timeout: float | None = None,
+            user_sim_config_path: str | None = None,
+            user_sim_secrets_dir: str | None = None,
         ) -> None:
             self.max_turns = self.DEFAULT_MAX_TURNS if max_turns is None else max_turns
             self.max_observation_chars = max_observation_chars
@@ -388,6 +525,16 @@ else:
                 max_turns=self.max_turns,
                 max_observation_chars=self.max_observation_chars,
                 user_sim_backend=user_sim_backend,
+                user_sim_mode=user_sim_mode,
+                user_sim_base_url=user_sim_base_url,
+                user_sim_model=user_sim_model,
+                user_sim_provider=user_sim_provider,
+                user_sim_api_key=user_sim_api_key,
+                user_sim_temperature=user_sim_temperature,
+                user_sim_max_tokens=user_sim_max_tokens,
+                user_sim_timeout=user_sim_timeout,
+                user_sim_config_path=user_sim_config_path,
+                user_sim_secrets_dir=user_sim_secrets_dir,
             )
             self._trajectories: dict[int, _HostTrajectory] = {}
 

@@ -78,6 +78,14 @@ def extract_code_block(text: str) -> str | None:
     return None
 
 
+def count_code_blocks(text: str) -> int:
+    """Count non-empty fenced Python code blocks outside ``<think>`` blocks."""
+    cleaned = strip_think_blocks(text)
+    if not cleaned:
+        return 0
+    return sum(1 for match in _FENCED_CODE_RE.finditer(cleaned) if match.group(1).strip())
+
+
 def normalize_completion_status(status: str | None) -> str:
     """Normalize and validate completion status across AppWorld and synthetic worlds."""
     normalized = "success" if status is None else str(status).strip().lower()

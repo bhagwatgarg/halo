@@ -6,6 +6,8 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from projects.appworld_ul.scaffold.protocol import count_code_blocks
+
 _REPL_ERROR_MARKERS: tuple[str, ...] = (
     "Traceback (most recent call last):",
     "SyntaxError:",
@@ -74,6 +76,24 @@ def _extract_call_fields(ev: Any) -> tuple[str, str, Any, bool]:
     )
 
 
+def _count_multi_block_turns(
+    messages: Sequence[Mapping[str, Any]],
+    max_code_blocks_per_turn: int,
+) -> tuple[int, int]:
+    """Return ``(multi_block_turns, max_code_blocks_in_turn)`` across assistant messages."""
+    multi_block_turns = 0
+    max_blocks = 0
+    for msg in messages:
+        if str(msg.get("role", "")) != "assistant":
+            continue
+        blocks = count_code_blocks(str(msg.get("content", "")))
+        if blocks > max_blocks:
+            max_blocks = blocks
+        if blocks > max_code_blocks_per_turn:
+            multi_block_turns += 1
+    return multi_block_turns, max_blocks
+
+
 def compute_trajectory_hygiene(
     spec: Any,
     messages: Sequence[Mapping[str, Any]],
@@ -88,11 +108,13 @@ def compute_trajectory_hygiene(
     max_unexpected_api_errors: int = 1,
     max_duplicate_api_calls: int = 1,
     max_silent_turns: int = 0,
+    max_code_blocks_per_turn: int = 1,
     min_interaction_f1: float = 0.80,
     require_stage3_pass: bool = True,
 ) -> dict[str, Any]:
     """Compute trajectory hygiene metrics and SFT cleanliness verdict for one episode."""
     repl_errors = _count_repl_errors(messages)
+    multi_block_turns, max_code_blocks_in_turn = _count_multi_block_turns(messages, max_code_blocks_per_turn)
     raw_api_errors = 0
     duplicate_api_calls = 0
     seen_calls: set[tuple[str, str, str]] = set()
@@ -117,6 +139,10 @@ def compute_trajectory_hygiene(
     reasons: list[str] = []
     if repl_errors > max_repl_errors:
         reasons.append(f"repl_errors={repl_errors}>{max_repl_errors}")
+    if multi_block_turns > 0:
+        reasons.append(
+            f"multi_block_turns={multi_block_turns}>0(max={max_code_blocks_in_turn}>{max_code_blocks_per_turn})"
+        )
     if unexpected_api_errors > max_unexpected_api_errors:
         reasons.append(f"unexpected_api_errors={unexpected_api_errors}>{max_unexpected_api_errors}")
     if duplicate_api_calls > max_duplicate_api_calls:
@@ -134,6 +160,8 @@ def compute_trajectory_hygiene(
         "hygiene_clean": not reasons,
         "hygiene_reasons": reasons,
         "repl_errors": repl_errors,
+        "multi_block_turns": multi_block_turns,
+        "max_code_blocks_in_turn": max_code_blocks_in_turn,
         "raw_api_errors": raw_api_errors,
         "trap_allowance": trap_allowance,
         "unexpected_api_errors": unexpected_api_errors,

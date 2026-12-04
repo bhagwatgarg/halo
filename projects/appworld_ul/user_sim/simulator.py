@@ -143,6 +143,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         )
         self._decision_gate = decision_gate
         self._trace_path = Path(trace_path) if trace_path is not None else None
+        self._stats_lock = threading.Lock()
         self.stage2_checked = 0
         self.stage2_retries = 0
 
@@ -316,11 +317,13 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         if self._decision_gate is not None and self._decision_gate.available:
             partial_drip = not resp.out_of_scope and not resp.matched_item_ids and not resp.matched_rule_ids
             d_rep = self._decision_gate.validate_usersim_turn(question=question, reply=resp.text, spec=spec, history=history, matched_item_ids=resp.matched_item_ids, matched_rule_ids=resp.matched_rule_ids, out_of_scope=resp.out_of_scope, partial_drip=partial_drip)
-            self.stage2_checked += 1
+            with self._stats_lock:
+                self.stage2_checked += 1
             retried = False
             if not d_rep.passed and not d_rep.skipped:
                 retried = True
-                self.stage2_retries += 1
+                with self._stats_lock:
+                    self.stage2_retries += 1
                 fix_msgs = [*msgs, {"role": "assistant", "content": res.content}, {"role": "user", "content": "Rewrite your JSON reply fixing: " + " | ".join(d_rep.failure_guidance())}]
                 res2 = self._client.complete(fix_msgs, json_mode=True, trace_meta={"task_id": spec.task_id, "question": question, "stage2_retry": True})
                 resp = self._apply_guardrails(res2.content, question=question, spec=spec, already_elicited=already_elicited, history=history)
@@ -332,8 +335,29 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
 class LocalVLLMUserBackend(OpenAICompatibleUserBackend):
     """Keyless local vLLM user simulator configured via ``configs/providers.yaml``."""
 
-    def __init__(self, base_url: str | None = None, model: str | None = None, *, api_key: str | None = None, temperature: float | None = None, max_tokens: int | None = None, timeout: float | None = None, config_path: Path | str | None = None) -> None:
-        super().__init__(base_url=base_url, model=model, api_key=api_key, provider="local_vllm", temperature=temperature, max_tokens=max_tokens, timeout=timeout, config_path=config_path)
+    def __init__(
+        self,
+        base_url: str | None = None,
+        model: str | None = None,
+        *,
+        api_key: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        config_path: Path | str | None = None,
+        secrets_dir: Path | str | Iterable[Path | str] | None = None,
+    ) -> None:
+        super().__init__(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            provider="local_vllm",
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            config_path=config_path,
+            secrets_dir=secrets_dir,
+        )
 
 
 def create_user_simulator_backend(mode: Literal["stub", "local_vllm", "openai_compatible"] = "stub", **kwargs: Any) -> UserSimulatorBackend:
