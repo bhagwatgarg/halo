@@ -1,0 +1,145 @@
+"""Deterministic trajectory hygiene scoring and SFT cleanliness gates."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+_REPL_ERROR_MARKERS: tuple[str, ...] = (
+    "Traceback (most recent call last):",
+    "SyntaxError:",
+    "NameError:",
+    "TypeError:",
+    "KeyError:",
+    "AttributeError:",
+    "ValueError:",
+    "IndexError:",
+    "ZeroDivisionError:",
+)
+
+_EXPECTED_TRAP_OPS: frozenset[str] = frozenset(
+    {
+        "F1_bad_target_api_error",
+        "F3_temporal_or_stock_violation",
+        "F4_missing_api_capability_pivot",
+        "F5_true_abort",
+    }
+)
+
+
+def _extract_trap_ops(spec: Any) -> set[str]:
+    """Return expected failed-probe trap operator names present on ``spec``."""
+    ops: set[str] = set()
+    if spec is None:
+        return ops
+    sub_cats = spec.get("sub_categories") if isinstance(spec, Mapping) else getattr(spec, "sub_categories", None)
+    if isinstance(sub_cats, (list, tuple, set, frozenset)):
+        ops.update(str(item) for item in sub_cats)
+    pert = spec.get("perturbation") if isinstance(spec, Mapping) else getattr(spec, "perturbation", None)
+    if pert is not None:
+        pert_ops = pert.get("ops") if isinstance(pert, Mapping) else getattr(pert, "ops", None)
+        if isinstance(pert_ops, (list, tuple, set, frozenset)):
+            ops.update(str(item) for item in pert_ops)
+    return ops & _EXPECTED_TRAP_OPS
+
+
+def _count_repl_errors(messages: Sequence[Mapping[str, Any]]) -> int:
+    """Count REPL ``Observation:`` user turns containing Python traceback/exception markers."""
+    count = 0
+    for msg in messages:
+        if str(msg.get("role", "")) != "user":
+            continue
+        content = str(msg.get("content", ""))
+        if not content.lstrip().startswith("Observation:"):
+            continue
+        if any(marker in content for marker in _REPL_ERROR_MARKERS):
+            count += 1
+    return count
+
+
+def _extract_call_fields(ev: Any) -> tuple[str, str, Any, bool]:
+    if isinstance(ev, Mapping):
+        return (
+            str(ev.get("app", "")),
+            str(ev.get("endpoint", "")),
+            ev.get("args", {}),
+            bool(ev.get("ok", True)),
+        )
+    return (
+        str(getattr(ev, "app", "")),
+        str(getattr(ev, "endpoint", "")),
+        getattr(ev, "args", {}),
+        bool(getattr(ev, "ok", True)),
+    )
+
+
+def compute_trajectory_hygiene(
+    spec: Any,
+    messages: Sequence[Mapping[str, Any]],
+    call_events: Sequence[Any],
+    *,
+    interaction_f1: float,
+    turns_used: int,
+    silent_turns: int,
+    stage3_verdict: str = "pass",
+    max_sft_turns: int = 14,
+    max_repl_errors: int = 0,
+    max_unexpected_api_errors: int = 1,
+    max_duplicate_api_calls: int = 1,
+    max_silent_turns: int = 0,
+    min_interaction_f1: float = 0.80,
+    require_stage3_pass: bool = True,
+) -> dict[str, Any]:
+    """Compute trajectory hygiene metrics and SFT cleanliness verdict for one episode."""
+    repl_errors = _count_repl_errors(messages)
+    raw_api_errors = 0
+    duplicate_api_calls = 0
+    seen_calls: set[tuple[str, str, str]] = set()
+
+    for ev in call_events:
+        app, endpoint, args, ok = _extract_call_fields(ev)
+        if app == "supervisor":
+            continue
+        if not ok:
+            raw_api_errors += 1
+        sig = (app, endpoint, json.dumps(args, sort_keys=True, default=str))
+        if sig in seen_calls:
+            duplicate_api_calls += 1
+        else:
+            seen_calls.add(sig)
+
+    trap_allowance = len(_extract_trap_ops(spec))
+    unexpected_api_errors = max(0, raw_api_errors - trap_allowance)
+    eff_verdict = str(stage3_verdict or "pass")
+    f1_val = float(interaction_f1)
+
+    reasons: list[str] = []
+    if repl_errors > max_repl_errors:
+        reasons.append(f"repl_errors={repl_errors}>{max_repl_errors}")
+    if unexpected_api_errors > max_unexpected_api_errors:
+        reasons.append(f"unexpected_api_errors={unexpected_api_errors}>{max_unexpected_api_errors}")
+    if duplicate_api_calls > max_duplicate_api_calls:
+        reasons.append(f"duplicate_api_calls={duplicate_api_calls}>{max_duplicate_api_calls}")
+    if turns_used > max_sft_turns:
+        reasons.append(f"turns_used={turns_used}>{max_sft_turns}")
+    if silent_turns > max_silent_turns:
+        reasons.append(f"silent_turns={silent_turns}>{max_silent_turns}")
+    if f1_val < min_interaction_f1:
+        reasons.append(f"interaction_f1={f1_val:.2f}<{min_interaction_f1:.2f}")
+    if require_stage3_pass and eff_verdict != "pass":
+        reasons.append(f"stage3_verdict={eff_verdict}")
+
+    return {
+        "hygiene_clean": not reasons,
+        "hygiene_reasons": reasons,
+        "repl_errors": repl_errors,
+        "raw_api_errors": raw_api_errors,
+        "trap_allowance": trap_allowance,
+        "unexpected_api_errors": unexpected_api_errors,
+        "duplicate_api_calls": duplicate_api_calls,
+        "silent_turns": int(silent_turns),
+        "turns_used": int(turns_used),
+        "interaction_f1": round(f1_val, 4),
+        "stage3_verdict": eff_verdict,
+    }

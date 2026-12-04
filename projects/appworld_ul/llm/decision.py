@@ -240,12 +240,14 @@ class DecisionGate:
         }
         return self._evaluate("DECISION_GATE_USERSIM", state, _STAGE2_QUESTIONS, task_id=str(getattr(spec, "task_id", "")), min_confidence=0.70)
 
-    def validate_episode_trajectory(self, *, spec: Any, messages: Sequence[dict[str, Any]], api_calls: Sequence[dict[str, Any]] = (), ask_events: Sequence[dict[str, Any]] = (), completion: dict[str, Any] | None = None, grade: dict[str, Any] | None = None, reject_threshold: float = 0.30, review_threshold: float = 0.75) -> DecisionReport:
+    def validate_episode_trajectory(self, *, spec: Any, messages: Sequence[dict[str, Any]], api_calls: Sequence[dict[str, Any]] = (), ask_events: Sequence[dict[str, Any]] = (), completion: dict[str, Any] | None = None, grade: dict[str, Any] | None = None, hygiene_summary: dict[str, Any] | None = None, reject_threshold: float = 0.30, review_threshold: float = 0.75) -> DecisionReport:
         """Stage 3: FP-calibrated whole-episode Agent + User SFT gate (pass / review_flag / reject)."""
-        state = {
+        state: dict[str, Any] = {
             "task_id": str(getattr(spec, "task_id", "")), "category": str(getattr(spec, "category", "")),
             "prompt": str(getattr(spec, "prompt", getattr(spec, "perturbed_instruction", "")))[:600],
             "messages": [{"role": str(m.get("role", "")), "content": str(m.get("content", ""))[:600]} for m in list(messages)[-16:]],
             "api_calls": list(api_calls)[:24], "ask_events": list(ask_events)[:10], "completion": completion or {}, "grade": grade or {},
         }
+        if hygiene_summary is not None:
+            state["hygiene_summary"] = hygiene_summary
         return self._evaluate("DECISION_GATE_EPISODE", state, _STAGE3_QUESTIONS, task_id=str(getattr(spec, "task_id", "")), min_confidence=review_threshold, reject_threshold=reject_threshold, review_threshold=review_threshold)

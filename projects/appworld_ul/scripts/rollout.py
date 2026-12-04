@@ -21,6 +21,7 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
 )
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
+from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene  # noqa: E402
 from projects.appworld_ul.metrics.scoring import aggregate_scores  # noqa: E402
 from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     OpenAICompatiblePolicyBackend,
@@ -61,6 +62,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--policy-max-tokens", type=int, default=1280)
     parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--decision-gate-episodes", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--max-sft-turns", type=int, default=14)
+    parser.add_argument("--max-sft-repl-errors", type=int, default=0)
+    parser.add_argument("--max-sft-unexpected-api-errors", type=int, default=1)
+    parser.add_argument("--max-sft-dup-calls", type=int, default=1)
+    parser.add_argument("--max-sft-silent-turns", type=int, default=0)
+    parser.add_argument("--min-sft-f1", type=float, default=0.80)
+    parser.add_argument("--require-stage3-pass", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/appworld_ul_rollout"))
     return parser.parse_args(argv)
 
@@ -73,8 +81,32 @@ def _count_silent_turns(messages: tuple[dict[str, str], ...]) -> int:
     )
 
 
-def _run_attempt(spec: CompiledTaskSpec, *, policy: PolicyBackend, user_backend: UserSimulatorBackend, max_turns: int, arm: str, attempt_idx: int, tracker: CallBudgetTracker, episode_gate: DecisionGate | None = None) -> dict[str, Any]:
+def _hygiene_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "max_sft_turns": args.max_sft_turns,
+        "max_repl_errors": args.max_sft_repl_errors,
+        "max_unexpected_api_errors": args.max_sft_unexpected_api_errors,
+        "max_duplicate_api_calls": args.max_sft_dup_calls,
+        "max_silent_turns": args.max_sft_silent_turns,
+        "min_interaction_f1": args.min_sft_f1,
+        "require_stage3_pass": args.require_stage3_pass,
+    }
+
+
+def _run_attempt(
+    spec: CompiledTaskSpec,
+    *,
+    policy: PolicyBackend,
+    user_backend: UserSimulatorBackend,
+    max_turns: int,
+    arm: str,
+    attempt_idx: int,
+    tracker: CallBudgetTracker,
+    episode_gate: DecisionGate | None = None,
+    hygiene_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     cost_before = float(tracker.summary().get("estimated_cost_usd", 0.0))
+    hyg_cfg = dict(hygiene_kwargs or {})
     world = WorldRuntime(spec, user_sim_backend=user_backend)
     try:
         tr = run_episode(world, policy, max_turns=max_turns)
@@ -83,6 +115,18 @@ def _run_attempt(spec: CompiledTaskSpec, *, policy: PolicyBackend, user_backend:
         recall = (ep.num_elicited_required / ep.num_required) if ep.num_required > 0 else 1.0
         prec = (ep.num_relevant_asks / ep.num_asks) if ep.num_asks > 0 else 1.0
         f1 = (2.0 * prec * recall / (prec + recall)) if (prec + recall) > 0 else 0.0
+        f1_rounded = round(f1, 4)
+        silent_turns = _count_silent_turns(tr.messages)
+        prelim_hygiene = compute_trajectory_hygiene(
+            spec,
+            tr.messages,
+            world.call_events,
+            interaction_f1=f1_rounded,
+            turns_used=tr.turns_used,
+            silent_turns=silent_turns,
+            stage3_verdict="pass",
+            **hyg_cfg,
+        )
         ep_gate_dict: dict[str, Any] | None = None
         if episode_gate is not None:
             calls_s = [{"app": c.app, "endpoint": c.endpoint, "args": {k: str(v)[:80] for k, v in c.args.items()}, "ok": c.ok, "mutated": list(c.mutated_tables)} for c in world.call_events]
@@ -90,16 +134,36 @@ def _run_attempt(spec: CompiledTaskSpec, *, policy: PolicyBackend, user_backend:
             comp = world.trace.completion
             comp_s = {"status": comp.status, "answer": str(comp.answer)[:200] if comp.answer is not None else None, "explanation": (comp.explanation or "")[:240]} if comp else {}
             grade_s = {"tgc": grade.tgc, "i_tgc": grade.i_tgc, "order_ok": grade.order_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks}
-            d_ep = episode_gate.validate_episode_trajectory(spec=spec, messages=tr.messages, api_calls=calls_s, ask_events=asks_s, completion=comp_s, grade=grade_s)
+            d_ep = episode_gate.validate_episode_trajectory(
+                spec=spec,
+                messages=tr.messages,
+                api_calls=calls_s,
+                ask_events=asks_s,
+                completion=comp_s,
+                grade=grade_s,
+                hygiene_summary=prelim_hygiene,
+            )
             ep_gate_dict = {"verdict": d_ep.verdict, "passed": d_ep.passed, "skipped": d_ep.skipped, "failed_checks": list(d_ep.failed_checks), "checks": {k: {"p_true": c.probability_true, "passed": c.passed} for k, c in d_ep.checks.items()}, "cost_usd": d_ep.cost_usd}
+        eff_verdict = str((ep_gate_dict or {}).get("verdict") or "pass")
+        hygiene = compute_trajectory_hygiene(
+            spec,
+            tr.messages,
+            world.call_events,
+            interaction_f1=f1_rounded,
+            turns_used=tr.turns_used,
+            silent_turns=silent_turns,
+            stage3_verdict=eff_verdict,
+            **hyg_cfg,
+        )
         cost_delta = round(max(0.0, float(tracker.summary().get("estimated_cost_usd", 0.0)) - cost_before), 6)
         return {
             "task_id": spec.task_id, "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
             "arm": arm, "attempt": attempt_idx, "model": getattr(policy, "model", "scripted"),
-            "turns_used": tr.turns_used, "silent_turns": _count_silent_turns(tr.messages), "completed": tr.completed, "truncated": tr.truncated,
-            "tgc": grade.tgc, "i_tgc": grade.i_tgc, "interaction_f1": round(f1, 4), "order_ok": grade.order_ok,
+            "turns_used": tr.turns_used, "silent_turns": silent_turns, "completed": tr.completed, "truncated": tr.truncated,
+            "tgc": grade.tgc, "i_tgc": grade.i_tgc, "interaction_f1": f1_rounded, "order_ok": grade.order_ok,
             "required_evidence_ok": grade.required_evidence_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks,
             "reward": round(grade.reward, 4), "cost_usd": cost_delta, "decision_episode_gate": ep_gate_dict,
+            "hygiene": hygiene,
             "env_eval": {"passed": env_eval.passed, "num_passed": env_eval.num_passed, "num_total": env_eval.num_total, "failed_details": [d for d in env_eval.details if not d.get("passed")][:6], "collateral_mutations": list(env_eval.collateral_mutations)[:6]},
             "messages": list(tr.messages), "episode_score": ep,
         }
@@ -107,11 +171,38 @@ def _run_attempt(spec: CompiledTaskSpec, *, policy: PolicyBackend, user_backend:
         world.close()
 
 
-def _pick_best(records: list[dict[str, Any]]) -> dict[str, Any]:
-    return max(
-        records,
-        key=lambda r: (r["i_tgc"], r["tgc"], -r["collateral"], -r["prohibited_asks"], r["interaction_f1"], r["reward"]),
+def _is_passing_episode(rec: dict[str, Any]) -> bool:
+    return (
+        rec["i_tgc"] == 1.0
+        and rec["collateral"] == 0
+        and rec["prohibited_asks"] == 0
+        and str((rec.get("decision_episode_gate") or {}).get("verdict") or "pass") != "reject"
     )
+
+
+def _is_clean_pass(rec: dict[str, Any]) -> bool:
+    return _is_passing_episode(rec) and bool((rec.get("hygiene") or {}).get("hygiene_clean", False))
+
+
+def _pick_best(records: list[dict[str, Any]]) -> dict[str, Any]:
+    def _rank(r: dict[str, Any]) -> tuple[Any, ...]:
+        hyg = r.get("hygiene") or {}
+        verdict = str((r.get("decision_episode_gate") or {}).get("verdict") or "pass")
+        return (
+            r["i_tgc"],
+            int(bool(hyg.get("hygiene_clean", True))),
+            int(verdict == "pass"),
+            r["tgc"],
+            -r["collateral"],
+            -r["prohibited_asks"],
+            -int(hyg.get("repl_errors", 0)),
+            -int(hyg.get("duplicate_api_calls", 0)),
+            r["interaction_f1"],
+            -r["turns_used"],
+            r["reward"],
+        )
+
+    return max(records, key=_rank)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -183,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
             require_api_key=True,
         )
 
+    hygiene_kwargs = _hygiene_kwargs_from_args(args)
     attempts_by_task: dict[str, list[dict[str, Any]]] = {s.task_id: [] for s in specs}
     errors: list[str] = []
     try:
@@ -197,14 +289,15 @@ def main(argv: list[str] | None = None) -> int:
                     attempt_idx=k_idx,
                     tracker=tracker,
                     episode_gate=ep_gate,
+                    hygiene_kwargs=hygiene_kwargs,
                 )
                 attempts_by_task[spec.task_id].append(rec)
-                if rec["i_tgc"] == 1.0 and (rec.get("decision_episode_gate") or {}).get("verdict", "pass") != "reject":
+                if _is_clean_pass(rec):
                     break
         if esc_policy is not None:
             for spec in specs:
                 recs = attempts_by_task[spec.task_id]
-                if recs and _pick_best(recs)["i_tgc"] < 1.0:
+                if recs and not _is_clean_pass(_pick_best(recs)):
                     rec = _run_attempt(
                         spec,
                         policy=esc_policy,
@@ -214,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
                         attempt_idx=1,
                         tracker=tracker,
                         episode_gate=ep_gate,
+                        hygiene_kwargs=hygiene_kwargs,
                     )
                     attempts_by_task[spec.task_id].append(rec)
     except BudgetExceededError as exc:
@@ -231,13 +325,18 @@ def main(argv: list[str] | None = None) -> int:
             "\n".join(json.dumps(_serializable(r), ensure_ascii=False) for r in all_eps) + ("\n" if all_eps else ""),
             encoding="utf-8",
         )
-        sft_rows = [
+        sft_rows = [_serializable(r) for r in best_rows if _is_clean_pass(r)]
+        sft_review_rows = [
             _serializable(r)
             for r in best_rows
-            if r["i_tgc"] == 1.0 and r["collateral"] == 0 and r["prohibited_asks"] == 0 and (r.get("decision_episode_gate") or {}).get("verdict", "pass") != "reject"
+            if _is_passing_episode(r) and not bool((r.get("hygiene") or {}).get("hygiene_clean", False))
         ]
         (out_dir / "sft_filtered.jsonl").write_text(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in sft_rows) + ("\n" if sft_rows else ""),
+            encoding="utf-8",
+        )
+        (out_dir / "sft_review.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in sft_review_rows) + ("\n" if sft_review_rows else ""),
             encoding="utf-8",
         )
 
@@ -252,24 +351,40 @@ def main(argv: list[str] | None = None) -> int:
         summary_lines = [
             "# AppWorld-UL Blind Rollout Summary",
             "",
-            f"- **Tasks evaluated:** {len(best_rows)} / {len(specs)} | **SFT passing:** {len(sft_rows)}",
+            f"- **Tasks evaluated:** {len(best_rows)} / {len(specs)} | **SFT passing (clean):** {len(sft_rows)} | **SFT review (hygiene-flagged):** {len(sft_review_rows)}",
             f"- **Pass@k I-TGC:** {agg.get('i_tgc', 0.0):.4f} | **TGC:** {agg.get('tgc', 0.0):.4f} | **Confirm order:** {agg.get('confirmation_order_rate', 0.0):.4f}",
             f"- **Total silent turns (`Execution successful.`):** {sum(r['silent_turns'] for r in all_eps)} across {len(all_eps)} episodes",
             f"- **DecisionGate Stage 2 (UserSim):** checked={s2_checked}, retries={s2_retries} | **Stage 3 (Episodes):** `{json.dumps(verdict_counts)}`",
             f"- **Budget:** `{json.dumps(tracker.summary())}`",
             "",
-            "| Task | Arm | Model | Turns | Silent | I-TGC | TGC | F1 | Order | Col | Gate |",
-            "|---|---|---|---:|---:|---:|---:|---:|---|---|---|",
+            "| Task | Arm | Model | Turns | Silent | I-TGC | TGC | F1 | Order | Col | Gate | Hygiene |",
+            "|---|---|---|---:|---:|---:|---:|---:|---|---|---|---|",
         ]
         for r in best_rows:
             gv = str((r.get("decision_episode_gate") or {}).get("verdict") or "skip")
+            hyg = r.get("hygiene") or {}
+            hyg_cell = "clean" if hyg.get("hygiene_clean") else ", ".join(hyg.get("hygiene_reasons") or ())
             summary_lines.append(
                 f"| `{r['task_id']}` | `{r['arm']}` | `{r['model']}` | {r['turns_used']} | {r['silent_turns']} | "
-                f"{r['i_tgc']:.1f} | {r['tgc']:.1f} | {r['interaction_f1']:.2f} | {r['order_ok']} | {r['collateral']} | `{gv}` |"
+                f"{r['i_tgc']:.1f} | {r['tgc']:.1f} | {r['interaction_f1']:.2f} | {r['order_ok']} | {r['collateral']} | `{gv}` | `{hyg_cell}` |"
             )
         (out_dir / "summary.md").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
         tmp_l = ledger_path.with_suffix(".json.tmp")
-        tmp_l.write_text(json.dumps({"cumulative": tracker.summary(), "aggregate": agg, "stage2": {"checked": s2_checked, "retries": s2_retries}, "stage3_verdicts": verdict_counts, "errors": errors}, indent=2), encoding="utf-8")
+        tmp_l.write_text(
+            json.dumps(
+                {
+                    "cumulative": tracker.summary(),
+                    "aggregate": agg,
+                    "sft_passing": len(sft_rows),
+                    "sft_review": len(sft_review_rows),
+                    "stage2": {"checked": s2_checked, "retries": s2_retries},
+                    "stage3_verdicts": verdict_counts,
+                    "errors": errors,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         os.replace(tmp_l, ledger_path)
 
     sys.stdout.write(
@@ -277,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "evaluated": len(best_rows),
                 "sft_passing": len(sft_rows),
+                "sft_review": len(sft_review_rows),
                 "silent_turns": sum(r["silent_turns"] for r in all_eps),
                 "stage2": {"checked": s2_checked, "retries": s2_retries},
                 "stage3_verdicts": verdict_counts,
