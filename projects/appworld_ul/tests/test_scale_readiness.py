@@ -483,6 +483,72 @@ def test_format_sft_dedup_hygiene_cap_holdout_replay_and_token_warn(tmp_path: Pa
     assert len(meta_rows) == summary["train_rows"] + summary["holdout_rows"]
 
 
+def test_format_sft_keeps_multi_block_general_replay_but_rejects_multi_block_ul(tmp_path: Path) -> None:
+    in_path = tmp_path / "ul.jsonl"
+    replay_path = tmp_path / "replay.jsonl"
+    out_path = tmp_path / "out.jsonl"
+    summary_path = tmp_path / "summary.json"
+
+    two_block_assistant = "Example 1:\n```python\nprint('a')\n```\nExample 2:\n```python\nprint('b')\n```"
+    ul_rows = [
+        {
+            "task_id": "ul_clean",
+            "world_id": "w1",
+            "category": "underspecified",
+            "messages": _single_block_msgs(),
+        },
+        {
+            "task_id": "ul_multiblock",
+            "world_id": "w1",
+            "category": "underspecified",
+            "messages": [
+                {"role": "user", "content": "Run two things"},
+                {"role": "assistant", "content": two_block_assistant},
+            ],
+        },
+    ]
+    replay_rows = [
+        {
+            "id": "tutorial_multi_snippet",
+            "messages": [
+                {"role": "user", "content": "Show two Python print examples."},
+                {"role": "assistant", "content": two_block_assistant},
+            ],
+        }
+    ]
+    in_path.write_text("\n".join(json.dumps(r) for r in ul_rows) + "\n", encoding="utf-8")
+    replay_path.write_text("\n".join(json.dumps(r) for r in replay_rows) + "\n", encoding="utf-8")
+
+    with patch("sys.stdout", io.StringIO()):
+        rc = format_sft.main(
+            [
+                "--input-jsonl",
+                str(in_path),
+                "--output-jsonl",
+                str(out_path),
+                "--general-replay-jsonl",
+                str(replay_path),
+                "--replay-ratio",
+                "0.50",
+                "--summary-out",
+                str(summary_path),
+            ]
+        )
+    assert rc == 0
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["train_ul_rows"] == 1
+    assert summary["train_replay_rows"] == 1
+    assert summary["dropped_reasons"].get("ul:multi_block_assistant_turn") == 1
+    assert "replay:multi_block_assistant_turn" not in summary["dropped_reasons"]
+
+    out_rows = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln]
+    assert len(out_rows) == 2
+    assert any(
+        any(m["content"] == two_block_assistant for m in row["prompt"])
+        for row in out_rows
+    )
+
+
 def test_halo_env_live_http_usersim_via_kwargs_and_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     tasks = compile_reference_suite(seed=42, split="train_synth")
     u_task = next(t for t in tasks if t.category == "underspecified")

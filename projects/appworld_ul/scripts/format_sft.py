@@ -123,7 +123,7 @@ def _collect_excluded_world_ids(
 def normalize_conversation(
     raw_messages: Any,
     *,
-    max_code_blocks_per_turn: int = 1,
+    max_code_blocks_per_turn: int | None = 1,
 ) -> tuple[list[dict[str, str]] | None, str | None]:
     """Validate and normalize a conversation list to strict Halo ``role``/``content`` dicts."""
     if not isinstance(raw_messages, list) or not raw_messages:
@@ -143,7 +143,7 @@ def normalize_conversation(
             return None, "empty_or_non_string_content"
         if role == "assistant":
             has_assistant = True
-            if count_code_blocks(raw_content) > max_code_blocks_per_turn:
+            if max_code_blocks_per_turn is not None and count_code_blocks(raw_content) > max_code_blocks_per_turn:
                 return None, "multi_block_assistant_turn"
         normalized.append({"role": role, "content": raw_content})
     if not has_assistant:
@@ -241,7 +241,6 @@ def _load_replay_records(
     path: Path | None,
     *,
     preferred_field: str | None,
-    max_code_blocks_per_turn: int,
 ) -> tuple[list[dict[str, Any]], Counter[str]]:
     dropped: Counter[str] = Counter()
     if path is None:
@@ -249,7 +248,7 @@ def _load_replay_records(
     valid: list[dict[str, Any]] = []
     for idx, row in enumerate(_read_jsonl(path)):
         raw_msgs = _extract_raw_conversation(row, preferred_field)
-        norm_msgs, err = normalize_conversation(raw_msgs, max_code_blocks_per_turn=max_code_blocks_per_turn)
+        norm_msgs, err = normalize_conversation(raw_msgs, max_code_blocks_per_turn=None)
         if norm_msgs is None:
             dropped[f"replay:{err}"] += 1
             continue
@@ -391,7 +390,6 @@ def main(argv: list[str] | None = None) -> int:
     replay_pool, replay_dropped = _load_replay_records(
         args.general_replay_jsonl,
         preferred_field=args.replay_conversation_field,
-        max_code_blocks_per_turn=args.max_code_blocks_per_turn,
     )
     dropped_reasons.update(replay_dropped)
 
