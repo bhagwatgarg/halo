@@ -62,6 +62,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--escalate-model", default=None)
     parser.add_argument("--max-turns", type=int, default=20)
     parser.add_argument("--policy-max-tokens", type=int, default=1280)
+    parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--decision-gate-episodes", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-sft-turns", type=int, default=14)
@@ -111,7 +112,11 @@ def _run_attempt(
     episode_gate: DecisionGate | None = None,
     hygiene_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    cost_before = float(tracker.summary().get("estimated_cost_usd", 0.0))
+    snap_before = tracker.summary()
+    cost_before = float(snap_before.get("estimated_cost_usd", 0.0))
+    pt_before = int(snap_before.get("prompt_tokens", 0))
+    ct_before = int(snap_before.get("completion_tokens", 0))
+    rt_before = int(snap_before.get("reasoning_tokens", 0))
     hyg_cfg = dict(hygiene_kwargs or {})
     world = WorldRuntime(spec, user_sim_backend=user_backend)
     try:
@@ -161,14 +166,25 @@ def _run_attempt(
             stage3_verdict=eff_verdict,
             **hyg_cfg,
         )
-        cost_delta = round(max(0.0, float(tracker.summary().get("estimated_cost_usd", 0.0)) - cost_before), 6)
+        snap_after = tracker.summary()
+        cost_delta = round(max(0.0, float(snap_after.get("estimated_cost_usd", 0.0)) - cost_before), 6)
+        ep_pt = max(0, int(snap_after.get("prompt_tokens", 0)) - pt_before)
+        ep_ct = max(0, int(snap_after.get("completion_tokens", 0)) - ct_before)
+        ep_rt = max(0, int(snap_after.get("reasoning_tokens", 0)) - rt_before)
+        ep_tt = ep_pt + ep_ct
+        search_calls = sum(
+            1 for c in world.trace.api_calls if c.app == "api_docs" and c.endpoint == "search_api_docs"
+        )
         return {
             "task_id": spec.task_id, "world_id": getattr(spec, "world_id", ""), "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
             "arm": arm, "attempt": attempt_idx, "model": getattr(policy, "model", "scripted"),
             "turns_used": tr.turns_used, "silent_turns": silent_turns, "completed": tr.completed, "truncated": tr.truncated,
             "tgc": grade.tgc, "i_tgc": grade.i_tgc, "interaction_f1": f1_rounded, "order_ok": grade.order_ok,
             "required_evidence_ok": grade.required_evidence_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks,
-            "reward": round(grade.reward, 4), "cost_usd": cost_delta, "decision_episode_gate": ep_gate_dict,
+            "reward": round(grade.reward, 4), "cost_usd": cost_delta,
+            "prompt_tokens": ep_pt, "completion_tokens": ep_ct, "reasoning_tokens": ep_rt, "total_tokens": ep_tt,
+            "search_api_docs_calls": search_calls,
+            "decision_episode_gate": ep_gate_dict,
             "hygiene": hygiene,
             "env_eval": {"passed": env_eval.passed, "num_passed": env_eval.num_passed, "num_total": env_eval.num_total, "failed_details": [d for d in env_eval.details if not d.get("passed")][:6], "collateral_mutations": list(env_eval.collateral_mutations)[:6]},
             "messages": list(tr.messages), "episode_score": ep,
@@ -386,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         fallback_provider=args.fallback_provider,
         trace_path=out_dir / "policy_traces.jsonl",
         require_api_key=True,
+        enable_thinking=args.enable_thinking,
     )
     esc_policy: OpenAICompatiblePolicyBackend | None = None
     if args.escalate_provider or args.escalate_model:
@@ -401,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
             stage_name="policy_escalate",
             trace_path=out_dir / "policy_traces.jsonl",
             require_api_key=True,
+            enable_thinking=args.enable_thinking,
         )
 
     hygiene_kwargs = _hygiene_kwargs_from_args(args)
@@ -542,14 +560,53 @@ def main(argv: list[str] | None = None) -> int:
         s2_retries = int(getattr(user_backend, "stage2_retries", 0))
 
         agg = aggregate_scores([_episode_score_from_record(r) for r in best_rows]).to_dict() if best_rows else {}
+        bud_sum = tracker.summary()
+        ep_totals = [int(r.get("total_tokens", 0)) for r in all_eps]
+        max_ep_tokens = max(ep_totals, default=0)
+        over_16k = sum(1 for t in ep_totals if t > 16384)
+        total_search_calls = sum(int(r.get("search_api_docs_calls", 0)) for r in all_eps)
+        search_ep_rate = round(
+            sum(1 for r in all_eps if int(r.get("search_api_docs_calls", 0)) > 0) / len(all_eps), 4
+        ) if all_eps else 0.0
+        est_cost = float(bud_sum.get("estimated_cost_usd", 0.0))
+        cost_per_clean = round(est_cost / len(sft_rows), 6) if sft_rows else None
+        summary_payload = {
+            "enable_thinking": args.enable_thinking,
+            "evaluated": len(best_rows),
+            "sft_passing": len(sft_rows),
+            "sft_review": len(sft_review_rows),
+            "silent_turns": sum(r["silent_turns"] for r in all_eps),
+            "prompt_tokens": int(bud_sum.get("prompt_tokens", 0)),
+            "completion_tokens": int(bud_sum.get("completion_tokens", 0)),
+            "reasoning_tokens": int(bud_sum.get("reasoning_tokens", 0)),
+            "total_tokens": int(bud_sum.get("total_tokens", 0)),
+            "max_episode_tokens": max_ep_tokens,
+            "episodes_over_16384_tokens": over_16k,
+            "estimated_cost_usd": round(est_cost, 6),
+            "cost_per_clean_usd": cost_per_clean,
+            "search_api_docs_calls": total_search_calls,
+            "search_api_docs_episode_rate": search_ep_rate,
+            "stage2": {"checked": s2_checked, "retries": s2_retries},
+            "stage3_verdicts": verdict_counts,
+            "aggregate": agg,
+            "budget": bud_sum,
+            "errors": errors,
+        }
+        (out_dir / "results.jsonl").write_text(
+            "\n".join(json.dumps(_serializable(r), ensure_ascii=False) for r in best_rows) + ("\n" if best_rows else ""),
+            encoding="utf-8",
+        )
+        (out_dir / "summary.json").write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
         summary_lines = [
             "# AppWorld-UL Blind Rollout Summary",
             "",
             f"- **Tasks evaluated:** {len(best_rows)} / {len(specs)} | **SFT passing (clean):** {len(sft_rows)} | **SFT review (hygiene-flagged):** {len(sft_review_rows)}",
             f"- **Pass@k I-TGC:** {agg.get('i_tgc', 0.0):.4f} | **TGC:** {agg.get('tgc', 0.0):.4f} | **Confirm order:** {agg.get('confirmation_order_rate', 0.0):.4f}",
+            f"- **Thinking:** `{args.enable_thinking}` | **Tokens:** prompt={summary_payload['prompt_tokens']}, completion={summary_payload['completion_tokens']}, reasoning={summary_payload['reasoning_tokens']}, total={summary_payload['total_tokens']} | **Max ep tokens:** {max_ep_tokens} (>16384: {over_16k})",
+            f"- **Cost:** ${est_cost:.6f} (per clean: {f'${cost_per_clean:.6f}' if cost_per_clean is not None else 'n/a'}) | **`search_api_docs`:** {total_search_calls} calls ({search_ep_rate:.1%} episodes)",
             f"- **Total silent turns (`Execution successful.`):** {sum(r['silent_turns'] for r in all_eps)} across {len(all_eps)} episodes",
             f"- **DecisionGate Stage 2 (UserSim):** checked={s2_checked}, retries={s2_retries} | **Stage 3 (Episodes):** `{json.dumps(verdict_counts)}`",
-            f"- **Budget:** `{json.dumps(tracker.summary())}`",
+            f"- **Budget:** `{json.dumps(bud_sum)}`",
             "",
             "| Task | Arm | Model | Turns | Silent | I-TGC | TGC | F1 | Order | Col | Gate | Hygiene |",
             "|---|---|---|---:|---:|---:|---:|---:|---|---|---|---|",

@@ -14,6 +14,7 @@ from projects.appworld_ul.scaffold.protocol import (
     build_system_prompt,
     extract_code_block,
     format_execution_observation,
+    strip_think_blocks,
 )
 from projects.appworld_ul.scaffold.repl import (
     CodeWorldBackend,
@@ -81,6 +82,7 @@ class OpenAICompatiblePolicyBackend:
         fallback_provider: str | None = None,
         fallback_model: str | None = None,
         trace_path: Path | str | None = None,
+        enable_thinking: bool | None = None,
     ) -> None:
         self._client = ChatClient(
             role=role,
@@ -100,16 +102,28 @@ class OpenAICompatiblePolicyBackend:
             fallback_provider=fallback_provider,
             fallback_model=fallback_model,
             trace_path=trace_path,
+            enable_thinking=enable_thinking,
         )
 
     def __getattr__(self, name: str) -> Any:
-        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage"}:
+        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage", "enable_thinking"}:
             return getattr(self._client, name)
         raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")
 
     def generate(self, messages: list[dict[str, str]]) -> str:
         """Generate one assistant turn given OpenAI chat messages."""
-        return self._client.complete(messages, json_mode=False).content
+        outgoing = [
+            {"role": m["role"], "content": strip_think_blocks(m.get("content", ""))}
+            if m.get("role") == "assistant" and "<think>" in str(m.get("content", ""))
+            else dict(m)
+            for m in messages
+        ]
+        res = self._client.complete(outgoing, json_mode=False)
+        if self._client.enable_thinking is True and res.reasoning_content and "<think>" not in res.content:
+            if res.content and res.content != res.reasoning_content:
+                return f"<think>\n{res.reasoning_content}\n</think>\n{res.content}"
+            return f"<think>\n{res.reasoning_content}\n</think>"
+        return res.content
 
 
 class ScriptedPolicyBackend:

@@ -73,6 +73,8 @@ class ChatResult:
     content: str
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    reasoning_content: str = ""
     finish_reason: str = ""
     model: str = ""
     provider: str = ""
@@ -106,6 +108,7 @@ class ChatClient:
         fallback_model: str | None = None,
         trace_path: Path | str | None = None,
         concurrency_semaphore: threading.Semaphore | None = None,
+        enable_thinking: bool | None = None,
     ) -> None:
         explicit_local = base_url is not None and provider is None
         r = resolve_provider_config(
@@ -120,13 +123,19 @@ class ChatClient:
         self.max_tokens = r.max_tokens if max_tokens is None else int(max_tokens)
         self.timeout_s = r.timeout_s if timeout_s is None else float(timeout_s)
         self.max_retries = r.max_retries if max_retries is None else int(max_retries)
-        self.pricing, self.request_extra = r.pricing, ({} if explicit_local else dict(r.request_extra))
+        req_extra = {} if explicit_local else dict(r.request_extra)
+        self.enable_thinking = enable_thinking
+        if enable_thinking is not None:
+            ctk = dict(req_extra.get("chat_template_kwargs") or {}) if isinstance(req_extra.get("chat_template_kwargs"), dict) else {}
+            ctk["enable_thinking"] = bool(enable_thinking)
+            req_extra["chat_template_kwargs"] = ctk
+        self.pricing, self.request_extra = r.pricing, req_extra
         self.budget, self.stage_name = budget, stage_name or role
         self._keyless = r.keyless or (base_url is not None and api_key is None)
         self.fallback_provider = None if (explicit_local and fallback_provider is None) else (r.fallback_provider if fallback_provider is None else (fallback_provider.strip() or None))
         self.fallback_model, self._fallback_used = fallback_model, False
         self.failover_events: list[dict[str, str]] = []
-        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0}
         self.trace_path = Path(trace_path) if trace_path is not None else None
         self._state_lock, self._semaphore = threading.Lock(), concurrency_semaphore
 
@@ -140,7 +149,12 @@ class ChatClient:
             old_p, old_k = self.provider, self.api_key
             self.provider, self.base_url, self.model, self.api_key_env = fb.provider, fb.base_url.rstrip("/"), fb.model, fb.api_key_env
             self.api_key = fb.api_key or ("EMPTY" if fb.keyless else "")
-            self.pricing, self.request_extra, self._keyless, self._fallback_used = fb.pricing, dict(fb.request_extra), fb.keyless, True
+            fb_req_extra = dict(fb.request_extra)
+            if self.enable_thinking is not None:
+                ctk = dict(fb_req_extra.get("chat_template_kwargs") or {}) if isinstance(fb_req_extra.get("chat_template_kwargs"), dict) else {}
+                ctk["enable_thinking"] = bool(self.enable_thinking)
+                fb_req_extra["chat_template_kwargs"] = ctk
+            self.pricing, self.request_extra, self._keyless, self._fallback_used = fb.pricing, fb_req_extra, fb.keyless, True
             self.failover_events.append({"from_provider": old_p, "to_provider": self.provider, "to_model": self.model, "reason": redact_secrets(reason[:300], [old_k, self.api_key])})
             return True
 
@@ -244,22 +258,41 @@ class ChatClient:
             raise last_exc or RuntimeError(f"{eff_stage} failed without response.")
         u = data.get("usage") or {}
         pt, ct = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
-        usage_d = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+        c_det = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
+        rt = int(c_det.get("reasoning_tokens") or u.get("reasoning_tokens") or 0)
+        usage_d = {"prompt_tokens": pt, "completion_tokens": ct, "reasoning_tokens": rt, "total_tokens": pt + ct}
         with self._state_lock:
             self.last_usage = usage_d
         if self.budget is not None:
-            self.budget.record_usage(stage=eff_stage, model=model, prompt_tokens=pt, completion_tokens=ct, pricing=pricing, succeeded=True)
+            self.budget.record_usage(stage=eff_stage, model=model, prompt_tokens=pt, completion_tokens=ct, reasoning_tokens=rt, pricing=pricing, succeeded=True)
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"{eff_stage} returned no choices.")
         ch = choices[0]
         fr, msg = str(ch.get("finish_reason") or ""), ch.get("message") or {}
-        content = str(msg.get("content") or "") or str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        reasoning_content = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        raw_content = str(msg.get("content") or "")
+        content = raw_content if raw_content else reasoning_content
         if self.trace_path is not None:
-            append_trace_jsonl(self.trace_path, {"stage": eff_stage, "provider": provider, "model": model, "finish_reason": fr, "usage": usage_d, **(trace_meta or {}), "content": content}, redact_values=[api_key])
+            trace_rec: dict[str, Any] = {
+                "stage": eff_stage, "provider": provider, "model": model, "finish_reason": fr,
+                "usage": usage_d, **(trace_meta or {}), "content": content,
+            }
+            if reasoning_content:
+                trace_rec["reasoning_content"] = reasoning_content
+            append_trace_jsonl(self.trace_path, trace_rec, redact_values=[api_key])
         if raise_on_truncation and fr == "length":
             raise RuntimeError(f"{eff_stage} response truncated (finish_reason='length') for model {model!r}.")
-        return ChatResult(content=content, prompt_tokens=pt, completion_tokens=ct, finish_reason=fr, model=model, provider=provider)
+        return ChatResult(
+            content=content,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            reasoning_tokens=rt,
+            reasoning_content=reasoning_content,
+            finish_reason=fr,
+            model=model,
+            provider=provider,
+        )
 
     def complete_json(self, messages: Sequence[dict[str, str]], *, temperature: float | None = None, max_tokens: int | None = None, stage: str | None = None, trace_meta: dict[str, Any] | None = None) -> tuple[dict[str, Any], ChatResult]:
         """Request a JSON object response and parse the root dictionary."""

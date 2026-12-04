@@ -76,7 +76,7 @@ def test_fix1_variable_1_to_5_apps_and_complexity_mix() -> None:
     distractor_counts = {sample_distractor_count(s) for s in range(200)}
     buckets = {sample_complexity_bucket(s) for s in range(200)}
     assert {1, 2, 3, 4, 5}.issubset(native_counts)
-    assert 0 in distractor_counts and max(distractor_counts) >= 5
+    assert {3, 4, 5, 6}.issubset(distractor_counts)
     assert buckets == {"simple_single_app", "readonly_qa", "medium_multi_hop", "hard_compositional"}
 
     # Verify Faker city generation works across all 18 regions without hardcoded lists.
@@ -601,7 +601,7 @@ def test_pass3_rc3_cascade_strips_all_and_gate1_rejects_all() -> None:
 def test_pass3_rc4_rc5_personas_and_api_docs_no_dup_pk() -> None:
     """RC-4 protocol, RC-5 UserSim guards/OOS/markdown/role-bleed, per-task persona diversity, and api_docs PK dedup."""
     # RC-4: protocol explicitly forbids unnecessary confirmation on routine mutations.
-    assert "Do NOT ask for confirmation on routine mutations" in SYSTEM_PROMPT_TEMPLATE
+    assert "do NOT ask for confirmation on clean, unambiguous routine actions" in SYSTEM_PROMPT_TEMPLATE
 
     # RC-5: premature approval, Markdown stripping, role-bleed guard, persona-keyed OOS.
     spec = PerturbedTaskSpec(

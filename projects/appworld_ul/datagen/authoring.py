@@ -36,10 +36,16 @@ _CALL_A_SYSTEM_PROMPT = (
     "Consume the Structured Fact Ledger directly:\n"
     "- goal_action: preserve EVERY action (including any secondary-app action or analytical ranking/average/count) in natural English. When goal_action describes a multi-row batch filter ('all ...'), preserve the shared filter criteria and NEVER narrow it to one person's name.\n"
     "- entity_ref_mode: when 'natural_label', refer to the target via target_surface_terms (NOT raw DB IDs); when 'ambiguous_label' or 'partial_clue', use ONLY target_surface_terms and NEVER mention a raw ID; when 'wrong_id', state the required_tokens ID confidently with zero hedging.\n"
-    "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; for each field in omitted_write_fields, STILL ask to update that field by plain-English name (e.g., 'update the credits too, though I don't have the new number handy') WITHOUT revealing or inventing its value.\n"
+    "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; for each field in omitted_write_fields, STILL ask to update that field naturally by plain-English name WITHOUT revealing or inventing its value and WITHOUT saying 'not handy', 'don't have it on me', or hedging.\n"
     "- stated_wrong_claims: state each user_claimed fact casually and confidently as a plain assumption, with zero hedging ('not sure', 'I think').\n"
-    "- batch_scope_mode: when 'unspecified_recent' (or when implicit_filter_cue is present), refer to 'qualifying/recent/matching' items without giving a count and NEVER say 'all' or 'every'.\n"
-    "- confirm_if_metric_gte / confirm_before_selective_action: keep it natural and explicitly ask the assistant to check/confirm with you BEFORE mutating (for confirm_before_selective_action, ask which matching candidate to update first and NEVER mention an exact record ID).\n"
+    "- batch_scope_mode: when 'unspecified_criteria' (or when implicit_filter_cue is present), refer to 'qualifying' or 'eligible' items without giving a count and NEVER say 'all', 'every', or 'recent'; when 'unspecified_recent', refer to 'recent' items without giving a count and NEVER say 'all' or 'every'.\n"
+    "- confirm_if_metric_gte / confirm_before_selective_action / cross_app_discrepancy: obey confirmation_style!\n"
+    "  * When confirmation_style == 'implicit': state the natural limit/constraint ('as long as <metric> stays under <threshold>'), singular target ('update my pending <entity>'), or cross-app goal naturally WITHOUT writing 'check with me', 'confirm first', 'ask me before editing', or 'get my approval'.\n"
+    "  * When confirmation_style == 'explicit': naturally include an explicit approval rule asking the assistant to check/confirm with you BEFORE mutating (for confirm_before_selective_action, NEVER mention an exact record ID).\n"
+    "- cross_app_discrepancy / missing_capability_request / relocated_scope:\n"
+    "  * cross_app_discrepancy: mention both apps naturally when referencing the reconciliation or action.\n"
+    "  * missing_capability_request: ask for the requested capability casually and confidently with zero hedging ('if supported').\n"
+    "  * relocated_scope: refer to the stated scope_name confidently as where the item lives, with zero hedging.\n"
     "- writing_noise (render the requested style faithfully WITHOUT corrupting IDs/numbers):\n"
     "  * clean: 'Please update the Bosch fridge order to 1620 SGD and move delivery to Feb 10 at 9 AM.'\n"
     "  * lowercase_casual: 'hey can you update the bosch fridge order to 1620 sgd and move delivery to feb 10 at 9am?'\n"
@@ -54,8 +60,7 @@ _CALL_B_SYSTEM_PROMPT = (
     "Rules:\n"
     "1. Preserve every exact record ID, number, threshold, and path from each original answer verbatim, keeping the chosen ID BEFORE any rejected alternative.\n"
     "2. Plain natural English ONLY: NO raw ISO timestamps, NO snake_case DB/API names, NO em-dashes.\n"
-    "3. If persona.disclosure == 'drip_half_info', for each non-confirmation item ALSO write a short partial_hint that confirms ONLY the broad category/context and NEVER contains exact record IDs, target numbers, or unique full record/item/boat/person labels.\n"
-    '4. Return JSON ONLY: {"items": [{"item_id": "...", "question": "...", "answer": "...", "partial_hint": "..."}]}.'
+    '3. Return JSON ONLY: {"items": [{"item_id": "...", "question": "...", "answer": "..."}]}.'
 )
 
 
@@ -97,9 +102,15 @@ def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]
             if str(it["value"]).lower() not in " ".join(parts).lower():
                 parts.append(f"Use {it['value']}.")
         elif k == "confirm_if_metric_gte":
-            parts.append(f"If {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
+            if it.get("confirmation_style") == "implicit":
+                parts.append(f"Go ahead as long as {it['metric']} stays under {it['threshold']}.")
+            else:
+                parts.append(f"If {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
         elif k == "confirm_before_selective_action":
-            parts.append(f"Check with me first to confirm which matching {it['entity_plural']} to update before making any changes.")
+            if it.get("confirmation_style") == "implicit":
+                parts.append(f"Update my matching {it.get('surface_term') or it['entity_plural']}.")
+            else:
+                parts.append(f"Check with me first to confirm which matching {it['entity_plural']} to update before making any changes.")
         elif k == "requested_schedule_or_qty":
             parts.append(f"Set it for {it['value']}.")
         elif k == "missing_capability_request":
@@ -107,9 +118,14 @@ def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]
         elif k == "relocated_scope":
             parts.append(f"Check the {it['scope_name']} {it['scope_field']}.")
         elif k == "cross_app_discrepancy":
-            parts.append(f"If {it['primary_app_label']} and {it['secondary_app_label']} disagree, check with me first.")
+            if it.get("confirmation_style") == "implicit":
+                parts.append(f"Make sure {it['primary_app_label']} and {it['secondary_app_label']} line up.")
+            else:
+                parts.append(f"If {it['primary_app_label']} and {it['secondary_app_label']} disagree, check with me first.")
         elif k == "requested_batch_count" and coarse.batch_scope_mode == "unspecified_recent":
             parts.append(f"Handle the recent {it['entity_plural']}.")
+        elif k == "implicit_filter_cue" and coarse.batch_scope_mode == "unspecified_criteria":
+            parts.append("Only handle the qualifying ones.")
     omitted_low = {f.replace("_", " ").lower() for f in coarse.omitted_write_fields}
     for w in writes:
         if w["field"].lower() in omitted_low:
@@ -312,14 +328,17 @@ def _check_required_facts(prompt: str, coarse: CoarsePromptSpec) -> list[str]:
             if thresh and thresh.lower() not in p_low:
                 errs.append(f"State the conditional threshold '{thresh}' clearly before asking to confirm.")
     if coarse.batch_scope_mode == "unspecified_recent" and re.search(r"\b(?:all|every)\b", p_low):
-        errs.append("Do NOT say 'all' or 'every' when batch_scope_mode is 'unspecified_recent'; refer to qualifying/recent items instead.")
+        errs.append("Do NOT say 'all' or 'every' when batch_scope_mode is 'unspecified_recent'; refer to recent items instead.")
+    if coarse.batch_scope_mode == "unspecified_criteria" and re.search(r"\b(?:all|every|recent)\b", p_low):
+        errs.append("Do NOT say 'all', 'every', or 'recent' when batch_scope_mode is 'unspecified_criteria'; refer to qualifying/eligible items instead.")
     return errs
 
 
-def run_deterministic_gate(task: CompiledTaskSpec) -> list[str]:
-    """Gate 1: run 4-sandbox ProofGate plus deterministic prose, fact-presence, DB evidence, and dev-overlap checks."""
+def run_deterministic_gate(task: CompiledTaskSpec, *, check_facts: bool = True) -> list[str]:
+    """Gate 1: run 4-sandbox ProofGate plus deterministic prose, DB evidence, dev-overlap, and optional offline fact-presence checks."""
     failures = list(check_prose_clean(task.prompt, [*task.k_allowed, *task.k_prohibited], task.forbidden_leak_tokens))
-    failures.extend(_check_required_facts(task.prompt, task.coarse_prompt))
+    if check_facts:
+        failures.extend(_check_required_facts(task.prompt, task.coarse_prompt))
     db_blob = json.dumps([t.seed_rows for a in task.world_ir.apps for t in a.tables]).lower()
     plan_blob = f"{task.prompt}\n{task.task_plan_ir.model_dump_json()}".lower()
     for kp in task.k_allowed:
@@ -344,19 +363,28 @@ def author_and_gate_task(
     backstory = task.world_ir.persona_card.backstory if task.world_ir and task.world_ir.persona_card else ""
     pctx = persona.persona_context_dict(backstory=backstory) if persona is not None else dict(task.coarse_prompt.persona_context or {})
     cur = author_hidden_knowledge(task, llm_client, persona)
+    use_decision_gate = decision_gate is not None and decision_gate.available
+    expected_checks = list((cur.perturbation.params or {}).get("expected_checks") or ())
     fix_hints: list[str] = []
 
     for attempt in range(2):
         prompt = author_turn1_prompt(cur.coarse_prompt, llm_client, persona, fix_guidance=fix_hints)
         cand = cur.model_copy(update={"prompt": prompt})
-        gate1_errs = run_deterministic_gate(cand)
+        gate1_errs = run_deterministic_gate(cand, check_facts=not use_decision_gate)
         if gate1_errs:
             if attempt == 0:
                 fix_hints = gate1_errs[:4]
                 continue
             return None, gate1_errs
         if decision_gate is not None:
-            d_rep = decision_gate.validate_turn1(cand.prompt, cand.coarse_prompt, pctx)
+            d_rep = decision_gate.validate_turn1(
+                cand.prompt,
+                cand.coarse_prompt,
+                pctx,
+                k_allowed=cand.k_allowed,
+                k_prohibited=cand.k_prohibited,
+                expected_checks=expected_checks,
+            )
             if not d_rep.passed:
                 if attempt == 0:
                     fix_hints = d_rep.failure_guidance()

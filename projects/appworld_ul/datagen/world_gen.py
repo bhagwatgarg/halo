@@ -116,7 +116,10 @@ _WORLD_SYSTEM_PROMPT = (
     "7. If require_prose_embedded is true, include 1 note/comment table with 'update' or 'state_transition' endpoint, prose_columns=['body'], prose_target_column='body', "
     "prose_embedded_fields=[1-2 hidden column names], and write COMPLETE natural domain prose directly in seed_rows['body'] that already contains those hidden field values (NEVER output '<FILL_PROSE>' or '<FILL_BG_PROSE>').\n"
     "8. Every primary domain table (non-join/non-blob) MUST have a string label column AND a non-negative numeric metric column.\n"
-    "9. NEVER use names in banned_names or synthetic markers like 'decoy', 'dummy', 'auto-generated', or '-alt1'."
+    "9. NEVER use names in banned_names or synthetic markers like 'decoy', 'dummy', 'auto-generated', or '-alt1'.\n"
+    "10. Include 1-2 plausible sibling/near-clashing domain endpoints on primary apps (e.g., 'search' alongside 'list_paginated', "
+    "'update' alongside 'state_transition' or 'delete', 'get_by_id' alongside 'list_paginated') with distinct clear descriptions "
+    "so an agent calling search_api_docs gets 2-3 plausible hits and must inspect show_api_doc to pick the right one."
 )
 
 
@@ -366,7 +369,7 @@ class AppPool:
             if self.pool_path is not None:
                 self.pool_path.parent.mkdir(parents=True, exist_ok=True)
                 self.pool_path.write_text(
-                    json.dumps([a.model_dump() for a in list(self._apps.values())[:24]], ensure_ascii=False),
+                    json.dumps([a.model_dump() for a in list(self._apps.values())[:120]], ensure_ascii=False),
                     encoding="utf-8",
                 )
 
@@ -377,16 +380,52 @@ class AppPool:
         count: int = 2,
         seed: int = 0,
     ) -> list[AppIR]:
-        """Return up to ``count`` collision-free distractor apps re-anchored to ``world.owner_profile.email``."""
+        """Return up to ``count`` collision-free distractor apps re-anchored to ``world.owner_profile.email``.
+
+        Prefers 1-2 apps sharing overlapping domain_tags or table/endpoint vocabulary for realistic
+        cross-app search near-hits, and fills remaining slots randomly.
+        """
+        if count <= 0:
+            return []
         existing_names = {a.name for a in world.apps}
         with self._lock:
             cands = [a for name, a in sorted(self._apps.items()) if name not in existing_names]
         if not cands:
             return []
+
+        def _vocab(tags: Any, tables: Any, endpoints: Any = ()) -> set[str]:
+            toks: set[str] = set()
+            for t in tags or ():
+                toks.update(re.findall(r"[a-z0-9]{3,}", str(t).lower()))
+            for tbl in tables or ():
+                toks.update(re.findall(r"[a-z0-9]{3,}", str(tbl.name).lower()))
+            for ep in endpoints or ():
+                toks.update(re.findall(r"[a-z0-9]{3,}", str(ep.name).lower()))
+            return toks - {"list", "get", "set", "add", "update", "delete", "create", "login", "items", "records"}
+
+        world_vocab = _vocab(
+            [*world.domain_tags, *(t for a in world.apps for t in a.domain_tags)],
+            [tbl for a in world.apps for tbl in a.tables],
+            [ep for a in world.apps for ep in a.endpoints],
+        )
+        near_cands: list[AppIR] = []
+        other_cands: list[AppIR] = []
+        for cand in cands:
+            if world_vocab & _vocab(cand.domain_tags, cand.tables, cand.endpoints):
+                near_cands.append(cand)
+            else:
+                other_cands.append(cand)
+
         rng = random.Random(abs(seed) * 43 + 7)
-        rng.shuffle(cands)
+        rng.shuffle(near_cands)
+        rng.shuffle(other_cands)
+        near_take = min(len(near_cands), min(count, 2))
+        picked = near_cands[:near_take]
+        remainder = other_cands + near_cands[near_take:]
+        picked.extend(remainder[: max(0, count - len(picked))])
+
         out: list[AppIR] = []
-        for raw_app in cands[:count]:
+        for raw_app in picked[:count]:
             app = raw_app.model_copy(deep=True)
             for tbl in app.tables:
                 if tbl.owner_column:

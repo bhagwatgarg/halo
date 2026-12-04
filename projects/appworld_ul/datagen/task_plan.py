@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
+from projects.appworld_ul.compiler.sandbox import _build_frozen_datetime_module
 from projects.appworld_ul.compiler.schema import (
     ALL_WORKFLOW_ARCHETYPES,
     CoarsePromptSpec,
@@ -173,11 +174,15 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
             if p.get(ck):
                 lines.append(f"_src = [r for r in _src if all(float(r[k]) {sym} float(v) for k, v in {p[ck]!r}.items())]")
         if p.get("after_now_col") or p.get("before_now_col"):
-            lines.extend(["import datetime as _dt", "_now_dt = _dt.datetime.fromisoformat(prof['world_now'])"])
+            lines.extend([
+                "now_utc = datetime.datetime.now(datetime.timezone.utc)",
+                "now_naive = datetime.datetime.now()",
+                "def _cmp_now(raw): d = datetime.datetime.fromisoformat(str(raw)); return (d, now_utc if d.tzinfo else now_naive)",
+            ])
             if ac := p.get("after_now_col"):
-                lines.append(f"_src = [r for r in _src if r.get({ac!r}) and _dt.datetime.fromisoformat(str(r[{ac!r}])) > _now_dt]")
+                lines.append(f"_src = [r for r in _src if r.get({ac!r}) and _cmp_now(r[{ac!r}])[0] > _cmp_now(r[{ac!r}])[1]]")
             if bc := p.get("before_now_col"):
-                lines.append(f"_src = [r for r in _src if r.get({bc!r}) and _dt.datetime.fromisoformat(str(r[{bc!r}])) < _now_dt]")
+                lines.append(f"_src = [r for r in _src if r.get({bc!r}) and _cmp_now(r[{bc!r}])[0] < _cmp_now(r[{bc!r}])[1]]")
         if "sort_by" in p:
             lines.append(f"_src = sorted(_src, key=lambda r: r[{p['sort_by']!r}], reverse={bool(p.get('descending', False))!r})")
         if "limit" in p:
@@ -315,7 +320,12 @@ def execute_oracle_and_diff(
         if code.startswith("```"):
             ls = code.splitlines()
             code = "\n".join(ls[1:-1] if ls[-1].strip().startswith("```") else ls[1:])
-        ns: dict[str, Any] = {"apis": _Apis(), "json": json, "re": re}
+        ns: dict[str, Any] = {
+            "apis": _Apis(),
+            "datetime": _build_frozen_datetime_module(world_ir.world_now),
+            "json": json,
+            "re": re,
+        }
         exec(compile(code, "<oracle>", "exec"), ns)  # noqa: S102
         captured_vars = dict(ns.get("vars_") or {})
         post_snap = cw.snapshot_tables()

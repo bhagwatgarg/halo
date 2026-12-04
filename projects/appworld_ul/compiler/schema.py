@@ -1,5 +1,7 @@
 """Strict Pydantic v2 typed IR schemas for the AppWorld-UL v2 World & Task Compiler."""
 
+import hashlib
+import random
 from datetime import datetime
 from typing import Any, Literal
 
@@ -166,19 +168,27 @@ class OwnerProfileIR(_StrictModel):
         parts = self.name.strip().split()
         return parts[-1] if len(parts) > 1 else ""
 
-    def to_supervisor_dict(self, *, world_now: str = "") -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "name": self.name,
+    def to_supervisor_dict(self, *, world_now: str = "", world_id: str = "") -> dict[str, Any]:
+        del world_now
+        seed_int = int.from_bytes(
+            hashlib.sha256(f"{world_id}:{self.email}:{self.name}".encode()).digest()[:8], "big"
+        )
+        rng = random.Random(seed_int)
+        area = rng.randint(201, 989)
+        mid = rng.randint(200, 999)
+        last = rng.randint(1000, 9999)
+        year = rng.randint(1968, 2001)
+        month = rng.randint(1, 12)
+        day = rng.randint(1, 28)
+        sex = "female" if rng.randint(0, 1) == 0 else "male"
+        return {
             "first_name": self.first_name,
-            "last_name": self.last_name,
+            "last_name": self.last_name or self.handle.title(),
             "email": self.email,
-            "handle": self.handle,
-            "role": self.role,
-            "timezone": self.timezone,
+            "phone_number": f"{area}-{mid:03d}-{last:04d}",
+            "birthday": f"{year:04d}-{month:02d}-{day:02d}",
+            "sex": sex,
         }
-        if world_now:
-            payload["world_now"] = world_now
-        return payload
 
 
 class ColumnIR(_StrictModel):
@@ -581,7 +591,7 @@ class CoarsePromptSpec(_StrictModel):
     omitted_write_fields: tuple[str, ...] = ()
     stated_wrong_claims: tuple[dict[str, Any], ...] = ()
     confirmation_mode: Literal["none", "c0_under", "c1_approve", "c4_deny"] = "none"
-    batch_scope_mode: Literal["exact", "unspecified_recent"] = "exact"
+    batch_scope_mode: Literal["exact", "unspecified_recent", "unspecified_criteria"] = "exact"
 
 
 class CompiledTaskSpec(_StrictModel):

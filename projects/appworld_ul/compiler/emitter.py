@@ -497,7 +497,7 @@ class CompiledWorld:
     def _make_credentials(self, app: AppIR) -> dict[str, str]:
         owner = self.world_ir.owner_profile
         digest = hashlib.sha256(f"{self.world_ir.world_id}:{app.name}:{owner.email}".encode()).hexdigest()[:12]
-        return {"account_name": app.name, "email": owner.email, "password": f"pw_{app.name}_{digest}"}
+        return {"account_name": app.name, "password": f"pw_{app.name}_{digest}"}
 
     def _require_auth(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> None:
         if not ep.requires_auth or not app_obj.app_ir.requires_login:
@@ -547,8 +547,9 @@ class CompiledWorld:
 
     def _exec_login(self, app_obj: CompiledApp, args: dict[str, Any]) -> Any:
         creds = app_obj.credentials
-        username = args.get("username") or args.get("email") or creds["email"]
-        valid_users = {creds["email"], self.world_ir.owner_profile.handle, self.world_ir.owner_profile.name}
+        owner_email = self.world_ir.owner_profile.email
+        username = args.get("username") or args.get("email") or owner_email
+        valid_users = {owner_email, self.world_ir.owner_profile.handle, self.world_ir.owner_profile.name}
         if str(username) not in valid_users or str(args.get("password")) != creds["password"]:
             raise CompiledApiError("ERR_INVALID_CREDENTIALS", 401, f"Invalid login credentials for {app_obj.app_name}.", hint="Read credentials via apis.supervisor.show_account_passwords() and profile via show_profile().")
         digest = hashlib.sha256(f"{app_obj.app_name}:{len(app_obj._tokens)}:{creds['password']}".encode()).hexdigest()[:16]

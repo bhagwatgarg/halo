@@ -175,10 +175,9 @@ class PersonaProfile:
         else:
             disc, mem, scrut, pat = (str(_weighted_pick(rng, levers[k])) for k in ("disclosure", "memory_reliability", "scrutiny", "patience_and_tone"))
             pname = "custom_sampled"
-        if has_non_confirm_k:
-            disc = str(_weighted_pick(rng, {"drip_half_info": 0.40, "direct": 0.35, "over_explainer": 0.25}))
-        elif disc == "drip_half_info":
-            disc = "direct" if rng.random() < 0.65 else "over_explainer"
+        del has_non_confirm_k
+        if disc == "drip_half_info":
+            disc = str(_weighted_pick(rng, {"direct": 0.65, "over_explainer": 0.35}))
         noise = str(_weighted_pick(rng, levers.get("writing_noise") or _DEFAULT_WRITING_NOISE))
         if task_category == "compositional" and noise == "rambling_voice" and pat == "impatient_pushback":
             noise = "clean" if rng.random() < 0.5 else "lowercase_casual"
@@ -293,7 +292,7 @@ def sample_native_app_count(seed: int, *, config_path: str | Path | None = None)
 
 
 def sample_distractor_count(seed: int, *, config_path: str | Path | None = None) -> int:
-    cfg = load_persona_config(config_path).get("datagen", {}).get("distractor_app_count") or {0: 0.15, 1: 0.20, 2: 0.25, 3: 0.15, 4: 0.10, 5: 0.10, 6: 0.05}
+    cfg = load_persona_config(config_path).get("datagen", {}).get("distractor_app_count") or {3: 0.10, 4: 0.30, 5: 0.35, 6: 0.25}
     return int(_weighted_pick(random.Random(abs(seed) * 163 + 19), cfg))
 
 

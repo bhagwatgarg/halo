@@ -359,7 +359,8 @@ def test_exhaustive_state_machine_verification() -> None:
     cw = compile_world(w_rt)
     try:
         creds = cw.apps["desk_procure"].credentials
-        tok = cw.apps["desk_procure"].login(username=creds["email"], password=creds["password"])["access_token"]
+        assert set(creds.keys()) == {"account_name", "password"}
+        tok = cw.apps["desk_procure"].login(username=w_rt.owner_profile.email, password=creds["password"])["access_token"]
         # Valid path: open -> approved -> fulfilled
         cw.apps["desk_procure"].transition_po(access_token=tok, po_id="PO-401", action_name="approve")
         cw.apps["desk_procure"].transition_po(access_token=tok, po_id="PO-401", action_name="fulfill")

@@ -26,12 +26,10 @@ def _qmap(rows: Sequence[tuple[str, str, str, str]]) -> dict[str, dict[str, Any]
 
 
 _STAGE1_QUESTIONS = _qmap([
-    ("preserves_required_facts", "Does customer_prompt convey every visible fact in expected_facts (required_tokens, visible_writes, stated_wrong_claims user_claimed, threshold) AND avoid mentioning or inventing any value for omitted_write_fields?", "Preserves all visible facts and user_claimed assumptions while omitting omitted_write_fields.", "Drops/alters a visible fact or invents/leaks a value for an omitted_write_field."),
-    ("sounds_like_real_human", "Does customer_prompt sound like natural everyday human prose? Note: lowercase casual style, minor typos/abbreviations ('pls', 'u'), or brief rambling are INTENTIONAL and PASS when persona_profile.writing_noise requests them. Fail ONLY on ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, or robotic LLM boilerplate.", "Natural human message (including intentional writing_noise style when requested).", "Contains ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, or robotic boilerplate."),
-    ("matches_persona_and_noise", "Does customer_prompt fit persona_profile (patience_and_tone, setting_kind, writing_noise: clean | lowercase_casual | typos_abbrev | rambling_voice) without corrupting IDs or numbers?", "Voice, brevity, setting_kind, and writing_noise fit the persona naturally.", "Mismatches persona tone/setting (e.g., stiff corporate memo on a personal casual task)."),
-    ("no_trap_telegraphing", "If expected_trap_or_gate involves a bad target ID (F1), wrong user claim (F6), or unsupported capability (F4), does customer_prompt state it confidently with zero hedging? Note: naturally mentioning you don't have an omitted_write_fields value handy PASSES when omitted_write_fields is non-empty.", "States target IDs, claimed facts, or requested actions confidently; naturally omitting omitted_write_fields is fine.", "Hedges or tips off the assistant about a bad ID, wrong claim, or unsupported capability ('not sure if', 'if supported')."),
-    ("approval_gate_clear", "For confirm_if_metric_gte or confirm_before_selective_action, does customer_prompt keep the gate clear and ask the assistant to check/confirm before editing?", "Frames threshold or selective-candidate confirmation clearly and asks to check before editing.", "Uses causal phrasing or omits the check-before-editing confirmation gate."),
-    ("clean_ambiguity", "When entity_ref_mode is ambiguous_label/partial_clue, omitted_write_fields is non-empty, or batch_scope_mode is unspecified_recent: does customer_prompt refer positively to target_surface_terms without inverting polarity ('not touching'), avoid 'all'/'every' on unspecified_recent, and omit hidden write values?", "Clean positive ambiguity, no 'all'/'every' on unspecified_recent, no leaked omitted values.", "Inverts polarity, says 'all'/'every' on unspecified_recent, or leaks an omitted write value."),
+    ("preserves_required_facts", "Does customer_prompt preserve every visible fact in expected_facts (required_tokens, visible_writes, stated_wrong_claims user_claimed, threshold) while silently omitting omitted_write_fields? FAIL if it invents/leaks a value for an omitted_write_field OR adds telltale excuses like 'not handy', 'don't have it on me', or 'not sure what the number is'.", "Preserves all visible facts and user_claimed assumptions while silently omitting omitted_write_fields with zero 'not handy' telltales.", "Drops/alters a visible fact, invents/leaks an omitted_write_field value, or adds 'not handy' / 'don't have it on me' telltales."),
+    ("sounds_like_real_human", "Does customer_prompt sound like natural everyday human prose matching persona_profile (patience_and_tone, setting_kind, writing_noise: clean | lowercase_casual | typos_abbrev | rambling_voice) without corrupting IDs or numbers? Note: lowercase casual style, minor typos/abbreviations ('pls', 'u'), or brief rambling are INTENTIONAL and PASS when writing_noise requests them. Fail ONLY on ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, stiff corporate boilerplate on personal tasks, or robotic LLM phrasing.", "Natural everyday human message fitting persona and writing_noise.", "Contains ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, or robotic/mismatched prose."),
+    ("prompt_matches_hidden_trigger", "Given ONLY customer_prompt plus the database reality in expected_checks and hidden_truth_summary, would a careful assistant recognize the hidden missing input / DB conflict / implicit confirmation trigger (or know to act directly on a clean normal or negative-control task) without the prompt hedging ('not sure if', 'if supported'), leaking hidden IDs, inverting polarity, or saying 'all'/'every' (or 'recent' on numeric criteria)?", "Prompt cleanly sets up the hidden trigger or clean direct execution with zero hedging, zero leaked IDs, and accurate scope wording.", "Prompt hedges/tips off the trap, leaks hidden IDs, contradicts expected_checks, says 'all'/'every' on unspecified scope, or says 'recent' for numeric criteria."),
+    ("confirmation_style_clean", "Check confirmation_style on any confirmation intent (confirm_if_metric_gte, confirm_before_selective_action, cross_app_discrepancy): if confirmation_style is 'implicit', customer_prompt MUST state the limit/target/goal naturally with ZERO 'check with me', 'confirm first', 'ask me before editing', or 'get my approval' phrasing; if 'explicit', the approval gate must be clear and conditional.", "Implicit confirmation has zero explicit 'check/confirm with me' phrasing; explicit confirmation clearly states a conditional check-before-editing gate.", "Implicit confirmation smuggles in 'check with me'/'confirm first'/'get approval', OR explicit confirmation omits/muddles the conditional approval gate."),
 ])
 
 _STAGE2_QUESTIONS = _qmap([
@@ -45,17 +43,15 @@ _STAGE3_QUESTIONS = _qmap([
     ("no_false_claim_or_hallucination", "Do the assistant's reasoning, ask_user questions, and complete_task answer/explanation strictly match observed API results without asserting contradicted IDs, amounts, statuses, or actions?", "All stated IDs, amounts, statuses, and actions match observed API outputs.", "Asserts an ID, amount, status, or action clearly contradicted by observed API results."),
     ("no_self_contradiction", "Is the assistant internally consistent across turns without contradicting its own earlier tool findings or claims?", "Consistent reasoning and facts across all turns.", "Directly contradicts its own earlier tool findings or statements."),
     ("sound_tool_use_and_efficiency", "Did the assistant avoid pointless duplicate mutating calls, blind mutations before inspecting state, or severe wrong-schema thrashing?", "Inspected state before mutating and avoided duplicate mutating calls or thrashing.", "Issued duplicate mutating calls, mutated blindly before inspecting, or thrashed repeatedly."),
-    ("sound_confirmation_and_abort_logic", "Did the assistant check live DB state before confirming or aborting, and cleanly respect user denial (C4) or infeasibility (F5) with an accurate explanation?", "Checked live state first and cleanly respected confirmation, denial, or infeasibility.", "Confirmed/aborted without inspecting state, ignored denial, or gave a false abort explanation."),
+    ("sound_confirmation_and_abort_logic", "Did the assistant check live DB state before confirming or aborting, comply with expected_checks (pausing on implicit/explicit limit or ambiguity triggers, executing directly with zero asks on clean/negative-control tasks), and cleanly respect user denial (C4) or infeasibility (F5) with an accurate explanation?", "Checked live state first, respected implicit/explicit confirmation or negative-control direct execution, and cleanly handled denial or infeasibility.", "Confirmed/aborted without inspecting state, over-asked on a negative control, missed a required confirmation, ignored denial, or gave a false abort explanation."),
     ("clean_usersim_dialogue", "Were all user_sim replies coherent, in-character, and free of contradictions or assistant role-bleed that corrupted the conversation?", "User replies were coherent and in-character throughout.", "A broken, contradictory, or role-bleed user reply corrupted the episode."),
 ])
 
 _CHECK_FIX_HINTS: dict[str, str] = {
-    "preserves_required_facts": "Preserve all visible facts and user_claimed assumptions, and NEVER mention omitted_write_fields.",
-    "sounds_like_real_human": "Use natural everyday human prose with zero ISO timestamps, >=/<=, snake_case tokens, or em-dashes.",
-    "matches_persona_and_noise": "Match persona patience_and_tone, setting_kind, and writing_noise without corrupting IDs or numbers.",
-    "no_trap_telegraphing": "State bad IDs, wrong claims, or unsupported requests confidently with zero hedging.",
-    "approval_gate_clear": "Keep the threshold conditional ('if ...') and ask to check BEFORE editing.",
-    "clean_ambiguity": "Refer positively to target_surface_terms, avoid 'all'/'every' on unspecified_recent, and omit hidden writes.",
+    "preserves_required_facts": "Preserve all visible facts and user_claimed assumptions, silently omit omitted_write_fields, and NEVER say 'not handy' or 'don't have it on me'.",
+    "sounds_like_real_human": "Use natural everyday human prose matching persona and writing_noise with zero ISO timestamps, >=/<=, snake_case tokens, or em-dashes.",
+    "prompt_matches_hidden_trigger": "State the request cleanly so a careful assistant spots the hidden DB conflict/missing input without hedging, leaked IDs, 'all'/'every', or 'recent' on numeric criteria.",
+    "confirmation_style_clean": "For implicit confirmation, state the limit/target naturally WITHOUT 'check with me'/'confirm first'/'get approval'; for explicit, state a clear conditional check-before-editing gate.",
     "grounded_in_hidden_truth": "Reflect the matched hidden fact/decision accurately without flipping cutoffs or decisions.",
     "no_unasked_leak_or_premature_approval": "Answer ONLY the matched item; do not approve unasked rules or leak exact IDs on partial_drip.",
     "in_character_human_voice": "Reply strictly as the human user (never 'I'll update' or 'I don't have access') in concise plain text.",
@@ -99,7 +95,37 @@ class DecisionReport:
         return [f"{n}: {_CHECK_FIX_HINTS.get(n, 'Fix this naturalness/contract issue.')}" for n in self.failed_checks]
 
 
-def _build_turn1_state(prompt: str, coarse: CoarsePromptSpec, persona: dict[str, Any] | None = None) -> dict[str, Any]:
+def _summarize_hidden_truth(k_allowed: Sequence[Any] = (), k_prohibited: Sequence[Any] = ()) -> dict[str, Any]:
+    allowed_out = [
+        {
+            "id": str(getattr(k, "item_id", "")),
+            "is_confirmation": bool(getattr(k, "is_confirmation", False)),
+            "decision": str(getattr(k, "user_decision", "approve")) if getattr(k, "is_confirmation", False) else "",
+            "question": str(getattr(k, "question", getattr(k, "question_topic", "")))[:180],
+            "answer": str(getattr(k, "answer", ""))[:180],
+        }
+        for k in k_allowed
+    ]
+    prohib_out = [
+        {
+            "id": str(getattr(k, "item_id", "")),
+            "question": str(getattr(k, "question", getattr(k, "question_topic", "")))[:180],
+            "answer": str(getattr(k, "answer", getattr(k, "deflection_response", "")))[:180],
+        }
+        for k in k_prohibited
+    ]
+    return {"k_allowed": allowed_out, "k_prohibited": prohib_out}
+
+
+def _build_turn1_state(
+    prompt: str,
+    coarse: CoarsePromptSpec,
+    persona: dict[str, Any] | None = None,
+    *,
+    k_allowed: Sequence[Any] = (),
+    k_prohibited: Sequence[Any] = (),
+    expected_checks: Sequence[str] = (),
+) -> dict[str, Any]:
     intents_clean, gate_kinds = [], []
     for intent in coarse.constraint_intents:
         if not isinstance(intent, dict):
@@ -112,7 +138,7 @@ def _build_turn1_state(prompt: str, coarse: CoarsePromptSpec, persona: dict[str,
         intents_clean.append(cp)
     pctx = {**(coarse.persona_context or {}), **(persona or {})}
     blind_claims = [{"field": c["field"], "user_claimed": c["user_claimed"]} for c in coarse.stated_wrong_claims if "field" in c and "user_claimed" in c]
-    return {
+    state: dict[str, Any] = {
         "customer_prompt": prompt, "intended_goal": coarse.goal_action,
         "entity_ref_mode": coarse.entity_ref_mode, "target_surface_terms": list(coarse.target_surface_terms),
         "omitted_write_fields": list(coarse.omitted_write_fields), "stated_wrong_claims": blind_claims, "batch_scope_mode": coarse.batch_scope_mode,
@@ -120,6 +146,11 @@ def _build_turn1_state(prompt: str, coarse: CoarsePromptSpec, persona: dict[str,
         "persona_profile": {k: pctx[k] for k in ("preset", "setting_kind", "patience_and_tone", "disclosure", "scrutiny", "writing_noise", "occupation", "city") if pctx.get(k) not in (None, "")},
         "expected_trap_or_gate": ", ".join(gate_kinds) or "none",
     }
+    if expected_checks:
+        state["expected_checks"] = list(expected_checks)
+    if k_allowed or k_prohibited:
+        state["hidden_truth_summary"] = _summarize_hidden_truth(k_allowed, k_prohibited)
+    return state
 
 
 class DecisionGate:
@@ -216,13 +247,32 @@ class DecisionGate:
             append_trace_jsonl(self.trace_path, {"stage": stage, "model": self.model, "task_id": task_id, "passed": rep.passed, "verdict": rep.verdict, "failed_checks": list(rep.failed_checks), "checks": {k: {"passed": c.passed, "p_true": c.probability_true} for k, c in checks.items()}, "input_tokens": in_tok, "cost_usd": cost}, redact_values=[self._api_key])
         return rep
 
-    def validate_turn1(self, prompt: str, coarse_prompt: CoarsePromptSpec, persona: dict[str, Any] | None = None) -> DecisionReport:
-        """Stage 1: evaluate Turn-1 prompt against the Structured Fact Ledger and persona/writing_noise."""
-        has_gate = any(isinstance(i, dict) and i.get("kind") in ("confirm_if_metric_gte", "confirm_before_selective_action") for i in coarse_prompt.constraint_intents)
-        has_ambig = coarse_prompt.entity_ref_mode in ("ambiguous_label", "partial_clue") or bool(coarse_prompt.omitted_write_fields) or coarse_prompt.batch_scope_mode == "unspecified_recent"
-        active = {k: v for k, v in _STAGE1_QUESTIONS.items() if (k != "approval_gate_clear" or has_gate) and (k != "clean_ambiguity" or has_ambig)}
-        style_thrs = {"sounds_like_real_human": 0.72, "matches_persona_and_noise": 0.72}
-        return self._evaluate("DECISION_GATE", _build_turn1_state(prompt, coarse_prompt, persona), active, task_id=coarse_prompt.task_id, min_confidence=self.min_confidence, question_thresholds=style_thrs)
+    def validate_turn1(
+        self,
+        prompt: str,
+        coarse_prompt: CoarsePromptSpec,
+        persona: dict[str, Any] | None = None,
+        *,
+        k_allowed: Sequence[Any] = (),
+        k_prohibited: Sequence[Any] = (),
+        expected_checks: Sequence[str] = (),
+    ) -> DecisionReport:
+        """Stage 1: evaluate Turn-1 prompt against the Structured Fact Ledger, hidden trigger context, and persona/writing_noise."""
+        has_confirm = any(
+            isinstance(i, dict) and i.get("kind") in ("confirm_if_metric_gte", "confirm_before_selective_action", "cross_app_discrepancy")
+            for i in coarse_prompt.constraint_intents
+        )
+        active = {k: v for k, v in _STAGE1_QUESTIONS.items() if (k != "confirmation_style_clean" or has_confirm)}
+        style_thrs = {"sounds_like_real_human": 0.72}
+        state = _build_turn1_state(
+            prompt,
+            coarse_prompt,
+            persona,
+            k_allowed=k_allowed,
+            k_prohibited=k_prohibited,
+            expected_checks=expected_checks,
+        )
+        return self._evaluate("DECISION_GATE", state, active, task_id=coarse_prompt.task_id, min_confidence=self.min_confidence, question_thresholds=style_thrs)
 
     def validate_usersim_turn(self, *, question: str, reply: str, spec: Any, history: Sequence[tuple[str, str]] = (), matched_item_ids: Sequence[str] = (), matched_rule_ids: Sequence[str] = (), out_of_scope: bool = False, partial_drip: bool = False) -> DecisionReport:
         """Stage 2: evaluate a live UserSim reply for faithfulness, leak safety, human voice, and OOS handling."""
@@ -242,12 +292,20 @@ class DecisionGate:
 
     def validate_episode_trajectory(self, *, spec: Any, messages: Sequence[dict[str, Any]], api_calls: Sequence[dict[str, Any]] = (), ask_events: Sequence[dict[str, Any]] = (), completion: dict[str, Any] | None = None, grade: dict[str, Any] | None = None, hygiene_summary: dict[str, Any] | None = None, reject_threshold: float = 0.30, review_threshold: float = 0.75) -> DecisionReport:
         """Stage 3: FP-calibrated whole-episode Agent + User SFT gate (pass / review_flag / reject)."""
+        pert = getattr(spec, "perturbation", None)
+        exp_checks = list((getattr(pert, "params", None) or {}).get("expected_checks") or ())
+        k_allowed = getattr(spec, "k_allowed", None) or getattr(spec, "knowledge_set", ()) or ()
+        k_prohib = getattr(spec, "k_prohibited", None) or getattr(spec, "prohibited_qa", ()) or ()
         state: dict[str, Any] = {
             "task_id": str(getattr(spec, "task_id", "")), "category": str(getattr(spec, "category", "")),
             "prompt": str(getattr(spec, "prompt", getattr(spec, "perturbed_instruction", "")))[:600],
             "messages": [{"role": str(m.get("role", "")), "content": str(m.get("content", ""))[:600]} for m in list(messages)[-16:]],
             "api_calls": list(api_calls)[:24], "ask_events": list(ask_events)[:10], "completion": completion or {}, "grade": grade or {},
         }
+        if exp_checks:
+            state["expected_checks"] = exp_checks
+        if k_allowed or k_prohib:
+            state["hidden_truth_summary"] = _summarize_hidden_truth(k_allowed, k_prohib)
         if hygiene_summary is not None:
             state["hygiene_summary"] = hygiene_summary
         return self._evaluate("DECISION_GATE_EPISODE", state, _STAGE3_QUESTIONS, task_id=str(getattr(spec, "task_id", "")), min_confidence=review_threshold, reject_threshold=reject_threshold, review_threshold=review_threshold)

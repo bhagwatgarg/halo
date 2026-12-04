@@ -1,0 +1,302 @@
+"""Unit tests for AppWorld-UL v7: runtime/prompt parity, implicit confirmation, C2/U3 fixes, AppPool, and thinking support."""
+
+from __future__ import annotations
+
+import datetime as real_datetime
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from projects.appworld_ul.compiler.providers import CallBudgetTracker, ModelPricing
+from projects.appworld_ul.compiler.runtime import WorldRuntime
+from projects.appworld_ul.compiler.schema import CoarsePromptSpec, PlanStepIR, TaskPlanIR
+from projects.appworld_ul.datagen.authoring import _deterministic_prompt, _humanize_intents
+from projects.appworld_ul.datagen.perturb import apply_perturbations, build_counterfactual_twins
+from projects.appworld_ul.datagen.task_plan import compile_task_plan
+from projects.appworld_ul.datagen.world_gen import AppPool
+from projects.appworld_ul.halo_env import AppWorldULStepDriver
+from projects.appworld_ul.llm.client import ChatClient, ChatResult
+from projects.appworld_ul.llm.decision import DecisionGate
+from projects.appworld_ul.scaffold.protocol import DEFAULT_MAX_OBSERVATION_CHARS, SYSTEM_PROMPT_TEMPLATE
+from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend
+from projects.appworld_ul.scripts.rollout import parse_args as parse_rollout_args
+from projects.appworld_ul.tests.fixtures.reference_worlds import (
+    build_clinic_ops_world,
+    build_deskops_studio_world,
+    compile_reference_suite,
+)
+
+
+def _first_ref_task():
+    return compile_reference_suite(seed=42, split="train_synth")[0]
+
+
+def test_v7_search_api_docs_supervisor_parity_and_frozen_datetime() -> None:
+    """Verify search_api_docs, show_addresses, show_payment_cards, exact profile/passwords, and frozen datetime."""
+    spec = _first_ref_task()
+    rt = WorldRuntime(spec)
+    try:
+        # 1. search_api_docs: __dir__, bounds, ranking across world + supervisor + api_docs, pagination, trace
+        res_dir = rt.exec_cell("print(sorted(dir(apis.api_docs)))")
+        assert res_dir.error is None
+        assert "search_api_docs" in res_dir.stdout
+
+        res_bad1 = rt.exec_cell("apis.api_docs.search_api_docs(query='po', page_index=-1)")
+        assert res_bad1.error is not None and "ValueError" in res_bad1.error
+        res_bad2 = rt.exec_cell("apis.api_docs.search_api_docs(query='po', page_limit=0)")
+        assert res_bad2.error is not None and "ValueError" in res_bad2.error
+        res_bad3 = rt.exec_cell("apis.api_docs.search_api_docs(query='po', page_limit=21)")
+        assert res_bad3.error is not None and "ValueError" in res_bad3.error
+
+        res_search = rt.exec_cell(
+            "hits = apis.api_docs.search_api_docs(query='payment cards', page_index=0, page_limit=3)\n"
+            "print(json.dumps(hits))"
+        )
+        assert res_search.error is None
+        hits = json.loads(res_search.stdout)
+        assert len(hits) >= 1
+        assert hits[0]["app_name"] == "supervisor" and hits[0]["api_name"] == "show_payment_cards"
+        for k in ("app_name", "api_name", "path", "method", "description", "parameters", "response_schemas"):
+            assert k in hits[0]
+
+        res_page = rt.exec_cell(
+            "p0 = apis.api_docs.search_api_docs(query='', page_index=0, page_limit=5)\n"
+            "p1 = apis.api_docs.search_api_docs(query='', page_index=1, page_limit=5)\n"
+            "print(len(p0), len(p1), p0[0]['api_name'] != p1[0]['api_name'])"
+        )
+        assert res_page.error is None and "5 5 True" in res_page.stdout
+        assert any(c.app == "api_docs" and c.endpoint == "search_api_docs" for c in rt.trace.api_calls)
+
+        # 2. show_profile (exact 6 keys) and show_account_passwords (NO email key)
+        res_sup = rt.exec_cell(
+            "prof = apis.supervisor.show_profile()\n"
+            "pws = apis.supervisor.show_account_passwords()\n"
+            "addrs = apis.supervisor.show_addresses()\n"
+            "cards = apis.supervisor.show_payment_cards()\n"
+            "print(json.dumps({'prof': prof, 'pws': pws, 'addrs': addrs, 'cards': cards}))"
+        )
+        assert res_sup.error is None
+        sup = json.loads(res_sup.stdout)
+        assert set(sup["prof"].keys()) == {"first_name", "last_name", "email", "phone_number", "birthday", "sex"}
+        assert sup["prof"]["sex"] in ("male", "female")
+        assert len(sup["prof"]["birthday"]) == 10
+        for bad_k in ("world_now", "handle", "role", "timezone", "name"):
+            assert bad_k not in sup["prof"]
+
+        assert len(sup["pws"]) >= 1
+        for pw in sup["pws"]:
+            assert set(pw.keys()) == {"account_name", "password"}
+
+        assert len(sup["addrs"]) == 2
+        assert [a["name"] for a in sup["addrs"]] == ["Home", "Work"]
+        for a in sup["addrs"]:
+            assert set(a.keys()) == {"name", "street_address", "city", "state", "country", "zip_code"}
+            assert isinstance(a["zip_code"], int)
+
+        assert len(sup["cards"]) == 2
+        for c in sup["cards"]:
+            assert set(c.keys()) == {"owner_name", "card_name", "card_number", "expiry_year", "expiry_month", "cvv_number"}
+            assert c["card_name"] in ("Visa", "Mastercard", "Discover", "American Express")
+            assert len(str(c["card_number"])) == 16
+            assert 100 <= c["cvv_number"] <= 999
+
+        # 3. Frozen datetime parity (both direct module and from datetime import ...) + REPL conveniences
+        expected_dt = real_datetime.datetime.fromisoformat(spec.world_ir.world_now)
+        res_dt = rt.exec_cell(
+            "import datetime as dt_mod\n"
+            "from datetime import datetime, date, timezone\n"
+            "n1 = datetime.now()\n"
+            "n2 = dt_mod.datetime.now()\n"
+            "nu = datetime.now(timezone.utc)\n"
+            "d1 = date.today()\n"
+            "print(n1.isoformat(), '|', n2.isoformat(), '|', d1.isoformat(), '|', isinstance(n1, dt_mod.datetime), '|', nu.tzinfo is not None)\n"
+            "print(Counter(['a', 'a', 'b'])['a'], len(list(itertools.islice(range(10), 3))), reduce(lambda x, y: x + y, [1, 2, 3]))"
+        )
+        assert res_dt.error is None
+        lines = res_dt.stdout.strip().splitlines()
+        assert expected_dt.replace(tzinfo=None).isoformat() in lines[0]
+        assert expected_dt.date().isoformat() in lines[0]
+        assert "True | True" in lines[0]
+        assert lines[1].strip() == "2 3 6"
+    finally:
+        rt.close()
+
+    # 4. Observation cap & system prompt parity
+    assert DEFAULT_MAX_OBSERVATION_CHARS == 14000
+    assert AppWorldULStepDriver().max_observation_chars == 14000
+    for marker in ("search_api_docs", "show_addresses", "show_payment_cards", "show_active_task"):
+        assert marker in SYSTEM_PROMPT_TEMPLATE
+
+
+def test_v7_c2_empty_where_u3_criteria_and_implicit_confirmation_twins() -> None:
+    """Verify fixed C2 (2..4 candidates even with empty active_where), U3 unspecified_criteria, and ~75% implicit C1/C0 twins."""
+    world = build_deskops_studio_world()
+    plan = TaskPlanIR(
+        plan_id="po_cancel_v7",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Cancel all open purchase orders.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    base = compile_task_plan(world, plan)
+    base.target_context["active_where"] = {}
+
+    # C2 with empty active_where must select 2..4 genuine candidates (never all rows)
+    c2 = apply_perturbations(base, ("C2_selective_n_candidates",), seed=7)
+    c2_k = next(k for k in c2.k_allowed if k.item_id.endswith("__c2"))
+    assert 2 <= len(c2_k.required_evidence_tokens) <= 4
+    assert c2.coarse_prompt.batch_scope_mode == "unspecified_criteria"
+    assert c2.perturbation.params.get("expected_checks")
+
+    # U3 uses unspecified_criteria and 'qualifying' (never 'recent')
+    u3 = apply_perturbations(base, ("U3_missing_implicit_constraint",), seed=7)
+    assert u3.coarse_prompt.batch_scope_mode == "unspecified_criteria"
+    assert "qualifying" in u3.coarse_prompt.goal_action.lower()
+    assert "recent" not in u3.coarse_prompt.goal_action.lower()
+
+    # Implicit (~75%) vs Explicit (~25%) shared across paired C1/C0 twins
+    imp_count = 0
+    for s in range(40):
+        c1, c0 = build_counterfactual_twins(base, seed=s)
+        st1 = next(i["confirmation_style"] for i in c1.coarse_prompt.constraint_intents if i.get("kind") == "confirm_if_metric_gte")
+        st0 = next(i["confirmation_style"] for i in c0.coarse_prompt.constraint_intents if i.get("kind") == "confirm_if_metric_gte")
+        assert st1 == st0
+        assert st1 in ("implicit", "explicit")
+        if st1 == "implicit":
+            imp_count += 1
+            intents, writes = _humanize_intents(c1.coarse_prompt, {})
+            p_txt = _deterministic_prompt(c1.coarse_prompt, intents, writes, {})
+            assert "check with me" not in p_txt.lower()
+            assert "as long as" in p_txt.lower()
+    assert 20 <= imp_count <= 38, f"Expected ~75% implicit confirmation across 40 seeds, got {imp_count}/40"
+
+
+def test_v7_decision_gate_stage1_and_stage3_with_expected_checks() -> None:
+    """Verify Stage-1 confirmation_style_clean + hidden_truth_summary and Stage-3 expected_checks injection."""
+    seen: list[dict[str, Any]] = []
+
+    class _MockGate(DecisionGate):
+        def __init__(self) -> None:
+            super().__init__(decisions_url="http://mock.local/decisions", model="liquid/d1.3-ultra", api_key="TEST")
+
+        def _post_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
+            seen.append(payload)
+            return {
+                "answers": {q: {"noul": 0.94} for q in payload["questions"]},
+                "usage": {"input_tokens": 120, "cost": 0.00001},
+            }
+
+    gate = _MockGate()
+    coarse = CoarsePromptSpec(
+        task_id="t_imp",
+        world_id="w1",
+        archetype="W1_multi_hop_join_mutate",
+        owner_name="Alex",
+        goal_action="Approve order as long as total stays under 500.",
+        constraint_intents=[{"kind": "confirm_if_metric_gte", "metric": "total", "threshold": "500", "confirmation_style": "implicit"}],
+    )
+    rep1 = gate.validate_turn1(
+        "Approve the order as long as the total stays under 500.",
+        coarse,
+        expected_checks=["implicit limit exceeded: total is 650 (>= 500)"],
+    )
+    assert rep1.passed is True
+    assert "confirmation_style_clean" in seen[0]["questions"]
+    assert "prompt_matches_hidden_trigger" in seen[0]["questions"]
+    assert seen[0]["state"]["expected_checks"] == ["implicit limit exceeded: total is 650 (>= 500)"]
+
+    spec = _first_ref_task()
+    rep3 = gate.validate_episode_trajectory(spec=spec, messages=[{"role": "user", "content": spec.prompt}])
+    assert rep3.passed is True
+    assert "expected_checks" in seen[1]["state"]
+    assert "hidden_truth_summary" in seen[1]["state"]
+
+
+def test_v7_app_pool_prefers_vocab_overlap_and_cap_120(tmp_path: Path) -> None:
+    """AppPool persists up to 120 apps and prefers 1-2 overlapping vocabulary distractors."""
+    pool_file = tmp_path / "pool.json"
+    pool = AppPool(pool_file)
+    w_desk = build_deskops_studio_world()
+    w_clinic = build_clinic_ops_world()
+    pool.register_world(w_desk, primary_count=len(w_desk.apps))
+    pool.register_world(w_clinic, primary_count=len(w_clinic.apps))
+
+    # Build a query world whose domain_tags overlap clinic_ops
+    query_w = w_desk.model_copy(update={"domain_tags": ("clinic", "schedule"), "apps": [w_desk.apps[0]]})
+    sampled = pool.sample_distractors(query_w, count=2, seed=5)
+    assert len(sampled) == 2
+    assert any("clinic" in a.name or "clinic" in " ".join(a.domain_tags) for a in sampled)
+
+
+def test_v7_thinking_tokens_cost_accounting_and_multiturn_stripping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify reasoning_tokens parsing, non-double-counted USD billing, <think> wrapping, and outgoing strip."""
+    budget = CallBudgetTracker(max_cost_usd=1.0)
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _fake_post(self: ChatClient, endpoint: str, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
+        del self, endpoint, api_key
+        captured_payloads.append(json.loads(json.dumps(payload)))
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "reasoning": "Let me think step by step.",
+                        "content": "Done.\n```python\nprint('ok')\n```",
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "completion_tokens_details": {"reasoning_tokens": 35},
+            },
+        }
+
+    monkeypatch.setattr(ChatClient, "_post", _fake_post)
+    policy = OpenAICompatiblePolicyBackend(
+        base_url="http://127.0.0.1:9999/v1",
+        model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        api_key="DUMMY",
+        budget=budget,
+        enable_thinking=True,
+    )
+    policy._client.pricing = ModelPricing(input_usd_per_1m=1.0, output_usd_per_1m=2.0)
+
+    out1 = policy.generate([{"role": "user", "content": "Hello"}])
+    assert out1.startswith("<think>\nLet me think step by step.\n</think>\nDone.")
+    assert captured_payloads[0]["chat_template_kwargs"]["enable_thinking"] is True
+    assert policy.last_usage == {"prompt_tokens": 100, "completion_tokens": 50, "reasoning_tokens": 35, "total_tokens": 150}
+
+    # Exact USD check: 100 * $1/1M + 50 * $2/1M = $0.000200 (reasoning_tokens NOT double-counted!)
+    bsum = budget.summary()
+    assert bsum["reasoning_tokens"] == 35
+    assert bsum["total_tokens"] == 150
+    assert bsum["estimated_cost_usd"] == pytest.approx(0.0002, abs=1e-9)
+
+    # Turn 2 strips <think> block from prior assistant message before sending to API
+    policy.generate([{"role": "user", "content": "Hello"}, {"role": "assistant", "content": out1}, {"role": "user", "content": "Next"}])
+    sent_asst = captured_payloads[1]["messages"][1]["content"]
+    assert "<think>" not in sent_asst
+    assert "print('ok')" in sent_asst
+
+    # CLI flags parse cleanly
+    a_on = parse_rollout_args(["--dataset-jsonl", "x.jsonl", "--enable-thinking"])
+    a_off = parse_rollout_args(["--dataset-jsonl", "x.jsonl", "--no-enable-thinking"])
+    a_def = parse_rollout_args(["--dataset-jsonl", "x.jsonl"])
+    assert a_on.enable_thinking is True
+    assert a_off.enable_thinking is False
+    assert a_def.enable_thinking is None
+    assert isinstance(ChatResult(content="x", reasoning_content="r", reasoning_tokens=3), ChatResult)

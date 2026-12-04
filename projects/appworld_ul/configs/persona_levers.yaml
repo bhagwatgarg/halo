@@ -48,9 +48,9 @@ date_ref_style:
 
 levers:
   disclosure:
-    direct: 0.45
-    drip_half_info: 0.30
-    over_explainer: 0.25
+    direct: 0.65
+    drip_half_info: 0.0
+    over_explainer: 0.35
   memory_reliability:
     accurate: 0.50
     mistaken_id_or_status: 0.28
@@ -80,14 +80,14 @@ presets:
   busy_founder_half_info:
     weight: 0.22
     setting_bias: work
-    disclosure: drip_half_info
+    disclosure: direct
     memory_reliability: mistaken_bounds
     scrutiny: evidence_demanding
     patience_and_tone: impatient_pushback
   casual_mobile_shopper:
     weight: 0.24
     setting_bias: personal
-    disclosure: drip_half_info
+    disclosure: direct
     memory_reliability: mistaken_id_or_status
     scrutiny: trusting
     patience_and_tone: casual_mobile
@@ -121,13 +121,10 @@ datagen:
     4: 0.20
     5: 0.10
   distractor_app_count:
-    0: 0.15
-    1: 0.20
-    2: 0.25
-    3: 0.15
-    4: 0.10
-    5: 0.10
-    6: 0.05
+    3: 0.10
+    4: 0.30
+    5: 0.35
+    6: 0.25
   complexity_mix:
     simple_single_app: 0.15
     readonly_qa: 0.20

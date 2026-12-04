@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import calendar
 import hashlib
+import itertools
 import json
 import math
 import random
@@ -13,8 +15,11 @@ import threading
 import time
 import traceback
 import weakref
+from collections import Counter, defaultdict
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import reduce
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,12 +29,13 @@ from projects.appworld_ul.compiler.sandbox import (
     _ISOLATED_EXEC,
     _SUPERVISOR_DOCS,
     _BoundedOutputBuffer,
+    _build_frozen_datetime_module,
     _build_safe_builtins,
     _ExecutionTimeoutError,
     _make_sandbox_print,
     _validate_synthetic_ast,
 )
-from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec
+from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec, WorldIR
 from projects.appworld_ul.metrics.scoring import EpisodeScore, score_episode
 from projects.appworld_ul.scaffold.protocol import normalize_completion_status
 from projects.appworld_ul.scaffold.repl import (
@@ -107,24 +113,120 @@ def _shuffled_names(names: Sequence[str], seed: int) -> list[str]:
     return out
 
 
+_STREET_NAMES = (
+    "Oak", "Maple", "Cedar", "Pine", "Elm", "Birch", "Walnut", "Chestnut",
+    "Market", "Park", "River", "Lake", "Hill", "Meadow", "Highland", "Sunset",
+)
+_STREET_TYPES = ("St", "Ave", "Blvd", "Rd", "Ln", "Dr", "Way")
+_REGION_LOCATIONS: dict[str, tuple[str, str, str]] = {
+    "us": ("Austin", "TX", "United States"),
+    "uk": ("Bristol", "England", "United Kingdom"),
+    "ca": ("Toronto", "ON", "Canada"),
+    "au": ("Melbourne", "VIC", "Australia"),
+    "eu": ("Amsterdam", "NH", "Netherlands"),
+    "in": ("Bengaluru", "KA", "India"),
+}
+_CARD_NAMES = ("Visa", "Mastercard", "Discover", "American Express")
+
+
+def _build_supervisor_addresses(world_ir: WorldIR) -> list[dict[str, Any]]:
+    """Build 2 deterministically seeded synthetic addresses matching real AppWorld's schema."""
+    seed_int = int.from_bytes(
+        hashlib.sha256(f"{world_ir.world_id}:addresses:{world_ir.owner_profile.email}".encode()).digest()[:8], "big"
+    )
+    rng = random.Random(seed_int)
+    region_key = (world_ir.persona_card.region or "us").strip().lower()
+    default_city, state, country = _REGION_LOCATIONS.get(region_key, ("Austin", "TX", "United States"))
+    city = (world_ir.persona_card.city or "").strip() or default_city
+    addresses: list[dict[str, Any]] = []
+    for label in ("Home", "Work"):
+        num = rng.randint(101, 9899)
+        street = f"{num} {rng.choice(_STREET_NAMES)} {rng.choice(_STREET_TYPES)}"
+        zip_code = rng.randint(10001, 99500)
+        addresses.append(
+            {
+                "name": label,
+                "street_address": street,
+                "city": city,
+                "state": state,
+                "country": country,
+                "zip_code": zip_code,
+            }
+        )
+    return addresses
+
+
+def _build_supervisor_payment_cards(world_ir: WorldIR) -> list[dict[str, Any]]:
+    """Build 2 deterministically seeded synthetic payment cards matching real AppWorld's schema."""
+    seed_int = int.from_bytes(
+        hashlib.sha256(f"{world_ir.world_id}:cards:{world_ir.owner_profile.email}".encode()).digest()[:8], "big"
+    )
+    rng = random.Random(seed_int)
+    chosen_brands = rng.sample(_CARD_NAMES, 2)
+    base_year = int(world_ir.world_now[:4]) if len(world_ir.world_now) >= 4 and world_ir.world_now[:4].isdigit() else 2026
+    cards: list[dict[str, Any]] = []
+    for brand in chosen_brands:
+        first_digit = {"Visa": 4, "Mastercard": 5, "Discover": 6, "American Express": 3}[brand]
+        rest = "".join(str(rng.randint(0, 9)) for _ in range(15))
+        card_number = int(f"{first_digit}{rest}")
+        cards.append(
+            {
+                "owner_name": world_ir.owner_profile.name,
+                "card_name": brand,
+                "card_number": card_number,
+                "expiry_year": base_year + rng.randint(1, 5),
+                "expiry_month": rng.randint(1, 12),
+                "cvv_number": rng.randint(100, 999),
+            }
+        )
+    return cards
+
+
+def _doc_search_tokens(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+
+
 class _V2ApiDocsProxy:
     """Opaque ``apis.api_docs`` proxy exposing deterministically shuffled apps & endpoints."""
 
     __slots__ = ("__weakref__",)
 
-    def __init__(self, compiled_world: CompiledWorld, shuffle_seed: int) -> None:
+    def __init__(
+        self,
+        compiled_world: CompiledWorld,
+        shuffle_seed: int,
+        trace: EpisodeTrace | None = None,
+        turn_calls: list[ApiCallRecord] | None = None,
+    ) -> None:
         app_order = _shuffled_names(list(compiled_world.apps.keys()), shuffle_seed)
         ep_orders = {n: _shuffled_names(compiled_world.apps[n].endpoint_names(), shuffle_seed + i * 13 + 1) for i, n in enumerate(app_order)}
-        _V2_PROXY_STATE[self] = {"world": compiled_world, "app_order": app_order, "ep_orders": ep_orders}
+        _V2_PROXY_STATE[self] = {
+            "world": compiled_world,
+            "shuffle_seed": shuffle_seed,
+            "app_order": app_order,
+            "ep_orders": ep_orders,
+            "trace": trace,
+            "turn_calls": turn_calls,
+        }
 
     def __dir__(self) -> list[str]:
-        return ["show_api_descriptions", "show_api_doc", "show_app_descriptions"]
+        return ["search_api_docs", "show_api_descriptions", "show_api_doc", "show_app_descriptions"]
 
     def __getattr__(self, name: str) -> Any:
         raise AttributeError(f"{name!r} is not exposed on api_docs")
 
     def show_app_descriptions(self) -> list[dict[str, str]]:
         st = _V2_PROXY_STATE[self]
+        if st["trace"] is not None and st["turn_calls"] is not None:
+            st["turn_calls"].append(
+                st["trace"].record_api_call(
+                    app="api_docs",
+                    endpoint="search_api_docs",
+                    kwargs_keys=("page_index", "page_limit", "query"),
+                    is_mutating=False,
+                    succeeded=True,
+                )
+            )
         cw: CompiledWorld = st["world"]
         return [
             {"name": "api_docs", "description": "Search and inspect available application API schemas."},
@@ -138,6 +240,16 @@ class _V2ApiDocsProxy:
         if app_name == "api_docs":
             return [{"name": d["api_name"], "description": d["description"]} for d in _API_DOCS_DOCS.values()]
         st = _V2_PROXY_STATE[self]
+        if st["trace"] is not None and st["turn_calls"] is not None:
+            st["turn_calls"].append(
+                st["trace"].record_api_call(
+                    app="api_docs",
+                    endpoint="search_api_docs",
+                    kwargs_keys=("page_index", "page_limit", "query"),
+                    is_mutating=False,
+                    succeeded=True,
+                )
+            )
         cw: CompiledWorld = st["world"]
         if app_name not in cw.apps:
             raise ValueError(f"Unknown app {app_name!r}")
@@ -155,20 +267,109 @@ class _V2ApiDocsProxy:
             raise ValueError(f"Unknown app {app_name!r}")
         return cw.apps[app_name].get_doc(api_name)
 
+    def search_api_docs(self, query: str = "", page_index: int = 0, page_limit: int = 5) -> list[dict[str, Any]]:
+        if not isinstance(page_index, int) or isinstance(page_index, bool) or page_index < 0:
+            raise ValueError(f"page_index must be an integer >= 0; got {page_index!r}")
+        if not isinstance(page_limit, int) or isinstance(page_limit, bool) or not (1 <= page_limit <= 20):
+            raise ValueError(f"page_limit must be an integer between 1 and 20; got {page_limit!r}")
+        st = _V2_PROXY_STATE[self]
+        if st["trace"] is not None and st["turn_calls"] is not None:
+            st["turn_calls"].append(
+                st["trace"].record_api_call(
+                    app="api_docs",
+                    endpoint="search_api_docs",
+                    kwargs_keys=("page_index", "page_limit", "query"),
+                    is_mutating=False,
+                    succeeded=True,
+                )
+            )
+        cw: CompiledWorld = st["world"]
+        all_docs: list[dict[str, Any]] = []
+        for app_name in st["app_order"]:
+            app_obj = cw.apps[app_name]
+            for ep_name in st["ep_orders"][app_name]:
+                all_docs.append(app_obj.get_doc(ep_name))
+        for doc in _SUPERVISOR_DOCS.values():
+            all_docs.append(json.loads(json.dumps(doc)))
+        for doc in _API_DOCS_DOCS.values():
+            all_docs.append(json.loads(json.dumps(doc)))
+
+        q_tokens = _doc_search_tokens(query)
+        if q_tokens:
+            q_low = str(query or "").strip().lower()
+            scored: list[tuple[float, int, dict[str, Any]]] = []
+            for idx, doc in enumerate(all_docs):
+                app_toks = _doc_search_tokens(doc.get("app_name", ""))
+                api_toks = _doc_search_tokens(doc.get("api_name", ""))
+                desc_toks = _doc_search_tokens(doc.get("description", ""))
+                path_toks = _doc_search_tokens(doc.get("path", ""))
+                param_toks: set[str] = set()
+                for p in doc.get("parameters") or ():
+                    if isinstance(p, dict):
+                        param_toks |= _doc_search_tokens(p.get("name", ""))
+                        param_toks |= _doc_search_tokens(p.get("description", ""))
+                score = (
+                    3.0 * len(q_tokens & app_toks)
+                    + 3.0 * len(q_tokens & api_toks)
+                    + 2.0 * len(q_tokens & desc_toks)
+                    + 1.5 * len(q_tokens & path_toks)
+                    + 1.0 * len(q_tokens & param_toks)
+                )
+                if q_low and (q_low in str(doc.get("api_name", "")).lower() or q_low in str(doc.get("app_name", "")).lower()):
+                    score += 2.0
+                if score > 0:
+                    scored.append((-score, idx, doc))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            ranked = [item[2] for item in scored]
+        else:
+            ranked = all_docs
+
+        start = page_index * page_limit
+        return ranked[start : start + page_limit]
+
 
 class _V2SupervisorProxy:
-    """Opaque ``apis.supervisor`` proxy exposing frozen ``world_now``, credentials, ask_user, and complete_task."""
+    """Opaque ``apis.supervisor`` proxy exposing profile, credentials, addresses, payment cards, ask_user, and complete_task."""
 
     __slots__ = ("__weakref__",)
 
-    def __init__(self, *, task_spec: CompiledTaskSpec, profile: dict[str, Any], credentials: list[dict[str, str]], trace: EpisodeTrace, user_sim: KnowledgeBoundedUserSimulator, turn_calls: list[ApiCallRecord], turn_asks: list[AskUserEvent], on_complete: Any) -> None:
+    def __init__(
+        self,
+        *,
+        task_spec: CompiledTaskSpec,
+        profile: dict[str, Any],
+        credentials: list[dict[str, str]],
+        addresses: list[dict[str, Any]] = (),  # type: ignore[assignment]
+        payment_cards: list[dict[str, Any]] = (),  # type: ignore[assignment]
+        trace: EpisodeTrace,
+        user_sim: KnowledgeBoundedUserSimulator,
+        turn_calls: list[ApiCallRecord],
+        turn_asks: list[AskUserEvent],
+        on_complete: Any,
+    ) -> None:
         _V2_PROXY_STATE[self] = {
-            "spec": task_spec, "profile": profile, "credentials": credentials, "trace": trace,
-            "user_sim": user_sim, "turn_calls": turn_calls, "turn_asks": turn_asks, "on_complete": on_complete,
+            "spec": task_spec,
+            "profile": profile,
+            "credentials": credentials,
+            "addresses": [dict(a) for a in addresses],
+            "payment_cards": [dict(c) for c in payment_cards],
+            "trace": trace,
+            "user_sim": user_sim,
+            "turn_calls": turn_calls,
+            "turn_asks": turn_asks,
+            "on_complete": on_complete,
         }
 
     def __dir__(self) -> list[str]:
-        return ["ask_user", "complete_task", "show_account_passwords", "show_active_task", "show_profile"]
+        return [
+            "ask_user",
+            "complete_task",
+            "show_account_passwords",
+            "show_active_task",
+            "show_addresses",
+            "show_payment_cards",
+            "show_profile",
+        ]
 
     def __getattr__(self, name: str) -> Any:
         raise AttributeError(f"Access to private/unknown supervisor attribute {name!r} is forbidden.")
@@ -188,6 +389,12 @@ class _V2SupervisorProxy:
 
     def show_account_passwords(self) -> list[dict[str, str]]:
         return [dict(c) for c in self._rec_read("show_account_passwords")["credentials"]]
+
+    def show_addresses(self) -> list[dict[str, Any]]:
+        return [dict(a) for a in self._rec_read("show_addresses")["addresses"]]
+
+    def show_payment_cards(self) -> list[dict[str, Any]]:
+        return [dict(c) for c in self._rec_read("show_payment_cards")["payment_cards"]]
 
     def ask_user(self, question: str) -> str:
         st = _V2_PROXY_STATE[self]
@@ -258,7 +465,7 @@ class _V2ApisRoot:
 
     def __init__(self, compiled_world: CompiledWorld, shuffle_seed: int, supervisor: _V2SupervisorProxy, trace: EpisodeTrace, turn_calls: list[ApiCallRecord], call_events: list[CallEvent]) -> None:
         _V2_PROXY_STATE[self] = {
-            "api_docs": _V2ApiDocsProxy(compiled_world, shuffle_seed),
+            "api_docs": _V2ApiDocsProxy(compiled_world, shuffle_seed, trace=trace, turn_calls=turn_calls),
             "supervisor": supervisor,
             "proxies": {n: _V2AppProxy(a, compiled_world, trace, turn_calls, call_events) for n, a in compiled_world.apps.items()},
         }
@@ -395,7 +602,7 @@ class WorldRuntime(CodeWorldBackend):
         self._spec = task_spec.model_copy(deep=True)
         self._perturbed_spec = compiled_spec_to_perturbed_task_spec(self._spec)
         self._compiled_world = compile_world(self._spec.world_ir)
-        self._supervisor_profile = self._spec.world_ir.owner_profile.to_supervisor_dict(world_now=self._spec.world_ir.world_now)
+        self._supervisor_profile = self._spec.world_ir.owner_profile.to_supervisor_dict(world_id=self._spec.world_ir.world_id)
         self._user_sim = KnowledgeBoundedUserSimulator(self._perturbed_spec, backend=backend)
         self._trace = EpisodeTrace()
         self._turn_calls: list[ApiCallRecord] = []
@@ -406,13 +613,34 @@ class WorldRuntime(CodeWorldBackend):
         self._output_slot: list[_BoundedOutputBuffer | None] = [None]
         self._initial_snapshot = self._compiled_world.snapshot_tables()
         self._supervisor = _V2SupervisorProxy(
-            task_spec=self._spec, profile=self._supervisor_profile,
+            task_spec=self._spec,
+            profile=self._supervisor_profile,
             credentials=[a.credentials for a in self._compiled_world.apps.values()],
-            trace=self._trace, user_sim=self._user_sim, turn_calls=self._turn_calls,
-            turn_asks=self._turn_asks, on_complete=self._mark_completed,
+            addresses=_build_supervisor_addresses(self._spec.world_ir),
+            payment_cards=_build_supervisor_payment_cards(self._spec.world_ir),
+            trace=self._trace,
+            user_sim=self._user_sim,
+            turn_calls=self._turn_calls,
+            turn_asks=self._turn_asks,
+            on_complete=self._mark_completed,
         )
         self._apis = _V2ApisRoot(self._compiled_world, self._spec.doc_shuffle_seed, self._supervisor, self._trace, self._turn_calls, self.call_events)
-        self._ns: dict[str, Any] = {"__builtins__": _build_safe_builtins(_make_sandbox_print(self._output_slot)), "apis": self._apis, "json": json, "math": math, "re": re}
+        frozen_dt = _build_frozen_datetime_module(self._spec.world_ir.world_now)
+        self._ns: dict[str, Any] = {
+            "__builtins__": _build_safe_builtins(_make_sandbox_print(self._output_slot), module_overrides={"datetime": frozen_dt}),
+            "apis": self._apis,
+            "calendar": calendar,
+            "Counter": Counter,
+            "datetime": frozen_dt,
+            "deepcopy": deepcopy,
+            "defaultdict": defaultdict,
+            "itertools": itertools,
+            "json": json,
+            "math": math,
+            "random": random,
+            "re": re,
+            "reduce": reduce,
+        }
         self._closed = False
 
     @classmethod

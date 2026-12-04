@@ -458,7 +458,7 @@ def test_bug4_c2_prevents_pk_leak_and_adds_confirmation_intent() -> None:
     )
     c2 = apply_perturbations(compile_task_plan(world, plan), ("C2_selective_n_candidates",), seed=3)
     assert c2.coarse_prompt.entity_ref_mode == "ambiguous_label"
-    assert c2.coarse_prompt.batch_scope_mode == "unspecified_recent"
+    assert c2.coarse_prompt.batch_scope_mode == "unspecified_criteria"
     assert c2.coarse_prompt.confirmation_mode == "c1_approve"
     assert "PO-401" in c2.forbidden_leak_tokens
     assert "PO-401" not in c2.coarse_prompt.goal_action
@@ -544,9 +544,12 @@ def test_bug6_u3_forbids_all_phrasing_and_sets_unspecified_recent() -> None:
         ],
     )
     u3 = apply_perturbations(compile_task_plan(world, plan), ("U3_missing_implicit_constraint",), seed=4)
-    assert u3.coarse_prompt.batch_scope_mode == "unspecified_recent"
+    assert u3.coarse_prompt.batch_scope_mode == "unspecified_criteria"
     assert "PO-401" in u3.forbidden_leak_tokens
     assert "all" not in u3.coarse_prompt.goal_action.lower().split()
+    assert "recent" not in u3.coarse_prompt.goal_action.lower().split()
     errs = _check_required_facts("Please cancel all open purchase orders.", u3.coarse_prompt)
-    assert any("unspecified_recent" in e for e in errs)
-    assert not any("unspecified_recent" in e for e in _check_required_facts("Please cancel the qualifying open purchase orders.", u3.coarse_prompt))
+    assert any("unspecified_criteria" in e for e in errs)
+    errs_recent = _check_required_facts("Please cancel the recent open purchase orders.", u3.coarse_prompt)
+    assert any("unspecified_criteria" in e for e in errs_recent)
+    assert not any("unspecified_criteria" in e for e in _check_required_facts("Please cancel the qualifying open purchase orders.", u3.coarse_prompt))

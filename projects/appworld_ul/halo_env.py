@@ -230,7 +230,7 @@ class AppWorldULStepDriver:
         self,
         *,
         max_turns: int | None = None,
-        max_observation_chars: int = 8000,
+        max_observation_chars: int = 14000,
         user_sim_backend: UserSimulatorBackend | None = None,
         user_sim_mode: str | None = None,
         user_sim_base_url: str | None = None,
@@ -360,7 +360,7 @@ if HALO_AVAILABLE:
         def __init__(
             self,
             max_turns: int | None = None,
-            max_observation_chars: int = 8000,
+            max_observation_chars: int = 14000,
             user_sim_backend: UserSimulatorBackend | None = None,
             user_sim_mode: str | None = None,
             user_sim_base_url: str | None = None,
@@ -506,7 +506,7 @@ else:
         def __init__(
             self,
             max_turns: int | None = None,
-            max_observation_chars: int = 8000,
+            max_observation_chars: int = 14000,
             user_sim_backend: UserSimulatorBackend | None = None,
             user_sim_mode: str | None = None,
             user_sim_base_url: str | None = None,

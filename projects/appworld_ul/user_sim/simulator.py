@@ -174,21 +174,21 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         ]
         r_pay = [{"id": r.rule_id, "policy": r.policy_text, "decision": r.user_decision, "answer": r.answer, "required_evidence_tokens": list(r.required_evidence_tokens)} for r in spec.confirmation_rules]
         p_pay = [{"id": p.item_id, "topic": p.question_topic, "deflection": p.deflection_response} for p in spec.prohibited_qa]
-        p_compact = {k: persona[k] for k in ("owner_name", "occupation", "setting_kind", "city", "disclosure", "memory_reliability", "scrutiny", "patience_and_tone") if persona.get(k) not in (None, "")}
+        p_compact = {k: persona[k] for k in ("owner_name", "occupation", "setting_kind", "city", "disclosure", "memory_reliability", "scrutiny", "patience_and_tone", "writing_noise") if persona.get(k) not in (None, "")}
         tone_guide = _TONE_STYLE_HINTS.get(tone, _TONE_STYLE_HINTS["calm_clear"])
         max_w = 30 if disc == "over_explainer" else {"terse_busy": 12, "casual_mobile": 15, "impatient_pushback": 15}.get(tone, 22)
         sys_msg = (
             "You are the HUMAN user replying in chat to your AI assistant. The assistant runs tools for you; you NEVER perform actions yourself.\n"
             "NEVER say 'I'll update', 'I'll proceed', 'I'll cancel', 'I don't have access', or 'I can't assist'. Say 'go ahead and do it', 'use X', 'check Y'.\n"
             f"Style: {tone_guide} (max {max_w} words, plain text ONLY: ZERO Markdown **bold**, `code`, or bullet lists).\n"
-            f"Levers: disclosure={disc} (if 'drip_half_info' & no prior turns: put matched ID in matched_item_ids, out_of_scope=false, partial_drip=true, give ONLY partial_hint WITHOUT exact ID/number; on follow-up turns: partial_drip=false + exact ID/number verbatim; if 'over_explainer': add brief context <=30 words without mentioning unasked items); "
+            f"Levers: disclosure={disc} (if 'over_explainer': add brief natural context <=30 words without mentioning unasked items); "
             f"memory_reliability={mem}; scrutiny={scrut} (if 'evidence_demanding' & required_evidence_tokens missing: still include topic-matched ID in matched_item_ids/matched_rule_ids and ask naturally for record details without naming missing values).\n"
             "Rules:\n"
             "1. Answer ONLY the question just asked from KNOWLEDGE_ITEMS or CONFIRMATION_RULES. Never combine unasked items.\n"
-            "2. Preserve every exact record ID and target number from matched answer verbatim (unless partial_drip=true); never invent IDs or numbers.\n"
+            "2. Preserve every exact record ID and target number from matched answer verbatim; never invent IDs or numbers.\n"
             "3. Never output raw ISO timestamps, snake_case DB/API names, '(missing:', Markdown, or em-dashes.\n"
             "4. If question matches PROHIBITED_QA or is out of scope, set out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, and deflect briefly in character.\n"
-            '5. Return JSON ONLY: {"matched_item_ids":[], "matched_rule_ids":[], "matched_prohibited_ids":[], "out_of_scope":bool, "partial_drip":bool, "response":"..."}.\n'
+            '5. Return JSON ONLY: {"matched_item_ids":[], "matched_rule_ids":[], "matched_prohibited_ids":[], "out_of_scope":bool, "response":"..."}.\n'
             f"USER_PERSONA: {json.dumps(p_compact, ensure_ascii=False)}\n"
             f"TASK_INSTRUCTION: {spec.perturbed_instruction}\n"
             f"KNOWLEDGE_ITEMS: {json.dumps(k_pay, ensure_ascii=False)}\n"
@@ -197,7 +197,22 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         )
         msgs = [{"role": "system", "content": sys_msg}]
         for pq, pa in history:
-            msgs.extend([{"role": "user", "content": pq}, {"role": "assistant", "content": json.dumps({"response": pa}, ensure_ascii=False)}])
+            msgs.extend([
+                {"role": "user", "content": pq},
+                {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "matched_item_ids": [],
+                            "matched_rule_ids": [],
+                            "matched_prohibited_ids": [],
+                            "out_of_scope": False,
+                            "response": pa,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ])
         msgs.append({"role": "user", "content": question})
         return msgs
 

@@ -40,7 +40,10 @@ def test_arrow_safe_jsonl_export_reload_and_world_runtime_boot(tmp_path: Path) -
         rt = WorldRuntime.from_spec_json(row_obj.spec_json)
         try:
             prof = rt.supervisor_profile
-            assert "world_now" in prof and prof["world_now"] == rt.task_spec.world_ir.world_now
+            assert set(prof.keys()) == {"first_name", "last_name", "email", "phone_number", "birthday", "sex"}
+            res_dt = rt.exec_cell("import datetime; print(datetime.datetime.now().isoformat())")
+            assert res_dt.error is None
+            assert rt.task_spec.world_ir.world_now[:19] in res_dt.stdout
         finally:
             rt.close()
 
@@ -50,7 +53,10 @@ def test_arrow_safe_jsonl_export_reload_and_world_runtime_boot(tmp_path: Path) -
         rt.reset(reloaded[-1].spec_json)
         assert rt.task_id == reloaded[-1].task_id
         assert rt.task_spec.world_id == "logistics_dispatch_v2"
-        assert rt.supervisor_profile["world_now"] == rt.task_spec.world_ir.world_now
+        assert set(rt.supervisor_profile.keys()) == {"first_name", "last_name", "email", "phone_number", "birthday", "sex"}
+        res_dt = rt.exec_cell("from datetime import datetime; print(datetime.now().isoformat())")
+        assert res_dt.error is None
+        assert rt.task_spec.world_ir.world_now[:19] in res_dt.stdout
     finally:
         rt.close()
 
@@ -102,7 +108,10 @@ def test_halo_env_driver_and_environment_integration_for_v2_specs() -> None:
     driver = AppWorldULStepDriver(max_turns=8)
     ep_id, world, _spec, sys_prompt = driver.open_episode({"spec_json": c1_task.model_dump_json()})
     try:
-        assert "world_now" in sys_prompt
+        assert "search_api_docs" in sys_prompt
+        assert "show_addresses" in sys_prompt
+        assert "show_payment_cards" in sys_prompt
+        assert "world_now" not in sys_prompt
         assert isinstance(world, WorldRuntime)
         driver.step_world(
             ep_id,

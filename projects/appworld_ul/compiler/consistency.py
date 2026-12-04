@@ -535,7 +535,7 @@ def _login_app_if_needed(cw: CompiledWorld, app_name: str) -> dict[str, Any]:
     if login_ep is None:
         return {}
     creds = app_obj.credentials
-    res = app_obj.call(login_ep.name, username=creds["email"], password=creds["password"])
+    res = app_obj.call(login_ep.name, username=cw.world_ir.owner_profile.email, password=creds["password"])
     tk = _style_name("access_token", cw.world_ir.naming_style)
     return {tk: res["data"][tk] if isinstance(res, dict) and isinstance(res.get("data"), dict) else res[tk]}
 

@@ -261,6 +261,7 @@ class CallBudgetTracker:
         initial_calls: int = 0,
         initial_prompt_tokens: int = 0,
         initial_completion_tokens: int = 0,
+        initial_reasoning_tokens: int = 0,
         initial_cost_usd: float = 0.0,
     ) -> None:
         self.max_calls = max_calls
@@ -270,6 +271,7 @@ class CallBudgetTracker:
         self.calls = int(initial_calls)
         self.prompt_tokens = int(initial_prompt_tokens)
         self.completion_tokens = int(initial_completion_tokens)
+        self.reasoning_tokens = int(initial_reasoning_tokens)
         self.estimated_cost_usd = float(initial_cost_usd)
         self.by_stage: dict[str, dict[str, Any]] = {}
         self.by_model: dict[str, dict[str, Any]] = {}
@@ -304,36 +306,45 @@ class CallBudgetTracker:
         model: str,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        reasoning_tokens: int = 0,
         pricing: ModelPricing | None = None,
         succeeded: bool = True,
     ) -> dict[str, Any]:
-        """Record one completed/attempted LLM request with exact token & USD telemetry."""
+        """Record one completed/attempted LLM request with exact token & USD telemetry.
+
+        Note: ``completion_tokens`` already includes ``reasoning_tokens`` on OpenAI/Nebius APIs,
+        so USD cost and ``total_tokens`` use ``prompt_tokens + completion_tokens`` without double-counting.
+        """
         p_toks = max(0, int(prompt_tokens))
         c_toks = max(0, int(completion_tokens))
+        r_toks = max(0, int(reasoning_tokens))
         cost = estimate_cost_usd(p_toks, c_toks, pricing) if pricing is not None else 0.0
         with self._lock:
             self.calls += 1
             self.prompt_tokens += p_toks
             self.completion_tokens += c_toks
+            self.reasoning_tokens += r_toks
             self.estimated_cost_usd += cost
 
             st_bucket = self.by_stage.setdefault(
                 stage or "unknown",
-                {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0},
+                {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0},
             )
             st_bucket["calls"] += 1
             st_bucket["prompt_tokens"] += p_toks
             st_bucket["completion_tokens"] += c_toks
+            st_bucket["reasoning_tokens"] += r_toks
             st_bucket["total_tokens"] += p_toks + c_toks
             st_bucket["estimated_cost_usd"] += cost
 
             m_bucket = self.by_model.setdefault(
                 model or "unknown",
-                {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0},
+                {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0},
             )
             m_bucket["calls"] += 1
             m_bucket["prompt_tokens"] += p_toks
             m_bucket["completion_tokens"] += c_toks
+            m_bucket["reasoning_tokens"] += r_toks
             m_bucket["total_tokens"] += p_toks + c_toks
             m_bucket["estimated_cost_usd"] += cost
 
@@ -343,6 +354,7 @@ class CallBudgetTracker:
                 "model": model or "unknown",
                 "prompt_tokens": p_toks,
                 "completion_tokens": c_toks,
+                "reasoning_tokens": r_toks,
                 "total_tokens": p_toks + c_toks,
                 "estimated_cost_usd": round(cost, 6),
                 "succeeded": bool(succeeded),
@@ -357,6 +369,7 @@ class CallBudgetTracker:
                 "calls": self.calls,
                 "prompt_tokens": self.prompt_tokens,
                 "completion_tokens": self.completion_tokens,
+                "reasoning_tokens": self.reasoning_tokens,
                 "total_tokens": self.total_tokens,
                 "estimated_cost_usd": round(self.estimated_cost_usd, 6),
                 "caps": {

@@ -1,7 +1,9 @@
 """Sandboxed Python REPL AST validator, isolated executor, timeout signal, and built-in docs."""
 
 import ast
-from collections.abc import Sequence
+import datetime as _real_datetime
+import types
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 
@@ -213,28 +215,100 @@ def _safe_type(*args: Any) -> Any:
     return type(args[0])
 
 
-def _safe_import(
-    name: str,
-    globals_: Any = None,
-    locals_: Any = None,
-    fromlist: Sequence[str] = (),
-    level: int = 0,
-) -> Any:
-    if level != 0:
-        raise ImportError("Relative imports are forbidden in the REPL sandbox.")
-    top = name.split(".", 1)[0]
-    if top not in _SAFE_STDLIB_MODULES:
-        raise ImportError(f"Importing module {name!r} is forbidden in the REPL sandbox.")
-    for item in fromlist or ():
-        s_item = str(item)
-        if s_item.startswith("_") or s_item in _FORBIDDEN_SYN_NAMES or s_item in _FORBIDDEN_SYN_ATTRS:
-            raise ImportError(f"Importing private symbol {s_item!r} is forbidden in the REPL sandbox.")
-    return __import__(name, globals_, locals_, fromlist, level)
+def _build_frozen_datetime_module(world_now: str) -> types.ModuleType:
+    """Create a per-episode frozen ``datetime`` module anchored to ``world_now``."""
+    world_now_dt = _real_datetime.datetime.fromisoformat(world_now)
+    world_now_naive = world_now_dt.replace(tzinfo=None)
+    world_now_utc_naive = world_now_dt.astimezone(_real_datetime.UTC).replace(tzinfo=None)
+    world_date = world_now_naive.date()
+
+    class FakeDate(_real_datetime.date):
+        @classmethod
+        def today(cls) -> "FakeDate":
+            return cls(world_date.year, world_date.month, world_date.day)
+
+    class FakeDatetime(_real_datetime.datetime):
+        @classmethod
+        def now(cls, tz: _real_datetime.tzinfo | None = None) -> "FakeDatetime":
+            if tz is None:
+                return cls(
+                    world_now_naive.year,
+                    world_now_naive.month,
+                    world_now_naive.day,
+                    world_now_naive.hour,
+                    world_now_naive.minute,
+                    world_now_naive.second,
+                    world_now_naive.microsecond,
+                )
+            converted = world_now_dt.astimezone(tz)
+            return cls(
+                converted.year,
+                converted.month,
+                converted.day,
+                converted.hour,
+                converted.minute,
+                converted.second,
+                converted.microsecond,
+                tzinfo=converted.tzinfo,
+            )
+
+        @classmethod
+        def today(cls) -> "FakeDatetime":
+            return cls.now()
+
+        @classmethod
+        def utcnow(cls) -> "FakeDatetime":
+            return cls(
+                world_now_utc_naive.year,
+                world_now_utc_naive.month,
+                world_now_utc_naive.day,
+                world_now_utc_naive.hour,
+                world_now_utc_naive.minute,
+                world_now_utc_naive.second,
+                world_now_utc_naive.microsecond,
+            )
+
+    mod = types.ModuleType("datetime")
+    for attr in dir(_real_datetime):
+        if not attr.startswith("_"):
+            setattr(mod, attr, getattr(_real_datetime, attr))
+    mod.date = FakeDate  # type: ignore[attr-defined]
+    mod.datetime = FakeDatetime  # type: ignore[attr-defined]
+    return mod
 
 
-def _build_safe_builtins(print_fn: Any) -> dict[str, Any]:
+def _make_safe_import(module_overrides: Mapping[str, Any] | None = None) -> Any:
+    overrides = dict(module_overrides or {})
+
+    def _safe_import_impl(
+        name: str,
+        globals_: Any = None,
+        locals_: Any = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> Any:
+        if level != 0:
+            raise ImportError("Relative imports are forbidden in the REPL sandbox.")
+        top = name.split(".", 1)[0]
+        if top not in _SAFE_STDLIB_MODULES:
+            raise ImportError(f"Importing module {name!r} is forbidden in the REPL sandbox.")
+        for item in fromlist or ():
+            s_item = str(item)
+            if s_item.startswith("_") or s_item in _FORBIDDEN_SYN_NAMES or s_item in _FORBIDDEN_SYN_ATTRS:
+                raise ImportError(f"Importing private symbol {s_item!r} is forbidden in the REPL sandbox.")
+        if name in overrides:
+            return overrides[name]
+        return __import__(name, globals_, locals_, fromlist, level)
+
+    return _safe_import_impl
+
+
+_safe_import = _make_safe_import()
+
+
+def _build_safe_builtins(print_fn: Any, *, module_overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
     return {
-        "__import__": _safe_import,
+        "__import__": _make_safe_import(module_overrides) if module_overrides else _safe_import,
         "abs": abs,
         "all": all,
         "any": any,
@@ -323,7 +397,16 @@ _SUPERVISOR_DOCS: dict[str, dict[str, Any]] = {
         "method": "GET",
         "description": "Show your supervisor's profile information.",
         "parameters": [],
-        "response_schemas": {"success": {"first_name": "string", "last_name": "string", "email": "string"}},
+        "response_schemas": {
+            "success": {
+                "first_name": "string",
+                "last_name": "string",
+                "email": "string",
+                "phone_number": "string",
+                "birthday": "string",
+                "sex": "string",
+            }
+        },
     },
     "show_account_passwords": {
         "app_name": "supervisor",
@@ -332,7 +415,47 @@ _SUPERVISOR_DOCS: dict[str, dict[str, Any]] = {
         "method": "GET",
         "description": "Show your supervisor's app account passwords.",
         "parameters": [],
-        "response_schemas": {"success": [{"account_name": "string", "email": "string", "password": "string"}]},
+        "response_schemas": {"success": [{"account_name": "string", "password": "string"}]},
+    },
+    "show_addresses": {
+        "app_name": "supervisor",
+        "api_name": "show_addresses",
+        "path": "/supervisor/addresses",
+        "method": "GET",
+        "description": "Show your supervisor's saved addresses.",
+        "parameters": [],
+        "response_schemas": {
+            "success": [
+                {
+                    "name": "string",
+                    "street_address": "string",
+                    "city": "string",
+                    "state": "string",
+                    "country": "string",
+                    "zip_code": "integer",
+                }
+            ]
+        },
+    },
+    "show_payment_cards": {
+        "app_name": "supervisor",
+        "api_name": "show_payment_cards",
+        "path": "/supervisor/payment_cards",
+        "method": "GET",
+        "description": "Show your supervisor's saved payment cards.",
+        "parameters": [],
+        "response_schemas": {
+            "success": [
+                {
+                    "owner_name": "string",
+                    "card_name": "string",
+                    "card_number": "integer",
+                    "expiry_year": "integer",
+                    "expiry_month": "integer",
+                    "cvv_number": "integer",
+                }
+            ]
+        },
     },
     "ask_user": {
         "app_name": "supervisor",
@@ -441,5 +564,51 @@ _API_DOCS_DOCS: dict[str, dict[str, Any]] = {
             },
         ],
         "response_schemas": {"success": {"app_name": "string", "api_name": "string"}},
+    },
+    "search_api_docs": {
+        "app_name": "api_docs",
+        "api_name": "search_api_docs",
+        "path": "/api_docs/search",
+        "method": "GET",
+        "description": "Search API documentation across all apps by keyword query.",
+        "parameters": [
+            {
+                "name": "query",
+                "type": "string",
+                "required": False,
+                "description": "Search keywords matching app name, endpoint name, description, path, or parameters.",
+                "default": "",
+                "constraints": [],
+            },
+            {
+                "name": "page_index",
+                "type": "integer",
+                "required": False,
+                "description": "Zero-based page index.",
+                "default": 0,
+                "constraints": ["value >= 0"],
+            },
+            {
+                "name": "page_limit",
+                "type": "integer",
+                "required": False,
+                "description": "Maximum number of API docs to return per page (1 to 20).",
+                "default": 5,
+                "constraints": ["value >= 1, <= 20"],
+            },
+        ],
+        "response_schemas": {
+            "success": [
+                {
+                    "app_name": "string",
+                    "api_name": "string",
+                    "path": "string",
+                    "method": "string",
+                    "description": "string",
+                    "parameters": [],
+                    "response_schemas": {},
+                }
+            ]
+        },
     },
 }

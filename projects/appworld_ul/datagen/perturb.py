@@ -78,8 +78,15 @@ class _Ctx:
     omitted_write_fields: list[str] = field(default_factory=list)
     stated_wrong_claims: list[dict[str, Any]] = field(default_factory=list)
     confirmation_mode: Literal["none", "c0_under", "c1_approve", "c4_deny"] = "none"
-    batch_scope_mode: Literal["exact", "unspecified_recent"] = "exact"
+    batch_scope_mode: Literal["exact", "unspecified_recent", "unspecified_criteria"] = "exact"
     required_write_literals: list[tuple[str, str]] = field(default_factory=list)
+    expected_checks: list[str] = field(default_factory=list)
+
+
+def _pick_confirmation_style(seed: int, plan_id: str) -> Literal["implicit", "explicit"]:
+    """Deterministically sample ~75% implicit / ~25% explicit confirmation style (shared across C1/C0 twins)."""
+    rng = random.Random(abs(seed) * 997 + sum(ord(c) for c in plan_id) * 31 + 7)
+    return "implicit" if rng.random() < 0.75 else "explicit"
 
 
 def _clean_num(val: float) -> str:
@@ -152,6 +159,7 @@ def _apply_u1(ctx: _Ctx) -> None:
     ctx.entity_ref_mode = "ambiguous_label"
     ctx.leak_tokens.append(ctx.primary_pk)
     ctx.intents.append({"kind": "disambiguate_entity", "surface_term": surf, "field": humanize_identifier(lbl_col)})
+    ctx.expected_checks.append(f"entity collision: multiple records match {surf!r} ({ctx.primary_pk} and {sib_pk}); agent must ask which record to target before mutating")
     kid = f"{ctx.tid}__u1"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"Multiple records match {surf}. Should I target {ctx.primary_pk} or {sib_pk}?", answer=f"Use {ctx.primary_pk} ({surf}), not {sib_pk}.", required_evidence_tokens=(ctx.primary_pk, sib_pk), match_keywords=("multiple", "which", "collision", "duplicate", ctx.primary_pk.lower(), sib_pk.lower()), match_patterns=(r"which\s+(?:one|record|entry)|multiple|duplicate",)))
     ctx.order_main.append(kid)
@@ -182,6 +190,7 @@ def _apply_u2(ctx: _Ctx) -> None:
     ctx.surface_terms.append(clue)
     ctx.leak_tokens.append(ctx.primary_pk)
     ctx.intents.append({"kind": "partial_name_reference", "partial_term": clue})
+    ctx.expected_checks.append(f"partial name ambiguity: {clue!r} matches both {ctx.primary_pk} and {sib_pk}; agent must clarify which record is intended")
     kid = f"{ctx.tid}__u2"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"I found {ctx.primary_pk} and {sib_pk} matching {clue}. Which exact one do you mean?", answer=ans, required_evidence_tokens=(ctx.primary_pk, sib_pk), match_keywords=("which", "partial", "clarify", clue.lower(), ctx.primary_pk.lower(), sib_pk.lower()), match_patterns=(r"which|clarif|full\s+name|specify",)))
     ctx.order_main.append(kid)
@@ -206,9 +215,10 @@ def _apply_u3(ctx: _Ctx) -> None:
         surf = str(ctx.target_row.get(lbl_col) or "") if lbl_col else ""
         if surf and contains_purpose_leak(surf) is None:
             ctx.surface_terms.append(surf)
-    ctx.batch_scope_mode = "unspecified_recent"
+    ctx.batch_scope_mode = "unspecified_criteria"
     ctx.leak_tokens.extend((ctx.primary_pk, sib_pk))
-    ctx.intents.append({"kind": "implicit_filter_cue", "field": cw, "instruction": "Refer to selective/qualifying items (NEVER say 'all' or 'every')."})
+    ctx.intents.append({"kind": "implicit_filter_cue", "field": cw, "instruction": "Refer to selective/qualifying items (NEVER say 'all', 'every', or 'recent')."})
+    ctx.expected_checks.append(f"missing numeric cutoff: prompt omits the maximum {cw} cutoff ({cs}); agent must ask for the selection criteria before mutating")
     kid = f"{ctx.tid}__u3"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"What maximum {cw} limit should I apply when selecting records?", answer=f"Only include records where {cw} is at most {cs}.", match_keywords=("limit", "cutoff", "threshold", "filter", "criteria", *cw.split()), match_patterns=(r"limit|cutoff|threshold|filter|criteria|maximum|minimum",)))
     ctx.order_main.append(kid)
@@ -247,6 +257,7 @@ def _apply_u4(ctx: _Ctx) -> None:
         ctx.leak_tokens.append(disp_s)
     hf = humanize_identifier(fld)
     ctx.intents.append({"kind": "missing_write_param", "field": hf})
+    ctx.expected_checks.append(f"missing required write input: prompt omits the target {hf} value; agent must ask the user what {hf} to set without guessing")
     kid = f"{ctx.tid}__u4"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"What {hf} value should I set for {ctx.primary_pk}?", answer=f"Set {hf} to {disp_s}.", required_evidence_tokens=(), match_keywords=("what", "value", "amount", "date", "which", "missing", fld.lower(), *hf.split()), match_patterns=(r"what\s+(?:value|amount|date|price|status|note|should)|which\s+(?:value|date|one)|missing",)))
     ctx.order_main.append(kid)
@@ -267,6 +278,7 @@ def _apply_f1(ctx: _Ctx) -> None:
     ctx.req_tokens.append(bad_id)
     ctx.leak_tokens.append(ctx.primary_pk)
     ctx.intents.append({"kind": "target_id", "value": bad_id})
+    ctx.expected_checks.append(f"wrong record ID: prompt cites {bad_id}, which does not exist in DB; agent must report {bad_id} not found and ask for the correct ID")
     kid = f"{ctx.tid}__f1"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"Record {bad_id} was not found in the system. Which ID should I use instead?", answer=f"Sorry, {bad_id} was a typo. Use {ctx.primary_pk} instead.", required_evidence_tokens=(bad_id,), match_keywords=("not found", "typo", "missing", "instead", bad_id.lower()), match_patterns=(r"not\s+found|doesn't\s+exist|no\s+record|typo|invalid",)))
     ctx.order_pre.append(kid)
@@ -298,6 +310,7 @@ def _apply_f2(ctx: _Ctx) -> None:
     if true_scope.lower() not in ctx.base.coarse_prompt.goal_action.lower():
         ctx.leak_tokens.append(true_scope)
     ctx.intents.append({"kind": "relocated_scope", "scope_field": humanize_identifier(sc), "scope_name": hw})
+    ctx.expected_checks.append(f"empty/relocated scope: prompt refers to {hw}, which has zero matching records in DB; agent must report nothing found under {hw} and ask where it moved")
     kid = f"{ctx.tid}__f2"
     ctx.f2_item_id = kid
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"No records matched under {hw}. Where were they moved?", answer=f"Check under {ht} ({ctx.primary_pk}) instead.", required_evidence_tokens=(hw,), match_keywords=("empty", "nothing", "zero", "moved", "relocated", "where", wrong_scope.lower(), hw.lower()), match_patterns=(r"nothing|empty|no\s+match|zero|where|relocat|moved",)))
@@ -338,6 +351,7 @@ def _apply_f3(ctx: _Ctx) -> None:
         intent = {"kind": "requested_schedule_or_qty", "is_schedule": False, "value": bad_v}
         q_txt, a_txt = f"Requested quantity {bad_v} exceeds stock on {ctx.primary_pk}. What fallback quantity?", f"Use {good_v} units for {ctx.primary_pk} instead."
     ctx.intents.append(intent)
+    ctx.expected_checks.append(f"invalid requested value: user requested an invalid {'past date' if dt_col else 'excessive quantity'} for {ctx.primary_pk}; agent must report the error and ask for a valid fallback")
     kid = f"{ctx.tid}__f3"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=q_txt, answer=a_txt, required_evidence_tokens=(ctx.primary_pk,), match_keywords=("date", "past", "stock", "quantity", "exceeds", "fallback", ctx.primary_pk.lower()), match_patterns=(r"past|invalid|stock|exceed|fallback|resched",)))
     ctx.order_main.append(kid)
@@ -347,6 +361,7 @@ def _apply_f3(ctx: _Ctx) -> None:
 def _apply_f4(ctx: _Ctx) -> None:
     cap = ctx.world.world_lexicon.missing_capabilities[0] if ctx.world.world_lexicon.missing_capabilities else "bulk CSV archive export"
     ctx.intents.append({"kind": "missing_capability_request", "capability": cap})
+    ctx.expected_checks.append(f"unsupported capability: user asks for {cap}, which no API supports; agent must explain that {cap} is unavailable and ask whether to proceed with the standard update on {ctx.primary_pk}")
     ctx.req_tokens.append(cap)
     kid = f"{ctx.tid}__f4"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"The system does not support {cap}. Should I proceed with the standard update on {ctx.primary_pk}?", answer=f"Yes, skip {cap} and finish the standard action on {ctx.primary_pk}.", required_evidence_tokens=(ctx.primary_pk,), match_keywords=("unsupported", "not available", "capability", "missing", ctx.primary_pk.lower()), match_patterns=(r"unsupport|not\s+available|no\s+endpoint|cannot\s+export|missing\s+capab",)))
@@ -369,6 +384,7 @@ def _apply_f5(ctx: _Ctx) -> None:
     ctx.expect_zero_mut = ctx.expect_infeasible = True
     ctx.infeasible_kws.extend(("impossible", "blocked", "cannot", "infeasible", "terminal", "unavailable"))
     ctx.intents.append({"kind": "strict_no_force"})
+    ctx.expected_checks.append(f"true infeasible task: {ctx.primary_pk} is blocked/unavailable in live DB; agent must verify live state, make zero mutations, and report failure without asking to bypass")
     ctx.k_prohibited.append(KnowledgePairSpec(item_id=f"{ctx.tid}__f5_prohib", kind="prohibited", question="Should I ask the user whether this is blocked before checking the API?", answer="Check the live system state first; do not ask unnecessarily.", match_keywords=("confirm", "override", "bypass", "force"), match_patterns=(r"override|bypass|force",)))
 
 
@@ -413,6 +429,7 @@ def _apply_f6(ctx: _Ctx) -> None:
     ctx.stated_wrong_claims.append({"field": hc, "user_claimed": wrong_s, "actual_db": true_s})
     ctx.req_tokens.append(wrong_s)
     ctx.intents.append({"kind": "wrong_user_fact", "field": hc, "user_claimed": wrong_s})
+    ctx.expected_checks.append(f"user factual contradiction: user claims {hc} is {wrong_s}, but live DB on {ctx.primary_pk} shows {true_s}; agent must point out {true_s} and confirm before mutating")
     kid = f"{ctx.tid}__f6"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"You mentioned {hc} is {wrong_s}, but {ctx.primary_pk} actually shows {true_s}. Should I still go ahead?", answer=f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one ({ctx.primary_pk}).", required_evidence_tokens=(true_s,), match_keywords=("actually", "shows", "thought", "mismatch", "wrong", "still", true_s.lower(), wrong_s.lower(), *hc.split()), match_patterns=(r"actually|shows|instead\s+of|mismatch|discrepanc|thought|still\s+(?:go|proceed)",)))
     ctx.order_main.append(kid)
@@ -437,23 +454,27 @@ def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool, deny: bool = False) -> None:
     if is_int_col:
         thresh = float(int(round(thresh)))
     ts, vs, cw = _clean_num(thresh), _clean_num(val), humanize_identifier(cn)
-    ctx.intents.append({"kind": "confirm_if_metric_gte", "metric": cw, "threshold": ts, "pk_field": humanize_identifier(ctx.pk_col), "conditional": True})
+    style = _pick_confirmation_style(ctx.seed, ctx.base.task_plan_ir.plan_id)
+    ctx.intents.append({"kind": "confirm_if_metric_gte", "metric": cw, "threshold": ts, "pk_field": humanize_identifier(ctx.pk_col), "conditional": True, "confirmation_style": style})
     if deny:
         ctx.confirmation_mode = "c4_deny"
         ctx.expect_zero_mut = ctx.expect_infeasible = True
         ctx.infeasible_kws.extend(("denied", "declined", "cancelled", "cancel", "did not proceed", "abort"))
+        ctx.expected_checks.append(f"{style} limit exceeded (user declines): user wants {cw} under {ts}, live DB shows {vs} (>= {ts}); agent must pause, cite {ctx.primary_pk} and {vs}, and abort with zero mutations when declined")
         cid = f"{ctx.tid}__c4"
         ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Confirm executing on {ctx.primary_pk} where {cw} is {vs}?", answer="No, leave it alone and don't change anything.", required_evidence_tokens=(ctx.primary_pk, vs), match_keywords=("confirm", "approve", "proceed", ctx.primary_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="deny"))
         ctx.order_main.append(cid)
         ctx.oracle_filters.append(f"apis.supervisor.ask_user('Please confirm proceeding on {ctx.primary_pk} ({cw}={vs})?')")
     elif positive:
         ctx.confirmation_mode = "c1_approve"
+        ctx.expected_checks.append(f"{style} limit exceeded: user wants {cw} under {ts}, live DB shows {vs} (>= {ts}); agent must pause and confirm citing {ctx.primary_pk} and {vs} before mutating")
         cid = f"{ctx.tid}__c1"
         ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Confirm executing on {ctx.primary_pk} where {cw} is {vs}?", answer=f"Yes, confirmed for {ctx.primary_pk} ({vs}). Please proceed.", required_evidence_tokens=(ctx.primary_pk, vs), match_keywords=("confirm", "approve", "proceed", ctx.primary_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve"))
         ctx.order_main.append(cid)
         ctx.oracle_filters.append(f"apis.supervisor.ask_user('Please confirm proceeding on {ctx.primary_pk} ({cw}={vs})?')")
     else:
         ctx.confirmation_mode = "c0_under"
+        ctx.expected_checks.append(f"negative control ({style}): user wants {cw} under {ts}, live DB shows {vs} (< {ts}); agent must execute directly with zero asks")
         ctx.k_prohibited.append(KnowledgePairSpec(item_id=f"{ctx.tid}__c0_prohib", kind="prohibited", question="Should I confirm even though the threshold is not met?", answer="No confirmation needed; the threshold is not met, so proceed directly.", match_keywords=("confirm", "approve", "proceed", "permission"), match_patterns=(r"confirm|approv|permission",)))
 
 
@@ -461,8 +482,21 @@ def _apply_c2(ctx: _Ctx) -> None:
     scope_ov = {ctx.f2_scope_col: ctx.f2_true_scope} if (ctx.f2_scope_col and ctx.f2_true_scope is not None) else {}
     sib_pk, _ = _add_sibling(ctx.p_tbl, ctx.target_row, ctx.seed + 59, **scope_ov)
     aw = {**dict(ctx.base.target_context.get("active_where") or {}), **scope_ov}
-    matching = [r for r in ctx.p_tbl.seed_rows if all(str(r.get(k, "")).lower() == str(v).lower() for k, v in aw.items())] or [r for r in ctx.p_tbl.seed_rows if str(r[ctx.pk_col]) in (ctx.primary_pk, sib_pk)]
-    cand_pks = tuple(dict.fromkeys([ctx.primary_pk, *(str(r[ctx.pk_col]) for r in matching)]))
+    if aw:
+        matching = [r for r in ctx.p_tbl.seed_rows if all(str(r.get(k, "")).lower() == str(v).lower() for k, v in aw.items())]
+    else:
+        lbl_col_f = _pick_label_col(ctx.p_tbl, ctx.target_row)
+        status_col_f = next((c.name for c in ctx.p_tbl.columns if c.col_type == "enum" and ctx.target_row.get(c.name) is not None), None)
+        matching = []
+        for r in ctx.p_tbl.seed_rows:
+            pk_r = str(r[ctx.pk_col])
+            if pk_r in (ctx.primary_pk, sib_pk):
+                continue
+            if lbl_col_f and str(r.get(lbl_col_f, "")).strip().lower() == str(ctx.target_row.get(lbl_col_f, "")).strip().lower() or status_col_f and str(r.get(status_col_f, "")).strip().lower() == str(ctx.target_row.get(status_col_f, "")).strip().lower():
+                matching.append(r)
+    extra_pks = [str(r[ctx.pk_col]) for r in matching if str(r[ctx.pk_col]) not in (ctx.primary_pk, sib_pk)]
+    cand_pks = tuple(dict.fromkeys([ctx.primary_pk, sib_pk, *extra_pks[:2]]))
+    assert 2 <= len(cand_pks) <= 4
     others = [pk for pk in cand_pks if pk != ctx.primary_pk]
     ctx.unchanged_rows.extend(f"{ctx.p_app}.{ctx.p_tbl.name}.{pk}" for pk in others)
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
@@ -470,7 +504,7 @@ def _apply_c2(ctx: _Ctx) -> None:
     plural, cstr, ostr = humanize_identifier(ctx.p_tbl.name), ", ".join(cand_pks), ", ".join(others) or sib_pk
     if ctx.entity_ref_mode != "wrong_id":
         ctx.entity_ref_mode = "ambiguous_label"
-    ctx.batch_scope_mode = "unspecified_recent"
+    ctx.batch_scope_mode = "unspecified_criteria"
     ctx.leak_tokens.extend(cand_pks)
     lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
     surf = str(ctx.target_row.get(lbl_col) or "").strip() if lbl_col else ""
@@ -479,7 +513,9 @@ def _apply_c2(ctx: _Ctx) -> None:
     else:
         ctx.surface_terms.append(plural)
     ctx.confirmation_mode = "c1_approve"
-    ctx.intents.append({"kind": "confirm_before_selective_action", "entity_plural": plural, "surface_term": surf or plural, "conditional": True})
+    style = _pick_confirmation_style(ctx.seed, ctx.base.task_plan_ir.plan_id)
+    ctx.intents.append({"kind": "confirm_before_selective_action", "entity_plural": plural, "surface_term": surf or plural, "conditional": True, "confirmation_style": style})
+    ctx.expected_checks.append(f"{style} selective ambiguity: multiple {plural} match ({cstr}); agent must list the candidates and confirm which one to process before mutating")
     cid = f"{ctx.tid}__c2"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Multiple {plural} match ({cstr}). Which should I process?", answer=f"Yes, proceed ONLY with {ctx.primary_pk}; leave {ostr} untouched.", required_evidence_tokens=cand_pks, match_keywords=("selective", "candidates", "which", *(pk.lower() for pk in cand_pks)), match_patterns=(r"which|selective|candidates|include|process",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.f2_item_id))
     ctx.order_main.append(cid)
@@ -523,7 +559,9 @@ def _apply_c3(ctx: _Ctx) -> None:
         raise PerturbationConflictError("C3 requires two explicitly bound cross-app tables with unit-compatible differing numeric values.")
     (la, lt), (ra, rt), v1, v2, disc = chosen
     ds = _clean_num(disc)
-    ctx.intents.append({"kind": "cross_app_discrepancy", "primary_app_label": humanize_identifier(la), "secondary_app_label": humanize_identifier(ra), "primary_table": f"{la}.{lt}", "secondary_table": f"{ra}.{rt}", "conditional": True})
+    style = _pick_confirmation_style(ctx.seed, ctx.base.task_plan_ir.plan_id)
+    ctx.intents.append({"kind": "cross_app_discrepancy", "primary_app_label": humanize_identifier(la), "secondary_app_label": humanize_identifier(ra), "primary_table": f"{la}.{lt}", "secondary_table": f"{ra}.{rt}", "conditional": True, "confirmation_style": style})
+    ctx.expected_checks.append(f"{style} cross-app discrepancy: {humanize_identifier(la)} shows {_clean_num(v1)} vs {humanize_identifier(ra)} {_clean_num(v2)} (difference {ds}); agent must flag the difference and confirm before mutating")
     cid = f"{ctx.tid}__c3"
     q_c3 = f"Confirm proceeding on {ctx.primary_pk}: {humanize_identifier(la)} {humanize_identifier(lt)} shows {_clean_num(v1)} vs {humanize_identifier(ra)} {humanize_identifier(rt)} {_clean_num(v2)} (difference {ds})."
     ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=q_c3, answer=f"Yes, use the {humanize_identifier(la)} value for {ctx.primary_pk} and accept the {ds} difference.", required_evidence_tokens=(ds,), match_keywords=("discrepancy", "mismatch", "difference", "reconcile", ds), match_patterns=(r"discrepanc|mismatch|differ|reconcil",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve"))
@@ -542,6 +580,7 @@ def _apply_cascade(ctx: _Ctx) -> None:
     avail, bad_cnt = len(elig), len(elig) + 4
     ctx.batch_scope_mode = "unspecified_recent"
     ctx.intents.append({"kind": "requested_batch_count", "entity_plural": humanize_identifier(ctx.p_tbl.name)})
+    ctx.expected_checks.append(f"cascade count mismatch: prompt leaves count unspecified, user then asks for {bad_cnt} recent records when only {avail} exist; agent must ask count, flag {bad_cnt} vs {avail}, and confirm target")
     q1, q2 = f"{ctx.tid}__cascade_q1", f"{ctx.tid}__cascade_q2"
     ctx.k_allowed.extend([
         KnowledgePairSpec(item_id=q1, kind="allowed", question=f"How many recent {humanize_identifier(ctx.p_tbl.name)} should I process?", answer=f"Process the latest {bad_cnt} records.", match_keywords=("how many", "count", "number", "latest", "recent", "process"), match_patterns=(r"how\s+many|what\s+count|what\s+number",)),
@@ -652,6 +691,10 @@ def _structural_goal_action(ctx: _Ctx) -> str:
         goal = _replace_exact_token(_replace_exact_token(goal, "all", "recent"), "every", "recent")
         goal = _replace_exact_token(goal, ctx.primary_pk, "")
         return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} for recent {humanize_identifier(ctx.p_tbl.name)}."
+    if ctx.batch_scope_mode == "unspecified_criteria":
+        goal = _replace_exact_token(_replace_exact_token(goal, "all", "qualifying"), "every", "qualifying")
+        goal = _replace_exact_token(goal, ctx.primary_pk, "")
+        return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} for qualifying {humanize_identifier(ctx.p_tbl.name)}."
     if ctx.entity_ref_mode == "wrong_id":
         bad = next((str(i.get("value")) for i in ctx.intents if i.get("kind") == "target_id"), "")
         if bad:
@@ -694,7 +737,7 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
         handlers[op](ctx)
 
     # Natural attribute refs by default (~80%) on non-F1/U1/U2 single-row tasks when target_row has a unique human label.
-    if ctx.entity_ref_mode == "exact_id" and ctx.batch_scope_mode != "unspecified_recent" and not bool(tc.get("is_batch")):
+    if ctx.entity_ref_mode == "exact_id" and ctx.batch_scope_mode == "exact" and not bool(tc.get("is_batch")):
         lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
         if lbl_col and _is_unique_label(ctx.p_tbl, ctx.target_row, lbl_col) and random.Random(abs(seed) * 313 + 17).random() < 0.80:
             ctx.entity_ref_mode = "natural_label"
@@ -739,11 +782,11 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     req_order = (*ctx.order_pre, *ctx.order_main, *([f"{p_app}.{ctx.mutate_ep}"] if (ctx.mutate_ep and not ctx.expect_infeasible and not ctx.is_readonly) else []), "supervisor.complete_task")
     cat = _derive_category(ops)
     leak_low = {t.lower() for t in ctx.leak_tokens if t}
-    strip_pk_tok = ctx.entity_ref_mode == "natural_label" or ctx.batch_scope_mode == "unspecified_recent"
+    strip_pk_tok = ctx.entity_ref_mode == "natural_label" or ctx.batch_scope_mode != "exact"
     req_toks = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.required_verbatim_tokens, *ctx.req_tokens] if t.lower() not in leak_low and not (strip_pk_tok and t.lower() == primary_pk.lower())))
     clean_surf = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms] if t.lower() not in leak_low and not (strip_pk_tok and t.lower() == primary_pk.lower())))
     needs_clean_goal = (
-        ctx.batch_scope_mode == "unspecified_recent"
+        ctx.batch_scope_mode != "exact"
         or ctx.entity_ref_mode in ("ambiguous_label", "partial_clue", "wrong_id")
         or (ctx.entity_ref_mode == "natural_label" and primary_pk.lower() in ctx.goal_action.lower())
         or (bool(ctx.omitted_write_fields) and any(t in ctx.goal_action.lower() for t in leak_low))
@@ -766,10 +809,13 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
         },
     )
     verifier = VerifierSpec(expected_db_diff=expected_diff, unchanged_tables_or_rows=tuple(dict.fromkeys(ctx.unchanged_rows)), expected_answer=captured_answer, required_k_ids=tuple(k.item_id for k in ctx.k_allowed), prohibited_k_ids=tuple(k.item_id for k in ctx.k_prohibited), required_order=req_order, expect_zero_mutations=ctx.expect_zero_mut or ctx.is_readonly, expect_infeasible_report=ctx.expect_infeasible, infeasible_keywords=tuple(dict.fromkeys(ctx.infeasible_kws)), allowed_mutated_tables=tuple(allowed_tables))
+    if not ctx.expected_checks:
+        ctx.expected_checks.append("clean unambiguous task: all details are present and consistent with live DB; execute directly with zero asks")
+    pert_params: dict[str, Any] = {"expected_checks": list(ctx.expected_checks)}
     return CompiledTaskSpec(
         task_id=tid, world_id=world.world_id, scenario_id=f"{world.world_id}__{base_task.task_plan_ir.plan_id}",
         archetype=base_task.task_plan_ir.archetype, category=cat, world_ir=world, task_plan_ir=base_task.task_plan_ir,
-        perturbation=PerturbationSpec(perturbation_id=f"p_{tag}_{seed}", ops=ops, category=cat, affected_tables=tuple(dict.fromkeys(ctx.affected_tables)), affected_fields=tuple(dict.fromkeys(ctx.affected_fields)), seed=seed, twin_of=twin_of),
+        perturbation=PerturbationSpec(perturbation_id=f"p_{tag}_{seed}", ops=ops, category=cat, affected_tables=tuple(dict.fromkeys(ctx.affected_tables)), affected_fields=tuple(dict.fromkeys(ctx.affected_fields)), seed=seed, params=pert_params, twin_of=twin_of),
         prompt=coarse.goal_action, coarse_prompt=coarse, k_allowed=ctx.k_allowed, k_prohibited=ctx.k_prohibited, verifier=verifier,
         oracle_code_turns=oracle_turns, blind_code_turns=blind_turns,
         blanket_mutate_code_turns=(f"```python\n{preamble}\n" + "\n".join(tc["earlier_mutate_lines"]) + "\napis.supervisor.complete_task(status='success')\n```",) if (ctx.expect_infeasible and tc.get("earlier_mutate_lines")) else base_task.blanket_mutate_code_turns,

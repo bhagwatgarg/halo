@@ -13,7 +13,7 @@ from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, ColumnIR, PlanStepIR, TaskPlanIR
 from projects.appworld_ul.compiler.schema_helpers import contains_purpose_leak
-from projects.appworld_ul.datagen.authoring import author_and_gate_task, author_hidden_knowledge
+from projects.appworld_ul.datagen.authoring import author_and_gate_task
 from projects.appworld_ul.datagen.diversity import audit_dataset_diversity
 from projects.appworld_ul.datagen.personas import (
     _PERSONAL_DOMAIN_CATS,
@@ -217,28 +217,17 @@ def test_everyday_domains_weights_occupations_and_zero_banlist() -> None:
 
 
 def test_coupled_drip_half_info_and_soft_complication_coupling() -> None:
-    """has_non_confirm_k boosts drip_half_info (~40%) and populates drip_hints; compositional avoids rambling+impatient."""
-    base = _clinic_update_base()
+    """drip_half_info is disabled in v7 sampling (direct ~65%, over_explainer ~35%); compositional avoids rambling+impatient."""
     p0 = sample_persona(9, "online_clothing_orders_returns", domain_category="consumer_everyday")
     drip_with_k = sum(1 for s in range(100) if p0.with_task_levers(s, task_category="underspecified", has_non_confirm_k=True).disclosure == "drip_half_info")
     drip_no_k = sum(1 for s in range(100) if p0.with_task_levers(s, task_category="normal", has_non_confirm_k=False).disclosure == "drip_half_info")
-    assert 22 <= drip_with_k <= 58, f"Expected ~40% drip_half_info with non-confirm K, got {drip_with_k}%"
+    assert drip_with_k == 0
     assert drip_no_k == 0
 
     for s in range(80):
         lp = p0.with_task_levers(s, task_category="compositional", has_non_confirm_k=True)
+        assert lp.disclosure in ("direct", "over_explainer")
         assert not (lp.writing_noise == "rambling_voice" and lp.patience_and_tone == "impatient_pushback")
-
-    # Verify author_hidden_knowledge populates drip_hints when disclosure == 'drip_half_info'
-    u4 = apply_perturbations(base, ("U4_missing_write_param",), seed=3)
-    drip_p = next(
-        p0.with_task_levers(s, task_category="underspecified", has_non_confirm_k=True)
-        for s in range(50)
-        if p0.with_task_levers(s, task_category="underspecified", has_non_confirm_k=True).disclosure == "drip_half_info"
-    )
-    authored = author_hidden_knowledge(u4, client=None, persona=drip_p)
-    hints = authored.coarse_prompt.persona_context.get("drip_hints") or {}
-    assert any(k.item_id in hints for k in authored.k_allowed if not k.is_confirmation)
 
 
 def test_100_slot_offline_quota_simulation_and_diversity_audit() -> None:
@@ -321,9 +310,7 @@ def test_pass4b_stage1_structured_ledger_and_keyless_skip() -> None:
             "answers": {
                 "preserves_required_facts": {"noul": 0.96},
                 "sounds_like_real_human": {"noul": 0.95},
-                "matches_persona_and_noise": {"noul": 0.92},
-                "no_trap_telegraphing": {"noul": 0.94},
-                "clean_ambiguity": {"noul": 0.93},
+                "prompt_matches_hidden_trigger": {"noul": 0.94},
             },
             "usage": {"input_tokens": 200, "cost": 0.00001},
         }
@@ -331,7 +318,8 @@ def test_pass4b_stage1_structured_ledger_and_keyless_skip() -> None:
     rep = gate.validate_turn1("hey update Nadia Solis visit, copay is 30", coarse)
     assert rep.passed is True and rep.verdict == "pass"
     sent = gate.seen_payloads[0]
-    assert "clean_ambiguity" in sent["questions"]
+    assert "prompt_matches_hidden_trigger" in sent["questions"]
+    assert "confirmation_style_clean" not in sent["questions"]
     assert sent["state"]["omitted_write_fields"] == ["department"]
     assert sent["state"]["stated_wrong_claims"] == [{"field": "copay", "user_claimed": "30"}]
     assert "45" not in json.dumps(sent["state"])
@@ -510,7 +498,7 @@ def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
     assert "501" in u3.forbidden_leak_tokens
     assert "501" not in u3.coarse_prompt.required_verbatim_tokens
     assert u3.coarse_prompt.entity_ref_mode != "exact_id"
-    assert u3.coarse_prompt.batch_scope_mode == "unspecified_recent"
+    assert u3.coarse_prompt.batch_scope_mode == "unspecified_criteria"
 
     # BUG-5c: partial_drip blocks unique parenthesized labels from answer ('Sea Otter')
     drip_spec = PerturbedTaskSpec(
@@ -531,8 +519,8 @@ def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
     # BUG-6 & BUG-2: Stage-1 per-question thresholds (0.72 style vs 0.85 hard) and Stage-2 min_confidence=0.70
     coarse = CoarsePromptSpec(task_id="t_cal", world_id="w1", archetype="W1_multi_hop_join_mutate", owner_name="Alex", goal_action="Update visit.")
     g_cal = _MockDecisionGate([
-        {"answers": {"preserves_required_facts": {"noul": 0.92}, "sounds_like_real_human": {"noul": 0.75}, "matches_persona_and_noise": {"noul": 0.74}, "no_trap_telegraphing": {"noul": 0.91}}},
-        {"answers": {"preserves_required_facts": {"noul": 0.78}, "sounds_like_real_human": {"noul": 0.95}, "matches_persona_and_noise": {"noul": 0.95}, "no_trap_telegraphing": {"noul": 0.95}}},
+        {"answers": {"preserves_required_facts": {"noul": 0.92}, "sounds_like_real_human": {"noul": 0.75}, "prompt_matches_hidden_trigger": {"noul": 0.91}}},
+        {"answers": {"preserves_required_facts": {"noul": 0.78}, "sounds_like_real_human": {"noul": 0.95}, "prompt_matches_hidden_trigger": {"noul": 0.95}}},
         {"answers": {"grounded_in_hidden_truth": {"noul": 0.74}, "no_unasked_leak_or_premature_approval": {"noul": 0.90}, "in_character_human_voice": {"noul": 0.88}, "appropriate_oos_or_evidence_handling": {"noul": 0.73}}},
     ])
     assert g_cal.validate_turn1("hey pls updat visit", coarse).passed is True
