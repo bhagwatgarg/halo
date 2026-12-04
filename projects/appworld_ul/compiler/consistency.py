@@ -456,7 +456,13 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
                 ms = ep.membership_spec
                 tbl = tables[ms.table]
                 cm = {c.name: c for c in tbl.columns}
-                if ms.container_fk not in cm or ms.member_fk not in cm or ms.container_fk == ms.member_fk or tbl.primary_key in (ms.container_fk, ms.member_fk):
+                if tbl.primary_key in (ms.container_fk, ms.member_fk):
+                    report.add(
+                        "INVALID_MEMBERSHIP_SPEC",
+                        f"{path}.membership_spec",
+                        f"Membership FKs ({ms.container_fk!r}, {ms.member_fk!r}) on {ms.table!r} must not equal primary_key {tbl.primary_key!r}; use a dedicated primary_key plus two distinct non-PK FK columns.",
+                    )
+                elif ms.container_fk not in cm or ms.member_fk not in cm or ms.container_fk == ms.member_fk:
                     report.add("INVALID_MEMBERSHIP_SPEC", f"{path}.membership_spec", f"Invalid membership FKs ({ms.container_fk!r}, {ms.member_fk!r}) on {ms.table!r}.")
                 for tref in (ms.container_target_table, ms.member_target_table):
                     if tref and ((res := resolve_membership_target_ref(world_ir, app.name, tref)) is None or res[:2] == (app.name, ms.table)):

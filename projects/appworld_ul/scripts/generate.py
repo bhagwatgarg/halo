@@ -16,6 +16,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from projects.appworld_ul.compiler.proof_gate import run_proof_gate  # noqa: E402
 from projects.appworld_ul.compiler.providers import BudgetExceededError, CallBudgetTracker  # noqa: E402
 from projects.appworld_ul.compiler.runtime import export_arrow_jsonl, load_arrow_jsonl  # noqa: E402
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec  # noqa: E402
@@ -63,7 +64,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default_max_cost_usd=0.20,
     )
     parser.add_argument("--num-worlds", type=int, default=5)
-    parser.add_argument("--tasks-per-world", type=int, default=4)
+    parser.add_argument("--tasks-per-world", type=int, default=6)
     parser.add_argument("--world-workers", type=int, default=2)
     parser.add_argument("--slot-workers", type=int, default=2)
     parser.add_argument("--model", default=None, help="Optional LLM model override across generation roles.")
@@ -84,6 +85,34 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
     os.replace(tmp, path)
 
 
+class _FunnelStats:
+    """Thread-safe acceptance-funnel counter for dataset generation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {
+            "worlds_attempted": 0,
+            "worlds_compiled": 0,
+            "task_plan_slots_attempted": 0,
+            "task_plan_slots_compiled": 0,
+            "fallback_slots_used": 0,
+            "proof_gate_candidates_checked": 0,
+            "proof_gate_candidates_passed": 0,
+            "proof_gate_candidates_skipped": 0,
+            "tasks_authored_attempted": 0,
+            "tasks_survived": 0,
+            "call_a_recovered_on_retry": 0,
+        }
+
+    def inc(self, key: str, delta: int = 1) -> None:
+        with self._lock:
+            self._counts[key] = self._counts.get(key, 0) + delta
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._counts)
+
+
 def _generate_one_world(
     world_idx: int,
     *,
@@ -96,7 +125,13 @@ def _generate_one_world(
     prose_client: ChatClient,
     decision_gate: DecisionGate | None,
     ckpt_dir: Path,
+    funnel: _FunnelStats | None = None,
 ) -> list[CompiledTaskSpec]:
+    def _inc(k: str, d: int = 1) -> None:
+        if funnel is not None:
+            funnel.inc(k, d)
+
+    _inc("worlds_attempted")
     w_seed = args.seed + world_idx * 101
     dom = sample_domain_entry(domains, w_seed)
     dom_cat = str(dom.get("category") or "")
@@ -118,6 +153,7 @@ def _generate_one_world(
         features=features,
         app_pool=app_pool,
     )
+    _inc("worlds_compiled")
     plan_specs = sample_plan_specs(
         world_ir,
         max(1, (args.tasks_per_world + 1) // 2),
@@ -126,8 +162,9 @@ def _generate_one_world(
     )
     tasks: list[CompiledTaskSpec] = []
 
-    def _run_slot(slot_idx: int, arch: Any, tier: Any, mix_bucket: str) -> list[CompiledTaskSpec]:
-        s_seed = w_seed + slot_idx * 17
+    def _run_slot(slot_idx: int, arch: Any, tier: Any, mix_bucket: str, *, seed_override: int | None = None) -> list[CompiledTaskSpec]:
+        _inc("task_plan_slots_attempted")
+        s_seed = seed_override if seed_override is not None else (w_seed + slot_idx * 17)
         base_task = generate_task_plan(
             plan_client,
             world_ir,
@@ -136,13 +173,20 @@ def _generate_one_world(
             seed=s_seed,
             exclude_apps=borrowed,
         )
+        _inc("task_plan_slots_compiled")
         if borrowed:
             base_task.world_ir = world_ir
         built: list[CompiledTaskSpec] = []
-        if world_idx % 4 == 0 and slot_idx == 0 and not base_task.verifier.expect_zero_mutations:
+        if world_idx % 4 == 0 and slot_idx == 0 and seed_override is None and not base_task.verifier.expect_zero_mutations:
             try:
                 c1, c0 = build_counterfactual_twins(base_task, seed=s_seed)
-                built.extend([c1, c0])
+                _inc("proof_gate_candidates_checked", 2)
+                pg1, pg0 = run_proof_gate(c1), run_proof_gate(c0)
+                if pg1.passed and pg0.passed:
+                    _inc("proof_gate_candidates_passed", 2)
+                    built.extend([c1, c0])
+                else:
+                    _inc("proof_gate_candidates_skipped", 2)
             except PerturbationConflictError:
                 pass
         for sub_i in range(2):
@@ -153,10 +197,16 @@ def _generate_one_world(
             candidates = sample_op_combos_for_category(base_task, t_cat, q_seed) + sample_op_combos(base_task, q_seed, mix_bucket=mix_bucket)
             for op_i, ops in enumerate(candidates):
                 try:
-                    built.append(apply_perturbations(base_task, ops, seed=q_seed + op_i * 7))
-                    break
+                    cand = apply_perturbations(base_task, ops, seed=q_seed + op_i * 7)
                 except PerturbationConflictError:
                     continue
+                _inc("proof_gate_candidates_checked")
+                if not run_proof_gate(cand).passed:
+                    _inc("proof_gate_candidates_skipped")
+                    continue
+                _inc("proof_gate_candidates_passed")
+                built.append(cand)
+                break
         surviving: list[CompiledTaskSpec] = []
         slot_persona = persona.with_task_levers(s_seed, task_category=built[0].category if built else None, has_non_confirm_k=any(not k.is_confirmation for k in built[0].k_allowed) if built else False)
         for task_i, raw_task in enumerate(built):
@@ -168,13 +218,19 @@ def _generate_one_world(
             )
             has_nc_k = any(not k.is_confirmation for k in raw_task.k_allowed)
             task_persona = slot_persona if is_twin else persona.with_task_levers(s_seed + (task_i + 1) * 53, task_category=raw_task.category, has_non_confirm_k=has_nc_k)
+            _inc("tasks_authored_attempted")
+            auth_stats: dict[str, int] = {}
             authored, _ = author_and_gate_task(
                 raw_task,
                 llm_client=prose_client,
                 persona=task_persona,
                 decision_gate=decision_gate,
+                stats=auth_stats,
             )
+            if auth_stats.get("call_a_recovered_on_retry"):
+                _inc("call_a_recovered_on_retry", auth_stats["call_a_recovered_on_retry"])
             if authored is not None:
+                _inc("tasks_survived")
                 surviving.append(authored)
         return surviving
 
@@ -185,6 +241,21 @@ def _generate_one_world(
                 tasks.extend(fut.result())
             except (WorkflowCompileError, PerturbationConflictError):
                 continue
+
+    # Up to 2 sequential fallback TaskPlan slots on the already-compiled world if under target tasks_per_world.
+    for fb_i in range(2):
+        if len(tasks) >= args.tasks_per_world:
+            break
+        fb_seed = w_seed + 503 + fb_i * 37
+        fb_specs = sample_plan_specs(world_ir, 1, fb_seed, exclude_apps=borrowed)
+        if not fb_specs:
+            break
+        fb_arch, fb_tier, fb_bucket = fb_specs[0]
+        _inc("fallback_slots_used")
+        try:
+            tasks.extend(_run_slot(len(plan_specs) + fb_i, fb_arch, fb_tier, fb_bucket, seed_override=fb_seed))
+        except (WorkflowCompileError, PerturbationConflictError):
+            continue
 
     tasks = tasks[: args.tasks_per_world]
     if tasks:
@@ -268,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
                 app_pool.register_world(t.world_ir)
 
     errors: list[str] = []
+    funnel = _FunnelStats()
     try:
         w_cli, p_cli, pr_cli = _client("world_codegen"), _client("task_codegen"), _client("prose_gen")
         todo = [i for i in range(args.num_worlds) if i not in done_indices]
@@ -285,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
                     prose_client=pr_cli,
                     decision_gate=decision_gate,
                     ckpt_dir=ckpt_dir,
+                    funnel=funnel,
                 ): idx
                 for idx in todo
             }
@@ -304,11 +377,12 @@ def main(argv: list[str] | None = None) -> int:
         halo_dry = _verify_halo_env_rows(rows) if args.verify_halo_env else {}
         audit = audit_dataset_diversity(all_tasks)
         audit["halo_env_dry_run"] = halo_dry
+        audit["acceptance_funnel"] = funnel.snapshot()
         audit["errors"] = errors
         _write_json_atomic(out_dir / "diversity_audit.json", audit)
         (out_dir / "diversity_summary.md").write_text(format_diversity_markdown(audit), encoding="utf-8")
         (out_dir / "sample_inspection.md").write_text(format_sample_inspection_markdown(all_tasks), encoding="utf-8")
-        _write_json_atomic(ledger_path, {"cumulative": tracker.summary(), "errors": errors})
+        _write_json_atomic(ledger_path, {"cumulative": tracker.summary(), "acceptance_funnel": funnel.snapshot(), "errors": errors})
 
     sys.stdout.write(
         json.dumps(
@@ -317,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
                 "worlds": audit.get("total_worlds", 0),
                 "jsonl": str(jsonl_path),
                 "halo_env_dry_run": audit.get("halo_env_dry_run", {}),
+                "acceptance_funnel": funnel.snapshot(),
                 "budget": tracker.summary(),
                 "errors": errors,
             },

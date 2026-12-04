@@ -103,7 +103,7 @@ _WORLD_SYSTEM_PROMPT = (
     "EndpointIR: {name, kind ('login'|'list_paginated'|'search'|'get_by_id'|'aggregate_compute'|'create'|'update'|'delete'|'state_transition'|'collection_membership'|'blob_store'), "
     "description, table ('' ONLY for login), requires_auth, date_column, filterable_columns, search_columns, "
     "required_fields, optional_fields, writable_fields, validators: [], state_machine, action_name, "
-    "membership_spec (null or {table, action:'list'|'add'|'remove', container_fk, member_fk}), "
+    "membership_spec (null or {table, action:'list'|'add'|'remove', container_fk, member_fk}; join table MUST have its own dedicated primary_key like 'link_id'/'membership_id' PLUS two distinct non-PK columns for container_fk and member_fk — neither may equal table.primary_key), "
     "blob_spec (null or {table, action:'list_path'|'read'|'write'|'delete', path_column, content_column})}.\n"
     "Strict invariants:\n"
     "1. Copy world_persona.owner_profile, world_persona.world_now, and world_persona.persona_card verbatim.\n"
@@ -112,7 +112,7 @@ _WORLD_SYSTEM_PROMPT = (
     "4. NEVER expose status_column in update.writable_fields or create required/optional/writable_fields.\n"
     "5. Keep all historical dates (created_at, updated_at, sent_at) <= world_now, created_at <= updated_at <= scheduled_at. "
     "If require_temporal_columns is true, include a future datetime column (e.g. scheduled_at/due_at) with >= 1 future seed row (> world_now) and an update endpoint.\n"
-    "6. If require_container_endpoint is true, include a dedicated blob_store table (list_path/read/write endpoints) OR a 2-FK collection_membership table (list_paginated + add/remove endpoints).\n"
+    "6. If require_container_endpoint is true, include a dedicated blob_store table (list_path/read/write endpoints) OR a 2-FK collection_membership join table with a dedicated primary_key (e.g. link_id/membership_id) PLUS two distinct non-PK FK columns for container_fk and member_fk (neither equal to primary_key; list_paginated + add/remove endpoints).\n"
     "7. If require_prose_embedded is true, include 1 note/comment table with 'update' or 'state_transition' endpoint, prose_columns=['body'], prose_target_column='body', "
     "prose_embedded_fields=[1-2 hidden column names], and write COMPLETE natural domain prose directly in seed_rows['body'] that already contains those hidden field values (NEVER output '<FILL_PROSE>' or '<FILL_BG_PROSE>').\n"
     "8. Every primary domain table (non-join/non-blob) MUST have a string label column AND a non-negative numeric metric column.\n"
@@ -256,6 +256,40 @@ def expand_world_rows(
         for row in tbl.seed_rows:
             _hydrate_prose_fields(tbl, row, 0)
 
+        owned_fks: list[tuple[str, TableIR, str]] = []
+        if tbl.owner_column:
+            for col in tbl.columns:
+                if col.foreign_key:
+                    ta, tt, tc = parse_foreign_key_ref(col.foreign_key, app_name)
+                    ref_pair = table_map.get((ta, tt))
+                    if ref_pair and ref_pair[1].owner_column and ref_pair[1].seed_rows:
+                        owned_fks.append((col.name, ref_pair[1], tc))
+
+        # Sync existing seed rows so child owner_column always agrees with linked parent owner_column(s).
+        if tbl.owner_column and owned_fks:
+            owner_email = copied.owner_profile.email
+            for row in tbl.seed_rows:
+                parent_owners: list[str] = []
+                for fk_col, ref_tbl, tc in owned_fks:
+                    val = row.get(fk_col)
+                    parent_row = next((pr for pr in ref_tbl.seed_rows if pr.get(tc) == val), None)
+                    if parent_row is not None and parent_row.get(ref_tbl.owner_column):
+                        parent_owners.append(str(parent_row[ref_tbl.owner_column]))
+                if not parent_owners:
+                    continue
+                target_owner = owner_email if (
+                    row.get(tbl.owner_column) == owner_email
+                    and all(any(pr.get(rt.owner_column) == owner_email for pr in rt.seed_rows) for _, rt, _ in owned_fks)
+                ) else parent_owners[0]
+                row[tbl.owner_column] = target_owner
+                for fk_col, ref_tbl, tc in owned_fks:
+                    val = row.get(fk_col)
+                    parent_row = next((pr for pr in ref_tbl.seed_rows if pr.get(tc) == val), None)
+                    if parent_row is None or str(parent_row.get(ref_tbl.owner_column)) != target_owner:
+                        matching_parents = [pr for pr in ref_tbl.seed_rows if str(pr.get(ref_tbl.owner_column)) == target_owner]
+                        if matching_parents:
+                            row[fk_col] = matching_parents[0][tc]
+
         while len(tbl.seed_rows) < target_count:
             idx = len(tbl.seed_rows)
             template = dict(tbl.seed_rows[idx % len(tbl.seed_rows)])
@@ -270,16 +304,43 @@ def expand_world_rows(
                 else min(world_now_dt - timedelta(minutes=5), updated_dt + timedelta(hours=rng.randint(1, 36)))
             )
 
+            # Pick a single consistent owner across all owned FK parents (preferring world owner_profile.email).
+            row_owner = copied.owner_profile.email
+            if tbl.owner_column and owned_fks and not all(
+                any(pr.get(rt.owner_column) == row_owner for pr in rt.seed_rows) for _, rt, _ in owned_fks
+            ):
+                owner_sets = [
+                    {str(pr.get(rt.owner_column)) for pr in rt.seed_rows if pr.get(rt.owner_column)}
+                    for _, rt, _ in owned_fks
+                ]
+                common = set.intersection(*owner_sets) if owner_sets else set()
+                if common:
+                    row_owner = sorted(common)[idx % len(common)]
+                elif owner_sets and owner_sets[0]:
+                    row_owner = sorted(owner_sets[0])[idx % len(owner_sets[0])]
+
             for col in tbl.columns:
                 if col.name == tbl.primary_key:
                     continue
                 if col.name == tbl.owner_column:
-                    template[col.name] = copied.owner_profile.email
+                    template[col.name] = row_owner
                 elif col.foreign_key:
                     ta, tt, tc = parse_foreign_key_ref(col.foreign_key, app_name)
                     ref_pair = table_map.get((ta, tt))
                     if ref_pair and ref_pair[1].seed_rows:
-                        ref_rows = ref_pair[1].seed_rows
+                        ref_tbl = ref_pair[1]
+                        ref_rows = ref_tbl.seed_rows
+                        if tbl.owner_column and ref_tbl.owner_column:
+                            same_owner_rows = [r for r in ref_rows if str(r.get(ref_tbl.owner_column)) == str(row_owner)]
+                            if same_owner_rows:
+                                ref_rows = same_owner_rows
+                            else:
+                                picked_p = ref_rows[(idx + rng.randint(0, len(ref_rows) - 1)) % len(ref_rows)]
+                                template[col.name] = picked_p[tc]
+                                if picked_p.get(ref_tbl.owner_column):
+                                    row_owner = str(picked_p[ref_tbl.owner_column])
+                                    template[tbl.owner_column] = row_owner
+                                continue
                         template[col.name] = ref_rows[(idx + rng.randint(0, len(ref_rows) - 1)) % len(ref_rows)][tc]
                 elif sm is not None and col.name == sm.status_column:
                     pool = sm.initial_states if idx % 2 == 0 or not sm.terminal_states else sm.terminal_states
@@ -480,15 +541,27 @@ def generate_world(
     }
 
     last_issues: list[str] = []
+    retry_temps = (0.2, 0.4, 0.55)
     for attempt in range(max_attempts):
         user_payload = dict(base_user_payload)
+        call_sys_prompt = sys_prompt
         if last_issues:
             user_payload["fix_validation_issues"] = last_issues[:10]
+            issues_block = "\n".join(f"- {iss}" for iss in last_issues[:8])
+            call_sys_prompt = (
+                f"{sys_prompt}\n\n"
+                "[RETRY CORRECTION]\n"
+                "Your previous WorldIR failed validation with these exact errors:\n"
+                f"{issues_block}\n"
+                "Fix EVERY listed error directly (for membership join tables, use a dedicated primary_key plus two distinct non-PK FK columns; "
+                "keep owner_column consistent across FK links) and output one valid WorldIR JSON object."
+            )
         raw, _ = client.complete_json(
             [
-                {"role": "system", "content": sys_prompt},
+                {"role": "system", "content": call_sys_prompt},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
+            temperature=retry_temps[min(attempt, len(retry_temps) - 1)],
             stage="WORLD_GEN",
             trace_meta={"seed": seed, "attempt": attempt + 1, "target_num_apps": n_native},
         )
@@ -549,12 +622,34 @@ def generate_world(
                                     c["nullable"] = True
                 ms = ep_obj.get("membership_spec")
                 if isinstance(ms, dict) and ms.get("table"):
-                    keep = {ms.get("container_fk"), ms.get("member_fk"), *(ms.get("extra_fields") or ())}
                     for tbl_obj in app_obj.get("tables") or ():
                         if isinstance(tbl_obj, dict) and tbl_obj.get("name") == ms.get("table"):
                             pk = tbl_obj.get("primary_key")
-                            for c in tbl_obj.get("columns") or ():
-                                if isinstance(c, dict) and c.get("name") not in keep and c.get("name") != pk and c.get("default") is None:
+                            t_cols = [c for c in (tbl_obj.get("columns") or ()) if isinstance(c, dict) and c.get("name")]
+                            for fk_key, other_key in (("member_fk", "container_fk"), ("container_fk", "member_fk")):
+                                if ms.get(fk_key) == pk:
+                                    other_fk = ms.get(other_key)
+                                    alt = next(
+                                        (
+                                            c["name"]
+                                            for c in t_cols
+                                            if c["name"] not in (pk, other_fk) and c.get("foreign_key")
+                                        ),
+                                        None,
+                                    ) or next(
+                                        (
+                                            c["name"]
+                                            for c in t_cols
+                                            if c["name"] not in (pk, other_fk)
+                                            and (str(c["name"]).endswith("_id") or str(c["name"]).endswith("Id"))
+                                        ),
+                                        None,
+                                    )
+                                    if alt:
+                                        ms[fk_key] = alt
+                            keep = {ms.get("container_fk"), ms.get("member_fk"), *(ms.get("extra_fields") or ())}
+                            for c in t_cols:
+                                if c.get("name") not in keep and c.get("name") != pk and c.get("default") is None:
                                     c["nullable"] = True
             for sm_obj in app_obj.get("state_machines") or ():
                 if not isinstance(sm_obj, dict):

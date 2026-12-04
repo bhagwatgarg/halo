@@ -9,11 +9,28 @@ from typing import Any
 
 import pytest
 
+from projects.appworld_ul.compiler.consistency import validate_world_ir
+from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.providers import CallBudgetTracker, ModelPricing
 from projects.appworld_ul.compiler.runtime import WorldRuntime, _answers_equal
-from projects.appworld_ul.compiler.schema import CoarsePromptSpec, PlanStepIR, TaskPlanIR
+from projects.appworld_ul.compiler.schema import (
+    AppIR,
+    CoarsePromptSpec,
+    CollectionMembershipSpec,
+    ColumnIR,
+    EndpointIR,
+    PlanStepIR,
+    TableIR,
+    TaskPlanIR,
+)
 from projects.appworld_ul.datagen import authoring as authoring_mod
-from projects.appworld_ul.datagen.authoring import _deterministic_prompt, _humanize_intents, author_and_gate_task
+from projects.appworld_ul.datagen.authoring import (
+    _deterministic_prompt,
+    _humanize_intents,
+    _humanize_omitted_field,
+    author_and_gate_task,
+    check_prose_clean,
+)
 from projects.appworld_ul.datagen.perturb import (
     PerturbationConflictError,
     apply_perturbations,
@@ -21,13 +38,15 @@ from projects.appworld_ul.datagen.perturb import (
     sample_op_combos_for_category,
 )
 from projects.appworld_ul.datagen.task_plan import compile_task_plan
-from projects.appworld_ul.datagen.world_gen import AppPool
+from projects.appworld_ul.datagen.world_gen import AppPool, expand_world_rows
 from projects.appworld_ul.halo_env import AppWorldULStepDriver
 from projects.appworld_ul.llm.client import ChatClient, ChatResult
 from projects.appworld_ul.llm.decision import _STAGE1_QUESTIONS, DecisionGate
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene, has_steering_meta_leak
 from projects.appworld_ul.scaffold.protocol import DEFAULT_MAX_OBSERVATION_CHARS, SYSTEM_PROMPT_TEMPLATE
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, ScriptedPolicyBackend, run_episode
+from projects.appworld_ul.scripts.generate import _FunnelStats
+from projects.appworld_ul.scripts.generate import parse_args as parse_gen_args
 from projects.appworld_ul.scripts.rollout import (
     _is_risky_agent_turn,
     build_agent_turn_check_fn,
@@ -601,3 +620,199 @@ def test_v71_addendum_validate_agent_turn_rewinds_before_sqlite_mutation() -> No
         assert "hidden_truth_summary" not in seen_payloads[0]["state"]
     finally:
         rt.close()
+
+
+def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authoring_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify all 6 v7.2 fixes offline: owner sync, membership PK msg, ISO gt/lt, batch preservation, ProofGate-first + retries, generate defaults."""
+    # Fix 1: expand_world_rows syncs child owner_column with FK parent owner_column (no TRANSITIVE_OWNER_MISMATCH)
+    w_desk = build_deskops_studio_world()
+    parent_tbl = TableIR(
+        name="members",
+        primary_key="member_id",
+        owner_column="owner_email",
+        columns=[
+            ColumnIR(name="member_id", col_type="str"),
+            ColumnIR(name="owner_email", col_type="str"),
+            ColumnIR(name="full_name", col_type="str"),
+        ],
+        seed_rows=[
+            {"member_id": "m-1", "owner_email": w_desk.owner_profile.email, "full_name": "Owner One"},
+            {"member_id": "m-2", "owner_email": "other.person@example.org", "full_name": "Other Two"},
+            {"member_id": "m-3", "owner_email": "third.person@example.org", "full_name": "Third Three"},
+        ],
+    )
+    child_tbl = TableIR(
+        name="loans",
+        primary_key="loan_id",
+        owner_column="owner_email",
+        columns=[
+            ColumnIR(name="loan_id", col_type="str"),
+            ColumnIR(name="member_id", col_type="str", foreign_key="members.member_id"),
+            ColumnIR(name="owner_email", col_type="str"),
+            ColumnIR(name="days", col_type="int"),
+        ],
+        seed_rows=[
+            {"loan_id": "l-1", "member_id": "m-2", "owner_email": w_desk.owner_profile.email, "days": 7},
+            {"loan_id": "l-2", "member_id": "m-1", "owner_email": "other.person@example.org", "days": 10},
+            {"loan_id": "l-3", "member_id": "m-3", "owner_email": w_desk.owner_profile.email, "days": 14},
+        ],
+    )
+    # Fix 2: explicit INVALID_MEMBERSHIP_SPEC message when member_fk == primary_key
+    join_tbl = TableIR(
+        name="loan_links",
+        primary_key="link_id",
+        columns=[
+            ColumnIR(name="link_id", col_type="str"),
+            ColumnIR(name="member_id", col_type="str", foreign_key="members.member_id"),
+            ColumnIR(name="loan_id", col_type="str", foreign_key="loans.loan_id"),
+        ],
+        seed_rows=[
+            {"link_id": "lk-1", "member_id": "m-1", "loan_id": "l-1"},
+            {"link_id": "lk-2", "member_id": "m-2", "loan_id": "l-2"},
+            {"link_id": "lk-3", "member_id": "m-3", "loan_id": "l-3"},
+        ],
+    )
+    app_test = AppIR(
+        name="lib_sync",
+        description="Test owner sync and membership spec.",
+        requires_login=False,
+        tables=[parent_tbl, child_tbl, join_tbl],
+        endpoints=[
+            EndpointIR(name="list_members", kind="list_paginated", table="members", requires_auth=False),
+            EndpointIR(name="list_loans", kind="list_paginated", table="loans", requires_auth=False),
+            EndpointIR(
+                name="add_link",
+                kind="collection_membership",
+                table="loan_links",
+                requires_auth=False,
+                membership_spec=CollectionMembershipSpec(table="loan_links", action="add", container_fk="member_id", member_fk="link_id"),
+            ),
+        ],
+    )
+    w_sync = w_desk.model_copy(update={"apps": [app_test]})
+    expanded = expand_world_rows(w_sync, seed=11, min_rows=8, max_rows=10)
+    rep = validate_world_ir(expanded, min_apps=1, max_apps=5, run_runtime_smoke=False)
+    codes = {i.code for i in rep.issues}
+    assert "TRANSITIVE_OWNER_MISMATCH" not in codes
+    mem_issues = [i for i in rep.issues if i.code == "INVALID_MEMBERSHIP_SPEC"]
+    assert mem_issues and "primary_key" in mem_issues[0].message
+
+    # Fix 3: ISO datetime gt/lt filter comparison in TaskPlanIR compiles & executes cleanly
+    iso_plan = TaskPlanIR(
+        plan_id="iso_gt_check",
+        archetype="W8_readonly_analytical_qa",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Count purchase orders due after 2025-01-01.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "gt": {"due_at": "2025-01-01T00:00:00-04:00"}, "out_var": "after_jan"}),
+            PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "after_jan", "mode": "count", "out_var": "cnt"}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer_var": "cnt"}),
+        ],
+    )
+    iso_base = compile_task_plan(w_desk, iso_plan)
+    assert isinstance(iso_base.verifier.expected_answer, int) and iso_base.verifier.expected_answer >= 1
+
+    # Fix 4: batch_multi_row preserves >1 row in expected_db_diff across apply_perturbations, blocks single-row ops, passes ProofGate
+    w_exp = expand_world_rows(w_desk, seed=7, min_rows=10, max_rows=12)
+    po_tbl = next(t for a in w_exp.apps if a.name == "desk_procure" for t in a.tables if t.name == "purchase_orders")
+    # Ensure at least 2 open POs and at least 1 non-open PO
+    open_rows = [r for r in po_tbl.seed_rows if r["status"] == "open"]
+    assert len(open_rows) >= 2
+    batch_plan = TaskPlanIR(
+        plan_id="batch_cancel_open",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="batch_multi_row",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk=str(open_rows[0]["po_id"]),
+        summary_goal="Cancel all open purchase orders.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "open_pos", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    batch_base = compile_task_plan(w_exp, batch_plan)
+    assert batch_base.target_context["is_batch"] is True
+    assert batch_base.target_context["last_mutate_in_var"] == "open_pos"
+    for bad_op in ("U1_db_entity_collision", "U2_cross_app_partial_ref", "U3_missing_implicit_constraint", "F1_bad_target_api_error", "C2_selective_n_candidates", "CASCADE_user_mistake"):
+        with pytest.raises(PerturbationConflictError):
+            apply_perturbations(batch_base, (bad_op,), seed=3)
+    batch_c1 = apply_perturbations(batch_base, ("C1_conditional_trigger_positive",), seed=3)
+    assert len(batch_c1.verifier.expected_db_diff["desk_procure.purchase_orders"]) == len(open_rows) > 1
+    assert run_proof_gate(batch_c1).passed is True
+
+    # Fix 5: _humanize_omitted_field, meta-talk rejection, ProofGate-first (0 LLM calls on fail), escalating temp + [RETRY CORRECTION], Stage-1 0.78 threshold
+    assert _humanize_omitted_field("verified_amount_cents") == "verified amount"
+    assert _humanize_omitted_field("farebox_audit_mxn") == "farebox audit"
+    assert _humanize_omitted_field("apr_pct") == "apr"
+    assert _humanize_omitted_field("loan_days") == "loan days"
+    assert _humanize_omitted_field("drying_hours") == "drying hours"
+    assert check_prose_clean("Here is my revised prompt based on previous draft.", (), ())
+
+    # ProofGate-first: broken task returns None with 0 LLM calls
+    broken = batch_c1.model_copy(update={"oracle_code_turns": ("```python\nraise RuntimeError('boom')\n```",)})
+    llm_calls = []
+
+    class _SpyClient:
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], ChatResult]:
+            llm_calls.append((messages, kwargs))
+            return {"prompt": "Cancel all open POs cleanly."}, ChatResult(content="{}")
+
+    res_broken, errs_broken = author_and_gate_task(broken, llm_client=_SpyClient())  # type: ignore[arg-type]
+    assert res_broken is None and errs_broken
+    assert len(llm_calls) == 0
+
+    # Escalating temp + [RETRY CORRECTION] system prompt on retry
+    retry_calls: list[tuple[list[dict[str, str]], dict[str, Any]]] = []
+
+    class _RetryClient:
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], ChatResult]:
+            if kwargs.get("stage") == "CALL_B_KNOWLEDGE":
+                return {"items": []}, ChatResult(content="{}")
+            retry_calls.append((messages, kwargs))
+            if len(retry_calls) == 1:
+                return {"prompt": "Cancel all open POs if total >= 500."}, ChatResult(content="{}")
+            return {"prompt": "Cancel all open purchase orders as long as current total is under 500."}, ChatResult(content="{}")
+
+    stats: dict[str, int] = {}
+    res_ok, errs_ok = author_and_gate_task(batch_c1, llm_client=_RetryClient(), stats=stats)  # type: ignore[arg-type]
+    assert res_ok is not None and not errs_ok
+    assert stats.get("call_a_recovered_on_retry") == 1
+    assert retry_calls[0][1]["temperature"] == 0.2
+    assert retry_calls[1][1]["temperature"] == 0.45
+    assert "[RETRY CORRECTION]" in retry_calls[1][0][0]["content"]
+
+    # Stage-1 0.78 calibration for prompt_matches_hidden_trigger & no_self_contradiction
+    class _CalGate(DecisionGate):
+        def __init__(self) -> None:
+            super().__init__(decisions_url="http://mock.local/decisions", model="liquid/d1.3-ultra", api_key="TEST")
+
+        def _post_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "answers": {
+                    "preserves_required_facts": {"noul": 0.90},
+                    "sounds_like_real_human": {"noul": 0.75},
+                    "prompt_matches_hidden_trigger": {"noul": 0.80},
+                    "no_self_contradiction": {"noul": 0.79},
+                },
+                "usage": {"input_tokens": 50, "cost": 0.0},
+            }
+
+    assert _CalGate().validate_turn1("Cancel open POs.", CoarsePromptSpec(task_id="t", world_id="w", archetype="W2_paginated_scan_batch", owner_name="A", goal_action="Cancel open POs.")).passed is True
+
+    # Fix 6: generate.py defaults --tasks-per-world to 6 and _FunnelStats tracks all funnel counters
+    assert parse_gen_args([]).tasks_per_world == 6
+    fnl = _FunnelStats()
+    fnl.inc("worlds_attempted")
+    fnl.inc("fallback_slots_used", 2)
+    snap = fnl.snapshot()
+    assert snap["worlds_attempted"] == 1 and snap["fallback_slots_used"] == 2
+    assert "proof_gate_candidates_skipped" in snap and "call_a_recovered_on_retry" in snap

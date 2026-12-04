@@ -274,7 +274,7 @@ class DecisionGate:
             for i in coarse_prompt.constraint_intents
         )
         active = {k: v for k, v in _STAGE1_QUESTIONS.items() if (k != "confirmation_style_clean" or has_confirm)}
-        style_thrs = {"sounds_like_real_human": 0.72}
+        style_thrs = {"sounds_like_real_human": 0.72, "prompt_matches_hidden_trigger": 0.78, "no_self_contradiction": 0.78}
         state = _build_turn1_state(
             prompt,
             coarse_prompt,

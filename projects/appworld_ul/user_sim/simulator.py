@@ -339,8 +339,14 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 retried = True
                 with self._stats_lock:
                     self.stage2_retries += 1
-                fix_msgs = [*msgs, {"role": "assistant", "content": res.content}, {"role": "user", "content": "Rewrite your JSON reply fixing: " + " | ".join(d_rep.failure_guidance())}]
-                res2 = self._client.complete(fix_msgs, json_mode=True, trace_meta={"task_id": spec.task_id, "question": question, "stage2_retry": True})
+                retry_msgs = [dict(m) for m in msgs]
+                retry_msgs[0]["content"] = (
+                    f"{retry_msgs[0]['content']}\n\n"
+                    "[RETRY REMINDER] Stay strictly in-character as the human user with zero meta-talk about rules or retries. "
+                    f"Fix: {' | '.join(d_rep.failure_guidance())}"
+                )
+                fix_msgs = [*retry_msgs, {"role": "assistant", "content": res.content}, {"role": "user", "content": "Rewrite your JSON reply cleanly in character."}]
+                res2 = self._client.complete(fix_msgs, json_mode=True, temperature=0.45, trace_meta={"task_id": spec.task_id, "question": question, "stage2_retry": True})
                 resp = self._apply_guardrails(res2.content, question=question, spec=spec, already_elicited=already_elicited, history=history)
             if self._trace_path is not None:
                 append_trace_jsonl(self._trace_path, {"stage": "USERSIM_STAGE2_GATE", "task_id": spec.task_id, "passed": d_rep.passed, "retried": retried, "failed_checks": list(d_rep.failed_checks), "checks": {k: {"p_true": c.probability_true, "passed": c.passed} for k, c in d_rep.checks.items()}, "cost_usd": d_rep.cost_usd})

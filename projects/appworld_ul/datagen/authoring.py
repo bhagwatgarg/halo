@@ -18,12 +18,14 @@ from projects.appworld_ul.datagen.personas import (
     format_relative_datetime,
     is_iso_datetime_literal,
 )
+from projects.appworld_ul.datagen.perturb import humanize_omitted_field as _humanize_omitted_field
 from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.llm.decision import DecisionGate
 
 _RAW_ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?\b")
 _COMPARATOR_RE = re.compile(r"(?:>=|<=|!=|==)")
 _EM_DASH_RE = re.compile(r"[—–]")
+_META_TALK_RE = re.compile(r"\b(?:previous draft|fix_guidance|revised prompt|retry correction)\b", re.IGNORECASE)
 _WORD_TOK_RE = re.compile(r"[a-z0-9]+")
 _ID_OR_NUM_RE = re.compile(
     r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b|"
@@ -147,6 +149,7 @@ def author_turn1_prompt(
     *,
     fix_guidance: Sequence[str] = (),
     previous_draft: str | None = None,
+    temperature: float | None = None,
 ) -> str:
     """Call A: generate a natural, persona-aligned Turn-1 message strictly blind to hidden ``K``."""
     pctx = persona.persona_context_dict() if persona is not None else dict(coarse.persona_context or {})
@@ -161,7 +164,7 @@ def author_turn1_prompt(
         "target_surface_terms": list(coarse.target_surface_terms),
         "required_tokens": list(coarse.required_verbatim_tokens),
         "visible_writes": writes,
-        "omitted_write_fields": [f.replace("_", " ") for f in coarse.omitted_write_fields],
+        "omitted_write_fields": [_humanize_omitted_field(f) for f in coarse.omitted_write_fields],
         "stated_wrong_claims": blind_claims,
         "has_confirmation_gate": coarse.confirmation_mode != "none",
         "batch_scope_mode": coarse.batch_scope_mode,
@@ -174,11 +177,23 @@ def author_turn1_prompt(
         **({"previous_draft": previous_draft} if previous_draft else {}),
         **({"fix_guidance": list(fix_guidance)} if fix_guidance else {}),
     }
+    call_sys_prompt = _CALL_A_SYSTEM_PROMPT
+    if fix_guidance or previous_draft:
+        issues_txt = "\n".join(f"- {g}" for g in fix_guidance) if fix_guidance else "- Fix the draft to satisfy all constraints naturally."
+        call_sys_prompt = (
+            f"{_CALL_A_SYSTEM_PROMPT}\n\n"
+            "[RETRY CORRECTION]\n"
+            "Your previous Turn-1 draft failed review with these exact issues:\n"
+            f"{issues_txt}\n"
+            'Rewrite previous_draft cleanly to fix every listed issue. Output ONLY the corrected natural human message JSON {"prompt": "..."} '
+            "with ZERO mention of rules, retries, or previous drafts."
+        )
     parsed, _ = client.complete_json(
         [
-            {"role": "system", "content": _CALL_A_SYSTEM_PROMPT},
+            {"role": "system", "content": call_sys_prompt},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
+        temperature=temperature,
         stage="CALL_A_PROMPT",
         trace_meta={"task_id": coarse.task_id},
     )
@@ -292,6 +307,8 @@ def check_prose_clean(prompt: str, k_items: Sequence[KnowledgePairSpec], forbidd
             errs.append(f"Em/en dash present: {txt[:120]!r}")
         if "(missing:" in txt.lower() or "<FILL" in txt or contains_purpose_leak(txt):
             errs.append(f"Placeholder/leak marker present: {txt[:120]!r}")
+    if _META_TALK_RE.search(prompt):
+        errs.append(f"Retry meta-talk marker present in Turn-1 prompt: {prompt[:120]!r}")
     p_low = prompt.lower()
     for tok in forbidden_leaks:
         if tok and re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok.lower())}(?![A-Za-z0-9_])", p_low):
@@ -306,8 +323,8 @@ def check_prose_clean(prompt: str, k_items: Sequence[KnowledgePairSpec], forbidd
     return errs
 
 
-def run_deterministic_gate(task: CompiledTaskSpec) -> list[str]:
-    """Gate 1: run mechanical Python checks (prose cleanliness, DB evidence, dev-overlap, and 4-sandbox ProofGate)."""
+def run_prompt_gate(task: CompiledTaskSpec) -> list[str]:
+    """Fast mechanical prompt-only Gate 1 (prose cleanliness, meta-talk, DB evidence, dev overlap — no ProofGate)."""
     failures = list(check_prose_clean(task.prompt, [*task.k_allowed, *task.k_prohibited], task.forbidden_leak_tokens))
     db_blob = json.dumps([t.seed_rows for a in task.world_ir.apps for t in a.tables]).lower()
     plan_blob = f"{task.prompt}\n{task.task_plan_ir.model_dump_json()}".lower()
@@ -316,6 +333,12 @@ def run_deterministic_gate(task: CompiledTaskSpec) -> list[str]:
             tl = ev_tok.lower().strip()
             if tl and tl not in db_blob and tl not in plan_blob and tl not in kp.answer.lower():
                 failures.append(f"Missing required_evidence_token {ev_tok!r} from SQLite/plan state.")
+    return failures
+
+
+def run_deterministic_gate(task: CompiledTaskSpec) -> list[str]:
+    """Gate 1: run mechanical Python checks (prose cleanliness, DB evidence, dev-overlap, and 4-sandbox ProofGate)."""
+    failures = run_prompt_gate(task)
     pg = run_proof_gate(task)
     if not pg.passed:
         failures.extend(pg.failures)
@@ -328,27 +351,39 @@ def author_and_gate_task(
     llm_client: ChatClient | None,
     persona: PersonaProfile | None = None,
     decision_gate: DecisionGate | None = None,
+    stats: dict[str, int] | None = None,
 ) -> tuple[CompiledTaskSpec | None, list[str]]:
-    """Run Call A + Call B, Gate 1 + Gate 2, with up to 2 clean Turn-1 regenerations on fail."""
+    """Run $0 ProofGate first, then Call B + Call A with up to 3 escalating retries and Stage-1 DecisionGate."""
+    pg0 = run_proof_gate(task)
+    if not pg0.passed:
+        return None, list(pg0.failures)
+
     backstory = task.world_ir.persona_card.backstory if task.world_ir and task.world_ir.persona_card else ""
     pctx = persona.persona_context_dict(backstory=backstory) if persona is not None else dict(task.coarse_prompt.persona_context or {})
     cur = author_hidden_knowledge(task, llm_client, persona)
+    if llm_client is not None and (task.k_allowed or task.k_prohibited):
+        pg_b = run_proof_gate(cur)
+        if not pg_b.passed:
+            cur = cur.model_copy(update={"k_allowed": task.k_allowed, "k_prohibited": task.k_prohibited})
+
     expected_checks = list((cur.perturbation.params or {}).get("expected_checks") or ())
     fix_hints: list[str] = []
     prev_draft: str | None = None
+    retry_temps = (0.2, 0.45, 0.65, 0.75)
 
-    for attempt in range(3):
+    for attempt in range(4):
         prompt = author_turn1_prompt(
             cur.coarse_prompt,
             llm_client,
             persona,
             fix_guidance=fix_hints,
             previous_draft=prev_draft,
+            temperature=retry_temps[min(attempt, len(retry_temps) - 1)],
         )
         cand = cur.model_copy(update={"prompt": prompt})
-        gate1_errs = run_deterministic_gate(cand)
+        gate1_errs = run_prompt_gate(cand)
         if gate1_errs:
-            if attempt < 2:
+            if attempt < 3:
                 prev_draft = prompt
                 fix_hints = gate1_errs[:4]
                 continue
@@ -363,7 +398,7 @@ def author_and_gate_task(
                 expected_checks=expected_checks,
             )
             if not d_rep.passed:
-                if attempt < 2:
+                if attempt < 3:
                     prev_draft = prompt
                     fix_hints = d_rep.failure_guidance()
                     continue
@@ -376,5 +411,7 @@ def author_and_gate_task(
                 cand = cand.model_copy(
                     update={"coarse_prompt": cand.coarse_prompt.model_copy(update={"persona_context": new_pctx})}
                 )
+        if attempt > 0 and stats is not None:
+            stats["call_a_recovered_on_retry"] = stats.get("call_a_recovered_on_retry", 0) + 1
         return cand, []
     return None, ["Authoring exhausted."]

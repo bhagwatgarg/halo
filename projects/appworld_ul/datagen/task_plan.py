@@ -59,8 +59,10 @@ _PLAN_SYSTEM_PROMPT = (
     "7. For multi_app_write, emit 2 mutate steps across 2 distinct apps/tables with non-empty diffs.\n"
     "8. For batch_multi_row, multi_app_write, or W6_container_lifecycle, prefer derived create/blob_store/collection_membership batch transforms "
     "using row_arg_map and aggregate(mode='group_argmax', return_rows=True) to feed per-group winning rows into downstream mutate steps.\n"
-    "9. For W7_prose_extraction_action, ALWAYS scan a table with prose_embedded_fields, run parse_prose, and pass an extracted field into mutate (changing a field to a NEW value; set target_pk to an actual row PK value, not a column name). "
-    "Example: scan_all(out_var:'notes') -> parse_prose(in_var:'notes',out_var:'parsed',prose_column:'body',patterns:{'new_val':'pattern'}) -> filter(in_var:'parsed',out_var:'picked',where:{pk:'ROW_1'}) -> mutate(in_var:'picked',row_arg_map:{pk:pk,'target_col':'new_val'},static_args:{}) -> complete(answer:null)."
+    "9. For W7_prose_extraction_action, ALWAYS scan a table with prose_embedded_fields, run parse_prose, and pass an extracted field into mutate (set target_pk to an actual row PK value, not a column name). "
+    "IMPORTANT: seed_rows['body'] ALREADY embeds that row's existing prose_embedded_field value, so NEVER write an extracted prose_embedded_field back into the SAME column on the SAME row (that produces a 0-byte no-op!). "
+    "Instead, write the extracted value to a DIFFERENT writable column or a DIFFERENT target row/table, OR include an additional real change in static_args so the DB diff is always non-empty. "
+    "Example: scan_all(out_var:'notes') -> parse_prose(in_var:'notes',out_var:'parsed',prose_column:'body',patterns:{'ref_code':'([A-Z]+-\\d+)'}) -> filter(in_var:'parsed',out_var:'picked',where:{pk:'ROW_1'}) -> mutate(in_var:'picked',row_arg_map:{pk:pk,'other_writable_col':'ref_code'},static_args:{}) -> complete(answer:null)."
 )
 
 
@@ -144,6 +146,20 @@ def _repl_preamble(world_ir: WorldIR, apps_to_login: list[str]) -> str:
         "            if best is not None: return best[1]",
         "    raise StopIteration('No matching record in answer: ' + t)",
         "def _pick_row_from_answer(rows, pk_col, txt): return _pick_row_from_cols(rows, (pk_col,), txt)",
+        "def _cmp_ordered(a, b):",
+        "    sa, sb = str(a).strip(), str(b).strip()",
+        "    if (len(sa) >= 10 and sa[4:5] == '-' and sa[7:8] == '-') or (len(sb) >= 10 and sb[4:5] == '-' and sb[7:8] == '-'):",
+        "        da, db = datetime.datetime.fromisoformat(sa), datetime.datetime.fromisoformat(sb)",
+        "        if da.tzinfo and not db.tzinfo: db = db.replace(tzinfo=da.tzinfo)",
+        "        elif db.tzinfo and not da.tzinfo: da = da.replace(tzinfo=db.tzinfo)",
+        "        return da, db",
+        "    return float(a), float(b)",
+        "def _coerce_num(val, typ):",
+        "    if isinstance(val, str):",
+        "        s = val.strip().replace(',', '')",
+        "        try: return typ(float(s)) if typ is int else typ(s)",
+        "        except ValueError: return val",
+        "    return val",
         "vars_ = {}",
     ])
     return "\n".join(lines)
@@ -172,7 +188,7 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
             lines.append(f"_src = [r for r in _src if all(str(v).lower() in str(r.get(k, '')).lower() for k, v in {p['contains']!r}.items())]")
         for ck, sym in (("gt", ">"), ("lt", "<"), ("gte", ">="), ("lte", "<=")):
             if p.get(ck):
-                lines.append(f"_src = [r for r in _src if all(float(r[k]) {sym} float(v) for k, v in {p[ck]!r}.items())]")
+                lines.append(f"_src = [r for r in _src if all(r.get(k) is not None and _cmp_ordered(r[k], v)[0] {sym} _cmp_ordered(r[k], v)[1] for k, v in {p[ck]!r}.items())]")
         if p.get("after_now_col") or p.get("before_now_col"):
             lines.extend([
                 "now_utc = datetime.datetime.now(datetime.timezone.utc)",
@@ -232,11 +248,16 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
             lines.extend([f"    _m = _re.search({str(pat)!r}, _txt)", f"    if _m: _nr[{fn!r}] = _m.group(1) if _m.lastindex else _m.group(0)"])
         return [*lines, "    _parsed.append(_nr)", f"vars_[{out_v!r}] = _parsed"]
     if op == "mutate":
-        _find_ep(world_ir, step.app, step.endpoint)
+        ep = _find_ep(world_ir, step.app, step.endpoint)
+        tbl = next((t for a in world_ir.apps if a.name == step.app for t in a.tables if t.name == ep.table), None)
+        col_types = {c.name: c.col_type for c in tbl.columns} if tbl else {}
         sa, rm, vm = dict(p.get("static_args", {})), dict(p.get("row_arg_map", {})), dict(p.get("var_arg_map", {}))
         if iv := p.get("in_var"):
             lines = ["_m_out = []", f"for _r in vars_[{iv!r}]:", f"    _kw = {{**_ak({step.app!r}), **{sa!r}}}"]
-            lines.extend(f"    _kw[{ea!r}] = _r[{rc!r}]" for ea, rc in rm.items())
+            for ea, rc in rm.items():
+                ct = col_types.get(ea)
+                val_expr = f"_coerce_num(_r[{rc!r}], int)" if ct == "int" else (f"_coerce_num(_r[{rc!r}], float)" if ct == "float" else f"_r[{rc!r}]")
+                lines.append(f"    _kw[{ea!r}] = {val_expr}")
             lines.extend(f"    _kw[{ea!r}] = vars_[{ve!r}]" for ea, ve in vm.items())
             return [*lines, f"    _m_out.append(_unwrap_obj(apis.{step.app}.{step.endpoint}(**_kw)))", f"vars_[{out_v!r}] = _m_out"]
         lines = [f"_kw = {{**_ak({step.app!r}), **{sa!r}}}"]
@@ -526,6 +547,9 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         "target_row": t_rows[0] if t_rows else {}, "target_rows": t_rows, "read_ep": read_ep, "mutate_ep": mutate_ep,
         "static_args": dict(mut_steps[-1].params.get("static_args", {})) if mut_steps else {},
         "row_arg_map": dict(mut_steps[-1].params.get("row_arg_map", {})) if mut_steps else {},
+        "last_mutate_in_var": str(mut_steps[-1].params.get("in_var") or "") if mut_steps else "",
+        "last_mutate_step_op": mut_steps[-1].op if mut_steps else "",
+        "last_mutate_params": dict(mut_steps[-1].params) if mut_steps else {},
         "is_readonly": is_readonly, "is_batch": len(t_rows) > 1 or plan.complexity_tier == "batch_multi_row",
         "preamble": preamble, "pre_mutate_lines": pre_m, "earlier_mutate_lines": earlier_m, "post_mutate_lines": post_m,
         "bound_secondary_pairs": bound_pairs, "var_rows": var_rows,
@@ -599,9 +623,24 @@ def sample_plan_specs(world_ir: WorldIR, count: int, seed: int, *, exclude_apps:
 def generate_task_plan(client: ChatClient, world_ir: WorldIR, *, archetype: WorkflowArchetype, complexity_tier: ComplexityTier = "single_write", seed: int = 0, exclude_apps: Sequence[str] = (), max_attempts: int = 3) -> BaseCompiledTask:
     """Generate and compile a verified ``BaseCompiledTask`` via ``ChatClient`` with repair retries."""
     summary, last_err = _summarize_world(world_ir, exclude_apps=exclude_apps), ""
+    retry_temps = (0.2, 0.45, 0.65)
     for attempt in range(max_attempts):
         payload = {"world_summary": summary, "plan_id": f"{archetype[:2].lower()}_{complexity_tier}_{seed}_{attempt}", "archetype": archetype, "complexity_tier": complexity_tier, **({"previous_error": last_err} if last_err else {})}
-        raw, _ = client.complete_json([{"role": "system", "content": _PLAN_SYSTEM_PROMPT}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}], stage="TASK_PLAN", trace_meta={"world_id": world_ir.world_id, "archetype": archetype, "attempt": attempt + 1})
+        call_sys = _PLAN_SYSTEM_PROMPT
+        if last_err:
+            call_sys = (
+                f"{_PLAN_SYSTEM_PROMPT}\n\n"
+                "[RETRY CORRECTION]\n"
+                f"Your previous TaskPlanIR failed compilation with: {last_err}\n"
+                "Fix the failing step/filter/mutation pattern directly (avoid no-op writes, ensure non-empty filter results, "
+                "use valid endpoint/column names) and output one valid TaskPlanIR JSON object."
+            )
+        raw, _ = client.complete_json(
+            [{"role": "system", "content": call_sys}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            temperature=retry_temps[min(attempt, len(retry_temps) - 1)],
+            stage="TASK_PLAN",
+            trace_meta={"world_id": world_ir.world_id, "archetype": archetype, "attempt": attempt + 1},
+        )
         try:
             return compile_task_plan(world_ir, TaskPlanIR.model_validate(raw))
         except (ValidationError, WorkflowCompileError, KeyError, TypeError, ValueError) as exc:
