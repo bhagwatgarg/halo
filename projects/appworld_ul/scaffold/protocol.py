@@ -21,7 +21,7 @@ Your workspace exposes an `apis` object with these methods and modules:
    - `apis.api_docs.show_api_descriptions(app_name="<app>")` -> list of endpoints in `<app>`.
    - `apis.api_docs.show_api_doc(app_name="<app>", api_name="<fn>")` -> full schema, parameters, HTTP method, and response format.
 2. Application calls:
-   - `apis.<app>.<fn>(...)` -> authenticate (if needed), read, paginate, or mutate application state.
+   - `apis.<app>.<fn>(...)` -> authenticate (if needed), read, paginate, or mutate application state. All `apis.<app>.<fn>(...)` calls require keyword arguments (never positional args); inspect `apis.api_docs.show_api_doc(app_name="<app>", api_name="<fn>")` before calling an endpoint to verify exact auth parameter names (e.g., `access_token` vs `accessToken`) and response shapes first.
 3. User & task supervision:
    - `apis.supervisor.show_profile()` -> returns user profile details.
    - `apis.supervisor.show_account_passwords()` -> returns app account credentials when an application requires authentication.
