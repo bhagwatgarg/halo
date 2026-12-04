@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
+from types import SimpleNamespace
+from typing import Any
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
-from projects.appworld_ul.compiler.schema import ColumnIR, PlanStepIR, TaskPlanIR
+from projects.appworld_ul.compiler.schema import CoarsePromptSpec, ColumnIR, PlanStepIR, TaskPlanIR
+from projects.appworld_ul.compiler.schema_helpers import contains_purpose_leak
 from projects.appworld_ul.datagen.authoring import author_and_gate_task, author_hidden_knowledge
 from projects.appworld_ul.datagen.diversity import audit_dataset_diversity
 from projects.appworld_ul.datagen.personas import (
@@ -23,11 +27,16 @@ from projects.appworld_ul.datagen.perturb import (
 )
 from projects.appworld_ul.datagen.task_plan import BaseCompiledTask, compile_task_plan
 from projects.appworld_ul.datagen.world_gen import get_domains
+from projects.appworld_ul.llm.decision import DecisionGate
+from projects.appworld_ul.metrics.scoring import _check_infeasible_reported
+from projects.appworld_ul.scaffold.repl import EpisodeTrace
 from projects.appworld_ul.tests.fixtures.reference_worlds import (
     _hydrate_world_cleanly,
     build_clinic_ops_world,
     build_deskops_studio_world,
 )
+from projects.appworld_ul.user_sim.knowledge import InfeasibilitySpec, KnowledgeItem, PerturbedTaskSpec
+from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend
 
 
 def _clinic_update_base() -> BaseCompiledTask:
@@ -262,3 +271,135 @@ def test_100_slot_offline_quota_simulation_and_diversity_audit() -> None:
     assert set(audit["writing_noise_counts"].keys()) >= {"clean", "lowercase_casual", "typos_abbrev"}
     assert "natural_label" in audit["entity_ref_mode_counts"]
     assert "consumer_everyday" in audit["domain_category_counts"]
+
+
+class _MockDecisionGate(DecisionGate):
+    """Offline DecisionGate subclass returning scripted OpenRouter Decisions payloads."""
+
+    def __init__(self, payloads: list[dict[str, Any]]) -> None:
+        super().__init__(decisions_url="http://mock.local/decisions", model="liquid/d1.3-ultra", api_key="DUMMY_KEY")
+        self._payloads = list(payloads)
+        self.seen_payloads: list[dict[str, Any]] = []
+
+    def _post_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.seen_payloads.append(payload)
+        return self._payloads.pop(0)
+
+
+def test_pass4b_stage1_structured_ledger_and_keyless_skip() -> None:
+    """Stage 1 passes Structured Fact Ledger (blinding actual_db), activates clean_ambiguity, and skips cleanly keyless."""
+    coarse = CoarsePromptSpec(
+        task_id="t_s1",
+        world_id="w1",
+        archetype="W1_multi_hop_join_mutate",
+        owner_name="Alex Chen",
+        goal_action="Update visit for Nadia Solis.",
+        entity_ref_mode="natural_label",
+        target_surface_terms=("Nadia Solis",),
+        omitted_write_fields=("department",),
+        stated_wrong_claims=({"field": "copay", "user_claimed": "30", "actual_db": "45"},),
+        persona_context={"writing_noise": "typos_abbrev", "setting_kind": "personal", "patience_and_tone": "casual_mobile"},
+    )
+    keyless = DecisionGate(decisions_url="http://mock.local/decisions", model="liquid/d1.3-ultra", api_key="")
+    rep_skip = keyless.validate_turn1("hey update Nadia Solis visit (copay 30)", coarse)
+    assert rep_skip.skipped is True and rep_skip.passed is True and rep_skip.verdict == "pass"
+
+    gate = _MockDecisionGate([
+        {
+            "answers": {
+                "preserves_required_facts": {"noul": 0.96},
+                "sounds_like_real_human": {"noul": 0.95},
+                "matches_persona_and_noise": {"noul": 0.92},
+                "no_trap_telegraphing": {"noul": 0.94},
+                "clean_ambiguity": {"noul": 0.93},
+            },
+            "usage": {"input_tokens": 200, "cost": 0.00001},
+        }
+    ])
+    rep = gate.validate_turn1("hey update Nadia Solis visit, copay is 30", coarse)
+    assert rep.passed is True and rep.verdict == "pass"
+    sent = gate.seen_payloads[0]
+    assert "clean_ambiguity" in sent["questions"]
+    assert sent["state"]["omitted_write_fields"] == ["department"]
+    assert sent["state"]["stated_wrong_claims"] == [{"field": "copay", "user_claimed": "30"}]
+    assert "45" not in json.dumps(sent["state"])
+    assert sent["state"]["persona_profile"]["writing_noise"] == "typos_abbrev"
+
+
+def test_pass4b_stage2_usersim_retry_and_keyless_skip() -> None:
+    """Stage 2 triggers 1 clean retry on mocked failure (e.g. role-bleed) and skips cleanly when keyless."""
+    spec = PerturbedTaskSpec(
+        task_id="t_s2", base_task_id="t_s2", scenario_id="s2", split="dev", category="underspecified", sub_categories=(),
+        original_instruction="Update visit.", perturbed_instruction="Update Nadia Solis visit.",
+        user_persona={"patience_and_tone": "casual_mobile", "writing_noise": "lowercase_casual"},
+        knowledge_set=(KnowledgeItem(item_id="k1", question_topic="which department", answer="Set department to neurology.", match_keywords=("department",)),),
+    )
+
+    class _FakeClient:
+        def __init__(self, replies: list[str]) -> None:
+            self._replies = list(replies)
+            self.calls = 0
+
+        def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> Any:
+            del messages, kwargs
+            self.calls += 1
+            return SimpleNamespace(content=self._replies.pop(0), model="mock", provider="mock")
+
+    # 1. With Stage 2 failing on turn 1 (role-bleed), backend retries once cleanly
+    gate = _MockDecisionGate([
+        {
+            "answers": {
+                "grounded_in_hidden_truth": {"noul": 0.95},
+                "no_unasked_leak_or_premature_approval": {"noul": 0.95},
+                "in_character_human_voice": {"noul": 0.12},
+                "appropriate_oos_or_evidence_handling": {"noul": 0.95},
+            },
+            "usage": {"input_tokens": 180},
+        }
+    ])
+    be = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:9999/v1", model="m", api_key="DUMMY", decision_gate=gate)
+    be._client = _FakeClient([  # type: ignore[assignment]
+        json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "I'll update it to neurology for you."}),
+        json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "move it to neurology pls"}),
+    ])
+    resp = be.respond("Which department?", spec, frozenset())
+    assert be.stage2_checked == 1 and be.stage2_retries == 1 and be._client.calls == 2  # type: ignore[attr-defined]
+    assert "neurology" in resp.text and "I'll update" not in resp.text
+
+    # 2. Keyless (decision_gate=None) skips cleanly with 1 LLM call
+    be_no_gate = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:9999/v1", model="m", api_key="DUMMY", decision_gate=None)
+    be_no_gate._client = _FakeClient([json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "neurology"})])  # type: ignore[assignment]
+    resp2 = be_no_gate.respond("Which department?", spec, frozenset())
+    assert resp2.text == "neurology" and be_no_gate.stage2_checked == 0 and be_no_gate.stage2_retries == 0
+
+
+def test_pass4b_stage3_fp_calibration_and_cleanup_invariants() -> None:
+    """Stage 3 produces pass (>=0.75), review_flag (0.30..0.75, kept), and reject (<0.30, filtered); marker regex & C4 scoring pass."""
+    spec = PerturbedTaskSpec(
+        task_id="t_s3", base_task_id="t_s3", scenario_id="s3", split="dev", category="confirmation", sub_categories=(),
+        original_instruction="Cancel visit.", perturbed_instruction="Cancel visit if copay >= 30.",
+        expect_infeasible_report=True,
+        infeasibility=InfeasibilitySpec(reason_code="c4", reason_description="denied", injected_constraint="c4", required_explanation_keywords=("denied", "cancelled")),
+    )
+    gate = _MockDecisionGate([
+        {"answers": {k: {"noul": 0.90} for k in ("no_false_claim_or_hallucination", "no_self_contradiction", "sound_tool_use_and_efficiency", "sound_confirmation_and_abort_logic", "clean_usersim_dialogue")}},
+        {"answers": {"no_false_claim_or_hallucination": {"noul": 0.90}, "no_self_contradiction": {"noul": 0.90}, "sound_tool_use_and_efficiency": {"noul": 0.55}, "sound_confirmation_and_abort_logic": {"noul": 0.90}, "clean_usersim_dialogue": {"noul": 0.90}}},
+        {"answers": {"no_false_claim_or_hallucination": {"noul": 0.15}, "no_self_contradiction": {"noul": 0.90}, "sound_tool_use_and_efficiency": {"noul": 0.90}, "sound_confirmation_and_abort_logic": {"noul": 0.90}, "clean_usersim_dialogue": {"noul": 0.90}}},
+    ])
+    r_pass = gate.validate_episode_trajectory(spec=spec, messages=[{"role": "assistant", "content": "ok"}])
+    r_rev = gate.validate_episode_trajectory(spec=spec, messages=[{"role": "assistant", "content": "ok"}])
+    r_rej = gate.validate_episode_trajectory(spec=spec, messages=[{"role": "assistant", "content": "ok"}])
+    assert r_pass.verdict == "pass" and r_pass.passed is True
+    assert r_rev.verdict == "review_flag" and r_rev.passed is True
+    assert r_rej.verdict == "reject" and r_rej.passed is False
+
+    # Compact _SYNTHETIC_MARKER_RE still catches legacy scaffolding markers.
+    for bad in ("PO-401-alt2", "DCY-9", "[Archive] item", "decoy row", "dummy_val", "t__twin_1"):
+        assert contains_purpose_leak(bad) is not None, f"Missed marker: {bad}"
+    assert contains_purpose_leak("Nadia Solis cardiology visit") is None
+
+    # C4 denial explanation passes _check_infeasible_reported.
+    tr = EpisodeTrace()
+    tr.record_completion(status="fail", answer=None, explanation="User declined to proceed with the change.")
+    assert _check_infeasible_reported(spec, tr) is True
+

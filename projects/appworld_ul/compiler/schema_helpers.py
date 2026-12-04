@@ -268,20 +268,10 @@ PERSON_TABLE_WORDS: frozenset[str] = frozenset(
     "owner owners agent agents advisor advisors".split()
 )
 
-PURPOSE_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("-alt<N>", re.compile(r"-alt\d+\b", re.IGNORECASE)),
-    ("DCY-<N>", re.compile(r"\bDCY-\d+\b", re.IGNORECASE)),
-    ("[Archive]", re.compile(r"\[Archive\]", re.IGNORECASE)),
-    ("Secondary Control", re.compile(r"\bsecondary\s+control\b", re.IGNORECASE)),
-    ("Priority Batch", re.compile(r"\bpriority\s+batch\b", re.IGNORECASE)),
-    ("Standard Archive", re.compile(r"\bstandard\s+archive\b", re.IGNORECASE)),
-    ("bulk_auto_", re.compile(r"bulk_auto_", re.IGNORECASE)),
-    ("auto-generated", re.compile(r"\bauto[-_\s]generated\b", re.IGNORECASE)),
-    ("decoy", re.compile(r"(?<![A-Za-z])decoy(?![A-Za-z])", re.IGNORECASE)),
-    ("dummy_", re.compile(r"(?<![A-Za-z])dummy_", re.IGNORECASE)),
-    ("fake_target", re.compile(r"fake_target", re.IGNORECASE)),
-    ("pert_", re.compile(r"(?<![A-Za-z])pert_", re.IGNORECASE)),
-    ("__twin_", re.compile(r"__twin_", re.IGNORECASE)),
+_SYNTHETIC_MARKER_RE = re.compile(
+    r"-alt\d+\b|\bDCY-\d+\b|\[Archive\]|\b(?:secondary\s+control|priority\s+batch|standard\s+archive|auto[-_\s]generated)\b|"
+    r"bulk_auto_|(?<![A-Za-z])(?:decoy(?![A-Za-z])|dummy_|pert_)|fake_target|__twin_",
+    re.IGNORECASE,
 )
 
 
@@ -307,14 +297,11 @@ def is_person_label_col(col_name: str, table_name: str = "") -> bool:
 
 
 def contains_purpose_leak(text: Any) -> str | None:
-    """Return the matched purpose-leak pattern label if ``text`` leaks synthetic scaffolding, else None."""
+    """Return the matched synthetic scaffolding marker if present in ``text``, else None."""
     if text is None:
         return None
-    val_s = str(text)
-    for label, pat in PURPOSE_LEAK_PATTERNS:
-        if pat.search(val_s):
-            return label
-    return None
+    m = _SYNTHETIC_MARKER_RE.search(str(text))
+    return m.group(0) if m else None
 
 
 def generate_native_sibling_pk(tbl: TableIR, existing_pks: set[Any], seed: int) -> Any:

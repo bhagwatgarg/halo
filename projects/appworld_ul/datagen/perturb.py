@@ -411,7 +411,7 @@ def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool, deny: bool = False) -> None:
         ctx.expect_zero_mut = ctx.expect_infeasible = True
         ctx.infeasible_kws.extend(("denied", "declined", "cancelled", "cancel", "did not proceed", "abort"))
         cid = f"{ctx.tid}__c4"
-        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Confirm executing on {ctx.primary_pk} where {cw} is {vs}?", answer="No, that's way too high, leave it alone and don't change anything.", required_evidence_tokens=(ctx.primary_pk, vs), match_keywords=("confirm", "approve", "proceed", ctx.primary_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="deny"))
+        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Confirm executing on {ctx.primary_pk} where {cw} is {vs}?", answer="No, leave it alone and don't change anything.", required_evidence_tokens=(ctx.primary_pk, vs), match_keywords=("confirm", "approve", "proceed", ctx.primary_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="deny"))
         ctx.order_main.append(cid)
         ctx.oracle_filters.append(f"apis.supervisor.ask_user('Please confirm proceeding on {ctx.primary_pk} ({cw}={vs})?')")
     elif positive:
@@ -667,8 +667,9 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     req_order = (*ctx.order_pre, *ctx.order_main, *([f"{p_app}.{ctx.mutate_ep}"] if (ctx.mutate_ep and not ctx.expect_infeasible and not ctx.is_readonly) else []), "supervisor.complete_task")
     cat = _derive_category(ops)
     leak_low = {t.lower() for t in ctx.leak_tokens if t}
-    strip_pk_tok = ctx.entity_ref_mode == "natural_label"
+    strip_pk_tok = ctx.entity_ref_mode == "natural_label" or ctx.batch_scope_mode == "unspecified_recent"
     req_toks = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.required_verbatim_tokens, *ctx.req_tokens] if t.lower() not in leak_low and not (strip_pk_tok and t.lower() == primary_pk.lower())))
+    clean_surf = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms] if t.lower() not in leak_low and not (strip_pk_tok and t.lower() == primary_pk.lower())))
     needs_clean_goal = (
         ctx.batch_scope_mode == "unspecified_recent"
         or ctx.entity_ref_mode in ("ambiguous_label", "partial_clue", "wrong_id")
@@ -681,7 +682,7 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
         update={
             "task_id": tid,
             "goal_action": final_goal,
-            "target_surface_terms": tuple(dict.fromkeys([*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms])),
+            "target_surface_terms": clean_surf,
             "required_verbatim_tokens": req_toks,
             "required_write_literals": tuple(ctx.required_write_literals),
             "constraint_intents": list(ctx.intents),

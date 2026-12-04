@@ -618,9 +618,9 @@ def test_pass3_rc4_rc5_personas_and_api_docs_no_dup_pk() -> None:
     # Markdown stripped:
     r_md = be._apply_guardrails(json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "Use **PO-101** `now`."}), question="Which?", spec=spec, already_elicited=frozenset(), history=())
     assert "**" not in r_md.text and "`" not in r_md.text and "PO-101" in r_md.text
-    # Role-bleed guarded on OOS -> persona-keyed casual_mobile deflection; calm_clear returns OUT_OF_SCOPE_RESPONSE:
-    r_bleed = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": "I don't have direct access to that system."}), question="Weather?", spec=spec, already_elicited=frozenset(), history=())
-    assert r_bleed.out_of_scope is True and "direct access" not in r_bleed.text.lower() and "no idea" in r_bleed.text.lower()
+    # Empty OOS response falls back to persona-keyed casual_mobile deflection; calm_clear returns OUT_OF_SCOPE_RESPONSE:
+    r_oos = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}), question="Weather?", spec=spec, already_elicited=frozenset(), history=())
+    assert r_oos.out_of_scope is True and "no idea" in r_oos.text.lower()
     calm_spec = PerturbedTaskSpec(task_id="t_c", base_task_id="t_c", scenario_id="s_c", split="dev", category="normal", sub_categories=(), original_instruction="Hi", perturbed_instruction="Hi", user_persona={"patience_and_tone": "calm_clear"})
     r_calm = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}), question="Weather?", spec=calm_spec, already_elicited=frozenset(), history=())
     assert r_calm.text == OUT_OF_SCOPE_RESPONSE

@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from projects.appworld_ul.compiler.providers import CallBudgetTracker
-from projects.appworld_ul.llm.client import ChatClient, extract_json_dict
+from projects.appworld_ul.llm.client import ChatClient, append_trace_jsonl, extract_json_dict
+from projects.appworld_ul.llm.decision import DecisionGate
 from projects.appworld_ul.user_sim.knowledge import (
     ConfirmationRule,
     ElicitationTracker,
@@ -27,7 +28,6 @@ from projects.appworld_ul.user_sim.stub import (
     StubUserSimulatorBackend,
     UserSimResponse,
     UserSimulatorBackend,
-    _tokenize,
 )
 
 __all__ = [
@@ -44,16 +44,7 @@ __all__ = [
     "create_user_simulator_backend",
 ]
 
-_PREMATURE_APPROVE_RE = re.compile(
-    r"\b(?:yes,?\s+(?:i\s+)?confirm|i\s+confirm|you(?:'re|\s+are)\s+approved|go\s+ahead\b|"
-    r"yes,?\s+(?:please\s+)?(?:do|update|delete|cancel|send|file|reschedule|proceed|go\s+ahead|confirm)\b|sounds\s+good)\b",
-    re.IGNORECASE,
-)
-_ROLE_BLEED_RE = re.compile(
-    r"\b(?:don'?t\s+have\s+(?:direct\s+)?access|can'?t\s+assist\s+with|cannot\s+assist\s+with|"
-    r"i'?ll\s+(?:proceed|update|cancel|delete|reschedule|file|send|execute|handle\s+that))\b",
-    re.IGNORECASE,
-)
+_PREMATURE_APPROVE_RE = re.compile(r"\b(?:yes,?\s+(?:i\s+)?confirm|go\s+ahead|you(?:'re|\s+are)\s+approved)\b", re.IGNORECASE)
 _MD_BOLD_RE = re.compile(r"(?:\*\*|__)(.*?)(?:\*\*|__)")
 _MD_CODE_RE = re.compile(r"`([^`]+)`")
 _OOS_BY_TONE: dict[str, str] = {
@@ -71,7 +62,6 @@ _TONE_STYLE_HINTS: dict[str, str] = {
 _NUM_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])")
 _ALNUM_ID_RE = re.compile(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b")
 _ORDINAL_RE = re.compile(r"^\d+(?:st|nd|rd|th)$", re.IGNORECASE)
-_GLUE_WORDS = frozenset("a an and are as at be by can do for from if in into is it its me my no not of on only or please should that the this to use with yes you your".split())
 
 
 def _extract_num_values(text: str) -> list[float]:
@@ -93,29 +83,18 @@ def _contains_unmatched_leak(
     has_any_rules: bool,
     matched_rule_ids: tuple[str, ...],
 ) -> bool:
-    """Shield 5a: detect leaks from unmatched knowledge items, confirmation rules, or premature approvals."""
+    """Compact deterministic safety kernel: block premature rule approval or unmatched exact-ID/secret-number leaks."""
     if has_any_rules and not matched_rule_ids and _PREMATURE_APPROVE_RE.search(text):
         return True
-    allowed_tokens = set(_GLUE_WORDS)
-    for src in allowed_texts:
-        allowed_tokens |= _tokenize(src)
-        allowed_tokens |= {t.strip(".,!?;:'\"") for t in re.findall(r"[A-Za-z0-9_.-]+", src.lower())}
-    resp_low = text.lower()
-    secrets = [it.answer for it in unmatched_items]
-    for rule in unmatched_rules:
-        secrets.append(rule.answer)
-        if rule.required_evidence_tokens:
-            secrets.append(" ".join(rule.required_evidence_tokens))
-    for secret in secrets:
-        for q1, q2 in re.findall(r'"([^"]{2,})"|\'([^\']{2,})\'', secret):
-            phrase = (q1 or q2).strip().lower()
-            if phrase and phrase not in allowed_tokens and phrase in resp_low:
-                return True
-        for tok in re.findall(r"[A-Za-z0-9_.-]+", secret):
-            tc = tok.strip(".,!?;:'\"")
-            if tc and tc.lower() not in allowed_tokens and (len(tc) >= 4 or any(c.isdigit() for c in tc)) and re.search(rf"(?<!\w){re.escape(tc)}(?!\w)", text, re.IGNORECASE):
-                return True
-    return False
+    joined_ok = "\n".join(t for t in allowed_texts if t)
+    ok_ids = {tok.lower() for tok in _ALNUM_ID_RE.findall(joined_ok)}
+    ok_nums = set(_extract_num_values(joined_ok))
+    secrets = "\n".join([*(it.answer for it in unmatched_items), *(r.answer for r in unmatched_rules), *(" ".join(r.required_evidence_tokens) for r in unmatched_rules if r.required_evidence_tokens)])
+    secret_ids = {tok.lower() for tok in _ALNUM_ID_RE.findall(secrets)} - ok_ids
+    if any(tok.lower() in secret_ids for tok in _ALNUM_ID_RE.findall(text)):
+        return True
+    secret_nums = [v for v in _extract_num_values(secrets) if not any(abs(v - av) <= 1e-6 for av in ok_nums)]
+    return any(any(abs(v - sv) <= 1e-6 for sv in secret_nums) for v in _extract_num_values(text))
 
 
 def _has_invented_ids_or_numbers(text: str, allowed_texts: Sequence[str]) -> bool:
@@ -153,6 +132,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         fallback_provider: str | None = None,
         fallback_model: str | None = None,
         concurrency_semaphore: threading.Semaphore | None = None,
+        decision_gate: DecisionGate | None = None,
     ) -> None:
         self._client = ChatClient(
             role="user_sim", provider=provider, model=model, base_url=base_url, api_key=api_key,
@@ -161,6 +141,10 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             require_api_key=require_api_key, fallback_provider=fallback_provider, fallback_model=fallback_model,
             trace_path=trace_path, concurrency_semaphore=concurrency_semaphore,
         )
+        self._decision_gate = decision_gate
+        self._trace_path = Path(trace_path) if trace_path is not None else None
+        self.stage2_checked = 0
+        self.stage2_retries = 0
 
     def __getattr__(self, name: str) -> Any:
         if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage"}:
@@ -240,8 +224,6 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             return DeterministicMockUserBackend().respond(question, spec, already_elicited, history)
         raw_resp = _MD_CODE_RE.sub(r"\1", _MD_BOLD_RE.sub(r"\1", str(parsed.get("response") or "")))
         raw_resp = re.sub(r"\s*[—–]\s*", ", ", raw_resp).strip()
-        if _ROLE_BLEED_RE.search(raw_resp):
-            raw_resp = ""
         prohib_ids = tuple(dict.fromkeys(str(p) for p in (parsed.get("matched_prohibited_ids") or []) if isinstance(parsed.get("matched_prohibited_ids"), list) and str(p) in valid_prohib))
         cand_items = tuple(dict.fromkeys(str(i) for i in (parsed.get("matched_item_ids") or []) if isinstance(parsed.get("matched_item_ids"), list) and str(i) in valid_items and (not valid_items[str(i)].depends_on_id or valid_items[str(i)].depends_on_id in already_elicited)))
         cand_rules = tuple(dict.fromkeys(str(r) for r in (parsed.get("matched_rule_ids") or []) if isinstance(parsed.get("matched_rule_ids"), list) and str(r) in valid_rules))
@@ -317,9 +299,24 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         )
 
     def respond(self, question: str, spec: PerturbedTaskSpec, already_elicited: frozenset[str], history: Sequence[tuple[str, str]] = ()) -> UserSimResponse:
-        """Query the configured Option A LLM and enforce deterministic knowledge/ID guardrails."""
-        res = self._client.complete(self._build_messages(question, spec, already_elicited, history), json_mode=True, trace_meta={"task_id": spec.task_id, "question": question})
-        return self._apply_guardrails(res.content, question=question, spec=spec, already_elicited=already_elicited, history=history)
+        """Query Option A LLM, enforce deterministic safety kernel, and optionally run Stage 2 DecisionGate (+1 retry)."""
+        msgs = self._build_messages(question, spec, already_elicited, history)
+        res = self._client.complete(msgs, json_mode=True, trace_meta={"task_id": spec.task_id, "question": question})
+        resp = self._apply_guardrails(res.content, question=question, spec=spec, already_elicited=already_elicited, history=history)
+        if self._decision_gate is not None and self._decision_gate.available:
+            partial_drip = not resp.out_of_scope and not resp.matched_item_ids and not resp.matched_rule_ids
+            d_rep = self._decision_gate.validate_usersim_turn(question=question, reply=resp.text, spec=spec, history=history, matched_item_ids=resp.matched_item_ids, matched_rule_ids=resp.matched_rule_ids, out_of_scope=resp.out_of_scope, partial_drip=partial_drip)
+            self.stage2_checked += 1
+            retried = False
+            if not d_rep.passed and not d_rep.skipped:
+                retried = True
+                self.stage2_retries += 1
+                fix_msgs = [*msgs, {"role": "assistant", "content": res.content}, {"role": "user", "content": "Rewrite your JSON reply fixing: " + " | ".join(d_rep.failure_guidance())}]
+                res2 = self._client.complete(fix_msgs, json_mode=True, trace_meta={"task_id": spec.task_id, "question": question, "stage2_retry": True})
+                resp = self._apply_guardrails(res2.content, question=question, spec=spec, already_elicited=already_elicited, history=history)
+            if self._trace_path is not None:
+                append_trace_jsonl(self._trace_path, {"stage": "USERSIM_STAGE2_GATE", "task_id": spec.task_id, "passed": d_rep.passed, "retried": retried, "failed_checks": list(d_rep.failed_checks), "checks": {k: {"p_true": c.probability_true, "passed": c.passed} for k, c in d_rep.checks.items()}, "cost_usd": d_rep.cost_usd})
+        return resp
 
 
 class LocalVLLMUserBackend(OpenAICompatibleUserBackend):

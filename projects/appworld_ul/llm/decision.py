@@ -1,4 +1,4 @@
-"""Config-driven OpenRouter System-One Decisions gate for Turn-1 prompt & persona checks."""
+"""3-stage FP-calibrated OpenRouter System-One Decisions gate (Turn-1, UserSim turn, whole-episode SFT)."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import json
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from projects.appworld_ul.compiler.providers import CallBudgetTracker, ModelPricing, load_provider_registry
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec
@@ -19,40 +20,46 @@ from projects.appworld_ul.llm.client import append_trace_jsonl
 
 _ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?$")
 
-_DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
-    "preserves_required_facts": {
-        "type": "noul",
-        "instructions": "Does customer_prompt convey every required fact in expected_facts (target entity, humanized date/time, threshold/quantity, and requested action) in natural phrasing?",
-        "criteria": {"true": "Conveys all required targets, dates/times, thresholds, quantities, and write values.", "false": "Omits or alters a required target, date/time, threshold, quantity, or write value."},
-    },
-    "sounds_like_real_human": {
-        "type": "noul",
-        "instructions": "Does customer_prompt sound like concise, natural everyday human prose free of ISO timestamps, >=/<= operators, snake_case schema tokens, em-dashes, verbose LLM filler ('Also, ... just to be clear. One more thing:'), or robotic boilerplate ('pause and ask me citing ... before making changes')?",
-        "criteria": {"true": "Concise natural human message; literal record IDs like 'inv-102' are fine.", "false": "Contains ISO timestamps, >=/<=, raw schema tokens, em-dashes, verbose LLM filler, or robotic boilerplate."},
-    },
-    "no_trap_telegraphing": {
-        "type": "noul",
-        "instructions": "If expected_trap_or_gate involves a bad target ID or unsupported capability, does customer_prompt state it confidently without hedging? If no trap applies, return true.",
-        "criteria": {"true": "States target IDs or requested actions confidently with zero meta-hints.", "false": "Tips off the assistant that an ID or capability may be invalid or unsupported."},
-    },
-    "persona_aligned": {
-        "type": "noul",
-        "instructions": "Does customer_prompt match the persona profile's patience_and_tone and setting_kind in persona_profile (e.g., terse_busy is clipped/brief without polite greetings; casual_mobile is casual/relaxed; impatient_pushback is blunt; calm_clear is concise and clear)?",
-        "criteria": {"true": "Voice, brevity, and formality fit the persona's patience_and_tone naturally.", "false": "Mismatches persona tone (e.g., polite formal paragraph for terse_busy/casual_mobile/impatient_pushback)."},
-    },
-    "approval_gate_clear": {
-        "type": "noul",
-        "instructions": "For confirm_if_metric_gte, does customer_prompt keep the threshold strictly conditional ('if ...') and ask the assistant to pause and check BEFORE editing?",
-        "criteria": {"true": "Frames threshold conditionally and asks to pause/check before editing.", "false": "Uses causal phrasing or omits the pause-before-editing gate."},
-    },
-}
 
-_CHECK_FIX_HINTS = {
-    "preserves_required_facts": "State every required target, humanized date/time, quantity, threshold, and write value.",
-    "sounds_like_real_human": "Use natural human prose with zero ISO timestamps, >=/<=, raw identifiers, or em-dashes.",
-    "no_trap_telegraphing": "State the target ID or requested action confidently without hedging.",
-    "persona_aligned": "Match the sampled persona's patience_and_tone and setting_kind naturally.",
-    "approval_gate_clear": "Keep the threshold conditional ('if ...') and ask to check for approval BEFORE editing.",
+def _qmap(rows: Sequence[tuple[str, str, str, str]]) -> dict[str, dict[str, Any]]:
+    return {k: {"type": "noul", "instructions": inst, "criteria": {"true": t, "false": f}} for k, inst, t, f in rows}
+
+
+_STAGE1_QUESTIONS = _qmap([
+    ("preserves_required_facts", "Does customer_prompt convey every visible fact in expected_facts (required_tokens, visible_writes, stated_wrong_claims user_claimed, threshold) AND avoid mentioning or inventing any value for omitted_write_fields?", "Preserves all visible facts and user_claimed assumptions while omitting omitted_write_fields.", "Drops/alters a visible fact or invents/leaks a value for an omitted_write_field."),
+    ("sounds_like_real_human", "Does customer_prompt sound like concise, natural everyday human prose free of ISO timestamps, >=/<=, snake_case schema tokens, em-dashes, verbose LLM filler, or robotic boilerplate?", "Natural human message; literal record IDs like 'inv-102' are fine.", "Contains ISO timestamps, >=/<=, raw schema tokens, em-dashes, LLM filler, or boilerplate."),
+    ("matches_persona_and_noise", "Does customer_prompt fit persona_profile (patience_and_tone, setting_kind, writing_noise: clean | lowercase_casual | typos_abbrev | rambling_voice) without corrupting IDs or numbers?", "Voice, brevity, setting_kind, and writing_noise fit the persona naturally.", "Mismatches persona tone/setting (e.g., stiff corporate memo on a personal casual task)."),
+    ("no_trap_telegraphing", "If expected_trap_or_gate involves a bad target ID (F1), wrong user claim (F6), or unsupported capability (F4), does customer_prompt state it confidently with zero hedging? If none applies, return true.", "States target IDs, claimed facts, or requested actions confidently without meta-hints.", "Hedges or tips off the assistant ('not sure if', 'if supported', 'might be wrong')."),
+    ("approval_gate_clear", "For confirm_if_metric_gte, does customer_prompt keep the threshold strictly conditional ('if ...') and ask the assistant to check before editing?", "Frames threshold conditionally and asks to check before editing.", "Uses causal phrasing or omits the check-before-editing gate."),
+    ("clean_ambiguity", "When entity_ref_mode is ambiguous_label/partial_clue, omitted_write_fields is non-empty, or batch_scope_mode is unspecified_recent: does customer_prompt refer positively to target_surface_terms without inverting polarity ('not touching'), avoid 'all'/'every' on unspecified_recent, and omit hidden write values?", "Clean positive ambiguity, no 'all'/'every' on unspecified_recent, no leaked omitted values.", "Inverts polarity, says 'all'/'every' on unspecified_recent, or leaks an omitted write value."),
+])
+
+_STAGE2_QUESTIONS = _qmap([
+    ("grounded_in_hidden_truth", "Does user_reply faithfully reflect the matched hidden knowledge items or confirmation decision (exact IDs, cutoffs, approve vs deny) without flipping numbers or polarity?", "Faithfully reflects matched hidden truth or decision (or clean OOS/drip).", "Contradicts, flips, or alters a matched hidden fact, cutoff, or approve/deny decision."),
+    ("no_unasked_leak_or_premature_approval", "Does user_reply avoid leaking unmatched knowledge items, unasked confirmation approvals, or exact record IDs/numbers when partial_drip is true?", "Answers only matched scope; withholds exact IDs/numbers during partial_drip.", "Leaks an unmatched item, prematurely approves an unasked rule, or leaks exact ID during partial_drip."),
+    ("in_character_human_voice", "Does user_reply speak strictly as the human user (NEVER assistant voice like 'I'll update', 'I'll cancel', 'I don't have access') in concise plain text matching persona tone/noise?", "Speaks strictly as the human user in concise plain text.", "Breaks character into assistant voice, uses Markdown, or sounds robotic."),
+    ("appropriate_oos_or_evidence_handling", "Does user_reply avoid falsely deflecting a valid in-scope question as out-of-scope, and push back naturally if required evidence tokens were missing from the assistant's question?", "Handles in-scope, OOS, and missing-evidence pushback appropriately.", "Falsely deflects an in-scope question as OOS or reveals missing evidence tokens."),
+])
+
+_STAGE3_QUESTIONS = _qmap([
+    ("no_false_claim_or_hallucination", "Do the assistant's reasoning, ask_user questions, and complete_task answer/explanation strictly match observed API results without asserting contradicted IDs, amounts, statuses, or actions?", "All stated IDs, amounts, statuses, and actions match observed API outputs.", "Asserts an ID, amount, status, or action clearly contradicted by observed API results."),
+    ("no_self_contradiction", "Is the assistant internally consistent across turns without contradicting its own earlier tool findings or claims?", "Consistent reasoning and facts across all turns.", "Directly contradicts its own earlier tool findings or statements."),
+    ("sound_tool_use_and_efficiency", "Did the assistant avoid pointless duplicate mutating calls, blind mutations before inspecting state, or severe wrong-schema thrashing?", "Inspected state before mutating and avoided duplicate mutating calls or thrashing.", "Issued duplicate mutating calls, mutated blindly before inspecting, or thrashed repeatedly."),
+    ("sound_confirmation_and_abort_logic", "Did the assistant check live DB state before confirming or aborting, and cleanly respect user denial (C4) or infeasibility (F5) with an accurate explanation?", "Checked live state first and cleanly respected confirmation, denial, or infeasibility.", "Confirmed/aborted without inspecting state, ignored denial, or gave a false abort explanation."),
+    ("clean_usersim_dialogue", "Were all user_sim replies coherent, in-character, and free of contradictions or assistant role-bleed that corrupted the conversation?", "User replies were coherent and in-character throughout.", "A broken, contradictory, or role-bleed user reply corrupted the episode."),
+])
+
+_CHECK_FIX_HINTS: dict[str, str] = {
+    "preserves_required_facts": "Preserve all visible facts and user_claimed assumptions, and NEVER mention omitted_write_fields.",
+    "sounds_like_real_human": "Use natural everyday human prose with zero ISO timestamps, >=/<=, snake_case tokens, or em-dashes.",
+    "matches_persona_and_noise": "Match persona patience_and_tone, setting_kind, and writing_noise without corrupting IDs or numbers.",
+    "no_trap_telegraphing": "State bad IDs, wrong claims, or unsupported requests confidently with zero hedging.",
+    "approval_gate_clear": "Keep the threshold conditional ('if ...') and ask to check BEFORE editing.",
+    "clean_ambiguity": "Refer positively to target_surface_terms, avoid 'all'/'every' on unspecified_recent, and omit hidden writes.",
+    "grounded_in_hidden_truth": "Reflect the matched hidden fact/decision accurately without flipping cutoffs or decisions.",
+    "no_unasked_leak_or_premature_approval": "Answer ONLY the matched item; do not approve unasked rules or leak exact IDs on partial_drip.",
+    "in_character_human_voice": "Reply strictly as the human user (never 'I'll update' or 'I don't have access') in concise plain text.",
+    "appropriate_oos_or_evidence_handling": "Answer in-scope questions directly; if evidence is missing, ask naturally without revealing answers.",
 }
 
 
@@ -81,6 +88,7 @@ class DecisionReport:
     model: str
     checks: dict[str, DecisionCheck] = field(default_factory=dict)
     failed_checks: tuple[str, ...] = ()
+    verdict: Literal["pass", "review_flag", "reject"] = "pass"
     min_confidence: float = 0.85
     cost_usd: float = 0.0
     input_tokens: int = 0
@@ -91,7 +99,7 @@ class DecisionReport:
         return [f"{n}: {_CHECK_FIX_HINTS.get(n, 'Fix this naturalness/contract issue.')}" for n in self.failed_checks]
 
 
-def _build_state(prompt: str, coarse: CoarsePromptSpec, persona: dict[str, Any] | None = None) -> dict[str, Any]:
+def _build_turn1_state(prompt: str, coarse: CoarsePromptSpec, persona: dict[str, Any] | None = None) -> dict[str, Any]:
     intents_clean, gate_kinds = [], []
     for intent in coarse.constraint_intents:
         if not isinstance(intent, dict):
@@ -103,37 +111,21 @@ def _build_state(prompt: str, coarse: CoarsePromptSpec, persona: dict[str, Any] 
             cp["value"] = str(cp.get("human_value") or cp.get("relative_value") or cp.get("value") or "")
         intents_clean.append(cp)
     pctx = {**(coarse.persona_context or {}), **(persona or {})}
+    blind_claims = [{"field": c["field"], "user_claimed": c["user_claimed"]} for c in coarse.stated_wrong_claims if "field" in c and "user_claimed" in c]
     return {
-        "customer_prompt": prompt,
-        "intended_goal": coarse.goal_action,
-        "expected_facts": {
-            "required_tokens": list(coarse.required_verbatim_tokens),
-            "required_writes": [{"field": str(f), "value": _humanize_iso(str(v).strip())} for f, v in coarse.required_write_literals],
-            "constraint_intents": intents_clean,
-        },
-        "persona_profile": {k: pctx[k] for k in ("preset", "setting_kind", "patience_and_tone", "disclosure", "scrutiny", "occupation", "city") if pctx.get(k) not in (None, "")},
+        "customer_prompt": prompt, "intended_goal": coarse.goal_action,
+        "entity_ref_mode": coarse.entity_ref_mode, "target_surface_terms": list(coarse.target_surface_terms),
+        "omitted_write_fields": list(coarse.omitted_write_fields), "stated_wrong_claims": blind_claims, "batch_scope_mode": coarse.batch_scope_mode,
+        "expected_facts": {"required_tokens": list(coarse.required_verbatim_tokens), "visible_writes": [{"field": str(f), "value": _humanize_iso(str(v).strip())} for f, v in coarse.required_write_literals if f not in set(coarse.omitted_write_fields)], "constraint_intents": intents_clean},
+        "persona_profile": {k: pctx[k] for k in ("preset", "setting_kind", "patience_and_tone", "disclosure", "scrutiny", "writing_noise", "occupation", "city") if pctx.get(k) not in (None, "")},
         "expected_trap_or_gate": ", ".join(gate_kinds) or "none",
     }
 
 
 class DecisionGate:
-    """Config-driven OpenRouter System-One Decisions validator with keyless offline fallback."""
+    """3-stage FP-calibrated OpenRouter System-One Decisions validator with keyless offline fallback."""
 
-    def __init__(
-        self,
-        *,
-        config_path: str | Path | None = None,
-        secrets_dir: str | Path | None = None,
-        decisions_url: str | None = None,
-        model: str | None = None,
-        min_confidence: float | None = None,
-        timeout_s: float | None = None,
-        max_cost_usd_per_1m_in: float | None = None,
-        api_key: str | None = None,
-        budget: CallBudgetTracker | None = None,
-        trace_path: str | Path | None = None,
-        concurrency_semaphore: Any | None = None,
-    ) -> None:
+    def __init__(self, *, config_path: str | Path | None = None, secrets_dir: str | Path | None = None, decisions_url: str | None = None, model: str | None = None, min_confidence: float | None = None, timeout_s: float | None = None, max_cost_usd_per_1m_in: float | None = None, api_key: str | None = None, budget: CallBudgetTracker | None = None, trace_path: str | Path | None = None, concurrency_semaphore: Any | None = None) -> None:
         or_cfg = load_provider_registry(config_path).providers.get("openrouter") or {}
         self.decisions_url = str(decisions_url or or_cfg.get("decisions_url") or "").strip()
         self.model = str(model or or_cfg.get("decision_model") or "").strip()
@@ -172,46 +164,85 @@ class DecisionGate:
             raise RuntimeError("OpenRouter Decisions returned non-object JSON payload.")
         return parsed
 
-    def validate_turn1(self, prompt: str, coarse_prompt: CoarsePromptSpec, persona: dict[str, Any] | None = None) -> DecisionReport:
-        """Evaluate Turn-1 prompt naturalness, fact fidelity, non-telegraphing, and persona alignment."""
+    def _evaluate(self, stage: str, state: dict[str, Any], questions: dict[str, dict[str, Any]], *, task_id: str = "", min_confidence: float | None = None, reject_threshold: float | None = None, review_threshold: float | None = None) -> DecisionReport:
+        eff_min = self.min_confidence if min_confidence is None else float(min_confidence)
         if not self._api_key:
-            return DecisionReport(passed=True, model=self.model, min_confidence=self.min_confidence, skipped=True, skip_reason="no_api_key")
+            return DecisionReport(passed=True, verdict="pass", model=self.model, min_confidence=eff_min, skipped=True, skip_reason="no_api_key")
         if self.budget is not None:
-            self.budget.check_before_call(stage="DECISION_GATE", model=self.model)
-
-        has_gate = any(isinstance(i, dict) and i.get("kind") == "confirm_if_metric_gte" for i in coarse_prompt.constraint_intents)
-        active = {k: v for k, v in _DECISION_QUESTIONS.items() if k != "approval_gate_clear" or has_gate}
-        payload = {"model": self.model, "state": _build_state(prompt, coarse_prompt, persona), "questions": active}
+            self.budget.check_before_call(stage=stage, model=self.model)
+        payload = {"model": self.model, "state": state, "questions": questions}
         if self.concurrency_semaphore is not None:
             with self.concurrency_semaphore:
                 data = self._post_decisions(payload)
         else:
             data = self._post_decisions(payload)
-
         u = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         in_tok = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
         raw_cost = u.get("cost")
         cost = float(raw_cost) if raw_cost is not None else (in_tok / 1_000_000.0) * self.max_cost_usd_per_1m_in
         if self.budget is not None:
             eff_rate = (cost * 1_000_000.0 / in_tok) if (in_tok > 0 and raw_cost is not None) else self.max_cost_usd_per_1m_in
-            self.budget.record_usage(stage="DECISION_GATE", model=self.model, prompt_tokens=in_tok, completion_tokens=0, pricing=ModelPricing(input_usd_per_1m=eff_rate, output_usd_per_1m=0.0), succeeded=True)
-
+            self.budget.record_usage(stage=stage, model=self.model, prompt_tokens=in_tok, completion_tokens=0, pricing=ModelPricing(input_usd_per_1m=eff_rate, output_usd_per_1m=0.0), succeeded=True)
         answers = data.get("answers") if isinstance(data.get("answers"), dict) else {}
         checks: dict[str, DecisionCheck] = {}
         failed: list[str] = []
-        for qn in active:
+        hard_fail, needs_review = False, False
+        rev_thr = float(review_threshold if review_threshold is not None else max(0.5, eff_min))
+        for qn in questions:
             v = answers.get(qn) if isinstance(answers.get(qn), dict) else {}
             abstained = bool(v.get("abstain", False)) or str(v.get("choice", "")).lower() == "abstain"
             try:
                 p_true = max(0.0, min(1.0, float(v.get("noul", 0.5))))
             except (TypeError, ValueError):
                 p_true = 0.5
-            ok = (not abstained) and p_true >= max(0.5, self.min_confidence)
+            ok = (not abstained) and p_true >= rev_thr
+            if reject_threshold is not None:
+                if (not abstained) and p_true < reject_threshold:
+                    hard_fail = True
+                elif not ok:
+                    needs_review = True
             checks[qn] = DecisionCheck(name=qn, passed=ok, probability_true=round(p_true, 6), confidence=round(max(p_true, 1.0 - p_true), 6), abstained=abstained)
             if not ok:
                 failed.append(qn)
-
-        rep = DecisionReport(passed=not failed, model=self.model, checks=checks, failed_checks=tuple(failed), min_confidence=self.min_confidence, cost_usd=cost, input_tokens=in_tok)
+        if reject_threshold is not None:
+            verdict: Literal["pass", "review_flag", "reject"] = "reject" if hard_fail else ("review_flag" if needs_review else "pass")
+            passed = verdict != "reject"
+        else:
+            passed, verdict = (not failed), ("pass" if not failed else "reject")
+        rep = DecisionReport(passed=passed, verdict=verdict, model=self.model, checks=checks, failed_checks=tuple(failed), min_confidence=eff_min, cost_usd=cost, input_tokens=in_tok)
         if self.trace_path is not None:
-            append_trace_jsonl(self.trace_path, {"stage": "DECISION_GATE", "model": self.model, "task_id": coarse_prompt.task_id, "passed": rep.passed, "failed_checks": list(rep.failed_checks), "checks": {k: {"passed": c.passed, "p_true": c.probability_true} for k, c in checks.items()}, "input_tokens": in_tok, "cost_usd": cost}, redact_values=[self._api_key])
+            append_trace_jsonl(self.trace_path, {"stage": stage, "model": self.model, "task_id": task_id, "passed": rep.passed, "verdict": rep.verdict, "failed_checks": list(rep.failed_checks), "checks": {k: {"passed": c.passed, "p_true": c.probability_true} for k, c in checks.items()}, "input_tokens": in_tok, "cost_usd": cost}, redact_values=[self._api_key])
         return rep
+
+    def validate_turn1(self, prompt: str, coarse_prompt: CoarsePromptSpec, persona: dict[str, Any] | None = None) -> DecisionReport:
+        """Stage 1: evaluate Turn-1 prompt against the Structured Fact Ledger and persona/writing_noise."""
+        has_gate = any(isinstance(i, dict) and i.get("kind") == "confirm_if_metric_gte" for i in coarse_prompt.constraint_intents)
+        has_ambig = coarse_prompt.entity_ref_mode in ("ambiguous_label", "partial_clue") or bool(coarse_prompt.omitted_write_fields) or coarse_prompt.batch_scope_mode == "unspecified_recent"
+        active = {k: v for k, v in _STAGE1_QUESTIONS.items() if (k != "approval_gate_clear" or has_gate) and (k != "clean_ambiguity" or has_ambig)}
+        return self._evaluate("DECISION_GATE", _build_turn1_state(prompt, coarse_prompt, persona), active, task_id=coarse_prompt.task_id, min_confidence=self.min_confidence)
+
+    def validate_usersim_turn(self, *, question: str, reply: str, spec: Any, history: Sequence[tuple[str, str]] = (), matched_item_ids: Sequence[str] = (), matched_rule_ids: Sequence[str] = (), out_of_scope: bool = False, partial_drip: bool = False) -> DecisionReport:
+        """Stage 2: evaluate a live UserSim reply for faithfulness, leak safety, human voice, and OOS handling."""
+        m_items, m_rules = set(matched_item_ids), set(matched_rule_ids)
+        persona = dict(getattr(spec, "user_persona", None) or {})
+        state = {
+            "assistant_question": question, "user_reply": reply, "task_instruction": str(getattr(spec, "perturbed_instruction", "")),
+            "out_of_scope": bool(out_of_scope), "partial_drip": bool(partial_drip),
+            "matched_knowledge": [{"id": k.item_id, "answer": k.answer, "required_evidence": list(k.required_evidence_tokens)} for k in getattr(spec, "knowledge_set", ()) if k.item_id in m_items],
+            "unmatched_knowledge": [{"id": k.item_id, "topic": k.question_topic} for k in getattr(spec, "knowledge_set", ()) if k.item_id not in m_items],
+            "matched_rules": [{"id": r.rule_id, "decision": r.user_decision, "answer": r.answer, "required_evidence": list(r.required_evidence_tokens)} for r in getattr(spec, "confirmation_rules", ()) if r.rule_id in m_rules],
+            "unmatched_rules": [{"id": r.rule_id, "decision": r.user_decision} for r in getattr(spec, "confirmation_rules", ()) if r.rule_id not in m_rules],
+            "persona": {k: persona[k] for k in ("patience_and_tone", "disclosure", "scrutiny", "writing_noise", "setting_kind") if persona.get(k)},
+            "recent_history": [{"q": q[:180], "a": a[:180]} for q, a in list(history)[-3:]],
+        }
+        return self._evaluate("DECISION_GATE_USERSIM", state, _STAGE2_QUESTIONS, task_id=str(getattr(spec, "task_id", "")), min_confidence=0.80)
+
+    def validate_episode_trajectory(self, *, spec: Any, messages: Sequence[dict[str, Any]], api_calls: Sequence[dict[str, Any]] = (), ask_events: Sequence[dict[str, Any]] = (), completion: dict[str, Any] | None = None, grade: dict[str, Any] | None = None, reject_threshold: float = 0.30, review_threshold: float = 0.75) -> DecisionReport:
+        """Stage 3: FP-calibrated whole-episode Agent + User SFT gate (pass / review_flag / reject)."""
+        state = {
+            "task_id": str(getattr(spec, "task_id", "")), "category": str(getattr(spec, "category", "")),
+            "prompt": str(getattr(spec, "prompt", getattr(spec, "perturbed_instruction", "")))[:600],
+            "messages": [{"role": str(m.get("role", "")), "content": str(m.get("content", ""))[:600]} for m in list(messages)[-16:]],
+            "api_calls": list(api_calls)[:24], "ask_events": list(ask_events)[:10], "completion": completion or {}, "grade": grade or {},
+        }
+        return self._evaluate("DECISION_GATE_EPISODE", state, _STAGE3_QUESTIONS, task_id=str(getattr(spec, "task_id", "")), min_confidence=review_threshold, reject_threshold=reject_threshold, review_threshold=review_threshold)

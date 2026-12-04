@@ -20,6 +20,7 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
     load_arrow_jsonl,
 )
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
+from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 from projects.appworld_ul.metrics.scoring import aggregate_scores  # noqa: E402
 from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     OpenAICompatiblePolicyBackend,
@@ -58,6 +59,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--escalate-model", default=None)
     parser.add_argument("--max-turns", type=int, default=20)
     parser.add_argument("--policy-max-tokens", type=int, default=1280)
+    parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--decision-gate-episodes", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/appworld_ul_rollout"))
     return parser.parse_args(argv)
 
@@ -70,57 +73,35 @@ def _count_silent_turns(messages: tuple[dict[str, str], ...]) -> int:
     )
 
 
-def _run_attempt(
-    spec: CompiledTaskSpec,
-    *,
-    policy: PolicyBackend,
-    user_backend: UserSimulatorBackend,
-    max_turns: int,
-    arm: str,
-    attempt_idx: int,
-    tracker: CallBudgetTracker,
-) -> dict[str, Any]:
+def _run_attempt(spec: CompiledTaskSpec, *, policy: PolicyBackend, user_backend: UserSimulatorBackend, max_turns: int, arm: str, attempt_idx: int, tracker: CallBudgetTracker, episode_gate: DecisionGate | None = None) -> dict[str, Any]:
     cost_before = float(tracker.summary().get("estimated_cost_usd", 0.0))
     world = WorldRuntime(spec, user_sim_backend=user_backend)
     try:
         tr = run_episode(world, policy, max_turns=max_turns)
-        grade = world.grade()
-        env_eval = world.evaluate_environment()
+        grade, env_eval = world.grade(), world.evaluate_environment()
         ep = grade.episode_score
         recall = (ep.num_elicited_required / ep.num_required) if ep.num_required > 0 else 1.0
         prec = (ep.num_relevant_asks / ep.num_asks) if ep.num_asks > 0 else 1.0
         f1 = (2.0 * prec * recall / (prec + recall)) if (prec + recall) > 0 else 0.0
+        ep_gate_dict: dict[str, Any] | None = None
+        if episode_gate is not None:
+            calls_s = [{"app": c.app, "endpoint": c.endpoint, "args": {k: str(v)[:80] for k, v in c.args.items()}, "ok": c.ok, "mutated": list(c.mutated_tables)} for c in world.call_events]
+            asks_s = [{"q": ev.question[:200], "a": ev.response[:200], "oos": ev.out_of_scope, "matched": [*ev.matched_item_ids, *ev.matched_rule_ids]} for ev in world.trace.ask_user_events]
+            comp = world.trace.completion
+            comp_s = {"status": comp.status, "answer": str(comp.answer)[:200] if comp.answer is not None else None, "explanation": (comp.explanation or "")[:240]} if comp else {}
+            grade_s = {"tgc": grade.tgc, "i_tgc": grade.i_tgc, "order_ok": grade.order_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks}
+            d_ep = episode_gate.validate_episode_trajectory(spec=spec, messages=tr.messages, api_calls=calls_s, ask_events=asks_s, completion=comp_s, grade=grade_s)
+            ep_gate_dict = {"verdict": d_ep.verdict, "passed": d_ep.passed, "skipped": d_ep.skipped, "failed_checks": list(d_ep.failed_checks), "checks": {k: {"p_true": c.probability_true, "passed": c.passed} for k, c in d_ep.checks.items()}, "cost_usd": d_ep.cost_usd}
         cost_delta = round(max(0.0, float(tracker.summary().get("estimated_cost_usd", 0.0)) - cost_before), 6)
         return {
-            "task_id": spec.task_id,
-            "scenario_id": spec.scenario_id,
-            "archetype": spec.archetype,
-            "category": spec.category,
-            "arm": arm,
-            "attempt": attempt_idx,
-            "model": getattr(policy, "model", "scripted"),
-            "turns_used": tr.turns_used,
-            "silent_turns": _count_silent_turns(tr.messages),
-            "completed": tr.completed,
-            "truncated": tr.truncated,
-            "tgc": grade.tgc,
-            "i_tgc": grade.i_tgc,
-            "interaction_f1": round(f1, 4),
-            "order_ok": grade.order_ok,
-            "required_evidence_ok": grade.required_evidence_ok,
-            "collateral": grade.collateral,
-            "prohibited_asks": grade.prohibited_asks,
-            "reward": round(grade.reward, 4),
-            "cost_usd": cost_delta,
-            "env_eval": {
-                "passed": env_eval.passed,
-                "num_passed": env_eval.num_passed,
-                "num_total": env_eval.num_total,
-                "failed_details": [d for d in env_eval.details if not d.get("passed")][:6],
-                "collateral_mutations": list(env_eval.collateral_mutations)[:6],
-            },
-            "messages": list(tr.messages),
-            "episode_score": ep,
+            "task_id": spec.task_id, "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
+            "arm": arm, "attempt": attempt_idx, "model": getattr(policy, "model", "scripted"),
+            "turns_used": tr.turns_used, "silent_turns": _count_silent_turns(tr.messages), "completed": tr.completed, "truncated": tr.truncated,
+            "tgc": grade.tgc, "i_tgc": grade.i_tgc, "interaction_f1": round(f1, 4), "order_ok": grade.order_ok,
+            "required_evidence_ok": grade.required_evidence_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks,
+            "reward": round(grade.reward, 4), "cost_usd": cost_delta, "decision_episode_gate": ep_gate_dict,
+            "env_eval": {"passed": env_eval.passed, "num_passed": env_eval.num_passed, "num_total": env_eval.num_total, "failed_details": [d for d in env_eval.details if not d.get("passed")][:6], "collateral_mutations": list(env_eval.collateral_mutations)[:6]},
+            "messages": list(tr.messages), "episode_score": ep,
         }
     finally:
         world.close()
@@ -150,6 +131,13 @@ def main(argv: list[str] | None = None) -> int:
     rows = load_arrow_jsonl(args.dataset_jsonl)[: args.max_tasks]
     specs = [CompiledTaskSpec.model_validate_json(r.spec_json) for r in rows]
 
+    decision_gate = (
+        DecisionGate(config_path=args.provider_config, secrets_dir=args.secrets_dir, budget=tracker, trace_path=out_dir / "decision_traces.jsonl")
+        if (args.decision_gate_turns or args.decision_gate_episodes)
+        else None
+    )
+    ep_gate = decision_gate if args.decision_gate_episodes else None
+
     if args.user_sim_provider == "mock":
         user_backend: UserSimulatorBackend = DeterministicMockUserBackend()
     else:
@@ -162,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             fallback_provider=args.fallback_provider,
             trace_path=out_dir / "usersim_traces.jsonl",
             require_api_key=True,
+            decision_gate=(decision_gate if args.decision_gate_turns else None),
         )
 
     primary_policy = OpenAICompatiblePolicyBackend(
@@ -207,9 +196,10 @@ def main(argv: list[str] | None = None) -> int:
                     arm="primary",
                     attempt_idx=k_idx,
                     tracker=tracker,
+                    episode_gate=ep_gate,
                 )
                 attempts_by_task[spec.task_id].append(rec)
-                if rec["i_tgc"] == 1.0:
+                if rec["i_tgc"] == 1.0 and (rec.get("decision_episode_gate") or {}).get("verdict", "pass") != "reject":
                     break
         if esc_policy is not None:
             for spec in specs:
@@ -223,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
                         arm="escalate",
                         attempt_idx=1,
                         tracker=tracker,
+                        episode_gate=ep_gate,
                     )
                     attempts_by_task[spec.task_id].append(rec)
     except BudgetExceededError as exc:
@@ -243,12 +234,19 @@ def main(argv: list[str] | None = None) -> int:
         sft_rows = [
             _serializable(r)
             for r in best_rows
-            if r["i_tgc"] == 1.0 and r["collateral"] == 0 and r["prohibited_asks"] == 0
+            if r["i_tgc"] == 1.0 and r["collateral"] == 0 and r["prohibited_asks"] == 0 and (r.get("decision_episode_gate") or {}).get("verdict", "pass") != "reject"
         ]
         (out_dir / "sft_filtered.jsonl").write_text(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in sft_rows) + ("\n" if sft_rows else ""),
             encoding="utf-8",
         )
+
+        verdict_counts: dict[str, int] = {"pass": 0, "review_flag": 0, "reject": 0}
+        for r in all_eps:
+            v = str((r.get("decision_episode_gate") or {}).get("verdict") or "pass")
+            verdict_counts[v] = verdict_counts.get(v, 0) + 1
+        s2_checked = int(getattr(user_backend, "stage2_checked", 0))
+        s2_retries = int(getattr(user_backend, "stage2_retries", 0))
 
         agg = aggregate_scores([r["episode_score"] for r in best_rows]).to_dict() if best_rows else {}
         summary_lines = [
@@ -257,19 +255,21 @@ def main(argv: list[str] | None = None) -> int:
             f"- **Tasks evaluated:** {len(best_rows)} / {len(specs)} | **SFT passing:** {len(sft_rows)}",
             f"- **Pass@k I-TGC:** {agg.get('i_tgc', 0.0):.4f} | **TGC:** {agg.get('tgc', 0.0):.4f} | **Confirm order:** {agg.get('confirmation_order_rate', 0.0):.4f}",
             f"- **Total silent turns (`Execution successful.`):** {sum(r['silent_turns'] for r in all_eps)} across {len(all_eps)} episodes",
+            f"- **DecisionGate Stage 2 (UserSim):** checked={s2_checked}, retries={s2_retries} | **Stage 3 (Episodes):** `{json.dumps(verdict_counts)}`",
             f"- **Budget:** `{json.dumps(tracker.summary())}`",
             "",
-            "| Task | Arm | Model | Turns | Silent | I-TGC | TGC | F1 | Order | Col |",
-            "|---|---|---|---:|---:|---:|---:|---:|---|---|",
+            "| Task | Arm | Model | Turns | Silent | I-TGC | TGC | F1 | Order | Col | Gate |",
+            "|---|---|---|---:|---:|---:|---:|---:|---|---|---|",
         ]
         for r in best_rows:
+            gv = str((r.get("decision_episode_gate") or {}).get("verdict") or "skip")
             summary_lines.append(
                 f"| `{r['task_id']}` | `{r['arm']}` | `{r['model']}` | {r['turns_used']} | {r['silent_turns']} | "
-                f"{r['i_tgc']:.1f} | {r['tgc']:.1f} | {r['interaction_f1']:.2f} | {r['order_ok']} | {r['collateral']} |"
+                f"{r['i_tgc']:.1f} | {r['tgc']:.1f} | {r['interaction_f1']:.2f} | {r['order_ok']} | {r['collateral']} | `{gv}` |"
             )
         (out_dir / "summary.md").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
         tmp_l = ledger_path.with_suffix(".json.tmp")
-        tmp_l.write_text(json.dumps({"cumulative": tracker.summary(), "aggregate": agg, "errors": errors}, indent=2), encoding="utf-8")
+        tmp_l.write_text(json.dumps({"cumulative": tracker.summary(), "aggregate": agg, "stage2": {"checked": s2_checked, "retries": s2_retries}, "stage3_verdicts": verdict_counts, "errors": errors}, indent=2), encoding="utf-8")
         os.replace(tmp_l, ledger_path)
 
     sys.stdout.write(
@@ -278,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
                 "evaluated": len(best_rows),
                 "sft_passing": len(sft_rows),
                 "silent_turns": sum(r["silent_turns"] for r in all_eps),
+                "stage2": {"checked": s2_checked, "retries": s2_retries},
+                "stage3_verdicts": verdict_counts,
                 "aggregate": agg,
                 "budget": tracker.summary(),
                 "errors": errors,

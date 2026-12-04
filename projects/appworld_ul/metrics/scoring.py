@@ -189,22 +189,15 @@ def _check_confirmation_ordering(
 
 _INFEASIBLE_FALLBACK_PHRASES: tuple[str, ...] = (
     "not found",
-    "no matches",
-    "no matching",
     "does not exist",
-    "doesn't exist",
-    "no such",
-    "none found",
-    "zero matches",
-    "not exist",
     "cannot",
     "can't",
     "unable",
-    "missing",
-    "unavailable",
     "blocked",
     "impossible",
     "infeasible",
+    "denied",
+    "declined",
 )
 
 
