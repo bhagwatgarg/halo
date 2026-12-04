@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import pytest
 
-from projects.appworld_ul.compiler.runtime import _answers_equal
+from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
+from projects.appworld_ul.compiler.runtime import _answers_equal, _values_equal
 from projects.appworld_ul.compiler.schema import PlanStepIR, TaskPlanIR, WorldIR
+from projects.appworld_ul.datagen.authoring import _check_required_facts
+from projects.appworld_ul.datagen.perturb import (
+    PerturbationConflictError,
+    apply_perturbations,
+    sample_op_combos,
+    sample_op_combos_for_category,
+)
 from projects.appworld_ul.datagen.task_plan import WorkflowCompileError, compile_task_plan, sample_plan_specs
 from projects.appworld_ul.tests.fixtures.reference_worlds import build_deskops_studio_world
 
@@ -317,3 +325,228 @@ def test_sample_plan_specs_guarantees_w6_w7_and_rich_tiers() -> None:
     assert w7_hits == 100
     assert non_w8_total > 0
     assert (rich_tier_total / non_w8_total) >= 0.55
+
+
+def test_bug1_w8_rejects_non_scalar_answer_and_vague_summary_goal() -> None:
+    world = _world_with_extra_pos()
+    # Non-scalar list answer directly from scan_all must fail compile.
+    bad_list_plan = TaskPlanIR(
+        plan_id="w8_raw_list",
+        archetype="W8_readonly_analytical_qa",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="List the open purchase orders.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="complete", params={"answer": "$var:pos"}),
+        ],
+    )
+    with pytest.raises(WorkflowCompileError, match="scalar"):
+        compile_task_plan(world, bad_list_plan)
+
+    # Vague "analytical question" summary_goal without concrete metric/ranking must fail compile.
+    vague_plan = TaskPlanIR(
+        plan_id="w8_vague",
+        archetype="W8_readonly_analytical_qa",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Answer an analytical question about purchase orders without modifying any records.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="aggregate", params={"in_var": "pos", "mode": "count", "out_var": "cnt"}),
+            PlanStepIR(step_id="s4", op="complete", params={"answer": "$var:cnt"}),
+        ],
+    )
+    with pytest.raises(WorkflowCompileError, match="vague"):
+        compile_task_plan(world, vague_plan)
+
+
+def test_bug2_w7_batch_owner_scope_guard_and_no_single_label_narrowing() -> None:
+    world = build_deskops_studio_world()
+    # Add a second staff member with different full_name and mutate both via batch update -> summary_goal naming only 1 person must fail!
+    # Use desk_procure.purchase_orders with vendor/title or desk_dir.staff: add a writable update endpoint on staff for test.
+    staff_app = next(a for a in world.apps if a.name == "desk_dir")
+    update_ep = staff_app.endpoints[1].model_copy(
+        update={"name": "update_staff", "kind": "update", "table": "staff", "writable_fields": ("team",), "required_fields": ("staff_id",), "optional_fields": ("team",)}
+    )
+    world2 = world.model_copy(
+        update={"apps": tuple(a.model_copy(update={"endpoints": (*a.endpoints, update_ep)}) if a.name == "desk_dir" else a for a in world.apps)}
+    )
+    # Narrowed summary_goal mentioning only "Alex Chen" when both Alex Chen (STF-10) and Sara Patel (STF-11) are mutated must raise.
+    bad_batch = TaskPlanIR(
+        plan_id="w7_narrow_owner",
+        archetype="W7_prose_extraction_action",
+        complexity_tier="batch_multi_row",
+        primary_apps=("desk_dir",),
+        target_table="staff",
+        target_pk="STF-10",
+        summary_goal="Move all staff records for Alex Chen to the platform team.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_dir"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_dir", endpoint="list_staff", params={"out_var": "st"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "st", "limit": 2, "out_var": "two"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_dir", endpoint="update_staff", params={"in_var": "two", "row_arg_map": {"staff_id": "staff_id"}, "static_args": {"team": "platform"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    with pytest.raises(WorkflowCompileError, match="narrows scope"):
+        compile_task_plan(world2, bad_batch)
+
+    # Proper shared-criteria batch goal compiles cleanly and apply_perturbations does NOT narrow to a single row's natural_label.
+    good_batch = bad_batch.model_copy(update={"summary_goal": "Move all first two staff records to the platform team."})
+    base = compile_task_plan(world2, good_batch)
+    clean = apply_perturbations(base, (), seed=42)
+    assert clean.coarse_prompt.entity_ref_mode != "natural_label"
+    assert "Alex Chen" not in clean.coarse_prompt.target_surface_terms
+
+
+def test_bug3_w8_disallows_f2_and_u2() -> None:
+    world = _world_with_extra_pos()
+    w8_plan = TaskPlanIR(
+        plan_id="w8_count_open",
+        archetype="W8_readonly_analytical_qa",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Count how many open purchase orders exist.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "n"}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": "$var:n"}),
+        ],
+    )
+    base = compile_task_plan(world, w8_plan)
+    with pytest.raises(PerturbationConflictError):
+        apply_perturbations(base, ("F2_wrong_timeframe_or_relocated",), seed=1)
+    with pytest.raises(PerturbationConflictError):
+        apply_perturbations(base, ("U2_cross_app_partial_ref",), seed=1)
+    for cat in ("underspecified", "infeasible", "normal"):
+        for bundle in sample_op_combos_for_category(base, cat, seed=7):
+            assert "F2_wrong_timeframe_or_relocated" not in bundle
+            assert "U2_cross_app_partial_ref" not in bundle
+    for bundle in sample_op_combos(base, seed=7, mix_bucket="readonly_qa"):
+        assert "F2_wrong_timeframe_or_relocated" not in bundle
+        assert "U2_cross_app_partial_ref" not in bundle
+
+
+def test_bug4_c2_prevents_pk_leak_and_adds_confirmation_intent() -> None:
+    world = build_deskops_studio_world()
+    plan = TaskPlanIR(
+        plan_id="c2_po_cancel",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Cancel purchase order PO-401.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    c2 = apply_perturbations(compile_task_plan(world, plan), ("C2_selective_n_candidates",), seed=3)
+    assert c2.coarse_prompt.entity_ref_mode == "ambiguous_label"
+    assert c2.coarse_prompt.batch_scope_mode == "unspecified_recent"
+    assert c2.coarse_prompt.confirmation_mode == "c1_approve"
+    assert "PO-401" in c2.forbidden_leak_tokens
+    assert "PO-401" not in c2.coarse_prompt.goal_action
+    assert any(i.get("kind") == "confirm_before_selective_action" for i in c2.coarse_prompt.constraint_intents)
+
+
+def test_bug5_f3_enforces_real_api_validator_and_iso_date_only_diff() -> None:
+    # ISO date-only vs midnight datetime matching.
+    assert _values_equal("2026-02-25", "2026-02-25T00:00:00+01:00") is True
+    assert _values_equal("2026-02-25T00:00:00Z", "2026-02-25") is True
+    assert _values_equal("2026-02-25", "2026-02-26T00:00:00+01:00") is False
+    assert _values_equal("2026-02-25", "2026-02-25T14:30:00+01:00") is False
+
+    # F3 temporal validator actually rejects past date on compiled API.
+    world = build_deskops_studio_world()
+    proc_app = next(a for a in world.apps if a.name == "desk_procure")
+    resched_ep = proc_app.endpoints[1].model_copy(
+        update={
+            "name": "reschedule_po",
+            "kind": "update",
+            "table": "purchase_orders",
+            "writable_fields": ("due_at",),
+            "required_fields": ("po_id", "due_at"),
+            "optional_fields": (),
+            "validators": [],
+        }
+    )
+    world2 = world.model_copy(
+        update={"apps": tuple(a.model_copy(update={"endpoints": (*a.endpoints, resched_ep)}) if a.name == "desk_procure" else a for a in world.apps)}
+    )
+    plan = TaskPlanIR(
+        plan_id="f3_resched",
+        archetype="W5_temporal_arithmetic",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Reschedule purchase order PO-401 due date to July 25 2025.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="reschedule_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}, "static_args": {"due_at": "2025-07-25T17:00:00-04:00"}},
+            ),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    f3 = apply_perturbations(compile_task_plan(world2, plan), ("F3_temporal_or_stock_violation",), seed=2)
+    cw = compile_world(f3.world_ir)
+    try:
+        app = cw.apps["desk_procure"]
+        login_res = app.call("login", username=f3.world_ir.owner_profile.email, password=app.credentials["password"])
+        tok = (login_res.get("data", login_res) if isinstance(login_res, dict) else login_res)["access_token"]
+        with pytest.raises(CompiledApiError):
+            app.call("reschedule_po", access_token=tok, po_id="PO-401", due_at="2020-01-05T09:00:00+00:00")
+        good_res = app.call("reschedule_po", access_token=tok, po_id="PO-401", due_at="2025-07-25T17:00:00-04:00")
+        assert is_api_error_result(good_res) is False
+    finally:
+        cw.close()
+
+
+def test_bug6_u3_forbids_all_phrasing_and_sets_unspecified_recent() -> None:
+    world = build_deskops_studio_world()
+    plan = TaskPlanIR(
+        plan_id="u3_po_cancel",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Cancel all open purchase orders.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    u3 = apply_perturbations(compile_task_plan(world, plan), ("U3_missing_implicit_constraint",), seed=4)
+    assert u3.coarse_prompt.batch_scope_mode == "unspecified_recent"
+    assert "PO-401" in u3.forbidden_leak_tokens
+    assert "all" not in u3.coarse_prompt.goal_action.lower().split()
+    errs = _check_required_facts("Please cancel all open purchase orders.", u3.coarse_prompt)
+    assert any("unspecified_recent" in e for e in errs)
+    assert not any("unspecified_recent" in e for e in _check_required_facts("Please cancel the qualifying open purchase orders.", u3.coarse_prompt))

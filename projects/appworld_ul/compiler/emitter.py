@@ -400,6 +400,10 @@ class CompiledWorld:
                 lhs, rhs = float(row_ctx[v.field]), float(row_ctx[v.compare_field or ""])
                 if lhs > rhs:
                     raise CompiledApiError("ERR_LIMIT_EXCEEDED", 422, v.message or f"{v.field} ({lhs}) exceeds {v.compare_field} ({rhs}).")
+            elif v.kind == "lte_value" and v.max_value is not None:
+                lhs = float(row_ctx[v.field])
+                if lhs > float(v.max_value):
+                    raise CompiledApiError("ERR_OUT_OF_STOCK", 409, v.message or f"{v.field} ({lhs}) exceeds available limit ({v.max_value}).", hint=f"Maximum allowed {v.field} is {v.max_value}.")
             elif v.kind in ("budget_lte_limit", "qty_lte_stock"):
                 amt = float(row_ctx[v.field])
                 t_app, t_tbl = validator_target_ref(self.world_ir, v, app_name, table_name)

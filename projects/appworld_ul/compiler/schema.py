@@ -42,6 +42,7 @@ ValidatorKind = Literal[
     "fk_exists",
     "datetime_must_be_future",
     "lte_field",
+    "lte_value",
     "budget_lte_limit",
     "qty_lte_stock",
     "unique_key",
@@ -252,6 +253,7 @@ class ValidatorRule(_StrictModel):
     target_table: str | None = None
     target_column: str | None = None
     compare_field: str | None = None
+    max_value: float | None = None
     lookup_field: str | None = None
     allowed_values: tuple[str, ...] = ()
     message: str = ""

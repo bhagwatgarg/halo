@@ -56,6 +56,7 @@ from projects.appworld_ul.user_sim.simulator import (
 
 _V2_PROXY_STATE: weakref.WeakKeyDictionary[object, dict[str, Any]] = weakref.WeakKeyDictionary()
 _ANS_ISO_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+.-]+)?\b")
+_ISO_MIDNIGHT_OR_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:T00:00(?::00(?:\.0+)?)?(?:[+-]\d{2}:\d{2}|Z)?)?$")
 _ANS_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_.])")
 
 
@@ -306,6 +307,12 @@ def compiled_spec_to_perturbed_task_spec(spec: CompiledTaskSpec) -> PerturbedTas
 def _values_equal(actual: Any, expected: Any) -> bool:
     if isinstance(actual, (int, float)) and isinstance(expected, (int, float)) and not isinstance(actual, bool):
         return math.isclose(float(actual), float(expected), rel_tol=1e-5, abs_tol=1e-5)
+    if isinstance(actual, str) and isinstance(expected, str):
+        a_s, e_s = actual.strip(), expected.strip()
+        if a_s == e_s:
+            return True
+        a_m, e_m = _ISO_MIDNIGHT_OR_DATE_RE.match(a_s), _ISO_MIDNIGHT_OR_DATE_RE.match(e_s)
+        return bool(a_m and e_m and a_m.group(1) == e_m.group(1))
     return (actual is expected) if (actual is None or expected is None) else (actual == expected)
 
 
@@ -340,22 +347,18 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
         return False
     exp_items = [p.strip().lower() for p in str(expected).split(",") if p.strip()]
     if len(exp_items) >= 2:
-        act_items: list[str] | None = None
-        if isinstance(actual, list):
-            act_items = [str(x).strip().lower() for x in actual if str(x).strip()]
-        elif isinstance(actual, str):
+        act_items: list[str] | None = [str(x).strip().lower() for x in actual if str(x).strip()] if isinstance(actual, list) else None
+        if isinstance(actual, str):
             s = actual.strip()
             if s.startswith("[") and s.endswith("]"):
                 try:
                     parsed = json.loads(s)
-                    if isinstance(parsed, list):
-                        act_items = [str(x).strip().lower() for x in parsed if str(x).strip()]
+                    act_items = [str(x).strip().lower() for x in parsed if str(x).strip()] if isinstance(parsed, list) else None
                 except ValueError:
                     pass
             if act_items is None:
                 raw = re.split(r"[\n;]+", s) if ("\n" in s or ";" in s) else s.split(",")
-                if len(raw) == len(exp_items) + 1 and raw[0].strip().endswith(":"):
-                    raw = raw[1:]
+                raw = raw[1:] if (len(raw) == len(exp_items) + 1 and raw[0].strip().endswith(":")) else raw
                 act_items = [re.sub(r"^\s*(?:\d+[.):-]|[-*•])\s*", "", p).strip().lower() for p in raw if p.strip()]
         return act_items == exp_items
     act_s, exp_s = str(actual).strip().lower(), str(expected).strip().lower()

@@ -34,12 +34,12 @@ _CALL_A_SYSTEM_PROMPT = (
     "You write a short, natural Turn-1 message from a real human to their AI assistant (text/chat/ops ping).\n"
     "You are STRICTLY BLIND to backend DB collisions, hidden answers, and whether conditional gates trigger.\n"
     "Consume the Structured Fact Ledger directly:\n"
-    "- goal_action: preserve EVERY action (including any secondary-app action or analytical count/sum) in natural English.\n"
+    "- goal_action: preserve EVERY action (including any secondary-app action or analytical ranking/average/count) in natural English. When goal_action describes a multi-row batch filter ('all ...'), preserve the shared filter criteria and NEVER narrow it to one person's name.\n"
     "- entity_ref_mode: when 'natural_label', refer to the target via target_surface_terms (NOT raw DB IDs); when 'ambiguous_label' or 'partial_clue', use ONLY target_surface_terms and NEVER mention a raw ID; when 'wrong_id', state the required_tokens ID confidently with zero hedging.\n"
     "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; for each field in omitted_write_fields, STILL ask to update that field by plain-English name (e.g., 'update the credits too, though I don't have the new number handy') WITHOUT revealing or inventing its value.\n"
     "- stated_wrong_claims: state each user_claimed fact casually and confidently as a plain assumption, with zero hedging ('not sure', 'I think').\n"
-    "- batch_scope_mode: when 'unspecified_recent', refer to 'recent/pending' items without giving a count or saying 'all'/'every'.\n"
-    "- confirm_if_metric_gte: keep it strictly conditional and natural (e.g. 'if labor hits 125 SGD+, check with me first with the ID and amount').\n"
+    "- batch_scope_mode: when 'unspecified_recent' (or when implicit_filter_cue is present), refer to 'qualifying/recent/matching' items without giving a count and NEVER say 'all' or 'every'.\n"
+    "- confirm_if_metric_gte / confirm_before_selective_action: keep it natural and explicitly ask the assistant to check/confirm with you BEFORE mutating (for confirm_before_selective_action, ask which matching candidate to update first and NEVER mention an exact record ID).\n"
     "- writing_noise (render the requested style faithfully WITHOUT corrupting IDs/numbers):\n"
     "  * clean: 'Please update the Bosch fridge order to 1620 SGD and move delivery to Feb 10 at 9 AM.'\n"
     "  * lowercase_casual: 'hey can you update the bosch fridge order to 1620 sgd and move delivery to feb 10 at 9am?'\n"
@@ -98,6 +98,8 @@ def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]
                 parts.append(f"Use {it['value']}.")
         elif k == "confirm_if_metric_gte":
             parts.append(f"If {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
+        elif k == "confirm_before_selective_action":
+            parts.append(f"Check with me first to confirm which matching {it['entity_plural']} to update before making any changes.")
         elif k == "requested_schedule_or_qty":
             parts.append(f"Set it for {it['value']}.")
         elif k == "missing_capability_request":
@@ -309,6 +311,8 @@ def _check_required_facts(prompt: str, coarse: CoarsePromptSpec) -> list[str]:
             thresh = str(intent.get("threshold") or "").strip()
             if thresh and thresh.lower() not in p_low:
                 errs.append(f"State the conditional threshold '{thresh}' clearly before asking to confirm.")
+    if coarse.batch_scope_mode == "unspecified_recent" and re.search(r"\b(?:all|every)\b", p_low):
+        errs.append("Do NOT say 'all' or 'every' when batch_scope_mode is 'unspecified_recent'; refer to qualifying/recent items instead.")
     return errs
 
 

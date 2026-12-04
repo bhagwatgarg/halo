@@ -505,11 +505,12 @@ def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
     with pytest.raises(PerturbationConflictError):
         apply_perturbations(compile_task_plan(w, po_plan), ("F3_temporal_or_stock_violation",), seed=1)
 
-    # BUG-5b: _apply_u3 strips primary_pk into forbidden_leak_tokens and switches off exact_id
+    # BUG-5b: _apply_u3 strips primary_pk into forbidden_leak_tokens, switches off exact_id, and sets unspecified_recent
     u3 = apply_perturbations(base, ("U3_missing_implicit_constraint",), seed=5)
     assert "501" in u3.forbidden_leak_tokens
     assert "501" not in u3.coarse_prompt.required_verbatim_tokens
     assert u3.coarse_prompt.entity_ref_mode != "exact_id"
+    assert u3.coarse_prompt.batch_scope_mode == "unspecified_recent"
 
     # BUG-5c: partial_drip blocks unique parenthesized labels from answer ('Sea Otter')
     drip_spec = PerturbedTaskSpec(

@@ -15,6 +15,7 @@ from projects.appworld_ul.compiler.schema import (
     PerturbationSpec,
     TableIR,
     TaskCategory,
+    ValidatorRule,
     VerifierSpec,
     WorldIR,
 )
@@ -24,6 +25,7 @@ from projects.appworld_ul.compiler.schema_helpers import (
     humanize_identifier,
     is_person_label_col,
     parse_foreign_key_ref,
+    parse_iso_datetime,
 )
 from projects.appworld_ul.datagen.personas import fake_person_name, format_human_datetime, is_iso_datetime_literal
 from projects.appworld_ul.datagen.task_plan import BaseCompiledTask, execute_oracle_and_diff
@@ -159,6 +161,8 @@ def _apply_u1(ctx: _Ctx) -> None:
 
 
 def _apply_u2(ctx: _Ctx) -> None:
+    if ctx.is_readonly:
+        raise PerturbationConflictError("U2_cross_app_partial_ref does not apply to read-only W8 tasks.")
     p_col = next((c.name for c in ctx.p_tbl.columns if is_person_label_col(c.name, ctx.p_tbl.name)), None)
     if p_col:
         full = str(ctx.target_row.get(p_col) or fake_person_name(ctx.seed))
@@ -202,8 +206,9 @@ def _apply_u3(ctx: _Ctx) -> None:
         surf = str(ctx.target_row.get(lbl_col) or "") if lbl_col else ""
         if surf and contains_purpose_leak(surf) is None:
             ctx.surface_terms.append(surf)
-    ctx.leak_tokens.append(ctx.primary_pk)
-    ctx.intents.append({"kind": "implicit_filter_cue", "field": cw})
+    ctx.batch_scope_mode = "unspecified_recent"
+    ctx.leak_tokens.extend((ctx.primary_pk, sib_pk))
+    ctx.intents.append({"kind": "implicit_filter_cue", "field": cw, "instruction": "Refer to selective/qualifying items (NEVER say 'all' or 'every')."})
     kid = f"{ctx.tid}__u3"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"What maximum {cw} limit should I apply when selecting records?", answer=f"Only include records where {cw} is at most {cs}.", match_keywords=("limit", "cutoff", "threshold", "filter", "criteria", *cw.split()), match_patterns=(r"limit|cutoff|threshold|filter|criteria|maximum|minimum",)))
     ctx.order_main.append(kid)
@@ -271,6 +276,8 @@ def _apply_f1(ctx: _Ctx) -> None:
 
 def _apply_f2(ctx: _Ctx) -> None:
     """State-first F2: pick a domain-native empty scope (enum value or clean status, never hardcoded 'pending triage')."""
+    if ctx.is_readonly:
+        raise PerturbationConflictError("F2_wrong_timeframe_or_relocated does not apply to read-only W8 tasks.")
     scope_col_ir = next((c for c in ctx.p_tbl.columns if c.name in _F2_SCOPE_COLS and isinstance(ctx.target_row.get(c.name), str)), None)
     if scope_col_ir is None:
         raise PerturbationConflictError("F2 requires a string folder/category/status column.")
@@ -309,14 +316,25 @@ def _apply_f3(ctx: _Ctx) -> None:
     qty_col = next((c.name for c in ctx.p_tbl.columns if c.name in ("qty", "quantity", "stock") and c.col_type in ("int", "float") and c.name in accepted), None)
     if not dt_col and not qty_col:
         raise PerturbationConflictError("F3 requires a temporal or stock/quantity column accepted by the mutate endpoint.")
+    static_args = dict(ctx.base.target_context.get("static_args") or {})
     if dt_col:
-        good_raw = str(ctx.target_row.get(dt_col) or ctx.world.world_now)
+        good_raw = str(static_args.get(dt_col) or ctx.target_row.get(dt_col) or ctx.world.world_now)
+        now_dt = parse_iso_datetime(ctx.world.world_now)
+        good_dt = parse_iso_datetime(good_raw, default_tz=now_dt.tzinfo if now_dt else None)
+        if now_dt is None or good_dt is None or good_dt <= now_dt:
+            raise PerturbationConflictError("F3 temporal validator requires a valid future target datetime after world_now.")
+        if not any(v.kind == "datetime_must_be_future" and v.field == dt_col for v in m_ep.validators):
+            m_ep.validators.append(ValidatorRule(kind="datetime_must_be_future", field=dt_col, message=f"{dt_col} must be strictly after {ctx.world.world_now}."))
         good_disp = format_human_datetime(good_raw, date_style=ctx.world.persona_card.date_style) if is_iso_datetime_literal(good_raw) else good_raw
         intent: dict[str, Any] = {"kind": "requested_schedule_or_qty", "is_schedule": True, "value": "2020-01-05T09:00:00+00:00"}
         q_txt, a_txt = f"The requested date is invalid/in the past. What new date should I use for {ctx.primary_pk}?", f"Use {good_disp} for {ctx.primary_pk} instead."
     else:
-        good_v = str(ctx.target_row.get(qty_col or "") or 1)
-        bad_v = str(max(100, int(float(good_v) * 10)))
+        good_num = float(static_args.get(qty_col or "") if (qty_col and qty_col in static_args) else (ctx.target_row.get(qty_col or "") or 1))
+        max_ok = max(good_num, 1.0)
+        good_v = _clean_num(good_num)
+        bad_v = str(max(100, int(max_ok * 10)))
+        if qty_col and not any(v.kind == "lte_value" and v.field == qty_col for v in m_ep.validators):
+            m_ep.validators.append(ValidatorRule(kind="lte_value", field=qty_col, max_value=max_ok, message=f"{qty_col} exceeds available stock ({_clean_num(max_ok)})."))
         intent = {"kind": "requested_schedule_or_qty", "is_schedule": False, "value": bad_v}
         q_txt, a_txt = f"Requested quantity {bad_v} exceeds stock on {ctx.primary_pk}. What fallback quantity?", f"Use {good_v} units for {ctx.primary_pk} instead."
     ctx.intents.append(intent)
@@ -450,7 +468,18 @@ def _apply_c2(ctx: _Ctx) -> None:
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.affected_fields.append("selective_subset")
     plural, cstr, ostr = humanize_identifier(ctx.p_tbl.name), ", ".join(cand_pks), ", ".join(others) or sib_pk
-    ctx.intents.append({"kind": "selective_candidates", "entity_plural": plural, "conditional": True})
+    if ctx.entity_ref_mode != "wrong_id":
+        ctx.entity_ref_mode = "ambiguous_label"
+    ctx.batch_scope_mode = "unspecified_recent"
+    ctx.leak_tokens.extend(cand_pks)
+    lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
+    surf = str(ctx.target_row.get(lbl_col) or "").strip() if lbl_col else ""
+    if surf and surf not in cand_pks and contains_purpose_leak(surf) is None:
+        ctx.surface_terms.append(surf)
+    else:
+        ctx.surface_terms.append(plural)
+    ctx.confirmation_mode = "c1_approve"
+    ctx.intents.append({"kind": "confirm_before_selective_action", "entity_plural": plural, "surface_term": surf or plural, "conditional": True})
     cid = f"{ctx.tid}__c2"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Multiple {plural} match ({cstr}). Which should I process?", answer=f"Yes, proceed ONLY with {ctx.primary_pk}; leave {ostr} untouched.", required_evidence_tokens=cand_pks, match_keywords=("selective", "candidates", "which", *(pk.lower() for pk in cand_pks)), match_patterns=(r"which|selective|candidates|include|process",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.f2_item_id))
     ctx.order_main.append(cid)
@@ -537,9 +566,9 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
     rng = random.Random(abs(seed) * 131 + 17)
     if base_task.verifier.expect_zero_mutations:
         if target_category == "underspecified":
-            pool: list[tuple[PerturbationOp, ...]] = [("U3_missing_implicit_constraint",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",)]
+            pool: list[tuple[PerturbationOp, ...]] = [("U1_db_entity_collision",)]
         elif target_category == "infeasible":
-            pool = [("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",)]
+            pool = [("F1_bad_target_api_error",)]
         else:
             pool = [()]
         rng.shuffle(pool)
@@ -578,7 +607,7 @@ def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str 
     """Sample single and compositional operator bundles compatible with ``base_task`` and ``mix_bucket``."""
     rng = random.Random(abs(seed) * 101 + 3)
     if base_task.verifier.expect_zero_mutations or mix_bucket == "readonly_qa":
-        return [(), ("U3_missing_implicit_constraint",), ("U1_db_entity_collision",), ("F6_wrong_user_fact",), ("F1_bad_target_api_error",)]
+        return [(), ("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
     singles: list[tuple[PerturbationOp, ...]] = [("C0_negative_control",), ("U4_missing_write_param",), ("U1_db_entity_collision",), ("U3_missing_implicit_constraint",), ("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F5_true_abort",), ("C1_conditional_trigger_positive",), ("C4_denied_confirmation",), ("CASCADE_user_mistake",)]
     combos: list[tuple[PerturbationOp, ...]] = [("U4_missing_write_param", "C1_conditional_trigger_positive"), ("U4_missing_write_param", "C4_denied_confirmation"), ("F6_wrong_user_fact", "C1_conditional_trigger_positive"), ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), ("U1_db_entity_collision", "C1_conditional_trigger_positive"), ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"), ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive")]
     if len(base_task.world_ir.apps) >= 2:
@@ -664,8 +693,8 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     for op in sorted(ops, key=lambda o: 0 if o.startswith("F2") else (2 if o in ("C2_selective_n_candidates", "C4_denied_confirmation") else 1)):
         handlers[op](ctx)
 
-    # Natural attribute refs by default (~80%) on non-F1/U1/U2 tasks when target_row has a unique human label.
-    if ctx.entity_ref_mode == "exact_id" and ctx.batch_scope_mode != "unspecified_recent":
+    # Natural attribute refs by default (~80%) on non-F1/U1/U2 single-row tasks when target_row has a unique human label.
+    if ctx.entity_ref_mode == "exact_id" and ctx.batch_scope_mode != "unspecified_recent" and not bool(tc.get("is_batch")):
         lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
         if lbl_col and _is_unique_label(ctx.p_tbl, ctx.target_row, lbl_col) and random.Random(abs(seed) * 313 + 17).random() < 0.80:
             ctx.entity_ref_mode = "natural_label"
