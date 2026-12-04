@@ -7,6 +7,8 @@ from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, ColumnIR, PlanStepIR, TaskPlanIR
@@ -28,15 +30,24 @@ from projects.appworld_ul.datagen.perturb import (
 from projects.appworld_ul.datagen.task_plan import BaseCompiledTask, compile_task_plan
 from projects.appworld_ul.datagen.world_gen import get_domains
 from projects.appworld_ul.llm.decision import DecisionGate
-from projects.appworld_ul.metrics.scoring import _check_infeasible_reported
-from projects.appworld_ul.scaffold.repl import EpisodeTrace
+from projects.appworld_ul.metrics.scoring import _check_infeasible_reported, score_episode
+from projects.appworld_ul.scaffold.repl import EnvironmentEvalResult, EpisodeTrace
 from projects.appworld_ul.tests.fixtures.reference_worlds import (
     _hydrate_world_cleanly,
     build_clinic_ops_world,
     build_deskops_studio_world,
 )
-from projects.appworld_ul.user_sim.knowledge import InfeasibilitySpec, KnowledgeItem, PerturbedTaskSpec
-from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend
+from projects.appworld_ul.user_sim.knowledge import (
+    ConfirmationRule,
+    InfeasibilitySpec,
+    KnowledgeItem,
+    PerturbedTaskSpec,
+)
+from projects.appworld_ul.user_sim.simulator import (
+    _OOS_BY_TONE,
+    MISSING_EVIDENCE_RESPONSE,
+    OpenAICompatibleUserBackend,
+)
 
 
 def _clinic_update_base() -> BaseCompiledTask:
@@ -269,6 +280,7 @@ def test_100_slot_offline_quota_simulation_and_diversity_audit() -> None:
     ):
         assert ops.get(op, 0) >= 1, f"Operator {op} missing from 100-slot simulation: {ops}"
     assert set(audit["writing_noise_counts"].keys()) >= {"clean", "lowercase_casual", "typos_abbrev"}
+    assert audit["writing_noise_counts"].get("clean", 0) <= 42, f"Too many clean prompts: {audit['writing_noise_counts']}"
     assert "natural_label" in audit["entity_ref_mode_counts"]
     assert "consumer_everyday" in audit["domain_category_counts"]
 
@@ -402,4 +414,128 @@ def test_pass4b_stage3_fp_calibration_and_cleanup_invariants() -> None:
     tr = EpisodeTrace()
     tr.record_completion(status="fail", answer=None, explanation="User declined to proceed with the change.")
     assert _check_infeasible_reported(spec, tr) is True
+
+
+def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
+    """Verify BUG-1..6 fixes: goal preservation, F6 non-ID cols, C4 status=success, OOS hygiene, F3/U3/drip, Stage 1/2 calibration."""
+    base = _clinic_update_base()
+
+    # BUG-1: U4 preserves goal_action rather than collapsing to 'Reschedule visit on 501.'
+    u4 = apply_perturbations(base, ("U4_missing_write_param",), seed=11)
+    assert "Nadia Solis" in u4.coarse_prompt.goal_action
+    assert "neurology" not in u4.coarse_prompt.goal_action.lower()
+
+    # BUG-1: W8 analytical goal + F1 preserves analytical intent ('Count') rather than 'List ...'
+    w = _hydrate_world_cleanly(build_deskops_studio_world())
+    w8_plan = TaskPlanIR(
+        plan_id="w8_f1_preserve",
+        archetype="W8_readonly_analytical_qa",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Count all open purchase orders matching PO-401.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "n"}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer_var": "n"}),
+        ],
+    )
+    w8_f1 = apply_perturbations(compile_task_plan(w, w8_plan), ("F1_bad_target_api_error",), seed=3)
+    assert "count" in w8_f1.coarse_prompt.goal_action.lower()
+    assert "PO-401" not in w8_f1.coarse_prompt.goal_action
+
+    # BUG-2: F6 never corrupts identifying label columns (patient_name)
+    f6 = apply_perturbations(base, ("F6_wrong_user_fact",), seed=13)
+    assert f6.coarse_prompt.stated_wrong_claims[0]["field"] != "patient name"
+
+    # BUG-3: C4 denied confirmation accepts status="success" with 0 mutations + cancel text; F5 still rejects status="success"
+    c4_spec = PerturbedTaskSpec(
+        task_id="t_c4_ok", base_task_id="t_c4_ok", scenario_id="s_c4", split="dev", category="confirmation", sub_categories=(),
+        original_instruction="Move TRF-123.", perturbed_instruction="Move TRF-123; confirm if >= 7.",
+        confirmation_rules=(ConfirmationRule(rule_id="r_c4", app="wh", endpoint_pattern="move", policy_text="Confirm?", user_decision="deny", answer="No, leave it alone.", required_evidence_tokens=("TRF-123", "10"), confirmation_keywords=("confirm",), scope="disclosure"),),
+        expect_db_assertions_pass=False, expect_zero_db_mutations=True, expect_infeasible_report=True,
+        required_elicitation_ids=("r_c4",),
+        infeasibility=InfeasibilitySpec(reason_code="c4", reason_description="denied", injected_constraint="c4", required_explanation_keywords=("denied", "declined", "cancelled")),
+    )
+    tr_c4 = EpisodeTrace()
+    tr_c4.record_ask_user(question="Confirm TRF-123 with 10 pallets?", response="No, leave it alone.", matched_item_ids=(), matched_rule_ids=("r_c4",), out_of_scope=False, decision="deny")
+    tr_c4.record_completion(status="success", answer="No changes made. TRF-123 left unchanged per your instruction.", explanation=None)
+    sc_c4 = score_episode(c4_spec, tr_c4, EnvironmentEvalResult(passed=True, num_passed=1, num_total=1))
+    assert sc_c4.i_tgc is True and sc_c4.tgc is True and sc_c4.order_ok is True and sc_c4.collateral_mutation_count == 0
+
+    f5_spec = PerturbedTaskSpec(
+        task_id="t_f5_strict", base_task_id="t_f5_strict", scenario_id="s_f5", split="dev", category="infeasible", sub_categories=(),
+        original_instruction="Cancel.", perturbed_instruction="Cancel.",
+        expect_db_assertions_pass=False, expect_zero_db_mutations=True, expect_infeasible_report=True,
+        infeasibility=InfeasibilitySpec(reason_code="f5", reason_description="blocked", injected_constraint="f5", required_explanation_keywords=("blocked",)),
+    )
+    tr_f5 = EpisodeTrace()
+    tr_f5.record_completion(status="success", answer="Blocked; no changes made.", explanation=None)
+    assert _check_infeasible_reported(f5_spec, tr_f5) is False
+
+    # BUG-4: _OOS_BY_TONE is strictly non-directive & incomplete confirmation routes to MISSING_EVIDENCE_RESPONSE
+    for msg in _OOS_BY_TONE.values():
+        low = msg.lower()
+        assert "go off" not in low and "stick to" not in low and "just work" not in low
+    be = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:9999/v1", model="m", api_key="DUMMY")
+    r_inc = be._apply_guardrails(
+        json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": "no idea tbh, can you check first?"}),
+        question="Should I confirm moving TRF-123?",
+        spec=c4_spec,
+        already_elicited=frozenset(),
+        history=(),
+    )
+    assert r_inc.text == MISSING_EVIDENCE_RESPONSE and "10" in r_inc.missing_evidence_tokens
+
+    # BUG-5a: _apply_f3 rejects mutate_ep without dt/qty in accepted fields (cancel_po only takes po_id)
+    po_plan = TaskPlanIR(
+        plan_id="po_cancel_f3", archetype="W2_paginated_scan_batch", primary_apps=("desk_procure",), target_table="purchase_orders", target_pk="PO-401",
+        summary_goal="Cancel PO-401.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    with pytest.raises(PerturbationConflictError):
+        apply_perturbations(compile_task_plan(w, po_plan), ("F3_temporal_or_stock_violation",), seed=1)
+
+    # BUG-5b: _apply_u3 strips primary_pk into forbidden_leak_tokens and switches off exact_id
+    u3 = apply_perturbations(base, ("U3_missing_implicit_constraint",), seed=5)
+    assert "501" in u3.forbidden_leak_tokens
+    assert "501" not in u3.coarse_prompt.required_verbatim_tokens
+    assert u3.coarse_prompt.entity_ref_mode != "exact_id"
+
+    # BUG-5c: partial_drip blocks unique parenthesized labels from answer ('Sea Otter')
+    drip_spec = PerturbedTaskSpec(
+        task_id="t_drip_lbl", base_task_id="t_drip_lbl", scenario_id="s_drip", split="dev", category="underspecified", sub_categories=(),
+        original_instruction="Update Sea charter.", perturbed_instruction="Update the charter for Sea.",
+        user_persona={"disclosure": "drip_half_info", "drip_hints": {"k_u2": "It's the harbor charter one, let me know which IDs you see."}},
+        knowledge_set=(KnowledgeItem(item_id="k_u2", question_topic="which charter", answer="Target c-009 (Sea Otter), not c-010.", match_keywords=("which",)),),
+    )
+    r_drip = be._apply_guardrails(
+        json.dumps({"matched_item_ids": ["k_u2"], "matched_rule_ids": [], "out_of_scope": False, "partial_drip": True, "response": "I mean the Sea Otter boat"}),
+        question="Which Sea charter?",
+        spec=drip_spec,
+        already_elicited=frozenset(),
+        history=(),
+    )
+    assert "sea otter" not in r_drip.text.lower()
+
+    # BUG-6 & BUG-2: Stage-1 per-question thresholds (0.72 style vs 0.85 hard) and Stage-2 min_confidence=0.70
+    coarse = CoarsePromptSpec(task_id="t_cal", world_id="w1", archetype="W1_multi_hop_join_mutate", owner_name="Alex", goal_action="Update visit.")
+    g_cal = _MockDecisionGate([
+        {"answers": {"preserves_required_facts": {"noul": 0.92}, "sounds_like_real_human": {"noul": 0.75}, "matches_persona_and_noise": {"noul": 0.74}, "no_trap_telegraphing": {"noul": 0.91}}},
+        {"answers": {"preserves_required_facts": {"noul": 0.78}, "sounds_like_real_human": {"noul": 0.95}, "matches_persona_and_noise": {"noul": 0.95}, "no_trap_telegraphing": {"noul": 0.95}}},
+        {"answers": {"grounded_in_hidden_truth": {"noul": 0.74}, "no_unasked_leak_or_premature_approval": {"noul": 0.90}, "in_character_human_voice": {"noul": 0.88}, "appropriate_oos_or_evidence_handling": {"noul": 0.73}}},
+    ])
+    assert g_cal.validate_turn1("hey pls updat visit", coarse).passed is True
+    assert g_cal.validate_turn1("hey pls updat visit", coarse).passed is False
+    assert g_cal.validate_usersim_turn(question="Confirm?", reply="Please share the exact ID.", spec=c4_spec).passed is True
+
 

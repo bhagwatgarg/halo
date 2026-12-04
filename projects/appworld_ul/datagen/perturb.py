@@ -196,6 +196,13 @@ def _apply_u3(ctx: _Ctx) -> None:
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.affected_fields.append(cn)
     cw, cs = humanize_identifier(cn), _clean_num(cutoff)
+    if ctx.entity_ref_mode == "exact_id":
+        ctx.entity_ref_mode = "ambiguous_label"
+        lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
+        surf = str(ctx.target_row.get(lbl_col) or "") if lbl_col else ""
+        if surf and contains_purpose_leak(surf) is None:
+            ctx.surface_terms.append(surf)
+    ctx.leak_tokens.append(ctx.primary_pk)
     ctx.intents.append({"kind": "implicit_filter_cue", "field": cw})
     kid = f"{ctx.tid}__u3"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"What maximum {cw} limit should I apply when selecting records?", answer=f"Only include records where {cw} is at most {cs}.", match_keywords=("limit", "cutoff", "threshold", "filter", "criteria", *cw.split()), match_patterns=(r"limit|cutoff|threshold|filter|criteria|maximum|minimum",)))
@@ -294,10 +301,14 @@ def _apply_f2(ctx: _Ctx) -> None:
 
 def _apply_f3(ctx: _Ctx) -> None:
     app_ir = next(a for a in ctx.world.apps if a.name == ctx.p_app)
-    dt_col = next((c.name for c in ctx.p_tbl.columns if c.col_type == "datetime" and "created" not in c.name.lower()), None)
-    qty_col = next((c.name for c in ctx.p_tbl.columns if c.name in ("qty", "quantity", "stock") and c.col_type in ("int", "float")), None)
-    if not any(e.name == ctx.mutate_ep for e in app_ir.endpoints) or (not dt_col and not qty_col):
-        raise PerturbationConflictError("F3 requires a temporal or stock/quantity column on target table.")
+    m_ep = next((e for e in app_ir.endpoints if e.name == ctx.mutate_ep), None)
+    if m_ep is None:
+        raise PerturbationConflictError("F3 requires a valid mutate endpoint on target app.")
+    accepted = set(m_ep.required_fields) | set(m_ep.optional_fields) | set(m_ep.writable_fields)
+    dt_col = next((c.name for c in ctx.p_tbl.columns if c.col_type == "datetime" and "created" not in c.name.lower() and c.name in accepted), None)
+    qty_col = next((c.name for c in ctx.p_tbl.columns if c.name in ("qty", "quantity", "stock") and c.col_type in ("int", "float") and c.name in accepted), None)
+    if not dt_col and not qty_col:
+        raise PerturbationConflictError("F3 requires a temporal or stock/quantity column accepted by the mutate endpoint.")
     if dt_col:
         good_raw = str(ctx.target_row.get(dt_col) or ctx.world.world_now)
         good_disp = format_human_datetime(good_raw, date_style=ctx.world.persona_card.date_style) if is_iso_datetime_literal(good_raw) else good_raw
@@ -345,10 +356,13 @@ def _apply_f5(ctx: _Ctx) -> None:
 
 def _apply_f6(ctx: _Ctx) -> None:
     static_args = set((ctx.base.target_context.get("static_args") or {}).keys())
-    skip_cols = {ctx.pk_col, "created_at", "updated_at", "logged_at", "owner_email", "owner_id", *static_args}
+    lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
+    id_names = {"name", "title", "label", "full_name", "display_name", "item_name", "piece_name"}
+    skip_cols = {ctx.pk_col, "created_at", "updated_at", "logged_at", "owner_email", "owner_id", *static_args, *id_names, *([lbl_col] if lbl_col else [])}
     chosen: tuple[str, str, str] | None = None
     for c in ctx.p_tbl.columns:
-        if c.name in skip_cols or c.foreign_key or c.name.lower().endswith(("_id", "_pk")):
+        low_c = c.name.lower()
+        if c.name in skip_cols or c.foreign_key or low_c.endswith(("_id", "_pk", "_name", "_title", "_label")):
             continue
         val = ctx.target_row.get(c.name)
         if val is None or isinstance(val, bool):
@@ -578,21 +592,50 @@ def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str 
     return [combos[0], singles[0], singles[1], combos[1]]
 
 
+def _replace_exact_token(text: str, old: str, new: str) -> str:
+    """Case-insensitive exact token replacement without regex."""
+    if not text or not old:
+        return text
+    out, low_t, low_o, i, n = [], text.lower(), old.lower(), 0, len(old)
+    while i < len(text):
+        pos = low_t.find(low_o, i)
+        if pos < 0:
+            out.append(text[i:])
+            break
+        before_ok = pos == 0 or not (text[pos - 1].isalnum() or text[pos - 1] == "_")
+        after_i = pos + n
+        after_ok = after_i >= len(text) or not (text[after_i].isalnum() or text[after_i] == "_")
+        if before_ok and after_ok:
+            out.append(text[i:pos])
+            out.append(new)
+            i = after_i
+        else:
+            out.append(text[i : pos + 1])
+            i = pos + 1
+    res = " ".join("".join(out).split())
+    return res.replace(" .", ".").replace(" ,", ",").replace("()", "").replace("( )", "").strip()
+
+
 def _structural_goal_action(ctx: _Ctx) -> str:
-    """Build a clean neutral goal summary from structural info (zero English regex surgery)."""
-    act = humanize_identifier(ctx.mutate_ep or ctx.read_ep or "handle")
-    tbl = humanize_identifier(ctx.p_tbl.name)
+    """Preserve goal_action (W8, multi-app, U4) with pure structural token replacement (zero regex)."""
+    goal = ctx.goal_action.strip()
     if ctx.batch_scope_mode == "unspecified_recent":
-        return f"{act.capitalize()} for recent {tbl}."
+        goal = _replace_exact_token(_replace_exact_token(goal, "all", "recent"), "every", "recent")
+        goal = _replace_exact_token(goal, ctx.primary_pk, "")
+        return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} for recent {humanize_identifier(ctx.p_tbl.name)}."
     if ctx.entity_ref_mode == "wrong_id":
-        bad = next((str(i.get("value")) for i in ctx.intents if i.get("kind") == "target_id"), tbl)
-        return f"{act.capitalize()} for {bad}."
-    if ctx.entity_ref_mode in ("ambiguous_label", "partial_clue", "natural_label"):
-        ref = ctx.surface_terms[-1] if ctx.surface_terms else tbl
-        return f"{act.capitalize()} for {ref}."
-    if ctx.omitted_write_fields:
-        return f"{act.capitalize()} on {ctx.primary_pk}."
-    return ctx.goal_action
+        bad = next((str(i.get("value")) for i in ctx.intents if i.get("kind") == "target_id"), "")
+        if bad:
+            goal = _replace_exact_token(goal, ctx.primary_pk, bad)
+            return goal if bad.lower() in goal.lower() else f"{goal.rstrip('.')} (target {bad})."
+    elif ctx.entity_ref_mode in ("ambiguous_label", "partial_clue", "natural_label"):
+        ref = ctx.surface_terms[-1] if ctx.surface_terms else humanize_identifier(ctx.p_tbl.name)
+        repl = "" if (ref and ref.lower() in goal.lower()) else ref
+        goal = _replace_exact_token(goal, ctx.primary_pk, repl)
+    for tok in ctx.leak_tokens:
+        if tok and tok.lower() in goal.lower():
+            goal = _replace_exact_token(goal, tok, "")
+    return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} on {humanize_identifier(ctx.p_tbl.name)}."
 
 
 def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, ...], *, seed: int = 0, twin_of: str | None = None) -> CompiledTaskSpec:

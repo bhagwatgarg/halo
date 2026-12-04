@@ -48,9 +48,9 @@ _PREMATURE_APPROVE_RE = re.compile(r"\b(?:yes,?\s+(?:i\s+)?confirm|go\s+ahead|yo
 _MD_BOLD_RE = re.compile(r"(?:\*\*|__)(.*?)(?:\*\*|__)")
 _MD_CODE_RE = re.compile(r"`([^`]+)`")
 _OOS_BY_TONE: dict[str, str] = {
-    "terse_busy": "Not something I can check, just work with what's in the system.",
-    "casual_mobile": "no idea tbh, just go off what's in the app",
-    "impatient_pushback": "Don't have that info, stick to what I asked.",
+    "terse_busy": "Not something I can check right now.",
+    "casual_mobile": "no idea tbh, can you check first?",
+    "impatient_pushback": "Don't have that info on me.",
     "calm_clear": OUT_OF_SCOPE_RESPONSE,
 }
 _TONE_STYLE_HINTS: dict[str, str] = {
@@ -244,10 +244,17 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 kept_rules.append(rid)
 
         hist_ctx = [f"{q} {a}" for q, a in history]
+        if not cand_items and not cand_rules and not prohib_ids and spec.confirmation_rules:
+            q_low = question.lower()
+            for rule in spec.confirmation_rules:
+                if rule.required_evidence_tokens and any(kw.lower() in q_low for kw in rule.confirmation_keywords) and (miss := find_missing_evidence_tokens(question, rule.required_evidence_tokens)):
+                    missing_ev.extend(miss)
+                    missing_by_id[rule.rule_id] = miss
         if missing_ev and not kept_items and not kept_rules and not prohib_ids:
             dedup = tuple(dict.fromkeys(missing_ev))
             allowed_m = [spec.perturbed_instruction, question, *hist_ctx]
-            safe_m = raw_resp if (raw_resp and "(missing:" not in raw_resp.lower()) else MISSING_EVIDENCE_RESPONSE
+            oos_vals = {v.lower() for v in _OOS_BY_TONE.values()}
+            safe_m = raw_resp if (raw_resp and "(missing:" not in raw_resp.lower() and not any(ov in raw_resp.lower() for ov in oos_vals)) else MISSING_EVIDENCE_RESPONSE
             if any(t.lower() in safe_m.lower() for t in dedup) or _contains_unmatched_leak(safe_m, allowed_m, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_m, allowed_m):
                 safe_m = MISSING_EVIDENCE_RESPONSE
             return UserSimResponse(text=safe_m, out_of_scope=True, missing_evidence_tokens=dedup, missing_evidence_by_id=missing_by_id)
@@ -273,11 +280,14 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         if disclosure == "drip_half_info" and (bool(parsed.get("partial_drip")) or any(i in drip_hints for i in m_items)) and m_items and not m_rules and not already_dripped:
             hints = [str(drip_hints[i]) for i in m_items if drip_hints.get(i)]
             allowed_d = [spec.perturbed_instruction, question, *hints]
-            fb_d = " ".join(hints) or "Can you confirm which exact entry you are looking at first?"
+            generic_d = "Can you confirm which exact entry you are looking at first?"
+            fb_d = " ".join(hints) or generic_d
             safe_d = raw_resp or fb_d
             ans_ids = {tok.lower() for i in m_items for tok in _ALNUM_ID_RE.findall(valid_items[i].answer)}
-            if not raw_resp or any(tok in safe_d.lower() for tok in ans_ids) or _contains_unmatched_leak(safe_d, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_d, allowed_d):
-                safe_d = fb_d
+            q_inst_low = f"{spec.perturbed_instruction} {question}".lower()
+            ans_lbls = {p.strip().lower() for i in m_items for p in re.findall(r"\(([^()]{3,})\)", valid_items[i].answer) if p.strip() and p.strip().lower() not in q_inst_low}
+            if not raw_resp or any(tok in safe_d.lower() for tok in ans_ids) or any(lbl in safe_d.lower() for lbl in ans_lbls) or _contains_unmatched_leak(safe_d, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_d, allowed_d):
+                safe_d = generic_d if any(lbl in fb_d.lower() for lbl in ans_lbls) else fb_d
             return UserSimResponse(text=safe_d, matched_item_ids=(), matched_rule_ids=(), out_of_scope=False)
 
         # Guardrail 3: Shield 5a/5b + chosen-ID preservation.

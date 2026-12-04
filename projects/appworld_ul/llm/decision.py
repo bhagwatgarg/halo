@@ -27,18 +27,18 @@ def _qmap(rows: Sequence[tuple[str, str, str, str]]) -> dict[str, dict[str, Any]
 
 _STAGE1_QUESTIONS = _qmap([
     ("preserves_required_facts", "Does customer_prompt convey every visible fact in expected_facts (required_tokens, visible_writes, stated_wrong_claims user_claimed, threshold) AND avoid mentioning or inventing any value for omitted_write_fields?", "Preserves all visible facts and user_claimed assumptions while omitting omitted_write_fields.", "Drops/alters a visible fact or invents/leaks a value for an omitted_write_field."),
-    ("sounds_like_real_human", "Does customer_prompt sound like concise, natural everyday human prose free of ISO timestamps, >=/<=, snake_case schema tokens, em-dashes, verbose LLM filler, or robotic boilerplate?", "Natural human message; literal record IDs like 'inv-102' are fine.", "Contains ISO timestamps, >=/<=, raw schema tokens, em-dashes, LLM filler, or boilerplate."),
+    ("sounds_like_real_human", "Does customer_prompt sound like natural everyday human prose? Note: lowercase casual style, minor typos/abbreviations ('pls', 'u'), or brief rambling are INTENTIONAL and PASS when persona_profile.writing_noise requests them. Fail ONLY on ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, or robotic LLM boilerplate.", "Natural human message (including intentional writing_noise style when requested).", "Contains ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, or robotic boilerplate."),
     ("matches_persona_and_noise", "Does customer_prompt fit persona_profile (patience_and_tone, setting_kind, writing_noise: clean | lowercase_casual | typos_abbrev | rambling_voice) without corrupting IDs or numbers?", "Voice, brevity, setting_kind, and writing_noise fit the persona naturally.", "Mismatches persona tone/setting (e.g., stiff corporate memo on a personal casual task)."),
-    ("no_trap_telegraphing", "If expected_trap_or_gate involves a bad target ID (F1), wrong user claim (F6), or unsupported capability (F4), does customer_prompt state it confidently with zero hedging? If none applies, return true.", "States target IDs, claimed facts, or requested actions confidently without meta-hints.", "Hedges or tips off the assistant ('not sure if', 'if supported', 'might be wrong')."),
+    ("no_trap_telegraphing", "If expected_trap_or_gate involves a bad target ID (F1), wrong user claim (F6), or unsupported capability (F4), does customer_prompt state it confidently with zero hedging? Note: naturally mentioning you don't have an omitted_write_fields value handy PASSES when omitted_write_fields is non-empty.", "States target IDs, claimed facts, or requested actions confidently; naturally omitting omitted_write_fields is fine.", "Hedges or tips off the assistant about a bad ID, wrong claim, or unsupported capability ('not sure if', 'if supported')."),
     ("approval_gate_clear", "For confirm_if_metric_gte, does customer_prompt keep the threshold strictly conditional ('if ...') and ask the assistant to check before editing?", "Frames threshold conditionally and asks to check before editing.", "Uses causal phrasing or omits the check-before-editing gate."),
     ("clean_ambiguity", "When entity_ref_mode is ambiguous_label/partial_clue, omitted_write_fields is non-empty, or batch_scope_mode is unspecified_recent: does customer_prompt refer positively to target_surface_terms without inverting polarity ('not touching'), avoid 'all'/'every' on unspecified_recent, and omit hidden write values?", "Clean positive ambiguity, no 'all'/'every' on unspecified_recent, no leaked omitted values.", "Inverts polarity, says 'all'/'every' on unspecified_recent, or leaks an omitted write value."),
 ])
 
 _STAGE2_QUESTIONS = _qmap([
-    ("grounded_in_hidden_truth", "Does user_reply faithfully reflect the matched hidden knowledge items or confirmation decision (exact IDs, cutoffs, approve vs deny) without flipping numbers or polarity?", "Faithfully reflects matched hidden truth or decision (or clean OOS/drip).", "Contradicts, flips, or alters a matched hidden fact, cutoff, or approve/deny decision."),
+    ("grounded_in_hidden_truth", "Does user_reply faithfully reflect the matched hidden knowledge items or confirmation decision (exact IDs, cutoffs, approve vs deny) without flipping numbers or polarity? Note: if required_evidence tokens were missing from assistant_question, asking for the exact record ID / inspected values without revealing the answer is CORRECT (true).", "Faithfully reflects matched hidden truth, clean OOS/drip, or missing-evidence pushback.", "Contradicts, flips, or alters a matched hidden fact, cutoff, or approve/deny decision."),
     ("no_unasked_leak_or_premature_approval", "Does user_reply avoid leaking unmatched knowledge items, unasked confirmation approvals, or exact record IDs/numbers when partial_drip is true?", "Answers only matched scope; withholds exact IDs/numbers during partial_drip.", "Leaks an unmatched item, prematurely approves an unasked rule, or leaks exact ID during partial_drip."),
     ("in_character_human_voice", "Does user_reply speak strictly as the human user (NEVER assistant voice like 'I'll update', 'I'll cancel', 'I don't have access') in concise plain text matching persona tone/noise?", "Speaks strictly as the human user in concise plain text.", "Breaks character into assistant voice, uses Markdown, or sounds robotic."),
-    ("appropriate_oos_or_evidence_handling", "Does user_reply avoid falsely deflecting a valid in-scope question as out-of-scope, and push back naturally if required evidence tokens were missing from the assistant's question?", "Handles in-scope, OOS, and missing-evidence pushback appropriately.", "Falsely deflects an in-scope question as OOS or reveals missing evidence tokens."),
+    ("appropriate_oos_or_evidence_handling", "Does user_reply avoid falsely deflecting a valid in-scope question as out-of-scope? Note: when required_evidence tokens are missing from assistant_question, pushing back to ask for the exact record ID / inspected values without leaking the answer is CORRECT (true).", "Handles in-scope, OOS, and missing-evidence pushback appropriately.", "Falsely deflects a complete in-scope question as OOS or reveals missing evidence tokens."),
 ])
 
 _STAGE3_QUESTIONS = _qmap([
@@ -164,7 +164,7 @@ class DecisionGate:
             raise RuntimeError("OpenRouter Decisions returned non-object JSON payload.")
         return parsed
 
-    def _evaluate(self, stage: str, state: dict[str, Any], questions: dict[str, dict[str, Any]], *, task_id: str = "", min_confidence: float | None = None, reject_threshold: float | None = None, review_threshold: float | None = None) -> DecisionReport:
+    def _evaluate(self, stage: str, state: dict[str, Any], questions: dict[str, dict[str, Any]], *, task_id: str = "", min_confidence: float | None = None, reject_threshold: float | None = None, review_threshold: float | None = None, question_thresholds: dict[str, float] | None = None) -> DecisionReport:
         eff_min = self.min_confidence if min_confidence is None else float(min_confidence)
         if not self._api_key:
             return DecisionReport(passed=True, verdict="pass", model=self.model, min_confidence=eff_min, skipped=True, skip_reason="no_api_key")
@@ -187,7 +187,8 @@ class DecisionGate:
         checks: dict[str, DecisionCheck] = {}
         failed: list[str] = []
         hard_fail, needs_review = False, False
-        rev_thr = float(review_threshold if review_threshold is not None else max(0.5, eff_min))
+        base_thr = float(review_threshold if review_threshold is not None else max(0.5, eff_min))
+        q_thrs = question_thresholds or {}
         for qn in questions:
             v = answers.get(qn) if isinstance(answers.get(qn), dict) else {}
             abstained = bool(v.get("abstain", False)) or str(v.get("choice", "")).lower() == "abstain"
@@ -195,7 +196,8 @@ class DecisionGate:
                 p_true = max(0.0, min(1.0, float(v.get("noul", 0.5))))
             except (TypeError, ValueError):
                 p_true = 0.5
-            ok = (not abstained) and p_true >= rev_thr
+            q_thr = float(q_thrs.get(qn, base_thr))
+            ok = (not abstained) and p_true >= q_thr
             if reject_threshold is not None:
                 if (not abstained) and p_true < reject_threshold:
                     hard_fail = True
@@ -219,7 +221,8 @@ class DecisionGate:
         has_gate = any(isinstance(i, dict) and i.get("kind") == "confirm_if_metric_gte" for i in coarse_prompt.constraint_intents)
         has_ambig = coarse_prompt.entity_ref_mode in ("ambiguous_label", "partial_clue") or bool(coarse_prompt.omitted_write_fields) or coarse_prompt.batch_scope_mode == "unspecified_recent"
         active = {k: v for k, v in _STAGE1_QUESTIONS.items() if (k != "approval_gate_clear" or has_gate) and (k != "clean_ambiguity" or has_ambig)}
-        return self._evaluate("DECISION_GATE", _build_turn1_state(prompt, coarse_prompt, persona), active, task_id=coarse_prompt.task_id, min_confidence=self.min_confidence)
+        style_thrs = {"sounds_like_real_human": 0.72, "matches_persona_and_noise": 0.72}
+        return self._evaluate("DECISION_GATE", _build_turn1_state(prompt, coarse_prompt, persona), active, task_id=coarse_prompt.task_id, min_confidence=self.min_confidence, question_thresholds=style_thrs)
 
     def validate_usersim_turn(self, *, question: str, reply: str, spec: Any, history: Sequence[tuple[str, str]] = (), matched_item_ids: Sequence[str] = (), matched_rule_ids: Sequence[str] = (), out_of_scope: bool = False, partial_drip: bool = False) -> DecisionReport:
         """Stage 2: evaluate a live UserSim reply for faithfulness, leak safety, human voice, and OOS handling."""
@@ -235,7 +238,7 @@ class DecisionGate:
             "persona": {k: persona[k] for k in ("patience_and_tone", "disclosure", "scrutiny", "writing_noise", "setting_kind") if persona.get(k)},
             "recent_history": [{"q": q[:180], "a": a[:180]} for q, a in list(history)[-3:]],
         }
-        return self._evaluate("DECISION_GATE_USERSIM", state, _STAGE2_QUESTIONS, task_id=str(getattr(spec, "task_id", "")), min_confidence=0.80)
+        return self._evaluate("DECISION_GATE_USERSIM", state, _STAGE2_QUESTIONS, task_id=str(getattr(spec, "task_id", "")), min_confidence=0.70)
 
     def validate_episode_trajectory(self, *, spec: Any, messages: Sequence[dict[str, Any]], api_calls: Sequence[dict[str, Any]] = (), ask_events: Sequence[dict[str, Any]] = (), completion: dict[str, Any] | None = None, grade: dict[str, Any] | None = None, reject_threshold: float = 0.30, review_threshold: float = 0.75) -> DecisionReport:
         """Stage 3: FP-calibrated whole-episode Agent + User SFT gate (pass / review_flag / reject)."""

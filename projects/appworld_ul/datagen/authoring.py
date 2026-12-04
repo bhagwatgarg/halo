@@ -34,12 +34,17 @@ _CALL_A_SYSTEM_PROMPT = (
     "You write a short, natural Turn-1 message from a real human to their AI assistant (text/chat/ops ping).\n"
     "You are STRICTLY BLIND to backend DB collisions, hidden answers, and whether conditional gates trigger.\n"
     "Consume the Structured Fact Ledger directly:\n"
+    "- goal_action: preserve EVERY action (including any secondary-app action or analytical count/sum) in natural English.\n"
     "- entity_ref_mode: when 'natural_label', refer to the target via target_surface_terms (NOT raw DB IDs); when 'ambiguous_label' or 'partial_clue', use ONLY target_surface_terms and NEVER mention a raw ID; when 'wrong_id', state the required_tokens ID confidently with zero hedging.\n"
-    "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; NEVER invent or mention any value for fields listed in omitted_write_fields.\n"
+    "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; for each field in omitted_write_fields, STILL ask to update that field by plain-English name (e.g., 'update the credits too, though I don't have the new number handy') WITHOUT revealing or inventing its value.\n"
     "- stated_wrong_claims: state each user_claimed fact casually and confidently as a plain assumption, with zero hedging ('not sure', 'I think').\n"
     "- batch_scope_mode: when 'unspecified_recent', refer to 'recent/pending' items without giving a count or saying 'all'/'every'.\n"
     "- confirm_if_metric_gte: keep it strictly conditional and natural (e.g. 'if labor hits 125 SGD+, check with me first with the ID and amount').\n"
-    "- writing_noise (clean | lowercase_casual | typos_abbrev | rambling_voice): render naturally (e.g. casual lowercase, 1-2 light typos/abbrevs like 'pls'/'tmrw', or a brief conversational tangent) WITHOUT corrupting any required_tokens, visible_writes, numbers, or IDs.\n"
+    "- writing_noise (render the requested style faithfully WITHOUT corrupting IDs/numbers):\n"
+    "  * clean: 'Please update the Bosch fridge order to 1620 SGD and move delivery to Feb 10 at 9 AM.'\n"
+    "  * lowercase_casual: 'hey can you update the bosch fridge order to 1620 sgd and move delivery to feb 10 at 9am?'\n"
+    "  * typos_abbrev: 'hey pls updat the bosch fridge ordr to 1620 sgd n move it to feb 10 9am thx'\n"
+    "  * rambling_voice: 'hey sorry crazy morning here, could you update the bosch fridge order to 1620 sgd and push delivery to feb 10 9am when u get a sec?'\n"
     "- Voice: personal/consumer tasks MUST sound like everyday real people (never corporate robots); NEVER output raw ISO timestamps, >=/<=, snake_case identifiers, em-dashes, or robotic boilerplate.\n"
     '- Return JSON ONLY: {"prompt": "..."}.'
 )
@@ -49,7 +54,7 @@ _CALL_B_SYSTEM_PROMPT = (
     "Rules:\n"
     "1. Preserve every exact record ID, number, threshold, and path from each original answer verbatim, keeping the chosen ID BEFORE any rejected alternative.\n"
     "2. Plain natural English ONLY: NO raw ISO timestamps, NO snake_case DB/API names, NO em-dashes.\n"
-    "3. If persona.disclosure == 'drip_half_info', for each non-confirmation item ALSO write a short partial_hint that confirms the general category/context WITHOUT revealing the exact record ID or target numeric answer.\n"
+    "3. If persona.disclosure == 'drip_half_info', for each non-confirmation item ALSO write a short partial_hint that confirms ONLY the broad category/context and NEVER contains exact record IDs, target numbers, or unique full record/item/boat/person labels.\n"
     '4. Return JSON ONLY: {"items": [{"item_id": "...", "question": "...", "answer": "...", "partial_hint": "..."}]}.'
 )
 
@@ -216,7 +221,8 @@ def author_hidden_knowledge(
             new_a = _EM_DASH_RE.sub(", ", it.answer)
         if disclosure == "drip_half_info" and it.kind == "allowed" and not it.is_confirmation:
             hint = _EM_DASH_RE.sub(", ", str(upd.get("partial_hint") or "")).strip()
-            if not hint or any(tok.lower() in hint.lower() for tok in orig_toks):
+            paren_lbls = [p.strip().lower() for p in re.findall(r"\(([^()]{3,})\)", it.answer) if p.strip()]
+            if not hint or any(tok.lower() in hint.lower() for tok in orig_toks) or any(lbl in hint.lower() for lbl in paren_lbls):
                 hint = _fallback_drip_hint(it)
             drip_hints[it.item_id] = hint
         return it.model_copy(update={"question": new_q or it.question, "answer": new_a})
