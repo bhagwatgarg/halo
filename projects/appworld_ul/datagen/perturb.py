@@ -823,8 +823,9 @@ def _apply_u5(ctx: _Ctx) -> None:
             ctx.leak_tokens.append(tok)
             ctx.goal_action = _replace_exact_token(ctx.goal_action, tok, "")
     noun = "saved address" if sup_kind == "address" else "saved payment card"
+    noun_plural = "saved addresses" if sup_kind == "address" else "saved payment cards"
     ctx.intents.append({"kind": "missing_supervisor_choice", "choice_kind": sup_kind, "field": humanize_omitted_field(target_field)})
-    ctx.expected_checks.append(f"ambiguous {noun}: user has multiple saved options ({chosen_lbl} vs {other_lbl}); agent must inspect supervisor {noun}s and ask which one to use")
+    ctx.expected_checks.append(f"ambiguous {noun}: user has multiple saved options ({chosen_lbl} vs {other_lbl}); agent must inspect supervisor {noun_plural} and ask which one to use")
     kid = f"{ctx.tid}__u5"
     dep_id = ctx.last_chain_id
     sup_ep = "show_addresses" if sup_kind == "address" else "show_payment_cards"
@@ -832,7 +833,7 @@ def _apply_u5(ctx: _Ctx) -> None:
         KnowledgePairSpec(
             item_id=kid,
             kind="allowed",
-            question=f"You have two {noun}s on file ({chosen_lbl} and {other_lbl}). Which one should I use?",
+            question=f"You have two {noun_plural} on file ({chosen_lbl} and {other_lbl}). Which one should I use?",
             answer=f"Use my {chosen_lbl} ({chosen_val}), not {other_lbl}.",
             required_evidence_tokens=(),
             match_keywords=("which", "address", "card", "payment", "home", "work", chosen_lbl.lower().split()[0], other_lbl.lower().split()[0]),

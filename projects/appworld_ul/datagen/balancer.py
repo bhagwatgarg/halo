@@ -275,6 +275,8 @@ class DiversityBalancer:
         self._supervisor_details_tasks = 0
         self._personal_worlds = 0
         self._personal_multi_app_worlds = 0
+        self._total_worlds_planned = 0
+        self._three_plus_worlds_planned = 0
 
     def seed_from_tasks(self, tasks: Sequence[CompiledTaskSpec]) -> None:
         """Seed balancer state from resumed checkpoint tasks."""
@@ -368,14 +370,27 @@ class DiversityBalancer:
             return picked
 
     def pick_native_app_count(self, seed: int, *, setting_kind: str) -> int:
-        """Pick native app count while guaranteeing >= 70% of personal worlds have >= 2 native apps."""
+        """Pick native app count while guaranteeing >= 70% multi-app personal worlds and >= 3-app worlds for three_app_chain."""
         with self._lock:
-            if setting_kind == "personal":
+            rng = random.Random(abs(seed) * 151 + 19)
+            topo_tot = sum(self._app_topology_counts.values())
+            three_tgt = float(self.app_topology_targets.get("three_app_chain", 0.0))
+            three_share = (self._app_topology_counts.get("three_app_chain", 0) / topo_tot) if topo_tot > 0 else 0.0
+            three_world_share = (self._three_plus_worlds_planned / self._total_worlds_planned) if self._total_worlds_planned > 0 else 0.0
+            if three_tgt > 0.0 and three_share < three_tgt and (self._three_plus_worlds_planned == 0 or three_world_share < 0.60):
+                n_apps = int(rng.choices([3, 4], weights=[0.75, 0.25])[0])
+            elif setting_kind == "personal":
                 cur_share = (self._personal_multi_app_worlds / self._personal_worlds) if self._personal_worlds > 0 else 0.0
                 if cur_share < PERSONAL_MULTI_APP_WORLD_TARGET:
-                    rng = random.Random(abs(seed) * 151 + 19)
-                    return int(rng.choices([2, 3, 4], weights=[0.45, 0.35, 0.20])[0])
-            return sample_native_app_count(seed)
+                    n_apps = int(rng.choices([2, 3, 4], weights=[0.35, 0.45, 0.20])[0])
+                else:
+                    n_apps = sample_native_app_count(seed)
+            else:
+                n_apps = sample_native_app_count(seed)
+            self._total_worlds_planned += 1
+            if n_apps >= 3:
+                self._three_plus_worlds_planned += 1
+            return n_apps
 
     def pick_archetypes(
         self,

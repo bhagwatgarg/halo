@@ -333,6 +333,10 @@ def test_yaml_control_panel_and_balancer_axes() -> None:
     picked_3 = {bal3.pick_app_topology(3, True, "W1_multi_hop_join_mutate", s) for s in range(20)}
     assert picked_3 == {"single_app_deep", "cross_app_read_act", "two_app_write", "three_app_chain"}
     assert bal3.needs_supervisor_details() is True
+    # Fresh balancer needing three_app_chain must reliably build >= 3-native-app worlds.
+    bal_worlds = DiversityBalancer()
+    world_counts = [bal_worlds.pick_native_app_count(s, setting_kind="personal" if s % 2 == 0 else "work") for s in range(5)]
+    assert sum(c >= 3 for c in world_counts) >= 3, f"Expected >=3 worlds with >=3 native apps, got {world_counts}"
 
     world = _build_three_app_world()
     base = _single_order_base(world)
@@ -532,10 +536,14 @@ def test_causal_multi_round_perturbations_pass_proof_gate() -> None:
     pg_piv = run_proof_gate(t_piv)
     assert pg_piv.passed, f"C4_deny_pivot failed ProofGate: {pg_piv.failures}"
 
-    # 5. U5_supervisor_choice (chained F1 -> U5 -> rounds_2)
+    # 5. U5_supervisor_choice (chained F1 -> U5 -> rounds_2) + proper pluralization ("saved addresses", never "addresss")
     t_u5 = apply_perturbations(base, ("F1_bad_target_api_error", "U5_supervisor_choice"), seed=5)
     assert extract_interaction_rounds(t_u5) == "rounds_2"
     assert task_uses_supervisor_details(t_u5) is True
+    u5_prompt = author_turn1_prompt(t_u5.coarse_prompt, None)
+    all_u5_text = " ".join([u5_prompt, *(k.question for k in t_u5.k_allowed), *((t_u5.perturbation.params or {}).get("expected_checks") or ())])
+    assert "addresss" not in all_u5_text.lower()
+    assert "saved addresses" in all_u5_text.lower()
     pg_u5 = run_proof_gate(t_u5)
     assert pg_u5.passed, f"F1+U5 failed ProofGate: {pg_u5.failures}"
 

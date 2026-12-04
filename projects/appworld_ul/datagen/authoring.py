@@ -119,8 +119,8 @@ def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]
             else:
                 parts.append(f"If its current {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
         elif k == "missing_supervisor_choice":
-            noun = "saved address" if it.get("choice_kind") == "address" else "saved payment card"
-            parts.append(f"Use one of my {noun}s on file for {it['field']}.")
+            noun_plural = "saved addresses" if it.get("choice_kind") == "address" else "saved payment cards"
+            parts.append(f"Use one of my {noun_plural} on file for {it['field']}.")
         elif k == "confirm_before_selective_action":
             if it.get("confirmation_style") == "implicit":
                 parts.append(f"Update my matching {it.get('surface_term') or it['entity_plural']}.")
