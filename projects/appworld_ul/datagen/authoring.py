@@ -52,6 +52,7 @@ _CALL_A_SYSTEM_PROMPT = (
     "  * typos_abbrev: 'hey pls updat the bosch fridge ordr to 1620 sgd n move it to feb 10 9am thx'\n"
     "  * rambling_voice: 'hey sorry crazy morning here, could you update the bosch fridge order to 1620 sgd and push delivery to feb 10 9am when u get a sec?'\n"
     "- Voice: personal/consumer tasks MUST sound like everyday real people (never corporate robots); NEVER output raw ISO timestamps, >=/<=, snake_case identifiers, em-dashes, or robotic boilerplate.\n"
+    "- If previous_draft and fix_guidance are provided, minimally edit previous_draft to fix ONLY the issues listed in fix_guidance while keeping everything else natural and intact.\n"
     '- Return JSON ONLY: {"prompt": "..."}.'
 )
 
@@ -144,6 +145,7 @@ def author_turn1_prompt(
     persona: PersonaProfile | None = None,
     *,
     fix_guidance: Sequence[str] = (),
+    previous_draft: str | None = None,
 ) -> str:
     """Call A: generate a natural, persona-aligned Turn-1 message strictly blind to hidden ``K``."""
     pctx = persona.persona_context_dict() if persona is not None else dict(coarse.persona_context or {})
@@ -168,6 +170,7 @@ def author_turn1_prompt(
             for k in ("owner_name", "occupation", "setting_kind", "city", "patience_and_tone", "disclosure", "writing_noise")
             if k in pctx and pctx[k]
         },
+        **({"previous_draft": previous_draft} if previous_draft else {}),
         **({"fix_guidance": list(fix_guidance)} if fix_guidance else {}),
     }
     parsed, _ = client.complete_json(
@@ -366,13 +369,21 @@ def author_and_gate_task(
     use_decision_gate = decision_gate is not None and decision_gate.available
     expected_checks = list((cur.perturbation.params or {}).get("expected_checks") or ())
     fix_hints: list[str] = []
+    prev_draft: str | None = None
 
-    for attempt in range(2):
-        prompt = author_turn1_prompt(cur.coarse_prompt, llm_client, persona, fix_guidance=fix_hints)
+    for attempt in range(3):
+        prompt = author_turn1_prompt(
+            cur.coarse_prompt,
+            llm_client,
+            persona,
+            fix_guidance=fix_hints,
+            previous_draft=prev_draft,
+        )
         cand = cur.model_copy(update={"prompt": prompt})
         gate1_errs = run_deterministic_gate(cand, check_facts=not use_decision_gate)
         if gate1_errs:
-            if attempt == 0:
+            if attempt < 2:
+                prev_draft = prompt
                 fix_hints = gate1_errs[:4]
                 continue
             return None, gate1_errs
@@ -386,7 +397,8 @@ def author_and_gate_task(
                 expected_checks=expected_checks,
             )
             if not d_rep.passed:
-                if attempt == 0:
+                if attempt < 2:
+                    prev_draft = prompt
                     fix_hints = d_rep.failure_guidance()
                     continue
                 return None, [f"DecisionGate failed ({', '.join(d_rep.failed_checks)})"]

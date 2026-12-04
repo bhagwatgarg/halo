@@ -12,7 +12,7 @@ import pytest
 from projects.appworld_ul.compiler.providers import CallBudgetTracker, ModelPricing
 from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, PlanStepIR, TaskPlanIR
-from projects.appworld_ul.datagen.authoring import _deterministic_prompt, _humanize_intents
+from projects.appworld_ul.datagen.authoring import _deterministic_prompt, _humanize_intents, author_and_gate_task
 from projects.appworld_ul.datagen.perturb import apply_perturbations, build_counterfactual_twins
 from projects.appworld_ul.datagen.task_plan import compile_task_plan
 from projects.appworld_ul.datagen.world_gen import AppPool
@@ -22,6 +22,7 @@ from projects.appworld_ul.llm.decision import DecisionGate
 from projects.appworld_ul.scaffold.protocol import DEFAULT_MAX_OBSERVATION_CHARS, SYSTEM_PROMPT_TEMPLATE
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend
 from projects.appworld_ul.scripts.rollout import parse_args as parse_rollout_args
+from projects.appworld_ul.scripts.run_eval import parse_args as parse_eval_args
 from projects.appworld_ul.tests.fixtures.reference_worlds import (
     build_clinic_ops_world,
     build_deskops_studio_world,
@@ -300,3 +301,67 @@ def test_v7_thinking_tokens_cost_accounting_and_multiturn_stripping(monkeypatch:
     assert a_off.enable_thinking is False
     assert a_def.enable_thinking is None
     assert isinstance(ChatResult(content="x", reasoning_content="r", reasoning_tokens=3), ChatResult)
+
+
+def test_v7_addendum_extra_params_max_api_calls_run_eval_turns_and_2retry_authoring() -> None:
+    """Verify raise_on_extra_parameters, max_api_calls_per_interaction, run_eval max_turns=20, and 2-retry previous_draft."""
+    spec = _first_ref_task()
+    # 1. raise_on_extra_parameters rejects undocumented kwargs cleanly
+    rt = WorldRuntime(spec, max_api_calls_per_interaction=5)
+    try:
+        res_extra = rt.exec_cell(
+            "p = apis.supervisor.show_profile()\n"
+            "pw = {c['account_name']: c['password'] for c in apis.supervisor.show_account_passwords()}\n"
+            "tok = apis.desk_procure.login(username=p['email'], password=pw['desk_procure'])['access_token']\n"
+            "print(apis.desk_procure.list_pos(access_token=tok, bogus_extra_param=123))"
+        )
+        assert res_extra.error is not None and "ERR_EXTRA_PARAM" in res_extra.error and "bogus_extra_param" in res_extra.error
+
+        # 2. max_api_calls_per_interaction stops excessive calls inside a single cell cleanly
+        res_cap = rt.exec_cell("for _ in range(8):\n    apis.supervisor.show_profile()")
+        assert res_cap.error is not None and "Max API calls per interaction (5) exceeded" in res_cap.error
+    finally:
+        rt.close()
+
+    # 3. run_eval.py default --max-turns is 20
+    assert parse_eval_args([]).max_turns == 20
+
+    # 4. author_and_gate_task allows up to 2 retries (3 total tries) and passes previous_draft
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _FakePromptClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], ChatResult]:
+            stage = kwargs.get("stage", "")
+            if stage == "CALL_B_KNOWLEDGE":
+                return {"items": []}, ChatResult(content="{}")
+            self.calls += 1
+            seen_payloads.append(json.loads(messages[-1]["content"]))
+            if self.calls == 1:
+                return {"prompt": "Draft 1 — with em dash"}, ChatResult(content="{}")
+            if self.calls == 2:
+                return {"prompt": "Draft 2 still bad"}, ChatResult(content="{}")
+            return {"prompt": "Draft 3 fixed cleanly."}, ChatResult(content="{}")
+
+    class _FailTwiceGate(DecisionGate):
+        def __init__(self) -> None:
+            super().__init__(decisions_url="http://mock.local/decisions", model="liquid/d1.3-ultra", api_key="TEST")
+            self.n = 0
+
+        def _post_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
+            self.n += 1
+            score = 0.20 if self.n < 3 else 0.95
+            return {"answers": {q: {"noul": score} for q in payload["questions"]}, "usage": {"input_tokens": 50, "cost": 0.0}}
+
+    client = _FakePromptClient()
+    gate = _FailTwiceGate()
+    authored, errs = author_and_gate_task(spec, llm_client=client, decision_gate=gate)  # type: ignore[arg-type]
+    assert authored is not None and not errs
+    assert authored.prompt == "Draft 3 fixed cleanly."
+    assert client.calls == 3
+    assert "previous_draft" not in seen_payloads[0]
+    assert seen_payloads[1]["previous_draft"] == "Draft 1 ,  with em dash"
+    assert seen_payloads[2]["previous_draft"] == "Draft 2 still bad"
+    assert seen_payloads[2].get("fix_guidance")

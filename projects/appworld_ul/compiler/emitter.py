@@ -17,6 +17,7 @@ from projects.appworld_ul.compiler.api_docs import (
 from projects.appworld_ul.compiler.api_docs import (
     CompiledApiError,
     app_opt,
+    build_allowed_params,
     build_api_doc,
     build_endpoint_aliases,
     extract_record,
@@ -522,6 +523,7 @@ class CompiledWorld:
         aliases = build_endpoint_aliases(self.world_ir, app_obj.app_ir, ep, self.table_map)
         is_mut = is_mutating_endpoint(ep)
         doc = build_api_doc(self.world_ir, app_obj.app_ir, ep, is_mutating=is_mut, table_map=self.table_map)
+        allowed_params = build_allowed_params(doc, app_obj.app_ir, ep, aliases)
         dispatch: dict[str, Callable[[CompiledApp, EndpointIR, dict[str, Any]], Any]] = {
             "list_paginated": self._exec_list_paginated, "search": self._exec_search, "get_by_id": self._exec_get_by_id,
             "aggregate_compute": self._exec_aggregate, "create": self._exec_crud, "update": self._exec_crud,
@@ -532,6 +534,14 @@ class CompiledWorld:
         def endpoint_fn(**raw_kwargs: Any) -> Any:
             args = normalize_kwargs(raw_kwargs, aliases)
             try:
+                extra_params = sorted(k for k in args if k not in allowed_params)
+                if extra_params:
+                    raise CompiledApiError(
+                        "ERR_EXTRA_PARAM",
+                        422,
+                        f"Unexpected parameter(s) {extra_params} for {app_obj.app_name}.{ep.name}.",
+                        hint=f"Allowed parameters: {sorted(allowed_params)}. Inspect apis.api_docs.show_api_doc({app_obj.app_name!r}, {ep.name!r}).",
+                    )
                 if ep.kind == "login":
                     return self._exec_login(app_obj, args)
                 self._require_auth(app_obj, ep, args)

@@ -85,7 +85,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Number of base tasks (AppWorld) or compiled tasks. Defaults to all manifest tasks when --manifest is set, else 2.",
     )
-    parser.add_argument("--max-turns", type=int, default=16, help="Maximum REPL turns per episode.")
+    parser.add_argument("--max-turns", type=int, default=20, help="Maximum REPL turns per episode.")
     parser.add_argument("--seed", type=int, default=None, help="Deterministic seed (defaults to manifest seed or 42).")
     parser.add_argument(
         "--policy-backend",

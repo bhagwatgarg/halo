@@ -301,3 +301,24 @@ def build_api_doc(
             "page_size": app_ps, "is_mutating": is_mutating,
         },
     }
+
+
+def build_allowed_params(
+    doc: dict[str, Any],
+    app_ir: AppIR,
+    ep: EndpointIR,
+    aliases: dict[str, str],
+) -> frozenset[str]:
+    """Return canonical allowed keyword parameter names for ``ep`` matching ``build_api_doc``."""
+    allowed: set[str] = set()
+    for p in doc.get("parameters") or ():
+        if isinstance(p, dict) and p.get("name"):
+            raw_name = str(p["name"])
+            allowed.add(aliases.get(raw_name, raw_name))
+    if ep.kind != "login" and ep.requires_auth and app_ir.requires_login:
+        allowed.add("access_token")
+    if ep.kind == "login":
+        allowed.add("email")
+    if ep.kind in ("get_by_id", "update", "delete", "state_transition"):
+        allowed.add("record_id")
+    return frozenset(allowed)

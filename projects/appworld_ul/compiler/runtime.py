@@ -197,6 +197,7 @@ class _V2ApiDocsProxy:
         shuffle_seed: int,
         trace: EpisodeTrace | None = None,
         turn_calls: list[ApiCallRecord] | None = None,
+        max_api_calls_per_interaction: int = 1000,
     ) -> None:
         app_order = _shuffled_names(list(compiled_world.apps.keys()), shuffle_seed)
         ep_orders = {n: _shuffled_names(compiled_world.apps[n].endpoint_names(), shuffle_seed + i * 13 + 1) for i, n in enumerate(app_order)}
@@ -207,6 +208,7 @@ class _V2ApiDocsProxy:
             "ep_orders": ep_orders,
             "trace": trace,
             "turn_calls": turn_calls,
+            "max_api_calls": int(max_api_calls_per_interaction),
         }
 
     def __dir__(self) -> list[str]:
@@ -218,6 +220,8 @@ class _V2ApiDocsProxy:
     def show_app_descriptions(self) -> list[dict[str, str]]:
         st = _V2_PROXY_STATE[self]
         if st["trace"] is not None and st["turn_calls"] is not None:
+            if st["max_api_calls"] > 0 and len(st["turn_calls"]) >= st["max_api_calls"]:
+                raise RuntimeError(f"Max API calls per interaction ({st['max_api_calls']}) exceeded.")
             st["turn_calls"].append(
                 st["trace"].record_api_call(
                     app="api_docs",
@@ -241,6 +245,8 @@ class _V2ApiDocsProxy:
             return [{"name": d["api_name"], "description": d["description"]} for d in _API_DOCS_DOCS.values()]
         st = _V2_PROXY_STATE[self]
         if st["trace"] is not None and st["turn_calls"] is not None:
+            if st["max_api_calls"] > 0 and len(st["turn_calls"]) >= st["max_api_calls"]:
+                raise RuntimeError(f"Max API calls per interaction ({st['max_api_calls']}) exceeded.")
             st["turn_calls"].append(
                 st["trace"].record_api_call(
                     app="api_docs",
@@ -274,6 +280,8 @@ class _V2ApiDocsProxy:
             raise ValueError(f"page_limit must be an integer between 1 and 20; got {page_limit!r}")
         st = _V2_PROXY_STATE[self]
         if st["trace"] is not None and st["turn_calls"] is not None:
+            if st["max_api_calls"] > 0 and len(st["turn_calls"]) >= st["max_api_calls"]:
+                raise RuntimeError(f"Max API calls per interaction ({st['max_api_calls']}) exceeded.")
             st["turn_calls"].append(
                 st["trace"].record_api_call(
                     app="api_docs",
@@ -346,6 +354,7 @@ class _V2SupervisorProxy:
         turn_calls: list[ApiCallRecord],
         turn_asks: list[AskUserEvent],
         on_complete: Any,
+        max_api_calls_per_interaction: int = 1000,
     ) -> None:
         _V2_PROXY_STATE[self] = {
             "spec": task_spec,
@@ -358,6 +367,7 @@ class _V2SupervisorProxy:
             "turn_calls": turn_calls,
             "turn_asks": turn_asks,
             "on_complete": on_complete,
+            "max_api_calls": int(max_api_calls_per_interaction),
         }
 
     def __dir__(self) -> list[str]:
@@ -376,6 +386,8 @@ class _V2SupervisorProxy:
 
     def _rec_read(self, endpoint: str) -> dict[str, Any]:
         st = _V2_PROXY_STATE[self]
+        if st["max_api_calls"] > 0 and len(st["turn_calls"]) >= st["max_api_calls"]:
+            raise RuntimeError(f"Max API calls per interaction ({st['max_api_calls']}) exceeded.")
         st["turn_calls"].append(st["trace"].record_api_call(app="supervisor", endpoint=endpoint, kwargs_keys=(), is_mutating=False, succeeded=True))
         return st
 
@@ -421,8 +433,8 @@ class _V2AppProxy:
 
     __slots__ = ("__weakref__",)
 
-    def __init__(self, app: CompiledApp, compiled_world: CompiledWorld, trace: EpisodeTrace, turn_calls: list[ApiCallRecord], call_events: list[CallEvent]) -> None:
-        _V2_PROXY_STATE[self] = {"app": app, "world": compiled_world, "trace": trace, "turn_calls": turn_calls, "call_events": call_events}
+    def __init__(self, app: CompiledApp, compiled_world: CompiledWorld, trace: EpisodeTrace, turn_calls: list[ApiCallRecord], call_events: list[CallEvent], max_api_calls_per_interaction: int = 1000) -> None:
+        _V2_PROXY_STATE[self] = {"app": app, "world": compiled_world, "trace": trace, "turn_calls": turn_calls, "call_events": call_events, "max_api_calls": int(max_api_calls_per_interaction)}
 
     def __dir__(self) -> list[str]:
         return sorted(_V2_PROXY_STATE[self]["app"].endpoint_names())
@@ -443,6 +455,9 @@ class _V2AppProxy:
             call_events.append(CallEvent(seq=rec.seq, app=app.app_name, endpoint=endpoint_name, args=dict(kw), ok=ok, mutated_tables=mutated))
 
         def invoke(**kwargs: Any) -> Any:
+            max_calls = st["max_api_calls"]
+            if max_calls > 0 and len(turn_calls) >= max_calls:
+                raise RuntimeError(f"Max API calls per interaction ({max_calls}) exceeded.")
             pre = cw.snapshot_tables() if is_mut else None
             try:
                 res = app.call(endpoint_name, **kwargs)
@@ -463,11 +478,11 @@ class _V2ApisRoot:
 
     __slots__ = ("__weakref__",)
 
-    def __init__(self, compiled_world: CompiledWorld, shuffle_seed: int, supervisor: _V2SupervisorProxy, trace: EpisodeTrace, turn_calls: list[ApiCallRecord], call_events: list[CallEvent]) -> None:
+    def __init__(self, compiled_world: CompiledWorld, shuffle_seed: int, supervisor: _V2SupervisorProxy, trace: EpisodeTrace, turn_calls: list[ApiCallRecord], call_events: list[CallEvent], max_api_calls_per_interaction: int = 1000) -> None:
         _V2_PROXY_STATE[self] = {
-            "api_docs": _V2ApiDocsProxy(compiled_world, shuffle_seed, trace=trace, turn_calls=turn_calls),
+            "api_docs": _V2ApiDocsProxy(compiled_world, shuffle_seed, trace=trace, turn_calls=turn_calls, max_api_calls_per_interaction=max_api_calls_per_interaction),
             "supervisor": supervisor,
-            "proxies": {n: _V2AppProxy(a, compiled_world, trace, turn_calls, call_events) for n, a in compiled_world.apps.items()},
+            "proxies": {n: _V2AppProxy(a, compiled_world, trace, turn_calls, call_events, max_api_calls_per_interaction=max_api_calls_per_interaction) for n, a in compiled_world.apps.items()},
         }
 
     def __dir__(self) -> list[str]:
@@ -585,12 +600,14 @@ class WorldRuntime(CodeWorldBackend):
         timeout_seconds: float = 10.0,
         max_output_chars: int = 32_768,
         max_interactions: int = 1000,
+        max_api_calls_per_interaction: int = 1000,
     ) -> None:
         self._lock = threading.RLock()
         self._closed = False
         self.timeout_seconds = float(timeout_seconds)
         self.max_output_chars = int(max_output_chars)
         self.max_interactions = int(max_interactions)
+        self.max_api_calls_per_interaction = int(max_api_calls_per_interaction)
         self._default_backend = user_sim_backend or create_user_simulator_backend(user_sim_mode, **(user_sim_kwargs or {}))
         self._compiled_world: CompiledWorld | None = None
         self.call_events: list[CallEvent] = []
@@ -623,8 +640,9 @@ class WorldRuntime(CodeWorldBackend):
             turn_calls=self._turn_calls,
             turn_asks=self._turn_asks,
             on_complete=self._mark_completed,
+            max_api_calls_per_interaction=self.max_api_calls_per_interaction,
         )
-        self._apis = _V2ApisRoot(self._compiled_world, self._spec.doc_shuffle_seed, self._supervisor, self._trace, self._turn_calls, self.call_events)
+        self._apis = _V2ApisRoot(self._compiled_world, self._spec.doc_shuffle_seed, self._supervisor, self._trace, self._turn_calls, self.call_events, max_api_calls_per_interaction=self.max_api_calls_per_interaction)
         frozen_dt = _build_frozen_datetime_module(self._spec.world_ir.world_now)
         self._ns: dict[str, Any] = {
             "__builtins__": _build_safe_builtins(_make_sandbox_print(self._output_slot), module_overrides={"datetime": frozen_dt}),
