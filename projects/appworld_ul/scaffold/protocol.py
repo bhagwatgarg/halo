@@ -31,7 +31,7 @@ Your workspace exposes an `apis` object with these methods and modules:
    - `apis.supervisor.show_active_task()` -> returns the active task instruction and completion status.
    - `apis.supervisor.ask_user(question)` -> asks the user a concise question and returns their answer string.
    - `apis.supervisor.complete_task(answer=None, status="success", explanation=None)` -> ends the task.
-     * Pass `answer` when the instruction asks a question or requests a value.
+     * Pass `answer` ONLY when the instruction asks a question or explicitly requests a return value; for action-only tasks leave `answer=None` (do NOT pass a summary string to `answer`).
      * Use `status="success"` when the task is completed.
      * Use `status="fail"` (or `status="infeasible"`) with a clear `explanation` when the task violates a constraint, lacks a required prerequisite, or cannot be safely completed.
 

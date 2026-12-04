@@ -78,7 +78,7 @@ def test_no_bundle_canary_or_secrets_in_project_files() -> None:
         assert not rel.startswith("projects/appworld_ul/experiments/"), f"Disallowed experiments/ tracked: {rel}"
 
     for p in PROJECT_ROOT.rglob("*"):
-        if not p.is_file() or ".venv" in p.parts or ".appworld_data" in p.parts or "__pycache__" in p.parts:
+        if not p.is_file() or ".venv" in p.parts or ".appworld_data" in p.parts or ".cache" in p.parts or "__pycache__" in p.parts:
             continue
         assert p.suffix != ".bundle", f"Disallowed .bundle artifact in project tree: {p}"
         if p.suffix in {".py", ".md", ".yaml", ".yml", ".txt", ".sh", ".json", ".jsonl"}:

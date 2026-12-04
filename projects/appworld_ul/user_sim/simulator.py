@@ -328,7 +328,9 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         safe_text = raw_resp or canonical
         primary_seg = re.split(r"(?:\bnot\b|,\s*not\b|;\s*leave\b)", canonical, maxsplit=1, flags=re.IGNORECASE)[0]
         missing_id = any(tok.lower() not in safe_text.lower() for tok in _ALNUM_ID_RE.findall(primary_seg))
-        if missing_id or _contains_unmatched_leak(safe_text, allowed, unmatched_i, unmatched_r, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=m_rules) or _has_invented_ids_or_numbers(safe_text, allowed):
+        safe_nums = _extract_num_values(safe_text)
+        missing_num = any(not any(abs(v - sv) <= 1e-6 for sv in safe_nums) for v in _extract_num_values(primary_seg))
+        if missing_id or missing_num or _contains_unmatched_leak(safe_text, allowed, unmatched_i, unmatched_r, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=m_rules) or _has_invented_ids_or_numbers(safe_text, allowed):
             safe_text = canonical
 
         decisions = [valid_rules[r].user_decision for r in m_rules]

@@ -77,7 +77,7 @@ def test_appworld_dev_load_execute_and_evaluate(tmp_path) -> None:
 
 def test_appworld_code_backend_repl_and_db_snapshot(tmp_path) -> None:
     data_root = make_isolated_appworld_root(tmp_path)
-    spec = build_appworld_ul_task("6c2c621_1", "infeasible", split="dev", data_root=data_root)
+    spec = build_appworld_ul_task("6c2c621_1", "infeasible", split="dev", data_root=data_root, force_user_decline=True)
     sim = KnowledgeBoundedUserSimulator(spec)
     backend = AppWorldCodeBackend(
         spec,

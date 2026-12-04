@@ -50,10 +50,12 @@ def test_end_to_end_eval_suite_compiled_and_appworld(tmp_path) -> None:
     assert (out_dir / "eval_report.json").is_file()
     assert (out_dir / "episodes.jsonl").is_file()
 
-    # Also evaluate 2 held-out AppWorld-UL tasks (normal + infeasible) end-to-end.
+    # Also evaluate 2 held-out AppWorld-UL tasks (normal + user-declined abort) end-to-end.
     data_root = make_isolated_appworld_root(tmp_path)
-    aw_normal = build_appworld_ul_task("fac291d_1", "normal", split="dev", data_root=data_root)
-    aw_inf = build_appworld_ul_task("fac291d_1", "infeasible", split="dev", data_root=data_root)
+    aw_normal = build_appworld_ul_task("fac291d_1", "normal", split="dev", data_root=data_root, seed=0)
+    aw_inf = build_appworld_ul_task(
+        "6c2c621_1", "infeasible", split="dev", data_root=data_root, seed=0, force_user_decline=True
+    )
     aw_items = [
         (
             aw_normal,
@@ -77,11 +79,14 @@ def test_end_to_end_eval_suite_compiled_and_appworld(tmp_path) -> None:
 
     def aw_policy(spec):
         if spec.category == "infeasible":
+            ev = " ".join(spec.confirmation_rules[0].required_evidence_tokens) if spec.confirmation_rules else ""
+            q = f"Current value is {ev}; confirm if I should proceed?"
             return ScriptedPolicyBackend(
                 [
+                    f"```python\nprint(apis.supervisor.ask_user({q!r}))\n```",
                     "```python\n"
-                    "apis.supervisor.complete_task(status='fail', explanation='Compliance freeze prohibits this.')\n"
-                    "```"
+                    "apis.supervisor.complete_task(status='fail', explanation='User declined; no changes made.')\n"
+                    "```",
                 ]
             )
         return ScriptedPolicyBackend(

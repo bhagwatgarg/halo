@@ -22,6 +22,8 @@ from projects.appworld_ul.appworld_ul.perturbations import (  # noqa: E402
     _strip_quoted_literals,
     build_appworld_ul_benchmark,
     build_appworld_ul_task,
+    build_balanced_real_appworld_overlays,
+    load_overlay_jsonl,
 )
 from projects.appworld_ul.appworld_ul.runtime import AppWorldCodeBackend, resolve_appworld_data_root  # noqa: E402
 from projects.appworld_ul.compiler.providers import (  # noqa: E402
@@ -66,7 +68,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--manifest",
         default=None,
-        help="Manifest name from configs/eval_manifests.json (e.g. dev_ul_75, test_normal_ul_100) or path to a manifest JSON file.",
+        help="Manifest name from configs/eval_manifests.json (e.g. dev_ul_57, test_normal_ul_60) or path to a manifest JSON file.",
+    )
+    parser.add_argument(
+        "--overlay-jsonl",
+        type=str,
+        default=None,
+        help="Path or hf://datasets/<repo>/<file.jsonl> URI to frozen Real-AppWorld overlay JSONL.",
+    )
+    parser.add_argument(
+        "--task-ids",
+        type=str,
+        default=None,
+        help="Optional comma-separated task_id or base_task_id filter.",
     )
     parser.add_argument(
         "--dataset-jsonl",
@@ -107,6 +121,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--policy-model",
         default=None,
         help="Served policy model name override.",
+    )
+    parser.add_argument(
+        "--policy-enable-thinking",
+        action="store_true",
+        default=None,
+        help="Explicitly enable thinking/reasoning mode on the policy ChatClient.",
     )
     parser.add_argument(
         "--user-sim-backend",
@@ -201,6 +221,25 @@ def load_eval_manifest(
     return manifest_arg, dict(manifests_map[manifest_arg])
 
 
+def resolve_overlay_jsonl_path(uri_or_path: str) -> Path:
+    """Resolve a local overlay JSONL path or ``hf://datasets/<repo>/<path>`` URI."""
+    raw = str(uri_or_path).strip()
+    if raw.startswith("hf://datasets/"):
+        rest = raw[len("hf://datasets/") :].strip("/")
+        parts = rest.split("/", 2)
+        if len(parts) < 3:
+            raise ValueError(f"Invalid HF dataset URI {raw!r}; expected hf://datasets/<owner>/<repo>/<filename>")
+        repo_id = f"{parts[0]}/{parts[1]}"
+        filename = parts[2]
+        from huggingface_hub import hf_hub_download  # noqa: PLC0415
+
+        return Path(hf_hub_download(repo_id=repo_id, filename=filename, repo_type="dataset"))
+    p = Path(raw).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Overlay JSONL file not found: {p}")
+    return p
+
+
 def build_specs_from_manifest(
     manifest: dict[str, Any],
     *,
@@ -211,11 +250,20 @@ def build_specs_from_manifest(
     """Deterministically materialize all ``PerturbedTaskSpec``s defined by an eval manifest."""
     split = str(manifest["split"])
     seed = int(seed_override if seed_override is not None else manifest.get("seed", 42))
-    categories = tuple(manifest.get("categories") or ALL_PERTURBATION_CATEGORIES)
     base_task_ids = [str(tid) for tid in manifest["base_task_ids"]]
     if max_tasks is not None:
         base_task_ids = base_task_ids[:max_tasks]
 
+    if manifest.get("one_to_one", True) and "categories" not in manifest:
+        overlays = build_balanced_real_appworld_overlays(
+            split=split,
+            base_task_ids=base_task_ids,
+            data_root=data_root,
+            seed=seed,
+        )
+        return [ov.to_perturbed_task_spec() for ov in overlays]
+
+    categories = tuple(manifest.get("categories") or ALL_PERTURBATION_CATEGORIES)
     specs: list[PerturbedTaskSpec] = []
     for idx, task_id in enumerate(base_task_ids):
         for cat_idx, category in enumerate(categories):
@@ -232,11 +280,11 @@ def build_specs_from_manifest(
 
 
 def _compute_app_coverage(specs: Sequence[PerturbedTaskSpec]) -> dict[str, int]:
-    """Count unique base tasks mentioning each AppWorld app (from unquoted original instructions)."""
+    """Count unique base tasks mentioning each AppWorld app."""
     seen_base: dict[str, str] = {}
     for spec in specs:
         if spec.base_task_id not in seen_base:
-            seen_base[spec.base_task_id] = spec.original_instruction
+            seen_base[spec.base_task_id] = spec.original_instruction or spec.perturbed_instruction
     counts: Counter[str] = Counter()
     for instr in seen_base.values():
         low = _strip_quoted_literals(instr).lower()
@@ -366,6 +414,7 @@ def _build_policy_client(
         secrets_dir=args.secrets_dir,
         budget=budget,
         require_api_key=not policy_cfg.keyless,
+        enable_thinking=getattr(args, "policy_enable_thinking", None),
     )
 
 
@@ -436,7 +485,13 @@ def main(argv: list[str] | None = None) -> None:
         specs = [compiled_spec_to_perturbed_task_spec(t) for t in compiled_tasks]
     else:
         data_root = resolve_appworld_data_root(args.data_root)
-        if manifest_obj is not None:
+        if args.overlay_jsonl is not None:
+            ov_path = resolve_overlay_jsonl_path(args.overlay_jsonl)
+            overlays = load_overlay_jsonl(ov_path)
+            specs = [ov.to_perturbed_task_spec() for ov in overlays]
+            if specs:
+                effective_split = specs[0].split
+        elif manifest_obj is not None:
             specs = build_specs_from_manifest(
                 manifest_obj,
                 data_root=data_root,
@@ -452,6 +507,12 @@ def main(argv: list[str] | None = None) -> None:
                 data_root=data_root,
                 seed=seed,
             )
+
+    if args.task_ids:
+        wanted = {tok.strip() for tok in str(args.task_ids).split(",") if tok.strip()}
+        specs = [s for s in specs if s.task_id in wanted or s.base_task_id in wanted]
+    if args.overlay_jsonl is not None and args.max_tasks is not None:
+        specs = specs[: args.max_tasks]
 
     if args.dry_run_dump:
         summary = _dump_dry_run_specs(
@@ -522,6 +583,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     if budget is not None:
         report["budget"] = budget.summary()
+        report_path = args.output_dir / "eval_report.json"
+        if report_path.is_file():
+            report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     sys.stdout.write(json.dumps(report["metrics"], indent=2) + "\n")
 
 

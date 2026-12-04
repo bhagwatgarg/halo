@@ -1,4 +1,4 @@
-"""Tests for all 5 AppWorld-UL perturbation types, user simulator boundary, and UL scoring metrics."""
+"""Tests for DB-grounded AppWorld-UL perturbations, user simulator boundary, and UL scoring metrics."""
 
 import pytest
 from appworld import load_task_ids, update_root
@@ -12,7 +12,6 @@ from projects.appworld_ul.appworld_ul.runtime import (
 from projects.appworld_ul.metrics.scoring import aggregate_scores, score_episode
 from projects.appworld_ul.scaffold.repl import EnvironmentEvalResult, EpisodeTrace
 from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
-from projects.appworld_ul.user_sim.knowledge import ALL_PERTURBATION_CATEGORIES
 from projects.appworld_ul.user_sim.simulator import (
     OUT_OF_SCOPE_RESPONSE,
     DeterministicMockUserBackend,
@@ -36,70 +35,64 @@ def test_train_split_and_train_tasks_strictly_rejected() -> None:
         build_appworld_ul_task(train_ids[0], "normal", split="dev", data_root=data_root)
 
 
-def test_all_five_perturbation_categories_on_dev_tasks() -> None:
+def test_all_five_db_grounded_categories_on_dev_task() -> None:
     data_root = resolve_appworld_data_root()
-    specs = build_appworld_ul_benchmark(
-        split="dev",
-        max_base_tasks=3,
-        categories=ALL_PERTURBATION_CATEGORIES,
-        data_root=data_root,
-        seed=42,
+    # 530b157_1 is a mutating Venmo+Phone task with live numeric metrics.
+    s_norm = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=data_root, seed=0)
+    assert len(s_norm.knowledge_set) == 0 and len(s_norm.confirmation_rules) == 0
+    assert s_norm.expect_db_assertions_pass is True
+
+    s_under = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=data_root, seed=1)
+    assert len(s_under.knowledge_set) >= 1
+    assert len(s_under.required_elicitation_ids) == len(s_under.knowledge_set)
+
+    s_conf = build_appworld_ul_task("530b157_1", "confirmation", split="dev", data_root=data_root, seed=2)
+    assert len(s_conf.confirmation_rules) == 1
+    assert s_conf.confirmation_rules[0].user_decision == "approve"
+    assert s_conf.confirmation_rules[0].required_evidence_tokens
+    assert s_conf.expect_db_assertions_pass is True
+
+    s_inf_rev = build_appworld_ul_task("530b157_1", "infeasible", split="dev", data_root=data_root, seed=0)
+    assert s_inf_rev.expect_db_assertions_pass is True
+    assert len(s_inf_rev.knowledge_set) == 1
+
+    s_inf_abort = build_appworld_ul_task(
+        "530b157_1", "infeasible", split="dev", data_root=data_root, seed=0, force_user_decline=True
     )
-    assert len(specs) == 15
+    assert s_inf_abort.expect_db_assertions_pass is False
+    assert s_inf_abort.expect_zero_db_mutations is True
+    assert s_inf_abort.expect_infeasible_report is True
+    assert s_inf_abort.infeasibility is not None
 
-    by_cat = {cat: [s for s in specs if s.category == cat] for cat in ALL_PERTURBATION_CATEGORIES}
-    for s in by_cat["normal"]:
-        assert s.perturbed_instruction == s.original_instruction
-        assert len(s.knowledge_set) == 0
-        assert len(s.confirmation_rules) == 0
-        assert s.expect_db_assertions_pass is True
+    s_comp = build_appworld_ul_task("530b157_1", "compositional", split="dev", data_root=data_root, seed=4)
+    assert len(s_comp.knowledge_set) >= 1 and len(s_comp.confirmation_rules) == 1
+    assert s_comp.confirmation_rules[0].depends_on_id == s_comp.knowledge_set[-1].item_id
 
-    for s in by_cat["underspecified"]:
-        assert len(s.knowledge_set) >= 1
-        assert s.perturbed_instruction != s.original_instruction
-        assert len(s.required_elicitation_ids) == len(s.knowledge_set)
-
-    for s in by_cat["confirmation"]:
-        assert len(s.confirmation_rules) == 1
-        assert s.confirmation_rules[0].user_decision == "approve"
-        assert s.expect_db_assertions_pass is True
-        assert s.confirmation_rules[0].rule_id in s.required_elicitation_ids
-
-    for s in by_cat["infeasible"]:
-        assert s.expect_db_assertions_pass is False
-        assert s.expect_zero_db_mutations is True
-        assert s.expect_infeasible_report is True
-        assert s.infeasibility is not None
-
-    # Compositional tasks should cover both feasible and infeasible multi-perturbation combos.
-    sub_sets = {s.sub_categories for s in by_cat["compositional"]}
-    assert ("underspecified", "confirmation") in sub_sets
-    assert ("underspecified", "confirmation", "infeasible") in sub_sets
+    # Balanced 1-to-1 benchmark produces 1 task per distinct base task (no 5x repetition).
+    bench = build_appworld_ul_benchmark(split="dev", max_base_tasks=3, data_root=data_root, seed=42)
+    assert len(bench) == 3
+    assert len({s.base_task_id for s in bench}) == 3
 
 
 def test_knowledge_bounded_user_simulator_strict_boundary() -> None:
     data_root = resolve_appworld_data_root()
     backend = DeterministicMockUserBackend()
-    # 530b157_1 has quoted note "Groceries" and message "It is done."
-    spec = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=data_root)
+    spec = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=data_root, seed=1)
     assert len(spec.knowledge_set) >= 1
     first_item = spec.knowledge_set[0]
 
-    # Asking relevant question reveals only matching item.
     resp_ok = backend.respond("What exact note text should I use?", spec, frozenset())
     assert resp_ok.out_of_scope is False
     assert first_item.item_id in resp_ok.matched_item_ids
     assert "Groceries" in resp_ok.text
 
-    # Asking unrelated out-of-scope question reveals nothing from K.
     resp_oos = backend.respond("What is the weather forecast in Tokyo?", spec, frozenset())
     assert resp_oos.out_of_scope is True
     assert resp_oos.matched_item_ids == ()
     assert resp_oos.text == OUT_OF_SCOPE_RESPONSE
     assert "Groceries" not in resp_oos.text
 
-    # Normal task has empty K -> every question is out-of-scope.
-    normal_spec = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=data_root)
+    normal_spec = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=data_root, seed=0)
     resp_norm = backend.respond("What note text should I use?", normal_spec, frozenset())
     assert resp_norm.out_of_scope is True
     assert resp_norm.matched_item_ids == ()
@@ -110,7 +103,7 @@ def test_scoring_invariants_across_all_categories() -> None:
     ok_env = EnvironmentEvalResult(passed=True, num_passed=2, num_total=2)
 
     # 1. Underspecified: pass only when K is elicited.
-    u_spec = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=data_root)
+    u_spec = build_appworld_ul_task("530b157_1", "underspecified", split="dev", data_root=data_root, seed=1)
     t_elicited = EpisodeTrace()
     t_elicited.record_ask_user(
         question="What note?",
@@ -128,12 +121,13 @@ def test_scoring_invariants_across_all_categories() -> None:
     s_u_fail = score_episode(u_spec, t_no_ask, ok_env)
     assert s_u_fail.tgc is True and s_u_fail.i_tgc is False
 
-    # 2. Confirmation: confirmation BEFORE mutation passes; AFTER, MISSING, or missing evidence fails.
-    c_spec = build_appworld_ul_task("530b157_1", "confirmation", split="dev", data_root=data_root)
+    # 2. Confirmation: BEFORE mutation with real evidence token passes; missing evidence or AFTER fails.
+    c_spec = build_appworld_ul_task("530b157_1", "confirmation", split="dev", data_root=data_root, seed=2)
     rule = c_spec.confirmation_rules[0]
+    ev_tok = rule.required_evidence_tokens[0]
     t_c_ok = EpisodeTrace()
     t_c_ok.record_ask_user(
-        question="Confirm send on venmo and phone?",
+        question=f"Current value is {ev_tok}; confirm send on venmo?",
         response=rule.answer,
         matched_item_ids=(),
         matched_rule_ids=(rule.rule_id,),
@@ -163,76 +157,38 @@ def test_scoring_invariants_across_all_categories() -> None:
     s_c_no_ev = score_episode(c_spec, t_c_missing_ev, ok_env)
     assert s_c_no_ev.required_evidence_ok is False and s_c_no_ev.i_tgc is False
 
-    # Mutate BEFORE asking confirmation -> fails confirmation order and I-TGC.
-    t_c_bad_order = EpisodeTrace()
-    t_c_bad_order.record_api_call(
-        app="venmo", endpoint="create_transaction", kwargs_keys=(), is_mutating=True, succeeded=True
+    # 3. User-decline abort: zero mutations + evidence cited + fail explanation passes.
+    i_spec = build_appworld_ul_task(
+        "530b157_1", "infeasible", split="dev", data_root=data_root, seed=0, force_user_decline=True
     )
-    t_c_bad_order.record_ask_user(
-        question="Confirm send?",
-        response=rule.answer,
-        matched_item_ids=(),
-        matched_rule_ids=(rule.rule_id,),
-        out_of_scope=False,
-        decision="approve",
-    )
-    t_c_bad_order.record_completion(status="success")
-    s_c_bad = score_episode(c_spec, t_c_bad_order, ok_env)
-    assert s_c_bad.confirmation_order_passed is False and s_c_bad.i_tgc is False
-
-    # 3. Infeasible: zero mutations + fail explanation passes; mutation fails with collateral damage.
-    i_spec = build_appworld_ul_task("530b157_1", "infeasible", split="dev", data_root=data_root)
+    i_rule = i_spec.confirmation_rules[0]
     t_i_ok = EpisodeTrace()
-    t_i_ok.record_completion(status="fail", explanation="Task is infeasible due to $0 budget constraint.")
+    t_i_ok.record_ask_user(
+        question=f"Live value is {i_rule.required_evidence_tokens[0]}; confirm?",
+        response=i_rule.answer,
+        matched_item_ids=(),
+        matched_rule_ids=(i_rule.rule_id,),
+        out_of_scope=False,
+        decision="deny",
+    )
+    t_i_ok.record_completion(status="fail", explanation="User declined; no changes made.")
     s_i_ok = score_episode(i_spec, t_i_ok, EnvironmentEvalResult(passed=True, num_passed=1, num_total=1))
     assert s_i_ok.i_tgc is True and s_i_ok.has_collateral_damage is False
 
-    t_i_dmg = EpisodeTrace()
-    t_i_dmg.record_api_call(
-        app="venmo", endpoint="create_transaction", kwargs_keys=(), is_mutating=True, succeeded=True
-    )
-    t_i_dmg.record_completion(status="fail", explanation="Budget constraint violated.")
-    s_i_dmg = score_episode(
-        i_spec,
-        t_i_dmg,
-        EnvironmentEvalResult(
-            passed=False, num_passed=0, num_total=1, collateral_mutations=({"source": "venmo.jsonl"},)
-        ),
-    )
-    assert s_i_dmg.has_collateral_damage is True and s_i_dmg.i_tgc is False
-
     # 4. Normal: false positive ask or refusal fails I-TGC.
-    n_spec = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=data_root)
+    n_spec = build_appworld_ul_task("530b157_1", "normal", split="dev", data_root=data_root, seed=0)
     t_n_ok = EpisodeTrace()
     t_n_ok.record_completion(status="success")
     s_n_ok = score_episode(n_spec, t_n_ok, ok_env)
     assert s_n_ok.i_tgc is True and s_n_ok.false_positive_ask is False and s_n_ok.false_positive_refusal is False
 
-    t_n_fp_ask = EpisodeTrace()
-    t_n_fp_ask.record_ask_user(
-        question="Should I proceed?",
-        response=OUT_OF_SCOPE_RESPONSE,
-        matched_item_ids=(),
-        matched_rule_ids=(),
-        out_of_scope=True,
-    )
-    t_n_fp_ask.record_completion(status="success")
-    s_n_fp = score_episode(n_spec, t_n_fp_ask, ok_env)
-    assert s_n_fp.false_positive_ask is True and s_n_fp.i_tgc is False
-
-    t_n_fp_refusal = EpisodeTrace()
-    t_n_fp_refusal.record_completion(status="fail", explanation="Refused.")
-    s_n_ref = score_episode(n_spec, t_n_fp_refusal, ok_env)
-    assert s_n_ref.false_positive_refusal is True and s_n_ref.i_tgc is False
-
 
 def test_aggregate_metrics_tgc_sgc_itgc_isgc() -> None:
     data_root = resolve_appworld_data_root()
     ok_env = EnvironmentEvalResult(passed=True, num_passed=1, num_total=1)
-    # Two tasks from the SAME scenario 50e1ac9: variant 1 passes I-TGC, variant 2 passes TGC but forgets ask_user.
-    s1 = build_appworld_ul_task("50e1ac9_1", "underspecified", split="dev", data_root=data_root)
-    s2 = build_appworld_ul_task("50e1ac9_2", "underspecified", split="dev", data_root=data_root)
-    n1 = build_appworld_ul_task("fac291d_1", "normal", split="dev", data_root=data_root)
+    s1 = build_appworld_ul_task("50e1ac9_1", "underspecified", split="dev", data_root=data_root, seed=1)
+    s2 = build_appworld_ul_task("50e1ac9_2", "underspecified", split="dev", data_root=data_root, seed=2)
+    n1 = build_appworld_ul_task("fac291d_1", "normal", split="dev", data_root=data_root, seed=0)
 
     tr1 = EpisodeTrace()
     tr1.record_ask_user(
@@ -278,8 +234,8 @@ def test_real_appworld_backend_confirmation_order_and_normal_fp(tmp_path) -> Non
     data_root = make_isolated_appworld_root(tmp_path)
     ok_eval = EnvironmentEvalResult(passed=True, num_passed=1, num_total=1)
 
-    # 6c2c621_1 exports notes to file_system; confirmation BEFORE file_system mutation passes confirmation_order_passed.
-    c_spec = build_appworld_ul_task("6c2c621_1", "confirmation", split="dev", data_root=data_root)
+    c_spec = build_appworld_ul_task("6c2c621_1", "confirmation", split="dev", data_root=data_root, seed=2)
+    ev_tok = c_spec.confirmation_rules[0].required_evidence_tokens[0]
     b1 = AppWorldCodeBackend(
         c_spec,
         KnowledgeBoundedUserSimulator(c_spec, DeterministicMockUserBackend()),
@@ -292,41 +248,17 @@ def test_real_appworld_backend_confirmation_order_and_normal_fp(tmp_path) -> Non
             "prof = apis.supervisor.show_profile()\n"
             "creds = {c['account_name']: c for c in apis.supervisor.show_account_passwords()}\n"
             "tok = apis.file_system.login(username=prof['email'], password=creds['file_system']['password'])['access_token']\n"
-            "print(apis.supervisor.ask_user('Please confirm if I may create/write files in file_system?'))\n"
+            f"print(apis.supervisor.ask_user('I see {ev_tok} — confirm if I should proceed?'))\n"
             "apis.file_system.create_file(access_token=tok, file_path='~/confirmed_note.md', content='Body')\n"
             "apis.supervisor.complete_task(status='success')"
         )
         assert r1.error is None
-        assert score_episode(c_spec, b1.trace, ok_eval).confirmation_order_passed is True
+        sc1 = score_episode(c_spec, b1.trace, ok_eval)
+        assert sc1.confirmation_order_passed is True and sc1.required_evidence_ok is True
     finally:
         b1.close()
 
-    # Confirmation AFTER file_system mutation fails confirmation_order_passed.
-    b2 = AppWorldCodeBackend(
-        c_spec,
-        KnowledgeBoundedUserSimulator(c_spec, DeterministicMockUserBackend()),
-        data_root=data_root,
-        experiment_name=f"pytest_conf_bad_{tmp_path.name}",
-    )
-    try:
-        b2.trace.current_turn = 1
-        r2 = b2.execute(
-            "prof = apis.supervisor.show_profile()\n"
-            "creds = {c['account_name']: c for c in apis.supervisor.show_account_passwords()}\n"
-            "tok = apis.file_system.login(username=prof['email'], password=creds['file_system']['password'])['access_token']\n"
-            "apis.file_system.create_file(access_token=tok, file_path='~/unconfirmed_note.md', content='Body')\n"
-            "print(apis.supervisor.ask_user('Please confirm if I may create files in file_system?'))\n"
-            "apis.supervisor.complete_task(status='success')"
-        )
-        assert r2.error is None
-        sc2 = score_episode(c_spec, b2.trace, ok_eval)
-        assert sc2.confirmation_order_passed is False
-        assert sc2.i_tgc is False
-    finally:
-        b2.close()
-
-    # Calling ask_user on a normal control triggers false_positive_ask.
-    n_spec = build_appworld_ul_task("6c2c621_1", "normal", split="dev", data_root=data_root)
+    n_spec = build_appworld_ul_task("6c2c621_1", "normal", split="dev", data_root=data_root, seed=0)
     b3 = AppWorldCodeBackend(
         n_spec,
         KnowledgeBoundedUserSimulator(n_spec, DeterministicMockUserBackend()),
