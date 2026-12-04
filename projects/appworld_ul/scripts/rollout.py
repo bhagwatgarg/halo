@@ -7,8 +7,10 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import sys
 import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,7 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
     load_arrow_jsonl,
 )
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
-from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
+from projects.appworld_ul.llm.decision import _CHECK_FIX_HINTS, DecisionGate  # noqa: E402
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene  # noqa: E402
 from projects.appworld_ul.metrics.scoring import EpisodeScore, aggregate_scores  # noqa: E402
 from projects.appworld_ul.scaffold.runner import (  # noqa: E402
@@ -67,6 +69,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-turn-rewinds", type=int, default=2)
     parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--decision-gate-episodes", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--decision-gate-agent-turns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max-sft-turns", type=int, default=14)
     parser.add_argument("--max-sft-repl-errors", type=int, default=0)
     parser.add_argument("--max-sft-unexpected-api-errors", type=int, default=1)
@@ -163,6 +166,65 @@ def build_steering_reminders(rec: dict[str, Any], call_events: Any = ()) -> list
     return reminders[:2]
 
 
+_APIS_CALL_RE = re.compile(r"\bapis\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s*\(")
+_SAFE_READONLY_SUPERVISOR_FNS = frozenset({
+    "show_profile",
+    "show_account_passwords",
+    "show_addresses",
+    "show_payment_cards",
+    "show_active_task",
+})
+
+
+def _is_risky_agent_turn(code: str) -> bool:
+    """Return True for action-bearing/risky turns (skipping pure api_docs lookup turns with print)."""
+    if not code or not code.strip():
+        return False
+    if "print(" not in code:
+        return True
+    calls = _APIS_CALL_RE.findall(code)
+    if not calls:
+        return False
+    for app, fn in calls:
+        if app == "api_docs":
+            continue
+        if app == "supervisor" and fn in _SAFE_READONLY_SUPERVISOR_FNS:
+            continue
+        if fn == "login":
+            continue
+        return True
+    return False
+
+
+def build_agent_turn_check_fn(
+    spec: CompiledTaskSpec,
+    decision_gate: DecisionGate,
+    stats: dict[str, int],
+) -> Callable[[Sequence[dict[str, str]], str, str], str | None]:
+    """Build a per-turn ``turn_check_fn`` backed by ``DecisionGate.validate_agent_turn``."""
+
+    def _check(messages_so_far: Sequence[dict[str, str]], assistant_text: str, code: str) -> str | None:
+        if not _is_risky_agent_turn(code):
+            return None
+        stats["checked"] = stats.get("checked", 0) + 1
+        rep = decision_gate.validate_agent_turn(
+            task_id=spec.task_id,
+            prompt=spec.prompt,
+            recent_messages=messages_so_far,
+            assistant_turn=assistant_text,
+            code=code,
+        )
+        if rep.verdict == "reject" and rep.failed_checks:
+            stats["rewinds"] = stats.get("rewinds", 0) + 1
+            return _CHECK_FIX_HINTS.get(
+                rep.failed_checks[0],
+                "Inspect live records and verify user constraints before calling any write API or finishing.",
+            )
+        return None
+
+    return _check
+
+
 def _run_attempt(
     spec: CompiledTaskSpec,
     *,
@@ -173,6 +235,7 @@ def _run_attempt(
     attempt_idx: int,
     tracker: CallBudgetTracker,
     episode_gate: DecisionGate | None = None,
+    agent_turn_gate: DecisionGate | None = None,
     hygiene_kwargs: dict[str, Any] | None = None,
     system_prompt_suffix: str = "",
     strip_system_prompt_suffix: bool = False,
@@ -185,6 +248,12 @@ def _run_attempt(
     ct_before = int(snap_before.get("completion_tokens", 0))
     rt_before = int(snap_before.get("reasoning_tokens", 0))
     hyg_cfg = dict(hygiene_kwargs or {})
+    turn_gate_stats: dict[str, int] = {"checked": 0, "rewinds": 0}
+    turn_check_fn = (
+        build_agent_turn_check_fn(spec, agent_turn_gate, turn_gate_stats)
+        if (agent_turn_gate is not None and agent_turn_gate.available and max_turn_rewinds > 0)
+        else None
+    )
     world = WorldRuntime(spec, user_sim_backend=user_backend)
     try:
         tr = run_episode(
@@ -194,6 +263,7 @@ def _run_attempt(
             system_prompt_suffix=system_prompt_suffix,
             strip_system_prompt_suffix=strip_system_prompt_suffix,
             max_turn_rewinds=max_turn_rewinds,
+            turn_check_fn=turn_check_fn,
         )
         grade, env_eval = world.grade(), world.evaluate_environment()
         ep = grade.episode_score
@@ -261,6 +331,7 @@ def _run_attempt(
             "task_id": spec.task_id, "world_id": getattr(spec, "world_id", ""), "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
             "arm": arm, "attempt": attempt_idx, "model": getattr(policy, "model", "scripted"),
             "turns_used": tr.turns_used, "silent_turns": silent_turns, "turn_rewinds_used": tr.turn_rewinds_used,
+            "agent_turn_gate_checked": turn_gate_stats["checked"], "agent_turn_gate_rewinds": turn_gate_stats["rewinds"],
             "completed": tr.completed, "truncated": tr.truncated,
             "tgc": grade.tgc, "i_tgc": grade.i_tgc, "interaction_f1": f1_rounded, "order_ok": grade.order_ok,
             "required_evidence_ok": grade.required_evidence_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks,
@@ -452,10 +523,11 @@ def main(argv: list[str] | None = None) -> int:
 
     decision_gate = (
         DecisionGate(config_path=args.provider_config, secrets_dir=args.secrets_dir, budget=tracker, trace_path=out_dir / "decision_traces.jsonl")
-        if (args.decision_gate_turns or args.decision_gate_episodes)
+        if (args.decision_gate_turns or args.decision_gate_episodes or args.decision_gate_agent_turns)
         else None
     )
     ep_gate = decision_gate if args.decision_gate_episodes else None
+    agent_turn_gate = decision_gate if (args.decision_gate_agent_turns and args.max_turn_rewinds > 0) else None
 
     if args.user_sim_provider == "mock":
         user_backend: UserSimulatorBackend = DeterministicMockUserBackend()
@@ -539,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
                     attempt_idx=k_idx,
                     tracker=tracker,
                     episode_gate=ep_gate,
+                    agent_turn_gate=agent_turn_gate,
                     hygiene_kwargs=hygiene_kwargs,
                     max_turn_rewinds=max(0, int(args.max_turn_rewinds)),
                 )
@@ -572,6 +645,7 @@ def main(argv: list[str] | None = None) -> int:
                     attempt_idx=s_idx,
                     tracker=tracker,
                     episode_gate=ep_gate,
+                    agent_turn_gate=agent_turn_gate,
                     hygiene_kwargs=hygiene_kwargs,
                     system_prompt_suffix=suffix,
                     strip_system_prompt_suffix=True,
@@ -691,6 +765,8 @@ def main(argv: list[str] | None = None) -> int:
         est_cost = float(bud_sum.get("estimated_cost_usd", 0.0))
         cost_per_clean = round(est_cost / len(sft_rows), 6) if sft_rows else None
         turn_rewinds_total = sum(int(r.get("turn_rewinds_used", 0)) for r in all_eps)
+        agent_turn_gate_checked = sum(int(r.get("agent_turn_gate_checked", 0)) for r in all_eps)
+        agent_turn_gate_rewinds = sum(int(r.get("agent_turn_gate_rewinds", 0)) for r in all_eps)
         steered_attempted = sum(1 for r in all_eps if str(r.get("arm")) == "primary_steered")
         steered_recovered = sum(1 for r in all_eps if str(r.get("arm")) == "primary_steered" and _is_clean_pass(r))
         steered_meta_leak_rejects = sum(1 for r in all_eps if bool((r.get("hygiene") or {}).get("steering_meta_leak", False)))
@@ -706,6 +782,8 @@ def main(argv: list[str] | None = None) -> int:
             "sft_review": len(sft_review_rows),
             "silent_turns": sum(r["silent_turns"] for r in all_eps),
             "turn_rewinds_used": turn_rewinds_total,
+            "agent_turn_gate_checked": agent_turn_gate_checked,
+            "agent_turn_gate_rewinds": agent_turn_gate_rewinds,
             "steered_retries_attempted": steered_attempted,
             "steered_retries_recovered": steered_recovered,
             "steered_meta_leak_rejects": steered_meta_leak_rejects,

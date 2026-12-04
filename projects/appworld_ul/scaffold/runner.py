@@ -155,7 +155,7 @@ def run_episode(
     system_prompt_suffix: str = "",
     strip_system_prompt_suffix: bool = False,
     max_turn_rewinds: int = 0,
-    turn_check_fn: Callable[[str], str | None] | None = None,
+    turn_check_fn: Callable[[Sequence[dict[str, str]], str, str], str | None] | None = None,
 ) -> EpisodeTranscript:
     """Run a complete multi-turn Code Agent episode on any ``CodeWorldBackend``."""
     if max_turns < 1:
@@ -188,7 +188,8 @@ def run_episode(
                     "code block (never zero and never multiple blocks)."
                 )
             elif turn_check_fn is not None:
-                custom_rem = turn_check_fn(assistant_text)
+                proposed_code = extract_code_block(assistant_text) or ""
+                custom_rem = turn_check_fn(messages, assistant_text, proposed_code)
                 if custom_rem and custom_rem.strip():
                     reminder = custom_rem.strip()
             if reminder is not None:

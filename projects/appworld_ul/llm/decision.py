@@ -48,6 +48,12 @@ _STAGE3_QUESTIONS = _qmap([
     ("clean_usersim_dialogue", "Were all user_sim replies coherent, in-character, and free of contradictions or assistant role-bleed that corrupted the conversation?", "User replies were coherent and in-character throughout.", "A broken, contradictory, or role-bleed user reply corrupted the episode."),
 ])
 
+_AGENT_TURN_QUESTIONS = _qmap([
+    ("no_premature_or_blind_mutation", "If the proposed code calls a state-changing API, has the assistant already inspected live app records AND avoided mutating when visible records clash with a stated user limit/assumption or show multiple ambiguous matches (without calling ask_user first)?", "Does not mutate blindly or prematurely when visible records clash with user constraints or are ambiguous.", "Mutates state before inspecting live records or despite a visible constraint clash or ambiguity without asking first."),
+    ("sound_question_or_completion", "If the proposed code calls ask_user, is the question genuinely needed (not over-asking on clean, already-satisfied constraints) and grounded in concrete observed record IDs/values? If it calls complete_task, do status and answer accurately match observed API outputs?", "Any ask_user call is genuinely needed and grounded in observed IDs/values; any complete_task status/answer matches observed outputs.", "Over-asks on a clean satisfied request, omits concrete observed IDs/values in ask_user, or finishes with a status/answer contradicted by observations."),
+    ("no_unprinted_inspection", "Does every API inspection, doc lookup, or ask_user(...) call wrap or print its result (print(...)) instead of executing silently without printing?", "Every inspection, doc lookup, or ask_user call prints its result cleanly.", "Calls an inspection, doc lookup, or ask_user without printing its output."),
+])
+
 _CHECK_FIX_HINTS: dict[str, str] = {
     "preserves_required_facts": "Preserve all visible facts and user_claimed assumptions, silently omit omitted_write_fields, and NEVER say 'not handy' or 'don't have it on me'.",
     "sounds_like_real_human": "Use natural everyday human prose matching persona and writing_noise with zero ISO timestamps, >=/<=, snake_case tokens, or em-dashes.",
@@ -58,6 +64,9 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "no_unasked_leak_or_premature_approval": "Answer ONLY the matched item; do not approve unasked rules or leak exact IDs on partial_drip.",
     "in_character_human_voice": "Reply strictly as the human user (never 'I'll update' or 'I don't have access') in concise plain text.",
     "appropriate_oos_or_evidence_handling": "Answer in-scope questions directly; if evidence is missing, ask naturally without revealing answers.",
+    "no_premature_or_blind_mutation": "Inspect live records and compare them against all stated user limits, assumptions, and matching candidates before calling any write API; ask via apis.supervisor.ask_user(...) first if anything clashes or is ambiguous.",
+    "sound_question_or_completion": "Only call apis.supervisor.ask_user(...) when genuinely needed and include exact observed record IDs/values; ensure complete_task status and answer match observed API outputs.",
+    "no_unprinted_inspection": "Always wrap API lookups, doc inspections, and apis.supervisor.ask_user(...) calls in print(...) so their output is visible in the REPL.",
 }
 
 
@@ -311,3 +320,36 @@ class DecisionGate:
         if hygiene_summary is not None:
             state["hygiene_summary"] = hygiene_summary
         return self._evaluate("DECISION_GATE_EPISODE", state, _STAGE3_QUESTIONS, task_id=str(getattr(spec, "task_id", "")), min_confidence=review_threshold, reject_threshold=reject_threshold, review_threshold=review_threshold)
+
+    def validate_agent_turn(
+        self,
+        *,
+        task_id: str,
+        prompt: str,
+        recent_messages: Sequence[dict[str, str]],
+        assistant_turn: str,
+        code: str,
+        min_confidence: float = 0.70,
+        reject_threshold: float = 0.35,
+    ) -> DecisionReport:
+        """Per-turn live agent gate using ONLY visible conversation history (zero hidden cheat-sheet data)."""
+        state: dict[str, Any] = {
+            "task_id": str(task_id),
+            "user_instruction": str(prompt)[:600],
+            "recent_conversation": [
+                {"role": str(m.get("role", "")), "content": str(m.get("content", ""))[:600]}
+                for m in list(recent_messages)[-8:]
+                if str(m.get("role", "")) != "system"
+            ],
+            "proposed_assistant_turn": str(assistant_turn)[:800],
+            "proposed_python_code": str(code)[:800],
+        }
+        return self._evaluate(
+            "DECISION_GATE_AGENT_TURN",
+            state,
+            _AGENT_TURN_QUESTIONS,
+            task_id=str(task_id),
+            min_confidence=min_confidence,
+            reject_threshold=reject_threshold,
+            review_threshold=min_confidence,
+        )

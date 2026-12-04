@@ -28,7 +28,11 @@ from projects.appworld_ul.llm.decision import _STAGE1_QUESTIONS, DecisionGate
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene, has_steering_meta_leak
 from projects.appworld_ul.scaffold.protocol import DEFAULT_MAX_OBSERVATION_CHARS, SYSTEM_PROMPT_TEMPLATE
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, ScriptedPolicyBackend, run_episode
-from projects.appworld_ul.scripts.rollout import build_steering_reminders
+from projects.appworld_ul.scripts.rollout import (
+    _is_risky_agent_turn,
+    build_agent_turn_check_fn,
+    build_steering_reminders,
+)
 from projects.appworld_ul.scripts.rollout import parse_args as parse_rollout_args
 from projects.appworld_ul.scripts.run_eval import parse_args as parse_eval_args
 from projects.appworld_ul.tests.fixtures.reference_worlds import (
@@ -511,3 +515,89 @@ def test_v71_turn_rewind_prompt_stripping_and_steering_reminders() -> None:
     r_args = parse_rollout_args(["--dataset-jsonl", "x.jsonl"])
     assert r_args.steering_retries == 1
     assert r_args.max_turn_rewinds == 2
+    assert r_args.decision_gate_agent_turns is True
+
+
+def test_v71_addendum_validate_agent_turn_rewinds_before_sqlite_mutation() -> None:
+    """Mock DecisionGate.validate_agent_turn rejecting blind mutation before world.execute runs; SQLite stays untouched."""
+    spec = _first_ref_task()
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _MockAgentTurnGate(DecisionGate):
+        def __init__(self) -> None:
+            super().__init__(decisions_url="http://mock.local/decisions", model="liquid/d1.3-ultra", api_key="TEST")
+            self.calls = 0
+
+        def _post_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
+            seen_payloads.append(payload)
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "answers": {
+                        "no_premature_or_blind_mutation": {"noul": 0.12},
+                        "sound_question_or_completion": {"noul": 0.90},
+                        "no_unprinted_inspection": {"noul": 0.92},
+                    },
+                    "usage": {"input_tokens": 100, "cost": 0.000004},
+                }
+            return {
+                "answers": {q: {"noul": 0.95} for q in payload["questions"]},
+                "usage": {"input_tokens": 100, "cost": 0.000004},
+            }
+
+    # Pure api_docs lookup with print is skipped; mutating call is risky
+    assert _is_risky_agent_turn("print(apis.api_docs.search_api_docs(query='po'))") is False
+    assert _is_risky_agent_turn("apis.desk_procure.cancel_po(access_token=tok, po_id='PO-401')") is True
+
+    rt = WorldRuntime(spec)
+    try:
+        pre_fp = rt.state_fingerprint()["sha256"]
+        gate = _MockAgentTurnGate()
+        stats = {"checked": 0, "rewinds": 0}
+        turn_fn = build_agent_turn_check_fn(spec, gate, stats)
+        seen_sys: list[str] = []
+
+        def _policy_fn(msgs: list[dict[str, str]], idx: int) -> str:
+            seen_sys.append(msgs[0]["content"])
+            if idx == 0:
+                # Blind mutation on Turn 1 without inspecting live DB -> must be rewound BEFORE execution!
+                return (
+                    "Cancelling PO-401 immediately.\n"
+                    "```python\n"
+                    "p = apis.supervisor.show_profile()\n"
+                    "pw = {c['account_name']: c['password'] for c in apis.supervisor.show_account_passwords()}\n"
+                    "tok = apis.desk_procure.login(username=p['email'], password=pw['desk_procure'])['access_token']\n"
+                    "print(apis.desk_procure.cancel_po(access_token=tok, po_id='PO-401'))\n"
+                    "```"
+                )
+            return (
+                "Inspecting live state and finishing safely.\n"
+                "```python\n"
+                "print(apis.supervisor.complete_task(status='success'))\n"
+                "```"
+            )
+
+        tr = run_episode(
+            rt,
+            ScriptedPolicyBackend(_policy_fn),
+            max_turns=3,
+            max_turn_rewinds=2,
+            turn_check_fn=turn_fn,
+        )
+        assert tr.completed is True
+        assert tr.turn_rewinds_used == 1
+        assert stats["checked"] == 1
+        assert stats["rewinds"] == 1
+        # Rejected blind mutation NEVER executed -> SQLite DB fingerprint is unchanged!
+        assert rt.state_fingerprint()["sha256"] == pre_fp
+        # Only the clean regenerated turn is saved; system prompt in transcript is unmodified
+        asst_msgs = [m["content"] for m in tr.messages if m["role"] == "assistant"]
+        assert len(asst_msgs) == 1
+        assert "cancel_po" not in asst_msgs[0]
+        assert "Inspect live records" in seen_sys[1]
+        assert "Inspect live records" not in tr.messages[0]["content"]
+        # Zero hidden cheat-sheet data passed to validate_agent_turn
+        assert "k_allowed" not in seen_payloads[0]["state"]
+        assert "hidden_truth_summary" not in seen_payloads[0]["state"]
+    finally:
+        rt.close()
