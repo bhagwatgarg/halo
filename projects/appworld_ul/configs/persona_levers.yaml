@@ -129,10 +129,10 @@ datagen:
     5: 0.10
     6: 0.05
   complexity_mix:
-    simple_single_app: 0.25
-    readonly_qa: 0.15
+    simple_single_app: 0.15
+    readonly_qa: 0.20
     medium_multi_hop: 0.30
-    hard_compositional: 0.30
+    hard_compositional: 0.35
   domain_category_weights:
     consumer_everyday: 0.35
     personal_finance_hobbies: 0.12

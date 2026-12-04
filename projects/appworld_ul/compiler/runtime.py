@@ -338,6 +338,26 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
                 if tok_num is not None and math.isclose(tok_num, exp_num, rel_tol=1e-4, abs_tol=1e-4):
                     return True
         return False
+    exp_items = [p.strip().lower() for p in str(expected).split(",") if p.strip()]
+    if len(exp_items) >= 2:
+        act_items: list[str] | None = None
+        if isinstance(actual, list):
+            act_items = [str(x).strip().lower() for x in actual if str(x).strip()]
+        elif isinstance(actual, str):
+            s = actual.strip()
+            if s.startswith("[") and s.endswith("]"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, list):
+                        act_items = [str(x).strip().lower() for x in parsed if str(x).strip()]
+                except ValueError:
+                    pass
+            if act_items is None:
+                raw = re.split(r"[\n;]+", s) if ("\n" in s or ";" in s) else s.split(",")
+                if len(raw) == len(exp_items) + 1 and raw[0].strip().endswith(":"):
+                    raw = raw[1:]
+                act_items = [re.sub(r"^\s*(?:\d+[.):-]|[-*•])\s*", "", p).strip().lower() for p in raw if p.strip()]
+        return act_items == exp_items
     act_s, exp_s = str(actual).strip().lower(), str(expected).strip().lower()
     return act_s == exp_s or bool(exp_s and re.search(rf"(?<![a-z0-9_]){re.escape(exp_s)}(?![a-z0-9_])", act_s))
 

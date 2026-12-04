@@ -13,7 +13,6 @@ from pydantic import ValidationError
 
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
 from projects.appworld_ul.compiler.schema import (
-    ALL_COMPLEXITY_TIERS,
     ALL_WORKFLOW_ARCHETYPES,
     CoarsePromptSpec,
     ComplexityTier,
@@ -43,7 +42,9 @@ _PLAN_SYSTEM_PROMPT = (
     "summary_goal (1 concise plain-English sentence naming concrete write values, zero snake_case/camelCase identifiers), steps (list[PlanStepIR]).\n"
     "PlanStepIR: {step_id, op, app, endpoint, table, params, depends_on}.\n"
     "Ops: login; scan_all(out_var,filter); filter(in_var,out_var,where,optional gt/lt/gte/lte/after_now_col/before_now_col/sort_by/limit); "
-    "set_diff(out_var,left_var,right_var,left_key,right_key); aggregate(out_var,in_var,mode:'count'|'sum'|'reconcile_diff',field,other_var,other_field); "
+    "set_diff(out_var,left_var,right_var,left_key,right_key); "
+    "aggregate(out_var,in_var,mode:'count'|'sum'|'avg'|'min'|'max'|'reconcile_diff'|'top_k_list'|'group_argmax'|'group_argmin',"
+    "field,sort_by,limit,descending,group_by,metric_field,return_rows,other_var,other_field); "
     "parse_prose(in_var,out_var,prose_column,patterns); mutate(in_var,row_arg_map,static_args,out_var); complete(answer:null|'$var:v'|'$len:v',status:'success').\n"
     "Rules:\n"
     "1. Never mutate all rows of a table (keep >=1 mutable sibling untouched). Never use ask_user.\n"
@@ -51,8 +52,11 @@ _PLAN_SYSTEM_PROMPT = (
     "3. For update steps, static_args MUST change at least one field to a NEW value different from the target row's existing seed value (no no-op writes).\n"
     "4. In multi-app plans, NEVER say 'its active <entity>' unless a foreign_key links table 1 to table 2; name each target record's actual lookup identifier explicitly.\n"
     "5. For state_transition, filter ONLY rows matching from_state and include action_name in static_args.\n"
-    "6. For W8_readonly_analytical_qa, emit ZERO mutate steps and set answer='$var:...' or '$len:...'.\n"
-    "7. For multi_app_write, emit 2 mutate steps across 2 distinct apps/tables with non-empty diffs."
+    "6. For W8_readonly_analytical_qa, emit ZERO mutate steps, set answer='$var:...' or '$len:...', and generate diverse analytical queries "
+    "(top-K ranked lists via mode='top_k_list', per-group winners via mode='group_argmax'/'group_argmin', averages/extrema/totals via 'avg'/'min'/'max'/'sum' — NOT just simple counts!).\n"
+    "7. For multi_app_write, emit 2 mutate steps across 2 distinct apps/tables with non-empty diffs.\n"
+    "8. For batch_multi_row, multi_app_write, or W6_container_lifecycle, prefer derived create/blob_store/collection_membership batch transforms "
+    "using row_arg_map and aggregate(mode='group_argmax', return_rows=True) to feed per-group winning rows into downstream mutate steps."
 )
 
 
@@ -189,12 +193,49 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
             return [f"vars_[{out_v!r}] = len(vars_[{iv!r}])"]
         if mode == "sum":
             return [f"vars_[{out_v!r}] = round(sum(float(r[{fld!r}]) for r in vars_[{iv!r}]), 6)"]
-        ov, ofld = p["other_var"], p.get("other_field", fld)
-        return [
-            f"_s1 = float(vars_[{iv!r}]) if isinstance(vars_[{iv!r}], (int, float)) else round(sum(float(r[{fld!r}]) for r in vars_[{iv!r}]), 6)",
-            f"_s2 = float(vars_[{ov!r}]) if isinstance(vars_[{ov!r}], (int, float)) else round(sum(float(r[{ofld!r}]) for r in vars_[{ov!r}]), 6)",
-            f"vars_[{out_v!r}] = round(_s1 - _s2, 6)",
-        ]
+        if mode in ("avg", "min", "max"):
+            if not fld:
+                raise WorkflowCompileError(f"aggregate mode {mode!r} requires 'field'.")
+            expr = "sum(_vals) / len(_vals)" if mode == "avg" else f"{mode}(_vals)"
+            return [
+                f"_vals = [float(r[{fld!r}]) for r in vars_[{iv!r}] if r.get({fld!r}) is not None]",
+                f"if not _vals: raise ValueError('aggregate {mode} input {iv} is empty')",
+                f"vars_[{out_v!r}] = round({expr}, 6)",
+            ]
+        if mode == "top_k_list":
+            sb, lim, desc = p.get("sort_by") or p.get("metric_field"), int(p.get("limit", 3)), bool(p.get("descending", True))
+            if not sb or not fld or lim < 1:
+                raise WorkflowCompileError("aggregate mode 'top_k_list' requires sort_by, field, and limit >= 1.")
+            return [
+                f"_rows = [r for r in vars_[{iv!r}] if r.get({sb!r}) is not None and r.get({fld!r}) is not None]",
+                f"if not _rows: raise ValueError('aggregate top_k_list input {iv} is empty')",
+                f"_top = sorted(_rows, key=lambda r: r[{sb!r}], reverse={desc!r})[:{lim}]",
+                f"vars_[{out_v!r}] = ', '.join(str(r[{fld!r}]) for r in _top)",
+            ]
+        if mode in ("group_argmax", "group_argmin"):
+            gb, mf, ret_rows = p.get("group_by"), p.get("metric_field") or p.get("sort_by"), bool(p.get("return_rows", False))
+            if not gb or not mf or (not ret_rows and not fld):
+                raise WorkflowCompileError(f"aggregate mode {mode!r} requires group_by, metric_field, and field (unless return_rows=True).")
+            sign = "-float" if mode == "group_argmax" else "float"
+            lines = [
+                "_grps = {}",
+                f"for _r in vars_[{iv!r}]:",
+                f"    if _r.get({gb!r}) is not None and _r.get({mf!r}) is not None:",
+                f"        _grps.setdefault(_r[{gb!r}], []).append(_r)",
+                f"if not _grps: raise ValueError('aggregate {mode} input {iv} is empty')",
+                f"_win = [min(_grps[_k], key=lambda r: ({sign}(r[{mf!r}]), str(next((r[k] for k in r if k == 'id' or k.endswith('_id')), next(iter(r.values()), ''))))) for _k in sorted(_grps, key=str)]",
+            ]
+            if ret_rows:
+                return [*lines, f"vars_[{out_v!r}] = _win"]
+            return [*lines, f"vars_[{out_v!r}] = ', '.join(str(r[{fld!r}]) for r in _win)"]
+        if mode == "reconcile_diff":
+            ov, ofld = p["other_var"], p.get("other_field", fld)
+            return [
+                f"_s1 = float(vars_[{iv!r}]) if isinstance(vars_[{iv!r}], (int, float)) else round(sum(float(r[{fld!r}]) for r in vars_[{iv!r}]), 6)",
+                f"_s2 = float(vars_[{ov!r}]) if isinstance(vars_[{ov!r}], (int, float)) else round(sum(float(r[{ofld!r}]) for r in vars_[{ov!r}]), 6)",
+                f"vars_[{out_v!r}] = round(_s1 - _s2, 6)",
+            ]
+        raise WorkflowCompileError(f"Unsupported aggregate mode {mode!r}.")
     if op == "parse_prose":
         pats = p["patterns"]
         if not isinstance(pats, dict) or not pats:
@@ -218,9 +259,9 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
     if op == "complete":
         ans, st = p.get("answer"), p.get("status", "success")
         if isinstance(ans, str) and ans.startswith("$var:"):
-            return [f"apis.supervisor.complete_task(answer=vars_[{ans.split(':', 1)[1]!r}], status={st!r})"]
+            return [f"apis.supervisor.complete_task(answer=vars_[{ans.split(':', 1)[1].strip()!r}], status={st!r})"]
         if isinstance(ans, str) and ans.startswith("$len:"):
-            return [f"apis.supervisor.complete_task(answer=len(vars_[{ans.split(':', 1)[1]!r}]), status={st!r})"]
+            return [f"apis.supervisor.complete_task(answer=len(vars_[{ans.split(':', 1)[1].strip()!r}]), status={st!r})"]
         return [f"apis.supervisor.complete_task(answer={ans!r}, status={st!r})"]
     raise WorkflowCompileError(f"Unsupported TaskPlanIR op {op!r}.")
 
@@ -337,7 +378,7 @@ def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> dict[str, t
         ov, tn = str(p.get("out_var") or s.step_id), s.table or ep_tbl.get((s.app, s.endpoint), "")
         if s.op == "scan_all" and s.app and tn:
             var_source[ov] = (s.app, tn)
-        elif s.op in ("filter", "parse_prose"):
+        elif s.op in ("filter", "parse_prose") or (s.op == "aggregate" and bool(p.get("return_rows"))):
             if src := var_source.get(str(p.get("in_var", ""))):
                 var_source[ov] = src
             elif s.app and tn:
@@ -519,22 +560,54 @@ def sample_plan_specs(world_ir: WorldIR, count: int, seed: int, *, exclude_apps:
     eligible = [a for a in ALL_WORKFLOW_ARCHETYPES if (a != "W4_cross_app_reconcile" or has_ma) and (a not in ("W1_multi_hop_join_mutate", "W3_set_difference_gap") or has_mt) and (a != "W5_temporal_arithmetic" or has_dt) and (a != "W6_container_lifecycle" or has_cont) and (a != "W7_prose_extraction_action" or has_prose)]
     singles = [a for a in ("W2_paginated_scan_batch", "W5_temporal_arithmetic", "W6_container_lifecycle", "W7_prose_extraction_action") if a in eligible] or [a for a in eligible if a != "W8_readonly_analytical_qa"] or eligible
     multis = [a for a in ("W1_multi_hop_join_mutate", "W4_cross_app_reconcile", "W3_set_difference_gap") if a in eligible]
+
+    def _pick_tier(bucket: str, arch: WorkflowArchetype) -> ComplexityTier:
+        if arch == "W8_readonly_analytical_qa" or bucket == "simple_single_app":
+            return "single_write"
+        if bucket == "hard_compositional":
+            if has_ma:
+                weights = (0.50, 0.35, 0.15) if arch == "W3_set_difference_gap" else (0.35, 0.55, 0.10)
+                return rng.choices(("batch_multi_row", "multi_app_write", "single_write"), weights=weights)[0]
+            return rng.choices(("batch_multi_row", "single_write"), weights=(0.75, 0.25))[0]
+        if has_ma:
+            return rng.choices(("batch_multi_row", "multi_app_write", "single_write"), weights=(0.45, 0.35, 0.20))[0]
+        return rng.choices(("batch_multi_row", "single_write"), weights=(0.60, 0.40))[0]
+
     out: list[tuple[WorkflowArchetype, ComplexityTier, str]] = []
     for i in range(count):
         bucket = sample_complexity_bucket(seed + i * 31)
         if bucket == "readonly_qa":
-            arch, tier = "W8_readonly_analytical_qa", "single_write"
+            arch: WorkflowArchetype = "W8_readonly_analytical_qa"
         elif bucket == "simple_single_app":
-            arch, tier = singles[(i + rng.randrange(len(singles))) % len(singles)], "single_write"
+            arch = singles[(i + rng.randrange(len(singles))) % len(singles)]
         elif bucket == "hard_compositional" and has_ma and multis:
             arch = multis[(i + seed) % len(multis)]
-            tier = "multi_app_write" if arch != "W3_set_difference_gap" else rng.choice(("single_write", "multi_app_write"))
         else:
             pool = [a for a in eligible if a != "W8_readonly_analytical_qa"] or eligible
             arch = pool[(i + rng.randrange(len(pool))) % len(pool)]
-            tiers: tuple[ComplexityTier, ...] = ALL_COMPLEXITY_TIERS if has_ma else ("single_write", "batch_multi_row")
-            tier = "single_write" if arch == "W8_readonly_analytical_qa" else tiers[(i + seed) % len(tiers)]
-        out.append((arch, tier, bucket))
+        out.append((arch, _pick_tier(bucket, arch), bucket))
+
+    if count >= 2:
+        required: list[WorkflowArchetype] = []
+        if has_cont:
+            required.append("W6_container_lifecycle")
+        if has_prose:
+            required.append("W7_prose_extraction_action")
+        pinned: set[int] = set()
+        for req in required:
+            existing_idx = next((idx for idx, (a, _, _) in enumerate(out) if a == req), None)
+            if existing_idx is not None:
+                pinned.add(existing_idx)
+                continue
+            cand = [idx for idx, (a, _, _) in enumerate(out) if idx not in pinned and a != "W8_readonly_analytical_qa"]
+            if not cand:
+                cand = [idx for idx in range(count) if idx not in pinned]
+            if cand:
+                idx = cand[-1]
+                _, _, bkt = out[idx]
+                new_bkt = "medium_multi_hop" if bkt == "readonly_qa" else bkt
+                out[idx] = (req, _pick_tier(new_bkt, req), new_bkt)
+                pinned.add(idx)
     return out
 
 

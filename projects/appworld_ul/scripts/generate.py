@@ -106,7 +106,7 @@ def _generate_one_world(
     features = {
         "require_temporal_columns": True,
         "require_prose_embedded": world_idx % 2 == 0,
-        "require_container_endpoint": world_idx % 3 == 0,
+        "require_container_endpoint": world_idx % 2 == 1 or args.num_worlds == 1,
         "require_search_and_date": True,
     }
     world_ir, borrowed = generate_world(
