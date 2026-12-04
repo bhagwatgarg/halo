@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from projects.appworld_ul.compiler.schema import (
+    ALL_DISCOVERY_MODES,
     ALL_WORKFLOW_ARCHETYPES,
     CompiledTaskSpec,
+    DiscoveryMode,
     WorkflowArchetype,
 )
 from projects.appworld_ul.datagen.personas import (
@@ -27,6 +29,11 @@ DEFAULT_APP_TOPOLOGY_TARGETS: dict[str, float] = {
     "cross_app_read_act": 0.25,
     "two_app_write": 0.30,
     "three_app_chain": 0.25,
+}
+DEFAULT_DISCOVERY_MODE_TARGETS: dict[str, float] = {
+    "hub_note_message": 0.35,
+    "relational_ranked": 0.35,
+    "direct_named": 0.30,
 }
 DEFAULT_INTERACTION_ROUNDS_TARGETS: dict[str, float] = {
     "rounds_0": 0.20,
@@ -114,6 +121,55 @@ def extract_app_topology(task: CompiledTaskSpec) -> str:
     if len(mut_apps) <= 1 and (total_touched >= 2 or len(task.task_plan_ir.primary_apps) >= 2):
         return "cross_app_read_act"
     return "single_app_deep"
+
+
+def normalize_discovery_weights(raw: Mapping[str, Any] | None) -> dict[str, float]:
+    """Validate and normalize ``prompt_discovery_weights`` across ``ALL_DISCOVERY_MODES``."""
+    src = DEFAULT_DISCOVERY_MODE_TARGETS if raw is None else raw
+    if not isinstance(src, Mapping):
+        raise ValueError("prompt_discovery_weights must be a mapping of discovery mode to weight.")
+    unknown = sorted(str(k) for k in src if str(k) not in ALL_DISCOVERY_MODES)
+    if unknown:
+        raise ValueError(f"Unknown prompt_discovery_weights keys: {unknown}")
+    weights: dict[str, float] = {}
+    for mode in ALL_DISCOVERY_MODES:
+        raw_val = src.get(mode, 0.0)
+        if isinstance(raw_val, bool):
+            raise ValueError(f"Weight for {mode!r} must be numeric, got bool.")
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Weight for {mode!r} must be numeric, got {raw_val!r}.") from exc
+        if val < 0.0:
+            raise ValueError(f"Weight for {mode!r} must be non-negative, got {val}.")
+        weights[mode] = val
+    total = sum(weights.values())
+    if total <= 0.0:
+        raise ValueError("prompt_discovery_weights must have a strictly positive sum.")
+    return {mode: weights[mode] / total for mode in ALL_DISCOVERY_MODES}
+
+
+def load_prompt_discovery_weights(config_path: str | Path | None = None) -> dict[str, float]:
+    """Load and normalize ``datagen.prompt_discovery_weights`` from ``persona_levers.yaml``."""
+    cfg = load_persona_config(config_path)
+    dg = cfg.get("datagen") or {}
+    return normalize_discovery_weights(dg.get("prompt_discovery_weights"))
+
+
+def extract_discovery_mode(task: Any) -> str:
+    """Safely extract canonical ``discovery_mode`` from a ``CompiledTaskSpec`` or lightweight task mock."""
+    plan = getattr(task, "task_plan_ir", None)
+    mode = getattr(plan, "discovery_mode", None)
+    if mode in ALL_DISCOVERY_MODES:
+        return str(mode)
+    coarse = getattr(task, "coarse_prompt", None)
+    cmode = getattr(coarse, "discovery_mode", None)
+    if cmode in ALL_DISCOVERY_MODES:
+        return str(cmode)
+    pctx = getattr(coarse, "persona_context", None)
+    if isinstance(pctx, Mapping) and pctx.get("discovery_mode") in ALL_DISCOVERY_MODES:
+        return str(pctx["discovery_mode"])
+    return "direct_named"
 
 
 def extract_interaction_rounds(task: CompiledTaskSpec) -> str:
@@ -229,6 +285,7 @@ class DiversityBalancer:
         *,
         config_path: str | Path | None = None,
         action_kind_targets: Mapping[str, float] | None = None,
+        discovery_mode_targets: Mapping[str, float] | None = None,
     ) -> None:
         cfg = load_persona_config(config_path)
         dg = cfg.get("datagen") or {}
@@ -253,6 +310,9 @@ class DiversityBalancer:
             str(k): float(v)
             for k, v in (dg.get("app_topology_weights") or DEFAULT_APP_TOPOLOGY_TARGETS).items()
         }
+        self.discovery_mode_targets: dict[str, float] = normalize_discovery_weights(
+            discovery_mode_targets if discovery_mode_targets is not None else dg.get("prompt_discovery_weights")
+        )
         self.interaction_rounds_targets: dict[str, float] = {
             str(k): float(v)
             for k, v in (dg.get("interaction_rounds_weights") or DEFAULT_INTERACTION_ROUNDS_TARGETS).items()
@@ -269,6 +329,7 @@ class DiversityBalancer:
         self._action_kind_counts: Counter[str] = Counter()
         self._category_counts: Counter[str] = Counter()
         self._app_topology_counts: Counter[str] = Counter()
+        self._discovery_mode_counts: Counter[str] = Counter()
         self._interaction_rounds_counts: Counter[str] = Counter()
         self._total_tasks = 0
         self._multi_app_personal_tasks = 0
@@ -310,6 +371,7 @@ class DiversityBalancer:
         setting = str(pctx.get("setting_kind") or task.world_ir.persona_card.setting_kind or "personal")
         action_kind = extract_task_action_kind(task)
         app_topo = extract_app_topology(task)
+        disc_mode = extract_discovery_mode(task)
         int_rounds = extract_interaction_rounds(task)
         is_map = task_is_multi_app_personal(task)
         uses_sup = task_uses_supervisor_details(task)
@@ -322,6 +384,7 @@ class DiversityBalancer:
                 self._action_kind_counts[action_kind] += 1
             self._category_counts[task.category] += 1
             self._app_topology_counts[app_topo] += 1
+            self._discovery_mode_counts[disc_mode] += 1
             self._interaction_rounds_counts[int_rounds] += 1
             if is_map:
                 self._multi_app_personal_tasks += 1
@@ -460,6 +523,29 @@ class DiversityBalancer:
             self._app_topology_counts[pick] += 1
             return pick
 
+    def pick_discovery_mode(
+        self,
+        *,
+        native_app_count: int,
+        has_hub_prose_links: bool,
+        app_topology: str | None = None,
+        archetype: str | None = None,
+        seed: int = 0,
+    ) -> DiscoveryMode:
+        """Pick an eligible ``discovery_mode`` by highest deficit toward ``discovery_mode_targets``."""
+        _ = archetype
+        elig: list[str] = []
+        if native_app_count >= 2 and has_hub_prose_links and app_topology != "single_app_deep":
+            elig.append("hub_note_message")
+        elig.extend(("relational_ranked", "direct_named"))
+        positive_elig = [m for m in elig if self.discovery_mode_targets.get(m, 0.0) > 0.0]
+        if positive_elig:
+            elig = positive_elig
+        with self._lock:
+            pick = _pick_highest_deficit(elig, self.discovery_mode_targets, self._discovery_mode_counts, seed)
+            self._discovery_mode_counts[pick] += 1
+            return pick  # type: ignore[return-value]
+
     def needs_supervisor_details(self) -> bool:
         """Return True if realized supervisor-detail share is below ``supervisor_details_target``."""
         with self._lock:
@@ -527,6 +613,7 @@ class DiversityBalancer:
         actions: Counter[str] = Counter()
         cats: Counter[str] = Counter()
         topos: Counter[str] = Counter()
+        disc_modes: Counter[str] = Counter()
         rounds: Counter[str] = Counter()
         map_cnt = 0
         sup_cnt = 0
@@ -541,6 +628,7 @@ class DiversityBalancer:
             arches[t.archetype] += 1
             cats[t.category] += 1
             topos[extract_app_topology(t)] += 1
+            disc_modes[extract_discovery_mode(t)] += 1
             rounds[extract_interaction_rounds(t)] += 1
             ak = extract_task_action_kind(t)
             if ak != "readonly":
@@ -563,6 +651,7 @@ class DiversityBalancer:
             "mutate_action_kind": _coverage_table(self.action_kind_targets, actions, mut_total),
             "category": _coverage_table(self.category_targets, cats, n),
             "app_topology": _coverage_table(self.app_topology_targets, topos, n),
+            "discovery_mode": _coverage_table(self.discovery_mode_targets, disc_modes, n),
             "interaction_rounds": _coverage_table(self.interaction_rounds_targets, rounds, n),
             "multi_app_personal_share": {
                 "target_share": MULTI_APP_PERSONAL_TARGET,

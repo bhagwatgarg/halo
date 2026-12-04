@@ -179,7 +179,8 @@ _WORLD_SYSTEM_PROMPT = (
     "If require_temporal_columns is true, include a future datetime column (e.g. scheduled_at/due_at) with >= 1 future seed row (> world_now) and an update endpoint.\n"
     "6. If require_container_endpoint is true, include a dedicated blob_store table (list_path/read/write endpoints) OR a 2-FK collection_membership join table with a dedicated primary_key (e.g. link_id/membership_id) PLUS two distinct non-PK FK columns for container_fk and member_fk (neither equal to primary_key; list_paginated + add/remove endpoints).\n"
     "7. If require_prose_embedded is true, include 1 note/comment table with 'update' or 'state_transition' endpoint, prose_columns=['body'], prose_target_column='body', "
-    "prose_embedded_fields=[1-2 hidden column names], and write COMPLETE natural domain prose directly in seed_rows['body'] that already contains those hidden field values (NEVER output '<FILL_PROSE>' or '<FILL_BG_PROSE>').\n"
+    "prose_embedded_fields=[1-2 hidden column names], and write COMPLETE natural domain prose directly in seed_rows['body'] that already contains those hidden field values (NEVER output '<FILL_PROSE>' or '<FILL_BG_PROSE>'); "
+    "when target_num_apps >= 2, also naturally reference real primary-key identifiers from another app's seed rows inside several prose rows so cross-app prose-clue discovery is grounded in DB state.\n"
     "8. Every primary domain table (non-join/non-blob) MUST have a string label column AND a non-negative numeric metric column.\n"
     "9. NEVER use names in banned_names or synthetic markers like 'decoy', 'dummy', 'auto-generated', or '-alt1'.\n"
     "10. Include 1-2 plausible sibling/near-clashing domain endpoints on primary apps (e.g., 'search' alongside 'list_paginated', "
@@ -221,6 +222,193 @@ def _clean_fill_markers(world: WorldIR) -> WorldIR:
                         cleaned = val.replace("<FILL_PROSE>", "").replace("<FILL_BG_PROSE>", "").strip()
                         row[col_n] = cleaned or f"{humanize_identifier(tbl.name)} memo {idx + 1}."
     return copied
+
+
+def _singularize_entity_noun(phrase: str) -> str:
+    words = [w for w in phrase.strip().split() if w]
+    if not words:
+        return "record"
+    last = words[-1].lower()
+    if last.endswith("ies") and len(last) > 4:
+        words[-1] = last[:-3] + "y"
+    elif re.search(r"(?:ch|sh|x|s|z)es$", last) and len(last) > 4:
+        words[-1] = last[:-2]
+    elif last.endswith("s") and not last.endswith("ss") and len(last) > 2:
+        words[-1] = last[:-1]
+    return " ".join(words)
+
+
+_ANCHOR_STOPWORDS = frozenset({
+    "id", "ids", "key", "ref", "code", "num", "number", "no",
+    "item", "items", "record", "records", "entry", "entries", "row", "rows",
+    "for", "the", "and", "app", "note", "notes",
+})
+
+
+def _entity_anchor_stems(table_name: str, col_name: str, app_name: str = "") -> set[str]:
+    """Extract lowercase entity anchor stems (>=3 chars, non-stopword) from table/column/app names."""
+    stems: set[str] = set()
+    sources = [
+        humanize_identifier(table_name),
+        _singularize_entity_noun(humanize_identifier(table_name)),
+        humanize_identifier(col_name),
+    ]
+    if app_name:
+        sources.append(humanize_identifier(app_name))
+    for src in sources:
+        for tok in re.findall(r"[a-z]{3,}", src.lower()):
+            if tok not in _ANCHOR_STOPWORDS:
+                stems.add(tok)
+    return stems
+
+
+def _word_matches_anchor(word: str, anchor_stems: set[str]) -> bool:
+    """Return True if word (or its singular/prefix >=4 chars) matches an entity anchor stem."""
+    w = word.lower().strip()
+    if not w:
+        return False
+    sing = _singularize_entity_noun(w)
+    if w in anchor_stems or sing in anchor_stems:
+        return True
+    for form in (w, sing):
+        if len(form) >= 4 and any(len(st) >= 4 and (form.startswith(st) or st.startswith(form)) for st in anchor_stems):
+            return True
+    return False
+
+
+def _prose_contains_token(text: str, token: str) -> bool:
+    if not text or not token:
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", text))
+
+
+def _prose_has_anchored_token(text: str, token: str, anchor_stems: set[str]) -> bool:
+    """Match token in prose; bare digits must be preceded within 40 chars by a matching entity anchor."""
+    if not text or not token:
+        return False
+    for m in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", text):
+        if not token.isdigit():
+            return True
+        window = text[max(0, m.start() - 40) : m.start()].lower()
+        if any(_word_matches_anchor(w, anchor_stems) for w in re.findall(r"[a-z]{3,}", window)):
+            return True
+    return False
+
+
+def _hydrate_cross_app_prose_clues(world: WorldIR, rng: random.Random) -> None:
+    """Ground cross-app prose clues in real target PKs when a multi-app world has a readable prose table."""
+    if len(world.apps) < 2:
+        return
+    hub_candidates: list[tuple[int, AppIR, TableIR, str]] = []
+    target_candidates: list[tuple[int, AppIR, TableIR]] = []
+    for app in world.apps:
+        read_tbls = {ep.table for ep in app.endpoints if ep.table and ep.kind in ("list_paginated", "search")}
+        mut_tbls = {
+            ep.table
+            for ep in app.endpoints
+            if ep.table and ep.kind in ("update", "state_transition", "delete", "create")
+        }
+        for tbl in app.tables:
+            if tbl.name not in read_tbls or not tbl.seed_rows:
+                continue
+            col_names = {c.name for c in tbl.columns}
+            p_col = tbl.prose_target_column if (tbl.prose_target_column in col_names) else (
+                tbl.prose_columns[0] if (tbl.prose_columns and tbl.prose_columns[0] in col_names) else next(
+                    (
+                        c.name
+                        for c in tbl.columns
+                        if c.col_type == "str" and set(humanize_identifier(c.name).split()) & _PROSE_COL_HINT
+                    ),
+                    None,
+                )
+            )
+            if p_col is not None:
+                prio = 0 if (tbl.prose_columns or tbl.prose_target_column) else 1
+                hub_candidates.append((prio, app, tbl, p_col))
+            if len(tbl.seed_rows) >= 3:
+                t_prio = 0 if tbl.name in mut_tbls else 1
+                target_candidates.append((t_prio, app, tbl))
+
+    if not hub_candidates or not target_candidates:
+        return
+
+    # Skip hydration if any cross-app prose hub already grounds >= 2 target PKs naturally.
+    for _, h_app, h_tbl, p_col in hub_candidates:
+        for _, t_app, t_tbl in target_candidates:
+            if h_app.name == t_app.name:
+                continue
+            t_pks = [str(r.get(t_tbl.primary_key, "")).strip() for r in t_tbl.seed_rows]
+            t_pks = [p for p in t_pks if len(p) >= 2 or p.isdigit()]
+            stems = _entity_anchor_stems(t_tbl.name, t_tbl.primary_key, t_app.name)
+            hits = sum(
+                1
+                for row in h_tbl.seed_rows
+                if any(_prose_has_anchored_token(str(row.get(p_col) or ""), pk, stems) for pk in t_pks)
+            )
+            if hits >= 2:
+                return
+
+    hub_candidates.sort(key=lambda x: (x[0], x[1].name, x[2].name))
+    target_candidates.sort(key=lambda x: (x[0], x[1].name, x[2].name))
+    chosen: tuple[AppIR, TableIR, str, AppIR, TableIR] | None = None
+    for _, h_app, h_tbl, p_col in hub_candidates:
+        for _, t_app, t_tbl in target_candidates:
+            if h_app.name != t_app.name:
+                chosen = (h_app, h_tbl, p_col, t_app, t_tbl)
+                break
+        if chosen is not None:
+            break
+    if chosen is None:
+        return
+
+    _h_app, h_tbl, p_col, t_app, t_tbl = chosen
+    cue_cols = [
+        c.name
+        for c in h_tbl.columns
+        if c.col_type == "str"
+        and c.name not in {h_tbl.primary_key, p_col, h_tbl.owner_column or ""}
+        and not c.foreign_key
+    ]
+    def _has_unique_cue(row: dict[str, Any]) -> int:
+        for cn in cue_cols:
+            v = str(row.get(cn) or "").strip()
+            if len(v) >= 3 and sum(1 for r in h_tbl.seed_rows if str(r.get(cn) or "").strip().lower() == v.lower()) == 1:
+                return 0
+        return 1
+
+    hub_indices = sorted(range(len(h_tbl.seed_rows)), key=lambda i: (_has_unique_cue(h_tbl.seed_rows[i]), i))
+    sm = next((s for s in t_app.state_machines if s.table == t_tbl.name), None)
+    term_states = set(sm.terminal_states) if sm else set()
+    init_states = set(sm.initial_states) if sm else set()
+    tgt_rows_ordered = sorted(
+        t_tbl.seed_rows,
+        key=lambda r: (
+            0 if (sm and r.get(sm.status_column) in init_states) else (1 if (not sm or r.get(sm.status_column) not in term_states) else 2),
+            str(r.get(t_tbl.primary_key, "")),
+        ),
+    )
+    entity_sing = _singularize_entity_noun(humanize_identifier(t_tbl.name))
+    n_ground = min(4, len(hub_indices), len(tgt_rows_ordered))
+    # Mix early and late rows so clues cover both page 1 and page 2+.
+    if len(tgt_rows_ordered) > n_ground:
+        step = max(1, len(tgt_rows_ordered) // n_ground)
+        picked_targets = [tgt_rows_ordered[(i * step) % len(tgt_rows_ordered)] for i in range(n_ground)]
+    else:
+        picked_targets = tgt_rows_ordered[:n_ground]
+    rng.shuffle(picked_targets)
+    target_stems = _entity_anchor_stems(t_tbl.name, t_tbl.primary_key, t_app.name)
+    for idx_pos, t_row in zip(hub_indices[:n_ground], picked_targets, strict=True):
+        h_row = h_tbl.seed_rows[idx_pos]
+        pk_val = t_row.get(t_tbl.primary_key)
+        pk_str = str(pk_val).strip()
+        if not pk_str:
+            continue
+        cur_txt = str(h_row.get(p_col) or "").strip()
+        if _prose_has_anchored_token(cur_txt, pk_str, target_stems):
+            continue
+        is_int_pk = (isinstance(pk_val, int) and not isinstance(pk_val, bool)) or pk_str.isdigit()
+        ref_clause = f"Follow-up regarding {entity_sing} {'#' if is_int_pk else ''}{pk_str}."
+        h_row[p_col] = f"{cur_txt.rstrip('. ')}. {ref_clause}" if cur_txt else ref_clause
 
 
 def _hydrate_prose_fields(tbl: TableIR, row: dict[str, Any], idx: int) -> None:
@@ -508,6 +696,7 @@ def expand_world_rows(
         page_sz = app.page_size if app.page_size is not None else copied.page_size
         if len(tbl.seed_rows) > page_sz:
             rng.shuffle(tbl.seed_rows)
+    _hydrate_cross_app_prose_clues(copied, rng)
     return copied
 
 

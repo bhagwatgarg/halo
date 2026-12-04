@@ -101,6 +101,7 @@ PerturbationOp = Literal[
 TaskCategory = Literal["normal", "underspecified", "confirmation", "infeasible", "compositional"]
 ComplexityTier = Literal["single_write", "multi_app_write", "batch_multi_row"]
 AppTopology = Literal["single_app_deep", "cross_app_read_act", "two_app_write", "three_app_chain"]
+DiscoveryMode = Literal["hub_note_message", "relational_ranked", "direct_named"]
 
 ALL_COMPLEXITY_TIERS: tuple[ComplexityTier, ...] = ("single_write", "multi_app_write", "batch_multi_row")
 ALL_APP_TOPOLOGIES: tuple[AppTopology, ...] = (
@@ -108,6 +109,11 @@ ALL_APP_TOPOLOGIES: tuple[AppTopology, ...] = (
     "cross_app_read_act",
     "two_app_write",
     "three_app_chain",
+)
+ALL_DISCOVERY_MODES: tuple[DiscoveryMode, ...] = (
+    "hub_note_message",
+    "relational_ranked",
+    "direct_named",
 )
 
 ALL_RESPONSE_DIALECTS: tuple[ResponseDialect, ...] = (
@@ -531,6 +537,9 @@ class TaskPlanIR(_StrictModel):
     target_pk: str = ""
     complexity_tier: ComplexityTier = "single_write"
     app_topology: AppTopology | None = None
+    discovery_mode: DiscoveryMode = "direct_named"
+    discoverable_from_db: tuple[str, ...] = ()
+    discovery_entry_cue: str = ""
     steps: list[PlanStepIR] = Field(min_length=1)
     ul_slots: tuple[PerturbationOp, ...] = ()
     summary_goal: str = ""
@@ -604,6 +613,9 @@ class CoarsePromptSpec(_StrictModel):
     stated_wrong_claims: tuple[dict[str, Any], ...] = ()
     confirmation_mode: Literal["none", "c0_under", "c1_approve", "c4_deny"] = "none"
     batch_scope_mode: Literal["exact", "unspecified_recent", "unspecified_criteria"] = "exact"
+    discovery_mode: DiscoveryMode = "direct_named"
+    discoverable_from_db: tuple[str, ...] = ()
+    discovery_entry_cue: str = ""
 
 
 class CompiledTaskSpec(_StrictModel):

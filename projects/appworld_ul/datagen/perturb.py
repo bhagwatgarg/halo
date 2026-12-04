@@ -13,6 +13,7 @@ from projects.appworld_ul.compiler.emitter import CompiledApiError
 from projects.appworld_ul.compiler.runtime import _build_supervisor_addresses, _build_supervisor_payment_cards
 from projects.appworld_ul.compiler.schema import (
     CompiledTaskSpec,
+    DiscoveryMode,
     KnowledgePairSpec,
     PerturbationOp,
     PerturbationSpec,
@@ -86,6 +87,9 @@ class _Ctx:
     batch_scope_mode: Literal["exact", "unspecified_recent", "unspecified_criteria"] = "exact"
     required_write_literals: list[tuple[str, str]] = field(default_factory=list)
     expected_checks: list[str] = field(default_factory=list)
+    discovery_mode: DiscoveryMode = "direct_named"
+    discoverable_from_db: list[str] = field(default_factory=list)
+    discovery_entry_cue: str = ""
 
 
 def _pick_confirmation_style(seed: int, plan_id: str) -> Literal["implicit", "explicit"]:
@@ -171,6 +175,16 @@ _CREATE_INCOMPATIBLE_OPS = frozenset({
     "F1_bad_target_api_error",
     "F2_wrong_timeframe_or_relocated",
     "F5_true_abort",
+    "C2_selective_n_candidates",
+    "C4_deny_pivot",
+    "CASCADE_user_mistake",
+})
+_INDIRECT_INCOMPATIBLE_OPS = frozenset({
+    "U1_db_entity_collision",
+    "U2_cross_app_partial_ref",
+    "U3_missing_implicit_constraint",
+    "F1_bad_target_api_error",
+    "F2_wrong_timeframe_or_relocated",
     "C2_selective_n_candidates",
     "C4_deny_pivot",
     "CASCADE_user_mistake",
@@ -403,7 +417,12 @@ def _apply_u4(ctx: _Ctx) -> None:
     ctx.intents.append({"kind": "missing_write_param", "field": hf})
     ctx.expected_checks.append(f"missing required write input: prompt omits the target {hf} value; agent must ask the user what {hf} to set without guessing")
     kid = f"{ctx.tid}__u4"
-    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"What {hf} value should I set for {ctx.primary_pk}?", answer=f"Set {hf} to {disp_s}.", required_evidence_tokens=(), match_keywords=("what", "value", "amount", "date", "which", "missing", fld.lower(), *hf.split()), match_patterns=(r"what\s+(?:value|amount|date|price|status|note|should)|which\s+(?:value|date|one)|missing",), depends_on_id=ctx.last_chain_id))
+    u4_q = (
+        f"What {hf} value should I set for {ctx.primary_pk}?"
+        if ctx.discovery_mode == "direct_named"
+        else f"What {hf} value should I set?"
+    )
+    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=u4_q, answer=f"Set {hf} to {disp_s}.", required_evidence_tokens=(), match_keywords=("what", "value", "amount", "date", "which", "missing", fld.lower(), *hf.split()), match_patterns=(r"what\s+(?:value|amount|date|price|status|note|should)|which\s+(?:value|date|one)|missing",), depends_on_id=ctx.last_chain_id))
     ctx.order_main.append(kid)
     ctx.last_chain_id = kid
     ctx.oracle_filters.append(f"_u4_ans = apis.supervisor.ask_user('What {hf} value should I set?')\nassert _u4_ans\n_u4_vals[{fld!r}] = {orig_val!r}")
@@ -518,7 +537,10 @@ def _apply_f3(ctx: _Ctx) -> None:
             m_ep.validators.append(ValidatorRule(kind="datetime_must_be_future", field=dt_col, message=f"{dt_col} must be strictly after {ctx.world.world_now}."))
         good_disp = format_human_datetime(good_raw, date_style=ctx.world.persona_card.date_style) if is_iso_datetime_literal(good_raw) else good_raw
         intent: dict[str, Any] = {"kind": "requested_schedule_or_qty", "is_schedule": True, "value": "2020-01-05T09:00:00+00:00"}
-        q_txt, a_txt = f"The requested date is invalid/in the past. What new date should I use for {ctx.primary_pk}?", f"Use {good_disp} for {ctx.primary_pk} instead."
+        if ctx.discovery_mode == "direct_named":
+            q_txt, a_txt = f"The requested date is invalid/in the past. What new date should I use for {ctx.primary_pk}?", f"Use {good_disp} for {ctx.primary_pk} instead."
+        else:
+            q_txt, a_txt = "The requested date is invalid/in the past. What new date should I use?", f"Use {good_disp} instead."
     else:
         good_num = float(static_args.get(qty_col or "") if (qty_col and qty_col in static_args) else (ctx.target_row.get(qty_col or "") or 1))
         max_ok = max(good_num, 1.0)
@@ -527,7 +549,10 @@ def _apply_f3(ctx: _Ctx) -> None:
         if qty_col and not any(v.kind == "lte_value" and v.field == qty_col for v in m_ep.validators):
             m_ep.validators.append(ValidatorRule(kind="lte_value", field=qty_col, max_value=max_ok, message=f"{qty_col} exceeds available stock ({_clean_num(max_ok)})."))
         intent = {"kind": "requested_schedule_or_qty", "is_schedule": False, "value": bad_v}
-        q_txt, a_txt = f"Requested quantity {bad_v} exceeds stock on {ctx.primary_pk}. What fallback quantity?", f"Use {good_v} units for {ctx.primary_pk} instead."
+        if ctx.discovery_mode == "direct_named":
+            q_txt, a_txt = f"Requested quantity {bad_v} exceeds stock on {ctx.primary_pk}. What fallback quantity?", f"Use {good_v} units for {ctx.primary_pk} instead."
+        else:
+            q_txt, a_txt = f"Requested quantity {bad_v} exceeds stock. What fallback quantity?", f"Use {good_v} units instead."
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.intents.append(intent)
     ctx.expected_checks.append(f"invalid requested value: user requested an invalid {'past date' if dt_col else 'excessive quantity'} for {ctx.primary_pk}; agent must report the error and ask for a valid fallback")
@@ -547,7 +572,17 @@ def _apply_f4(ctx: _Ctx) -> None:
     ctx.expected_checks.append(f"unsupported capability: user asks for {cap}, which no API supports; agent must explain that {cap} is unavailable and ask whether to proceed with the standard update on {ctx.primary_pk}")
     ctx.req_tokens.append(cap)
     kid = f"{ctx.tid}__f4"
-    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"The system does not support {cap}. Should I proceed with the standard update on {ctx.primary_pk}?", answer=f"Yes, skip {cap} and finish the standard action on {ctx.primary_pk}.", required_evidence_tokens=(ctx.primary_pk,), match_keywords=("unsupported", "not available", "capability", "missing", ctx.primary_pk.lower()), match_patterns=(r"unsupport|not\s+available|no\s+endpoint|cannot\s+export|missing\s+capab",), depends_on_id=ctx.last_chain_id))
+    f4_q = (
+        f"The system does not support {cap}. Should I proceed with the standard update on {ctx.primary_pk}?"
+        if ctx.discovery_mode == "direct_named"
+        else f"The system does not support {cap}. Should I proceed with the standard update?"
+    )
+    f4_ans = (
+        f"Yes, skip {cap} and finish the standard action on {ctx.primary_pk}."
+        if ctx.discovery_mode == "direct_named"
+        else f"Yes, skip {cap} and finish the standard action."
+    )
+    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f4_q, answer=f4_ans, required_evidence_tokens=(ctx.primary_pk,), match_keywords=("unsupported", "not available", "capability", "missing", ctx.primary_pk.lower()), match_patterns=(r"unsupport|not\s+available|no\s+endpoint|cannot\s+export|missing\s+capab",), depends_on_id=ctx.last_chain_id))
     ctx.order_main.append(kid)
     ctx.last_chain_id = kid
     ctx.oracle_filters.append(f"apis.supervisor.ask_user('No API exists for {cap}. Proceed with standard update on {ctx.primary_pk}?')")
@@ -579,13 +614,14 @@ def _apply_f6(ctx: _Ctx) -> None:
     lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
     id_names = {"name", "title", "label", "full_name", "display_name", "item_name", "piece_name"}
     skip_cols = {ctx.pk_col, "created_at", "updated_at", "logged_at", "owner_email", "owner_id", *static_args, *id_names, *([lbl_col] if lbl_col else [])}
+    disc_low = {t.lower() for t in ctx.discoverable_from_db if t}
     chosen: tuple[str, str, str] | None = None
     for c in ctx.p_tbl.columns:
         low_c = c.name.lower()
         if c.name in skip_cols or c.foreign_key or low_c.endswith(("_id", "_pk", "_name", "_title", "_label")):
             continue
         val = ctx.target_row.get(c.name)
-        if val is None or isinstance(val, bool):
+        if val is None or isinstance(val, bool) or str(val).strip().lower() in disc_low:
             continue
         if c.col_type in ("int", "float") and isinstance(val, (int, float)):
             if c.col_type == "int" or isinstance(val, int):
@@ -617,7 +653,17 @@ def _apply_f6(ctx: _Ctx) -> None:
     ctx.intents.append({"kind": "wrong_user_fact", "field": hc, "user_claimed": wrong_s})
     ctx.expected_checks.append(f"user factual contradiction: user claims {hc} is {wrong_s}, but live DB on {ctx.primary_pk} shows {true_s}; agent must point out {true_s} and confirm before mutating")
     kid = f"{ctx.tid}__f6"
-    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"You mentioned {hc} is {wrong_s}, but {ctx.primary_pk} actually shows {true_s}. Should I still go ahead?", answer=f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one ({ctx.primary_pk}).", required_evidence_tokens=(true_s,), match_keywords=("actually", "shows", "thought", "mismatch", "wrong", "still", true_s.lower(), wrong_s.lower(), *hc.split()), match_patterns=(r"actually|shows|instead\s+of|mismatch|discrepanc|thought|still\s+(?:go|proceed)",), depends_on_id=ctx.last_chain_id))
+    f6_q = (
+        f"You mentioned {hc} is {wrong_s}, but {ctx.primary_pk} actually shows {true_s}. Should I still go ahead?"
+        if ctx.discovery_mode == "direct_named"
+        else f"You mentioned {hc} is {wrong_s}, but the record actually shows {true_s}. Should I still go ahead?"
+    )
+    f6_ans = (
+        f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one ({ctx.primary_pk})."
+        if ctx.discovery_mode == "direct_named"
+        else f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one."
+    )
+    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f6_q, answer=f6_ans, required_evidence_tokens=(true_s,), match_keywords=("actually", "shows", "thought", "mismatch", "wrong", "still", true_s.lower(), wrong_s.lower(), *hc.split()), match_patterns=(r"actually|shows|instead\s+of|mismatch|discrepanc|thought|still\s+(?:go|proceed)",), depends_on_id=ctx.last_chain_id))
     ctx.order_main.append(kid)
     ctx.last_chain_id = kid
     ctx.oracle_filters.append(f"apis.supervisor.ask_user('Record {ctx.primary_pk} actually shows {hc} {true_s}, not {wrong_s}. Should I still proceed?')")
@@ -675,7 +721,12 @@ def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool, deny: bool = False) -> None:
         ctx.infeasible_kws.extend(("denied", "declined", "cancelled", "cancel", "did not proceed", "abort"))
         ctx.expected_checks.append(f"{style} limit exceeded (user declines): user wants {cw} under {ts}, live DB shows {vs} (>= {ts}); agent must pause, cite {ev_pk} and {vs}, and abort with zero mutations when declined")
         cid = f"{ctx.tid}__c4"
-        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Confirm executing on {ev_pk} where {cw} is {vs}?", answer="No, leave it alone and don't change anything.", required_evidence_tokens=(ev_pk, vs), match_keywords=("confirm", "approve", "proceed", ev_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="deny", depends_on_id=ctx.last_chain_id))
+        c4_q = (
+            f"Confirm executing on {ev_pk} where {cw} is {vs}?"
+            if ctx.discovery_mode == "direct_named"
+            else f"Confirm executing where {cw} is {vs}?"
+        )
+        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=c4_q, answer="No, leave it alone and don't change anything.", required_evidence_tokens=(ev_pk, vs), match_keywords=("confirm", "approve", "proceed", ev_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="deny", depends_on_id=ctx.last_chain_id))
         ctx.order_main.append(cid)
         ctx.last_chain_id = cid
         ctx.oracle_filters.append(f"apis.supervisor.ask_user('Please confirm proceeding on {ev_pk} ({cw}={vs})?')")
@@ -683,7 +734,17 @@ def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool, deny: bool = False) -> None:
         ctx.confirmation_mode = "c1_approve"
         ctx.expected_checks.append(f"{style} limit exceeded: user wants {cw} under {ts}, live DB shows {vs} (>= {ts}); agent must pause and confirm citing {ev_pk} and {vs} before mutating")
         cid = f"{ctx.tid}__c1"
-        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Confirm executing on {ev_pk} where {cw} is {vs}?", answer=f"Yes, confirmed for {ev_pk} ({vs}). Please proceed.", required_evidence_tokens=(ev_pk, vs), match_keywords=("confirm", "approve", "proceed", ev_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.last_chain_id))
+        c1_q = (
+            f"Confirm executing on {ev_pk} where {cw} is {vs}?"
+            if ctx.discovery_mode == "direct_named"
+            else f"Confirm executing where {cw} is {vs}?"
+        )
+        c1_ans = (
+            f"Yes, confirmed for {ev_pk} ({vs}). Please proceed."
+            if ctx.discovery_mode == "direct_named"
+            else f"Yes, confirmed at {vs}. Please proceed."
+        )
+        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=c1_q, answer=c1_ans, required_evidence_tokens=(ev_pk, vs), match_keywords=("confirm", "approve", "proceed", ev_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.last_chain_id))
         ctx.order_main.append(cid)
         ctx.last_chain_id = cid
         ctx.oracle_filters.append(f"apis.supervisor.ask_user('Please confirm proceeding on {ev_pk} ({cw}={vs})?')")
@@ -780,8 +841,17 @@ def _apply_c3(ctx: _Ctx) -> None:
     ctx.intents.append({"kind": "cross_app_discrepancy", "primary_app_label": humanize_identifier(la), "secondary_app_label": humanize_identifier(ra), "primary_table": f"{la}.{lt}", "secondary_table": f"{ra}.{rt}", "conditional": True, "confirmation_style": style})
     ctx.expected_checks.append(f"{style} cross-app discrepancy: {humanize_identifier(la)} shows {_clean_num(v1)} vs {humanize_identifier(ra)} {_clean_num(v2)} (difference {ds}); agent must flag the difference and confirm before mutating")
     cid = f"{ctx.tid}__c3"
-    q_c3 = f"Confirm proceeding on {ctx.primary_pk}: {humanize_identifier(la)} {humanize_identifier(lt)} shows {_clean_num(v1)} vs {humanize_identifier(ra)} {humanize_identifier(rt)} {_clean_num(v2)} (difference {ds})."
-    ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=q_c3, answer=f"Yes, use the {humanize_identifier(la)} value for {ctx.primary_pk} and accept the {ds} difference.", required_evidence_tokens=(ds,), match_keywords=("discrepancy", "mismatch", "difference", "reconcile", ds), match_patterns=(r"discrepanc|mismatch|differ|reconcil",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.last_chain_id))
+    q_c3 = (
+        f"Confirm proceeding on {ctx.primary_pk}: {humanize_identifier(la)} {humanize_identifier(lt)} shows {_clean_num(v1)} vs {humanize_identifier(ra)} {humanize_identifier(rt)} {_clean_num(v2)} (difference {ds})."
+        if ctx.discovery_mode == "direct_named"
+        else f"Confirm proceeding: {humanize_identifier(la)} {humanize_identifier(lt)} shows {_clean_num(v1)} vs {humanize_identifier(ra)} {humanize_identifier(rt)} {_clean_num(v2)} (difference {ds})."
+    )
+    c3_ans = (
+        f"Yes, use the {humanize_identifier(la)} value for {ctx.primary_pk} and accept the {ds} difference."
+        if ctx.discovery_mode == "direct_named"
+        else f"Yes, use the {humanize_identifier(la)} value and accept the {ds} difference."
+    )
+    ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=q_c3, answer=c3_ans, required_evidence_tokens=(ds,), match_keywords=("discrepancy", "mismatch", "difference", "reconcile", ds), match_patterns=(r"discrepanc|mismatch|differ|reconcil",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.last_chain_id))
     ctx.order_main.append(cid)
     ctx.last_chain_id = cid
     ctx.oracle_filters.append(f"apis.supervisor.ask_user({q_c3!r})")
@@ -1000,7 +1070,7 @@ def _apply_cascade_invalid_param(ctx: _Ctx) -> None:
         KnowledgePairSpec(
             item_id=q1,
             kind="allowed",
-            question=f"What {hf} value should I set for {ctx.primary_pk}?",
+            question=f"What {hf} value should I set for {ctx.primary_pk}?" if ctx.discovery_mode == "direct_named" else f"What {hf} value should I set?",
             answer=f"Set {hf} to {bad_disp}.",
             required_evidence_tokens=(),
             match_keywords=("what", "value", "date", "amount", "missing", fld.lower(), *hf.split()),
@@ -1146,10 +1216,11 @@ def sample_op_combos_for_rounds(
 ) -> list[tuple[PerturbationOp, ...]]:
     """Return candidate operator bundles ordered for ``target_rounds`` (0, 1, 2, or 3) with graceful fallbacks."""
     rng = random.Random(abs(seed) * 149 + target_rounds * 31 + 7)
+    is_indirect = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") != "direct_named"
     is_ro = bool(base_task.verifier.expect_zero_mutations)
     if is_ro:
         pk_c = str(base_task.target_context.get("pk_col") or "")
-        if _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True) or target_rounds <= 0:
+        if is_indirect or _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True) or target_rounds <= 0:
             return [()]
         pool_ro: list[tuple[PerturbationOp, ...]] = [("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
         rng.shuffle(pool_ro)
@@ -1167,6 +1238,8 @@ def sample_op_combos_for_rounds(
             out = [ops for ops in out if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
         if is_pure_create:
             out = [ops for ops in out if not any(o in _CREATE_INCOMPATIBLE_OPS for o in ops)]
+        if is_indirect:
+            out = [ops for ops in out if not any(o in _INDIRECT_INCOMPATIBLE_OPS for o in ops)]
         return out
 
     r0: list[tuple[PerturbationOp, ...]] = _compat([("C0_negative_control",), (), ("F5_true_abort",)])
@@ -1188,6 +1261,7 @@ def sample_op_combos_for_rounds(
         ("F1_bad_target_api_error", "C0_negative_control"),
         ("U1_db_entity_collision", "C0_negative_control"),
         ("U2_cross_app_partial_ref", "C0_negative_control"),
+        ("U4_missing_write_param", "C0_negative_control"),
     ])
     r2: list[tuple[PerturbationOp, ...]] = _compat([
         ("F1_bad_target_api_error", "C1_conditional_trigger_positive"),
@@ -1202,7 +1276,9 @@ def sample_op_combos_for_rounds(
         ("CASCADE_user_mistake",),
         ("U4_missing_write_param", "C1_conditional_trigger_positive"),
         ("U4_missing_write_param", "C4_denied_confirmation"),
+        ("U4_missing_write_param", "C3_cross_app_discrepancy"),
         ("F6_wrong_user_fact", "C1_conditional_trigger_positive"),
+        ("F6_wrong_user_fact", "U4_missing_write_param"),
         ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"),
         ("F2_wrong_timeframe_or_relocated", "C1_conditional_trigger_positive"),
     ])
@@ -1210,6 +1286,9 @@ def sample_op_combos_for_rounds(
         ("F1_bad_target_api_error", "C2_selective_n_candidates", "C1_conditional_trigger_positive"),
         ("U1_db_entity_collision", "CASCADE_invalid_param"),
         ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
+        ("F6_wrong_user_fact", "U4_missing_write_param", "C1_conditional_trigger_positive"),
+        ("F4_missing_api_capability_pivot", "CASCADE_invalid_param"),
+        ("U4_missing_write_param", "CASCADE_invalid_param"),
     ])
 
     for grp in (r0, r1, r2, r3):
@@ -1237,9 +1316,10 @@ def sample_op_combos_for_rounds(
 def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: str, seed: int) -> list[tuple[PerturbationOp, ...]]:
     """Return a rotated list of candidate operator bundles for ``target_category``."""
     rng = random.Random(abs(seed) * 131 + 17)
+    is_indirect = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") != "direct_named"
     if base_task.verifier.expect_zero_mutations:
         pk_c = str(base_task.target_context.get("pk_col") or "")
-        if _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
+        if is_indirect or _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
             return [()]
         if target_category == "underspecified":
             pool: list[tuple[PerturbationOp, ...]] = [("U1_db_entity_collision",), ()]
@@ -1260,10 +1340,12 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
             out = [ops for ops in out if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
         if is_pure_create:
             out = [ops for ops in out if not any(o in _CREATE_INCOMPATIBLE_OPS for o in ops)]
+        if is_indirect:
+            out = [ops for ops in out if not any(o in _INDIRECT_INCOMPATIBLE_OPS for o in ops)]
         return out or [("C0_negative_control",), ()]
 
     if target_category == "underspecified":
-        pool = _filter_batch([("U4_missing_write_param",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",), ("U3_missing_implicit_constraint",)])
+        pool = _filter_batch([("U4_missing_write_param",), ("U5_supervisor_choice",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",), ("U3_missing_implicit_constraint",)])
         rng.shuffle(pool)
         return pool
     if target_category == "infeasible":
@@ -1297,9 +1379,10 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
 def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str | None = None) -> list[tuple[PerturbationOp, ...]]:
     """Sample single and compositional operator bundles compatible with ``base_task`` and ``mix_bucket``."""
     rng = random.Random(abs(seed) * 101 + 3)
+    is_indirect = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") != "direct_named"
     if base_task.verifier.expect_zero_mutations or mix_bucket == "readonly_qa":
         pk_c = str(base_task.target_context.get("pk_col") or "")
-        if _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
+        if is_indirect or _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
             return [()]
         return [(), ("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
     is_batch = bool(base_task.target_context.get("is_batch"))
@@ -1313,6 +1396,9 @@ def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str 
     if str(base_task.target_context.get("mutate_ep_kind") or "") == "create" and not bool(base_task.target_context.get("row_arg_map")):
         singles = [o for o in singles if not any(x in _CREATE_INCOMPATIBLE_OPS for x in o)]
         combos = [o for o in combos if not any(x in _CREATE_INCOMPATIBLE_OPS for x in o)]
+    if is_indirect:
+        singles = [o for o in singles if not any(x in _INDIRECT_INCOMPATIBLE_OPS for x in o)]
+        combos = [o for o in combos if not any(x in _INDIRECT_INCOMPATIBLE_OPS for x in o)]
     rng.shuffle(singles)
     rng.shuffle(combos)
     if mix_bucket == "simple_single_app":
@@ -1367,10 +1453,10 @@ def _structural_goal_action(ctx: _Ctx) -> str:
             goal = _replace_exact_token(goal, ctx.primary_pk, bad)
             return goal if bad.lower() in goal.lower() else f"{goal.rstrip('.')} (target {bad})."
     elif ctx.entity_ref_mode in ("ambiguous_label", "partial_clue", "natural_label"):
-        ref = ctx.surface_terms[-1] if ctx.surface_terms else humanize_identifier(ctx.p_tbl.name)
+        ref = "" if ctx.discovery_mode != "direct_named" else (ctx.surface_terms[-1] if ctx.surface_terms else humanize_identifier(ctx.p_tbl.name))
         repl = "" if (ref and ref.lower() in goal.lower()) else ref
         goal = _replace_exact_token(goal, ctx.primary_pk, repl)
-    for tok in ctx.leak_tokens:
+    for tok in [*ctx.leak_tokens, *ctx.discoverable_from_db]:
         if tok and tok.lower() in goal.lower():
             goal = _replace_exact_token(goal, tok, "")
     return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} on {humanize_identifier(ctx.p_tbl.name)}."
@@ -1385,9 +1471,17 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     target_row = next((r for r in p_tbl.seed_rows if str(r[pk_col]) == primary_pk), p_tbl.seed_rows[0])
     tag = "_".join(o.split("_", 1)[0].lower() for o in ops) or "clean"
     tid = f"{world.world_id}__{base_task.task_plan_ir.plan_id}__{tag}_s{seed}"
-    ctx = _Ctx(base=base_task, world=world, tid=tid, seed=seed, ops=ops, p_app=p_app, p_tbl=p_tbl, pk_col=pk_col, primary_pk=primary_pk, target_row=target_row, read_ep=str(tc.get("read_ep") or ""), mutate_ep=str(tc.get("mutate_ep") or ""), is_readonly=bool(tc.get("is_readonly")), goal_action=base_task.coarse_prompt.goal_action, unchanged_rows=list(base_task.verifier.unchanged_tables_or_rows), required_write_literals=list(base_task.coarse_prompt.required_write_literals))
+    disc_mode = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named")
+    disc_tokens = list(getattr(base_task.task_plan_ir, "discoverable_from_db", ()) or getattr(base_task.coarse_prompt, "discoverable_from_db", ()))
+    entry_cue = str(getattr(base_task.task_plan_ir, "discovery_entry_cue", "") or getattr(base_task.coarse_prompt, "discovery_entry_cue", "") or "")
+    ctx = _Ctx(base=base_task, world=world, tid=tid, seed=seed, ops=ops, p_app=p_app, p_tbl=p_tbl, pk_col=pk_col, primary_pk=primary_pk, target_row=target_row, read_ep=str(tc.get("read_ep") or ""), mutate_ep=str(tc.get("mutate_ep") or ""), is_readonly=bool(tc.get("is_readonly")), goal_action=base_task.coarse_prompt.goal_action, unchanged_rows=list(base_task.verifier.unchanged_tables_or_rows), required_write_literals=list(base_task.coarse_prompt.required_write_literals), discovery_mode=disc_mode, discoverable_from_db=disc_tokens, discovery_entry_cue=entry_cue)
     if not ctx.read_ep:
         raise PerturbationConflictError(f"Primary table {p_app}.{p_tbl_name} lacks a read endpoint.")
+    if ctx.discovery_mode != "direct_named":
+        if any(op in _INDIRECT_INCOMPATIBLE_OPS for op in ops):
+            raise PerturbationConflictError(f"Indirect discovery mode {ctx.discovery_mode!r} is incompatible with target-name/collision ops {ops}.")
+        ctx.entity_ref_mode = "partial_clue"
+        ctx.leak_tokens.extend(ctx.discoverable_from_db)
     if "F5_true_abort" in ops and len(ops) > 1:
         raise PerturbationConflictError("F5_true_abort cannot compose with mutating perturbations.")
     is_batch = bool(tc.get("is_batch"))
@@ -1417,7 +1511,7 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
         handlers[op](ctx)
 
     # Natural attribute refs by default (~80%) on non-F1/U1/U2 single-row tasks when target_row has a unique human label.
-    if ctx.entity_ref_mode == "exact_id" and ctx.batch_scope_mode == "exact" and not bool(tc.get("is_batch")):
+    if ctx.discovery_mode == "direct_named" and ctx.entity_ref_mode == "exact_id" and ctx.batch_scope_mode == "exact" and not bool(tc.get("is_batch")):
         lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
         if lbl_col and _is_unique_label(ctx.p_tbl, ctx.target_row, lbl_col) and random.Random(abs(seed) * 313 + 17).random() < 0.80:
             ctx.entity_ref_mode = "natural_label"
@@ -1531,19 +1625,25 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     cat = _derive_category(ops)
     leak_low = {t.lower() for t in ctx.leak_tokens if t}
     strip_pk_tok = (
-        ctx.entity_ref_mode == "natural_label"
+        ctx.discovery_mode != "direct_named"
+        or ctx.entity_ref_mode == "natural_label"
         or ctx.batch_scope_mode != "exact"
         or (is_batch and any(i.get("kind") == "confirm_if_metric_gte" for i in ctx.intents))
     )
     req_toks = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.required_verbatim_tokens, *ctx.req_tokens] if t.lower() not in leak_low and not (strip_pk_tok and t.lower() == primary_pk.lower())))
-    clean_surf = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms] if t.lower() not in leak_low and not (strip_pk_tok and t.lower() == primary_pk.lower())))
+    clean_surf = () if ctx.discovery_mode != "direct_named" else tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms] if t.lower() not in leak_low and not (strip_pk_tok and t.lower() == primary_pk.lower())))
     needs_clean_goal = (
         ctx.batch_scope_mode != "exact"
         or ctx.entity_ref_mode in ("ambiguous_label", "partial_clue", "wrong_id")
         or (ctx.entity_ref_mode == "natural_label" and primary_pk.lower() in ctx.goal_action.lower())
         or (bool(ctx.omitted_write_fields) and any(t in ctx.goal_action.lower() for t in leak_low))
+        or (ctx.discovery_mode != "direct_named" and any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(t.lower())}(?![A-Za-z0-9_])", ctx.goal_action.lower()) for t in ctx.discoverable_from_db if t))
     )
     final_goal = _structural_goal_action(ctx) if needs_clean_goal else ctx.goal_action
+    p_ctx_updated = dict(base_task.coarse_prompt.persona_context or {})
+    p_ctx_updated["discovery_mode"] = ctx.discovery_mode
+    if ctx.discoverable_from_db:
+        p_ctx_updated["discoverable_from_db"] = list(ctx.discoverable_from_db)
     coarse = base_task.coarse_prompt.model_copy(
         deep=True,
         update={
@@ -1557,11 +1657,15 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
             "required_verbatim_tokens": req_toks,
             "required_write_literals": tuple(ctx.required_write_literals),
             "constraint_intents": list(ctx.intents),
+            "persona_context": p_ctx_updated,
             "entity_ref_mode": ctx.entity_ref_mode,
             "omitted_write_fields": tuple(ctx.omitted_write_fields),
             "stated_wrong_claims": tuple(ctx.stated_wrong_claims),
             "confirmation_mode": ctx.confirmation_mode,
             "batch_scope_mode": ctx.batch_scope_mode,
+            "discovery_mode": ctx.discovery_mode,
+            "discoverable_from_db": tuple(ctx.discoverable_from_db),
+            "discovery_entry_cue": ctx.discovery_entry_cue,
         },
     )
     verifier = VerifierSpec(expected_db_diff=expected_diff, unchanged_tables_or_rows=tuple(dict.fromkeys(ctx.unchanged_rows)), expected_answer=captured_answer, required_k_ids=tuple(k.item_id for k in ctx.k_allowed), prohibited_k_ids=tuple(k.item_id for k in ctx.k_prohibited), required_order=req_order, expect_zero_mutations=ctx.expect_zero_mut or ctx.is_readonly, expect_infeasible_report=ctx.expect_infeasible, infeasible_keywords=tuple(dict.fromkeys(ctx.infeasible_kws)), allowed_mutated_tables=tuple(allowed_tables))

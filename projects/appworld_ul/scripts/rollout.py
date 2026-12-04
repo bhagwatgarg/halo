@@ -24,6 +24,7 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
     load_arrow_jsonl,
 )
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
+from projects.appworld_ul.datagen.balancer import extract_discovery_mode  # noqa: E402
 from projects.appworld_ul.llm.decision import _CHECK_FIX_HINTS, DecisionGate  # noqa: E402
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene  # noqa: E402
 from projects.appworld_ul.metrics.scoring import EpisodeScore, aggregate_scores  # noqa: E402
@@ -331,6 +332,7 @@ def _run_attempt(
         )
         return {
             "task_id": spec.task_id, "world_id": getattr(spec, "world_id", ""), "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
+            "discovery_mode": extract_discovery_mode(spec),
             "arm": arm, "attempt": attempt_idx, "model": getattr(policy, "model", "scripted"),
             "turns_used": tr.turns_used, "silent_turns": silent_turns, "turn_rewinds_used": tr.turn_rewinds_used,
             "agent_turn_gate_checked": turn_gate_stats["checked"], "agent_turn_gate_rewinds": turn_gate_stats["rewinds"],
@@ -339,7 +341,7 @@ def _run_attempt(
             "required_evidence_ok": grade.required_evidence_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks,
             "reward": round(grade.reward, 4), "cost_usd": cost_delta,
             "prompt_tokens": ep_pt, "completion_tokens": ep_ct, "reasoning_tokens": ep_rt, "total_tokens": ep_tt,
-            "search_api_docs_calls": search_calls, "used_pagination_gt0": used_pag_gt0,
+            "search_api_docs_calls": search_calls, "api_calls_count": len(world.call_events), "used_pagination_gt0": used_pag_gt0,
             "decision_episode_gate": ep_gate_dict,
             "hygiene": hygiene,
             "env_eval": {"passed": env_eval.passed, "num_passed": env_eval.num_passed, "num_total": env_eval.num_total, "failed_details": [d for d in env_eval.details if not d.get("passed")][:6], "collateral_mutations": list(env_eval.collateral_mutations)[:6]},
@@ -776,6 +778,21 @@ def main(argv: list[str] | None = None) -> int:
         primary_clean_passes = sum(
             1 for s in specs if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in attempts_by_task[s.task_id])
         )
+        by_discovery_mode: dict[str, dict[str, Any]] = {}
+        disc_buckets: dict[str, list[dict[str, Any]]] = {}
+        for r in best_rows:
+            dm = str(r.get("discovery_mode") or "direct_named")
+            disc_buckets.setdefault(dm, []).append(r)
+        for dm, dm_rows in sorted(disc_buckets.items()):
+            cnt = len(dm_rows)
+            by_discovery_mode[dm] = {
+                "count": cnt,
+                "tgc": round(sum(float(x.get("tgc", 0.0)) for x in dm_rows) / cnt, 4),
+                "i_tgc": round(sum(float(x.get("i_tgc", 0.0)) for x in dm_rows) / cnt, 4),
+                "avg_turns": round(sum(float(x.get("turns_used", 0)) for x in dm_rows) / cnt, 2),
+                "avg_api_calls": round(sum(float(x.get("api_calls_count", 0)) for x in dm_rows) / cnt, 2),
+                "avg_search_api_docs_calls": round(sum(float(x.get("search_api_docs_calls", 0)) for x in dm_rows) / cnt, 2),
+            }
         summary_payload = {
             "enable_thinking": args.enable_thinking,
             "evaluated": len(best_rows),
@@ -802,6 +819,7 @@ def main(argv: list[str] | None = None) -> int:
             "search_api_docs_episode_rate": search_ep_rate,
             "stage2": {"checked": s2_checked, "retries": s2_retries},
             "stage3_verdicts": verdict_counts,
+            "by_discovery_mode": by_discovery_mode,
             "aggregate": agg,
             "budget": bud_sum,
             "errors": errors,

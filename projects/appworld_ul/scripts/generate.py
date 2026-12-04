@@ -21,7 +21,11 @@ from projects.appworld_ul.compiler.providers import BudgetExceededError, CallBud
 from projects.appworld_ul.compiler.runtime import export_arrow_jsonl, load_arrow_jsonl  # noqa: E402
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.datagen.authoring import author_and_gate_task  # noqa: E402
-from projects.appworld_ul.datagen.balancer import DiversityBalancer, filter_action_kinds_for_archetype  # noqa: E402
+from projects.appworld_ul.datagen.balancer import (  # noqa: E402
+    DiversityBalancer,
+    extract_discovery_mode,
+    filter_action_kinds_for_archetype,
+)
 from projects.appworld_ul.datagen.diversity import (  # noqa: E402
     audit_dataset_diversity,
     format_diversity_markdown,
@@ -44,6 +48,7 @@ from projects.appworld_ul.datagen.perturb import (  # noqa: E402
 from projects.appworld_ul.datagen.task_plan import (  # noqa: E402
     WorkflowCompileError,
     discover_cross_app_links,
+    discover_hub_prose_links,
     generate_task_plan,
     sample_plan_specs,
 )
@@ -149,7 +154,7 @@ def _generate_one_world(
     bp = pick_blueprint(w_seed, blueprints) if use_fc else None
     features = {
         "require_temporal_columns": True,
-        "require_prose_embedded": world_idx % 2 == 0,
+        "require_prose_embedded": (target_n_apps is None or target_n_apps >= 2) or (world_idx % 2 == 0),
         "require_container_endpoint": world_idx % 2 == 1 or args.num_worlds == 1,
         "require_search_and_date": True,
     }
@@ -166,6 +171,7 @@ def _generate_one_world(
     _inc("worlds_compiled")
     native_apps = [a for a in world_ir.apps if a.name not in set(borrowed)] or list(world_ir.apps)
     has_cross_links = bool(discover_cross_app_links(world_ir, exclude_apps=borrowed, max_links=4))
+    has_hub_prose = bool(discover_hub_prose_links(world_ir, exclude_apps=borrowed, max_links=4))
     if balancer is not None:
         balancer.record_world(dom_cat, persona.setting_kind, len(native_apps))
     avail_action_kinds = list(
@@ -210,9 +216,21 @@ def _generate_one_world(
             if balancer is not None
             else None
         )
+        picked_discovery: Any = (
+            balancer.pick_discovery_mode(
+                native_app_count=len(native_apps),
+                has_hub_prose_links=has_hub_prose,
+                app_topology=picked_topo,
+                archetype=str(arch),
+                seed=s_seed + 13,
+            )
+            if balancer is not None
+            else "direct_named"
+        )
         eff_tier = "multi_app_write" if picked_topo == "two_app_write" else tier
         if picked_topo:
             _inc(f"topology_attempted_{picked_topo}")
+        _inc(f"discovery_attempted_{picked_discovery}")
         base_task = generate_task_plan(
             plan_client,
             world_ir,
@@ -223,10 +241,12 @@ def _generate_one_world(
             preferred_action_kind=pref_action,
             include_supervisor_lookup=inc_sup,
             app_topology=picked_topo,
+            discovery_mode=picked_discovery,
         )
         _inc("task_plan_slots_compiled")
         if picked_topo:
             _inc(f"topology_compiled_{picked_topo}")
+        _inc(f"discovery_compiled_{extract_discovery_mode(base_task)}")
         if borrowed:
             base_task.world_ir = world_ir
         built: list[CompiledTaskSpec] = []

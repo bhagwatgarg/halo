@@ -135,6 +135,10 @@ datagen:
     cross_app_read_act: 0.25
     two_app_write: 0.30
     three_app_chain: 0.25
+  prompt_discovery_weights:
+    hub_note_message: 0.35
+    relational_ranked: 0.35
+    direct_named: 0.30
   supervisor_details_target: 0.22
   interaction_rounds_weights:
     rounds_0: 0.20

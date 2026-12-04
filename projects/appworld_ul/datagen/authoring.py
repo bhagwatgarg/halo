@@ -38,6 +38,10 @@ _CALL_A_SYSTEM_PROMPT = (
     "Consume the Structured Fact Ledger directly:\n"
     "- goal_action: preserve EVERY action (including any secondary-app action or analytical ranking/average/count) in natural English. When goal_action describes a multi-row batch filter ('all ...'), preserve the shared filter criteria and NEVER narrow it to one person's name.\n"
     "- entity_ref_mode: when 'natural_label', refer to the target via target_surface_terms (NOT raw DB IDs); when 'ambiguous_label' or 'partial_clue', use ONLY target_surface_terms and NEVER mention a raw ID; when 'wrong_id', state the required_tokens ID confidently with zero hedging. Apply target_surface_terms ONLY to the matching target_entity_kind (never attach a check/note/item label onto a different entity like a permit or account).\n"
+    "- discovery_mode:\n"
+    "  * 'direct_named': follow entity_ref_mode and target_surface_terms normally.\n"
+    "  * 'hub_note_message': name ONLY the indirect hub/note/message entry cue from discovery_entry_cue and goal_action plus the desired downstream action; NEVER name or invent downstream target record IDs, record names, recipients, or clue-resolved values.\n"
+    "  * 'relational_ranked': state ONLY the relational, set-difference, filtering, or ranking criterion from discovery_entry_cue and goal_action plus the desired action; NEVER name a specific downstream target record ID or unique record label.\n"
     "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; for each field in omitted_write_fields, STILL ask to update that field naturally by plain-English name WITHOUT revealing or inventing its value and WITHOUT saying 'not handy', 'don't have it on me', or hedging. When omitted_write_fields is empty (especially on read-only analytical tasks), NEVER invent synthetic 'also update/set the ...' write clauses.\n"
     "- stated_wrong_claims: state each user_claimed fact casually and confidently as a plain assumption, with zero hedging ('not sure', 'I think').\n"
     "- batch_scope_mode: when 'unspecified_criteria' (or when implicit_filter_cue is present), refer to PLURAL 'qualifying' or 'eligible' items without giving a count and NEVER say 'all', 'every', or 'recent'; when 'unspecified_recent', refer to PLURAL 'my recent <entity_plural>' or 'recent <entity_plural>' without giving a count and NEVER use singular 'the <entity>' or say 'all' or 'every'.\n"
@@ -96,10 +100,15 @@ def _humanize_intents(coarse: CoarsePromptSpec, persona_ctx: dict[str, Any]) -> 
 def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]], writes: list[dict[str, str]], persona_ctx: dict[str, Any]) -> str:
     """Minimal offline test fallback when ``client is None``."""
     parts = [coarse.goal_action.strip().rstrip(".")]
-    if coarse.entity_ref_mode in ("natural_label", "ambiguous_label", "partial_clue") and coarse.target_surface_terms:
-        ref = coarse.target_surface_terms[-1]
-        if ref and ref.lower() not in parts[0].lower():
-            parts.append(f"Target {ref}.")
+    if coarse.discovery_mode == "direct_named":
+        if coarse.entity_ref_mode in ("natural_label", "ambiguous_label", "partial_clue") and coarse.target_surface_terms:
+            ref = coarse.target_surface_terms[-1]
+            if ref and ref.lower() not in parts[0].lower():
+                parts.append(f"Target {ref}.")
+    elif coarse.discovery_entry_cue:
+        cue = coarse.discovery_entry_cue.strip().rstrip(".")
+        if cue and cue.lower() not in parts[0].lower():
+            parts.append(cue)
     for claim in coarse.stated_wrong_claims:
         fld, claimed = str(claim.get("field") or ""), str(claim.get("user_claimed") or "")
         if fld and claimed and claimed.lower() not in " ".join(parts).lower():
@@ -175,6 +184,8 @@ def author_turn1_prompt(
     target_entity_kind = str((coarse.natural_target_hints or {}).get("target_entity_kind") or "").strip()
     payload = {
         "goal_action": coarse.goal_action,
+        "discovery_mode": coarse.discovery_mode,
+        **({"discovery_entry_cue": coarse.discovery_entry_cue} if coarse.discovery_entry_cue else {}),
         "entity_ref_mode": coarse.entity_ref_mode,
         "target_surface_terms": list(coarse.target_surface_terms),
         **({"target_entity_kind": target_entity_kind} if target_entity_kind else {}),
@@ -343,9 +354,45 @@ def check_prose_clean(prompt: str, k_items: Sequence[KnowledgePairSpec], forbidd
     return errs
 
 
+def check_discoverable_withholding(task: CompiledTaskSpec) -> list[str]:
+    """Enforce the dual-exclusion invariant for indirect discovery tasks (no Turn-1 spoon-feeding, never in k_allowed)."""
+    mode = getattr(task.task_plan_ir, "discovery_mode", "direct_named")
+    if mode == "direct_named":
+        mode = getattr(task.coarse_prompt, "discovery_mode", "direct_named")
+    if mode == "direct_named":
+        return []
+
+    discoverable = tuple(
+        dict.fromkeys(
+            str(tok).strip()
+            for tok in (*task.task_plan_ir.discoverable_from_db, *task.coarse_prompt.discoverable_from_db)
+            if str(tok).strip()
+        )
+    )
+    if not discoverable:
+        return [f"Indirect discovery mode {mode!r} requires non-empty discoverable_from_db targets."]
+
+    errs: list[str] = []
+    p_low = (task.prompt or "").lower()
+    for tok in discoverable:
+        pat = rf"(?<![A-Za-z0-9_]){re.escape(tok.lower())}(?![A-Za-z0-9_])"
+        if re.search(pat, p_low):
+            errs.append(
+                f"Indirect discovery leak: Turn-1 prompt spoon-feeds discoverable_from_db target {tok!r}; "
+                "remove it and state only the indirect entry cue or relational/ranking criterion."
+            )
+        for kp in task.k_allowed:
+            if re.search(pat, (kp.answer or "").lower()) or re.search(pat, (kp.question or "").lower()):
+                errs.append(
+                    f"Dual-exclusion violation: discoverable_from_db target {tok!r} leaked into k_allowed item {kp.item_id!r}."
+                )
+    return errs
+
+
 def run_prompt_gate(task: CompiledTaskSpec) -> list[str]:
     """Fast mechanical prompt-only Gate 1 (prose cleanliness, meta-talk, DB evidence, dev overlap — no ProofGate)."""
     failures = list(check_prose_clean(task.prompt, [*task.k_allowed, *task.k_prohibited], task.forbidden_leak_tokens))
+    failures.extend(check_discoverable_withholding(task))
     failures.extend(
         check_prompt_quality_guards(
             task.prompt,

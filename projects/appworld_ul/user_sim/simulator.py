@@ -173,6 +173,24 @@ def _contains_unmatched_leak(
     return any(any(abs(v - sv) <= 1e-6 for sv in secret_nums) for v in _extract_num_values(text))
 
 
+def _contains_discoverable_leak(text: str, discoverable: Sequence[str], allowed_texts: Sequence[str]) -> bool:
+    """Block leaking DB-discoverable target literals/names not present in allowed prompt/matched truth."""
+    if not text or not discoverable:
+        return False
+    t_low = text.lower()
+    allowed_blob = "\n".join(str(x or "") for x in allowed_texts).lower()
+    for raw_tok in discoverable:
+        tok = str(raw_tok or "").strip().lower()
+        if len(tok) < 2:
+            continue
+        pat = rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])"
+        if re.search(pat, allowed_blob):
+            continue
+        if re.search(pat, t_low):
+            return True
+    return False
+
+
 def _has_invented_ids_or_numbers(
     text: str,
     allowed_texts: Sequence[str],
@@ -277,6 +295,12 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         tone_guide = _TONE_STYLE_HINTS.get(tone, _TONE_STYLE_HINTS["calm_clear"])
         max_w = 30 if disc == "over_explainer" else {"terse_busy": 12, "casual_mobile": 15, "impatient_pushback": 15}.get(tone, 22)
         think_budget = int(getattr(self._client, "thinking_budget_tokens", None) or 384)
+        disc_mode = str(persona.get("discovery_mode") or "direct_named")
+        indirect_rule = (
+            "  (5) Indirect DB discovery: NEVER guess, supply, or look up DB-discoverable target IDs, names, or clue values not in KNOWLEDGE_ITEMS; tell the assistant to check the apps directly (out_of_scope=true).\n"
+            if disc_mode != "direct_named"
+            else ""
+        )
         sys_msg = (
             "You are the HUMAN user replying in chat to your AI assistant. The assistant runs tools for you; you NEVER perform actions yourself.\n"
             "NEVER say 'I'll update', 'I'll proceed', 'I'll cancel', 'I don't have access', or 'I can't assist'. Say 'go ahead and do it', 'use X', 'check Y'.\n"
@@ -288,6 +312,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             "  (2) Locked follow-ups: when HAS_LOCKED_FOLLOWUPS=true, answer ONLY the currently unlocked item(s); NEVER pick, endorse, or echo unapproved candidate record IDs from the agent's question.\n"
             "  (3) Never leak locked/unmatched items or hidden facts, and preserve exact record IDs and numbers from matched answers verbatim (including any Plan-B sibling ID on redirect).\n"
             "  (4) Write concise first-person human prose in 'response' (never output raw ISO timestamps, snake_case DB/API names, '(missing:', Markdown, or em-dashes).\n"
+            f"{indirect_rule}"
             "Rules:\n"
             "1. Answer ONLY the question just asked from the currently unlocked KNOWLEDGE_ITEMS or CONFIRMATION_RULES. Never combine unasked items or jump ahead to later rounds.\n"
             "2. If question matches PROHIBITED_QA or is out of scope, set out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, and deflect briefly in character.\n"
@@ -337,6 +362,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         drip_hints = dict(persona.get("drip_hints") or {})
         disclosure = str(persona.get("disclosure") or "direct")
         tone = str(persona.get("patience_and_tone") or "calm_clear")
+        disc_vals = tuple(str(x).strip() for x in (persona.get("discoverable_from_db") or ()) if str(x).strip()) if str(persona.get("discovery_mode") or "direct_named") != "direct_named" else ()
         oos_fb = _OOS_BY_TONE.get(tone, OUT_OF_SCOPE_RESPONSE)
         has_locked_followups = any(
             it.depends_on_id and it.depends_on_id not in already_elicited for it in spec.knowledge_set
@@ -406,7 +432,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             id_allowed_m = [spec.perturbed_instruction, *hist_user_ctx] if has_locked_followups else None
             oos_vals = {v.lower() for v in _OOS_BY_TONE.values()}
             safe_m = raw_resp if (raw_resp and "(missing:" not in raw_resp.lower() and not any(ov in raw_resp.lower() for ov in oos_vals)) else MISSING_EVIDENCE_RESPONSE
-            if any(t.lower() in safe_m.lower() for t in dedup) or _contains_unmatched_leak(safe_m, allowed_m, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_m, allowed_m, id_allowed_texts=id_allowed_m):
+            if any(t.lower() in safe_m.lower() for t in dedup) or _contains_unmatched_leak(safe_m, allowed_m, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_m, allowed_m, id_allowed_texts=id_allowed_m) or _contains_discoverable_leak(safe_m, disc_vals, [spec.perturbed_instruction, *hist_user_ctx]):
                 safe_m = MISSING_EVIDENCE_RESPONSE
             return UserSimResponse(text=safe_m, out_of_scope=True, missing_evidence_tokens=dedup, missing_evidence_by_id=missing_by_id, thinking=thinking)
 
@@ -415,7 +441,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             allowed_o = [spec.perturbed_instruction, question, fb, *hist_ctx]
             id_allowed_o = [spec.perturbed_instruction, fb, *hist_user_ctx] if has_locked_followups else None
             safe_o = raw_resp or fb
-            if _contains_unmatched_leak(safe_o, allowed_o, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_o, allowed_o, id_allowed_texts=id_allowed_o):
+            if _contains_unmatched_leak(safe_o, allowed_o, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_o, allowed_o, id_allowed_texts=id_allowed_o) or _contains_discoverable_leak(safe_o, disc_vals, [spec.perturbed_instruction, fb, *hist_user_ctx]):
                 safe_o = fb
             return UserSimResponse(text=safe_o, out_of_scope=True, matched_prohibited_ids=prohib_ids, thinking=thinking)
 
@@ -423,7 +449,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             if disclosure == "drip_half_info" and bool(parsed.get("partial_drip")) and not history and raw_resp:
                 allowed_d = [spec.perturbed_instruction, question, *(str(v) for v in drip_hints.values() if v)]
                 id_allowed_d = [spec.perturbed_instruction, *(str(v) for v in drip_hints.values() if v)] if has_locked_followups else None
-                if not _contains_unmatched_leak(raw_resp, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) and not _has_invented_ids_or_numbers(raw_resp, allowed_d, id_allowed_texts=id_allowed_d):
+                if not _contains_unmatched_leak(raw_resp, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) and not _has_invented_ids_or_numbers(raw_resp, allowed_d, id_allowed_texts=id_allowed_d) and not _contains_discoverable_leak(raw_resp, disc_vals, [spec.perturbed_instruction, *(str(v) for v in drip_hints.values() if v)]):
                     return UserSimResponse(text=raw_resp, matched_item_ids=(), matched_rule_ids=(), out_of_scope=False, thinking=thinking)
             return UserSimResponse(text=oos_fb, out_of_scope=True, thinking=thinking)
 
@@ -475,6 +501,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             or partial_override
             or _contains_unmatched_leak(safe_text, allowed, unmatched_i, unmatched_r, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=m_rules)
             or _has_invented_ids_or_numbers(safe_text, allowed, id_allowed_texts=id_allowed)
+            or _contains_discoverable_leak(safe_text, disc_vals, allowed)
         ):
             safe_text = canonical
 

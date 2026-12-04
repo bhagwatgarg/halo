@@ -8,10 +8,11 @@ from collections.abc import Sequence
 from typing import Any
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST
-from projects.appworld_ul.compiler.schema import CompiledTaskSpec
+from projects.appworld_ul.compiler.schema import ALL_DISCOVERY_MODES, CompiledTaskSpec
 from projects.appworld_ul.datagen.balancer import (
     DiversityBalancer,
     extract_app_topology,
+    extract_discovery_mode,
     extract_interaction_rounds,
     extract_task_action_kind,
     task_uses_supervisor_details,
@@ -95,6 +96,7 @@ def audit_dataset_diversity(
     domain_categories: Counter[str] = Counter()
     action_kinds: Counter[str] = Counter()
     app_topologies: Counter[str] = Counter()
+    discovery_modes: Counter[str] = Counter()
     interaction_rounds: Counter[str] = Counter()
     sup_details_cnt = 0
     levers: dict[str, Counter[str]] = {
@@ -118,6 +120,7 @@ def audit_dataset_diversity(
         arches[task.archetype] += 1
         action_kinds[extract_task_action_kind(task)] += 1
         app_topologies[extract_app_topology(task)] += 1
+        discovery_modes[extract_discovery_mode(task)] += 1
         interaction_rounds[extract_interaction_rounds(task)] += 1
         if task_uses_supervisor_details(task):
             sup_details_cnt += 1
@@ -182,6 +185,8 @@ def audit_dataset_diversity(
         "domain_category_counts": dict(domain_categories),
         "mutate_action_kind_counts": dict(action_kinds),
         "app_topology_counts": dict(app_topologies),
+        "discovery_mode_counts": dict(discovery_modes),
+        "discovery_mode_shares": {m: round(discovery_modes.get(m, 0) / len(tasks), 4) for m in ALL_DISCOVERY_MODES},
         "interaction_rounds_counts": dict(interaction_rounds),
         "supervisor_details_share": round(sup_details_cnt / len(tasks), 4),
         "distribution_coverage": DiversityBalancer().coverage_report(tasks),
@@ -207,6 +212,7 @@ def format_diversity_markdown(audit: dict[str, Any]) -> str:
         f"- **Categories:** `{audit.get('category_counts', {})}`",
         f"- **Archetypes:** `{audit.get('archetype_counts', {})}`",
         f"- **App Topologies:** `{audit.get('app_topology_counts', {})}`",
+        f"- **Discovery Modes:** `{audit.get('discovery_mode_counts', {})}` (shares=`{audit.get('discovery_mode_shares', {})}`)",
         f"- **Interaction Rounds:** `{audit.get('interaction_rounds_counts', {})}`",
         f"- **Supervisor Details Share:** {audit.get('supervisor_details_share', 0.0):.1%}",
         f"- **Operators:** `{audit.get('op_counts', {})}`",
@@ -228,7 +234,7 @@ def format_sample_inspection_markdown(tasks: Sequence[CompiledTaskSpec], *, max_
         lines.extend(
             [
                 f"## {idx}. `{t.task_id}`",
-                f"- **Apps / Archetype / Category / Ops:** native_apps={n_native} (+{len(t.borrowed_distractors)} distractors) | `{t.archetype}` | `{t.category}` | `{list(t.perturbation.ops)}`",
+                f"- **Apps / Archetype / Category / Discovery / Ops:** native_apps={n_native} (+{len(t.borrowed_distractors)} distractors) | `{t.archetype}` | `{t.category}` | discovery=`{extract_discovery_mode(t)}` (discoverable={len(t.coarse_prompt.discoverable_from_db)}) | `{list(t.perturbation.ops)}`",
                 f"- **Persona:** preset=`{pctx.get('preset', '?')}`, region=`{pctx.get('region', '?')}`, "
                 f"disclosure=`{pctx.get('disclosure', '?')}`, memory=`{pctx.get('memory_reliability', '?')}`, "
                 f"scrutiny=`{pctx.get('scrutiny', '?')}`, tone=`{pctx.get('patience_and_tone', '?')}`",

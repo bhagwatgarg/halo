@@ -19,6 +19,7 @@ from projects.appworld_ul.compiler.schema import (
     AppTopology,
     CoarsePromptSpec,
     ComplexityTier,
+    DiscoveryMode,
     EndpointIR,
     PlanStepIR,
     TableIR,
@@ -46,6 +47,9 @@ _PLAN_SYSTEM_PROMPT = (
     "You are TaskPlanner for AppWorld-UL. Output ONE valid JSON object matching TaskPlanIR.\n"
     "Fields: plan_id, archetype (exact requested), complexity_tier ('single_write'|'multi_app_write'|'batch_multi_row'), "
     "app_topology (exact requested if provided: 'single_app_deep'|'cross_app_read_act'|'two_app_write'|'three_app_chain'), "
+    "discovery_mode (exact requested: 'hub_note_message'|'relational_ranked'|'direct_named'), "
+    "discovery_entry_cue (concise plain-English entry cue or relational/ranking criterion; MUST NOT name any hidden target ID/label when discovery_mode != 'direct_named'), "
+    "discoverable_from_db (list of downstream target PKs/names/clue values to withhold from Turn 1), "
     "primary_apps (list[str]), target_table, target_pk (exact PK from sample_rows), ul_slots ([]), "
     "summary_goal (1 concise plain-English sentence naming concrete write values, zero snake_case/camelCase identifiers), steps (list[PlanStepIR]).\n"
     "PlanStepIR: {step_id, op, app, endpoint, table, params, depends_on}. IMPORTANT: put ALL step arguments (out_var, in_var, where, join_var, left_key, right_key, static_args, row_arg_map, var_arg_map, mode, field, answer, status, single) INSIDE params:{}, NEVER at top level!\n"
@@ -84,7 +88,11 @@ _PLAN_SYSTEM_PROMPT = (
     "Canonical create example: scan_all(out_var:'rows') -> filter(in_var:'rows',out_var:'picked',where:{...}) -> mutate(endpoint:'create_*',in_var:null,static_args:{...},row_arg_map:{}) -> complete(answer:null). "
     "Canonical collection_membership example: scan_all(endpoint:'list_*',params:{filter:{container_fk:'ID'}},out_var:'links') -> filter(in_var:'links',out_var:'picked',where:{...}) -> mutate(endpoint:'add_*'|'remove_*',static_args:{container_fk:'ID',member_fk:'M_ID'}) -> complete(answer:null). "
     "For 'delete' endpoints, pass the target row's primary key via row_arg_map. "
-    "When supervisor_preview is provided, use read_supervisor(endpoint='show_addresses'|'show_payment_cards'|'show_profile', single=True) and pass a real field via var_arg_map into a mutate step."
+    "When supervisor_preview is provided, use read_supervisor(endpoint='show_addresses'|'show_payment_cards'|'show_profile', single=True) and pass a real field via var_arg_map into a mutate step.\n"
+    "11. Obey discovery_mode strictly:\n"
+    "   * 'direct_named': standard plan; you may name target identifiers/labels in summary_goal.\n"
+    "   * 'hub_note_message': MUST start from a verified entry in world_summary.hub_prose_links (App A prose/note table), filter to ONE specific hub note via a non-PK cue (e.g. subject/title/topic), run parse_prose to extract the downstream target reference, scan App B, filter(join_var=...) on that extracted reference, and mutate/compute in App B (or App C). NEVER filter App B by a hardcoded target_pk literal, and NEVER reveal downstream target PKs, target names, or extracted clue values in summary_goal or discovery_entry_cue!\n"
+    "   * 'relational_ranked': MUST dynamically identify target(s) using set_diff, filter(sort_by=..., descending=..., limit=...) with NO tie at the cutoff, filter(join_var=...) on a criterion, or aggregate(mode='group_argmax'|'group_argmin'|'top_k_list'...). NEVER filter the downstream target table directly by target_pk, and NEVER name downstream target PKs or unique target record labels in summary_goal or discovery_entry_cue — state only the relational or ranking criterion!"
 )
 
 
@@ -182,6 +190,16 @@ def _repl_preamble(world_ir: WorldIR, apps_to_login: list[str]) -> str:
         "        try: return typ(float(s)) if typ is int else typ(s)",
         "        except ValueError: return val",
         "    return val",
+        "def _norm_key(v): return None if v is None else str(v).strip()",
+        "def _sort_key(v):",
+        "    if isinstance(v, (int, float)) and not isinstance(v, bool): return (0, float(v), '')",
+        "    s = str(v or '').strip()",
+        "    if len(s) >= 10 and s[4:5] == '-' and s[7:8] == '-':",
+        "        try:",
+        "            d = datetime.datetime.fromisoformat(s)",
+        "            return (1, d.timestamp() if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc).timestamp(), s)",
+        "        except ValueError: pass",
+        "    return (2, 0.0, s.lower())",
         "def _resolve_var_expr(expr):",
         "    if '.' in expr:",
         "        vn, fn = expr.split('.', 1)",
@@ -252,7 +270,11 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
     if op == "filter":
         lines = [f"_src = list(vars_[{p['in_var']!r}])"]
         if p.get("join_var") and p.get("left_key") and p.get("right_key"):
-            lines.extend([f"_jset = {{r.get({p['right_key']!r}): r for r in vars_[{p['join_var']!r}]}}", f"_src = [{{**r, **{{k: v for k, v in _jset.get(r.get({p['left_key']!r}), {{}}).items() if k not in r}}}} for r in _src if r.get({p['left_key']!r}) in _jset]"])
+            lk, rk = p["left_key"], p["right_key"]
+            lines.extend([
+                f"_jset = {{_norm_key(r.get({rk!r})): r for r in vars_[{p['join_var']!r}] if r.get({rk!r}) is not None}}",
+                f"_src = [{{**r, **{{k: v for k, v in _jset.get(_norm_key(r.get({lk!r})), {{}}).items() if k not in r}}}} for r in _src if _norm_key(r.get({lk!r})) in _jset]",
+            ])
         if p.get("where"):
             lines.append(f"_src = [r for r in _src if all((r.get(k) == v) or (not isinstance(r.get(k), bool) and isinstance(r.get(k), int) and str(r.get(k)) == str(v)) or (not isinstance(v, bool) and isinstance(v, int) and r.get(k) == str(v)) for k, v in {p['where']!r}.items())]")
         if p.get("contains"):
@@ -271,13 +293,22 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
             if bc := p.get("before_now_col"):
                 lines.append(f"_src = [r for r in _src if r.get({bc!r}) and _cmp_now(r[{bc!r}])[0] < _cmp_now(r[{bc!r}])[1]]")
         if "sort_by" in p:
-            lines.append(f"_src = sorted(_src, key=lambda r: r[{p['sort_by']!r}], reverse={bool(p.get('descending', False))!r})")
+            sb = p["sort_by"]
+            lines.append(f"_src = [r for r in _src if r.get({sb!r}) is not None]")
+            lines.append(f"_src = sorted(_src, key=lambda r: _sort_key(r[{sb!r}]), reverse={bool(p.get('descending', False))!r})")
         if "limit" in p:
-            lines.append(f"_src = _src[:{int(p['limit'])}]")
+            lim = int(p["limit"])
+            if "sort_by" in p:
+                lines.append(f"vars_[{f'__pre_limit__{out_v}'!r}] = list(_src)")
+            lines.append(f"_src = _src[:{lim}]")
         lines.append(f"vars_[{out_v!r}] = _src")
         return lines
     if op == "set_diff":
-        return [f"_rkeys = {{r.get({p['right_key']!r}) for r in vars_[{p['right_var']!r}]}}", f"vars_[{out_v!r}] = [r for r in vars_[{p['left_var']!r}] if r.get({p['left_key']!r}) not in _rkeys]"]
+        lk, rk = p["left_key"], p["right_key"]
+        return [
+            f"_rkeys = {{_norm_key(r.get({rk!r})) for r in vars_[{p['right_var']!r}] if r.get({rk!r}) is not None}}",
+            f"vars_[{out_v!r}] = [r for r in vars_[{p['left_var']!r}] if _norm_key(r.get({lk!r})) not in _rkeys]",
+        ]
     if op == "aggregate":
         if step.app and step.endpoint:
             _find_ep(world_ir, step.app, step.endpoint)
@@ -295,15 +326,37 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
             return [f"_vals = [float(r[{fld!r}]) for r in vars_[{iv!r}] if r.get({fld!r}) is not None]", f"if not _vals: raise ValueError('aggregate {mode} input {iv} is empty')", f"vars_[{out_v!r}] = round({expr}, 6)"]
         if mode == "top_k_list":
             sb, lim, desc = p.get("sort_by") or p.get("metric_field"), int(p.get("limit", 3)), bool(p.get("descending", True))
-            if not sb or not fld or lim < 1:
-                raise WorkflowCompileError("aggregate mode 'top_k_list' requires sort_by, field, and limit >= 1.")
-            return [f"_rows = [r for r in vars_[{iv!r}] if r.get({sb!r}) is not None and r.get({fld!r}) is not None]", f"if not _rows: raise ValueError('aggregate top_k_list input {iv} is empty')", f"_top = sorted(_rows, key=lambda r: r[{sb!r}], reverse={desc!r})[:{lim}]", f"vars_[{out_v!r}] = ', '.join(str(r[{fld!r}]) for r in _top)"]
+            ret_rows = bool(p.get("return_rows", False))
+            if not sb or (not ret_rows and not fld) or lim < 1:
+                raise WorkflowCompileError("aggregate mode 'top_k_list' requires sort_by, field (unless return_rows=True), and limit >= 1.")
+            rows_filter = (
+                f"r.get({sb!r}) is not None"
+                if ret_rows
+                else f"r.get({sb!r}) is not None and r.get({fld!r}) is not None"
+            )
+            return [
+                f"_rows = [r for r in vars_[{iv!r}] if {rows_filter}]",
+                f"if not _rows: raise ValueError('aggregate top_k_list input {iv} is empty')",
+                f"_sorted_top = sorted(_rows, key=lambda r: _sort_key(r[{sb!r}]), reverse={desc!r})",
+                f"vars_[{f'__pre_limit__{out_v}'!r}] = list(_sorted_top)",
+                f"_top = _sorted_top[:{lim}]",
+                f"vars_[{out_v!r}] = _top" if ret_rows else f"vars_[{out_v!r}] = ', '.join(str(r[{fld!r}]) for r in _top)",
+            ]
         if mode in ("group_argmax", "group_argmin"):
             gb, mf, ret_rows = p.get("group_by"), p.get("metric_field") or p.get("sort_by"), bool(p.get("return_rows", False))
             if not gb or not mf or (not ret_rows and not fld):
                 raise WorkflowCompileError(f"aggregate mode {mode!r} requires group_by, metric_field, and field (unless return_rows=True).")
-            sign = "-float" if mode == "group_argmax" else "float"
-            lines = ["_grps = {}", f"for _r in vars_[{iv!r}]:", f"    if _r.get({gb!r}) is not None and _r.get({mf!r}) is not None: _grps.setdefault(_r[{gb!r}], []).append(_r)", f"if not _grps: raise ValueError('aggregate {mode} input {iv} is empty')", f"_win = [min(_grps[_k], key=lambda r: ({sign}(r[{mf!r}]), str(next((r[k] for k in r if k == 'id' or k.endswith('_id')), next(iter(r.values()), ''))))) for _k in sorted(_grps, key=str)]"]
+            agg_fn = "max" if mode == "group_argmax" else "min"
+            lines = [
+                "_grps = {}",
+                f"for _r in vars_[{iv!r}]:",
+                f"    if _r.get({gb!r}) is not None and _r.get({mf!r}) is not None: _grps.setdefault(_r[{gb!r}], []).append(_r)",
+                f"if not _grps: raise ValueError('aggregate {mode} input {iv} is empty')",
+                "_win = []",
+                "for _k in sorted(_grps, key=str):",
+                "    _grp_s = sorted(_grps[_k], key=lambda r: str(next((r[k] for k in r if k == 'id' or k.endswith('_id')), next(iter(r.values()), ''))))",
+                f"    _win.append({agg_fn}(_grp_s, key=lambda r: _sort_key(r[{mf!r}])))",
+            ]
             return [*lines, f"vars_[{out_v!r}] = _win" if ret_rows else f"vars_[{out_v!r}] = ', '.join(str(r[{fld!r}]) for r in _win)"]
         if mode == "reconcile_diff":
             ov, ofld = p["other_var"], p.get("other_field", fld)
@@ -475,6 +528,7 @@ def _format_sm_transitions(world_ir: WorldIR, app_name: str, table_name: str = "
 def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> dict[str, tuple[str, str]]:
     var_source: dict[str, tuple[str, str]] = {}
     var_where: dict[str, dict[str, Any]] = {}
+    prose_vars: set[str] = set()
     referenced: set[str] = set()
     tmap = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
     ep_map = {(a.name, e.name): e for a in world_ir.apps for e in a.endpoints}
@@ -498,6 +552,8 @@ def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> dict[str, t
                 var_where[ov] = dict(p["filter"])
         elif s.op in ("filter", "parse_prose") or (s.op == "aggregate" and bool(p.get("return_rows"))):
             iv = str(p.get("in_var", ""))
+            if s.op == "parse_prose" or iv in prose_vars:
+                prose_vars.add(ov)
             if src := var_source.get(iv):
                 var_source[ov] = src
             elif s.app and tn:
@@ -510,9 +566,11 @@ def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> dict[str, t
     for s in plan.steps:
         p = s.params or {}
         if s.op == "set_diff":
-            sl, sr, lk, rk = var_source.get(str(p.get("left_var", ""))), var_source.get(str(p.get("right_var", ""))), str(p.get("left_key", "")), str(p.get("right_key", ""))
+            lv_n, rv_n = str(p.get("left_var", "")), str(p.get("right_var", ""))
+            sl, sr, lk, rk = var_source.get(lv_n), var_source.get(rv_n), str(p.get("left_key", "")), str(p.get("right_key", ""))
             if (
                 sl and sr and sl != sr and lk and rk and lk != rk
+                and lv_n not in prose_vars and rv_n not in prose_vars
                 and (tl := tmap.get(sl)) and (tr := tmap.get(sr))
                 and not ({r.get(lk) for r in tl.seed_rows if r.get(lk) is not None} & {r.get(rk) for r in tr.seed_rows if r.get(rk) is not None})
             ):
@@ -772,14 +830,571 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         p_ctx["uses_supervisor_details"] = True
     if plan.app_topology:
         p_ctx["app_topology"] = plan.app_topology
+
+    discoverable: tuple[str, ...] = ()
+    entry_cue = (plan.discovery_entry_cue or "").strip()
+    if plan.discovery_mode != "direct_named":
+        _validate_indirect_plan(
+            world_ir=world_ir,
+            plan=plan,
+            expected_diff=expected_diff,
+            var_source=var_source,
+            var_rows=var_rows,
+            p_app=p_app,
+            p_tbl_name=p_tbl_name,
+            tbl_ir=tbl_ir,
+            is_readonly=is_readonly,
+        )
+        discoverable = _compute_discoverable_from_db(
+            world_ir=world_ir,
+            plan=plan,
+            expected_diff=expected_diff,
+            t_rows=t_rows,
+            tbl_ir=tbl_ir,
+            var_rows=var_rows,
+            var_source=var_source,
+            captured_answer=captured_answer,
+            is_readonly=is_readonly,
+        )
+        if not discoverable:
+            raise WorkflowCompileError(
+                f"Indirect {plan.discovery_mode} plan produced zero discoverable_from_db targets."
+            )
+        goal_txt = plan.summary_goal or ""
+        leaked = [tok for tok in discoverable if _boundary_contains(goal_txt, tok)]
+        if leaked:
+            raise WorkflowCompileError(
+                f"Indirect {plan.discovery_mode} summary_goal leaks discoverable_from_db target(s) {leaked[:4]}; "
+                "state ONLY the indirect entry cue or relational/ranking criterion."
+            )
+        if not entry_cue or any(_boundary_contains(entry_cue, tok) for tok in discoverable):
+            entry_cue = goal_txt
+        plan = plan.model_copy(
+            update={"discoverable_from_db": discoverable, "discovery_entry_cue": entry_cue}
+        )
+
+    p_ctx["discovery_mode"] = plan.discovery_mode
+    if discoverable:
+        p_ctx["discoverable_from_db"] = list(discoverable)
+    surface_terms = () if plan.discovery_mode != "direct_named" else ((primary_pk,) if primary_pk else ())
+    entity_ref_mode: Any = "partial_clue" if plan.discovery_mode != "direct_named" else "natural_label"
     coarse = CoarsePromptSpec(
         task_id=f"{world_ir.world_id}__{plan.plan_id}", world_id=world_ir.world_id, archetype=plan.archetype,
         owner_name=world_ir.owner_profile.name, goal_action=plan.summary_goal or f"Complete the {humanize_identifier(plan.archetype)} task.",
-        target_surface_terms=(primary_pk,) if primary_pk else (), required_write_literals=_extract_write_literals(world_ir, plan),
+        target_surface_terms=surface_terms, required_write_literals=_extract_write_literals(world_ir, plan),
         persona_context=p_ctx,
         natural_target_hints={"target_entity_kind": humanize_identifier(tbl_ir.name)},
+        entity_ref_mode=entity_ref_mode,
+        discovery_mode=plan.discovery_mode,
+        discoverable_from_db=discoverable,
+        discovery_entry_cue=entry_cue,
     )
     return BaseCompiledTask(world_ir=world_ir, task_plan_ir=plan, verifier=verifier, coarse_prompt=coarse, oracle_code_turns=oracle_turns, blind_code_turns=blind_turns, blanket_mutate_code_turns=blanket_turns, target_context=tc)
+
+
+_PROSE_COL_HINTS = frozenset("body content note notes message comment description memo details".split())
+
+
+def _boundary_contains(text: str, token: str) -> bool:
+    tok = str(token or "").strip()
+    if not text or not tok:
+        return False
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok.lower())}(?![A-Za-z0-9_])", text.lower()))
+
+
+def _validate_indirect_plan(
+    *,
+    world_ir: WorldIR,
+    plan: TaskPlanIR,
+    expected_diff: dict[str, dict[str, Any]],
+    var_source: dict[str, tuple[str, str]],
+    var_rows: dict[str, list[dict[str, Any]]],
+    p_app: str,
+    p_tbl_name: str,
+    tbl_ir: TableIR,
+    is_readonly: bool,
+) -> None:
+    """Verify schema-agnostic structural & non-hardcoded-PK invariants for indirect discovery plans."""
+    tmap = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
+    ep_tbl = {(a.name, e.name): e.table for a in world_ir.apps for e in a.endpoints if e.table}
+    mut_steps = [s for s in plan.steps if s.op == "mutate"]
+
+    for s in plan.steps:
+        p = s.params or {}
+        if (s.op == "filter" and "sort_by" in p and "limit" in p) or (s.op == "aggregate" and p.get("mode") == "top_k_list"):
+            ov = str(p.get("out_var") or s.step_id)
+            sb = str(p.get("sort_by") or p.get("metric_field") or "")
+            lim = int(p.get("limit", 3))
+            pre = var_rows.get(f"__pre_limit__{ov}")
+            if pre is not None and sb and len(pre) > lim >= 1:
+                v_cut, v_next = pre[lim - 1].get(sb), pre[lim].get(sb)
+                if v_cut == v_next or (
+                    v_cut is not None and v_next is not None and str(v_cut).strip().lower() == str(v_next).strip().lower()
+                ):
+                    raise WorkflowCompileError(
+                        f"Ranked step {s.step_id!r} has an ambiguous tie on {sb!r} ({v_cut!r}) at limit={lim}; pick a tie-free ranking criterion."
+                    )
+
+    if plan.discovery_mode == "hub_note_message":
+        prose_steps = [s for s in plan.steps if s.op == "parse_prose"]
+        if not prose_steps:
+            raise WorkflowCompileError("hub_note_message requires at least one parse_prose step.")
+        prose_vars = {str((s.params or {}).get("out_var") or s.step_id) for s in prose_steps}
+        for s in plan.steps:
+            if s.op == "filter" and str((s.params or {}).get("in_var") or "") in prose_vars:
+                prose_vars.add(str((s.params or {}).get("out_var") or s.step_id))
+
+        extracted_any = any(
+            str(r.get(fn) or "").strip()
+            for ps_step in prose_steps
+            for r in (var_rows.get(str((ps_step.params or {}).get("out_var") or ps_step.step_id)) or ())
+            for fn in ((ps_step.params or {}).get("patterns") or {})
+        )
+        if not extracted_any:
+            raise WorkflowCompileError("hub_note_message parse_prose step extracted zero non-empty clue values.")
+
+        consumed_downstream = False
+        for s in plan.steps:
+            if s.op == "parse_prose":
+                continue
+            p = s.params or {}
+            if any(str(p.get(k) or "") in prose_vars for k in ("in_var", "join_var", "left_var", "right_var")):
+                consumed_downstream = True
+            for ve in (p.get("var_arg_map") or {}).values():
+                if isinstance(ve, str) and ve.split(".", 1)[0] in prose_vars:
+                    consumed_downstream = True
+            ans = p.get("answer")
+            if isinstance(ans, str) and ans.startswith("$") and ":" in ans and ans.split(":", 1)[1].strip() in prose_vars:
+                consumed_downstream = True
+        if not consumed_downstream:
+            raise WorkflowCompileError("hub_note_message parse_prose output is never consumed by a downstream step.")
+
+        prose_tables = {
+            var_source[str((s.params or {}).get("out_var") or s.step_id)]
+            for s in prose_steps
+            if str((s.params or {}).get("out_var") or s.step_id) in var_source
+        }
+        prose_apps = {a for a, _ in prose_tables}
+        if len(world_ir.apps) >= 2 and prose_apps:
+            if mut_steps and not any(pa != ms.app for pa in prose_apps for ms in mut_steps):
+                raise WorkflowCompileError(
+                    "hub_note_message on a multi-app world must read prose from one app and mutate a distinct target app."
+                )
+            if is_readonly:
+                scanned_apps = {s.app for s in plan.steps if s.op in ("scan_all", "aggregate") and s.app}
+                if not any(sa != pa for sa in scanned_apps for pa in prose_apps):
+                    raise WorkflowCompileError(
+                        "hub_note_message read-only plan on a multi-app world must span at least two distinct apps."
+                    )
+
+        for s in plan.steps:
+            p = s.params or {}
+            if s.op == "scan_all" and s.app:
+                tn = s.table or ep_tbl.get((s.app, s.endpoint), "")
+                if (s.app, tn) not in prose_tables and (t_obj := tmap.get((s.app, tn))) and t_obj.primary_key in (p.get("filter") or {}):
+                    raise WorkflowCompileError(
+                        f"hub_note_message must NOT filter downstream {s.app}.{tn} by primary key {t_obj.primary_key!r}."
+                    )
+            if s.op == "filter":
+                src = var_source.get(str(p.get("in_var") or ""))
+                if src and src not in prose_tables and (t_obj := tmap.get(src)) and t_obj.primary_key in (p.get("where") or {}):
+                    raise WorkflowCompileError(
+                        f"hub_note_message must NOT filter downstream {src[0]}.{src[1]} by primary key {t_obj.primary_key!r}."
+                    )
+
+    elif plan.discovery_mode == "relational_ranked":
+        has_rel_prim = any(
+            s.op == "set_diff"
+            or (
+                s.op == "filter"
+                and (
+                    ("sort_by" in (s.params or {}) and "limit" in (s.params or {}))
+                    or bool((s.params or {}).get("join_var"))
+                    or any((s.params or {}).get(k) for k in ("gt", "lt", "gte", "lte", "after_now_col", "before_now_col"))
+                )
+            )
+            or (
+                s.op == "aggregate"
+                and (
+                    bool(s.endpoint)
+                    or str((s.params or {}).get("mode") or "")
+                    in ("group_argmax", "group_argmin", "top_k_list", "min", "max", "avg", "sum", "count", "reconcile_diff")
+                )
+            )
+            for s in plan.steps
+        )
+        if not has_rel_prim:
+            raise WorkflowCompileError(
+                "relational_ranked requires set_diff, sort_by+limit, join_var, comparison filter, or aggregate discovery."
+            )
+        target_pairs = {(p_app, p_tbl_name)} | {
+            (ft.split(".", 1)[0], ft.split(".", 1)[1]) for ft in expected_diff if "." in ft
+        }
+        for s in plan.steps:
+            p = s.params or {}
+            if s.op == "scan_all" and s.app:
+                tn = s.table or ep_tbl.get((s.app, s.endpoint), "")
+                if (s.app, tn) in target_pairs and (t_obj := tmap.get((s.app, tn))) and t_obj.primary_key in (p.get("filter") or {}):
+                    raise WorkflowCompileError(
+                        f"relational_ranked must NOT filter target {s.app}.{tn} directly by primary key {t_obj.primary_key!r}."
+                    )
+            if s.op == "filter":
+                src = var_source.get(str(p.get("in_var") or ""))
+                if src in target_pairs and (t_obj := tmap.get(src)) and t_obj.primary_key in (p.get("where") or {}):
+                    raise WorkflowCompileError(
+                        f"relational_ranked must NOT filter target {src[0]}.{src[1]} directly by primary key {t_obj.primary_key!r}."
+                    )
+        _ = tbl_ir
+
+
+def _compute_discoverable_from_db(
+    *,
+    world_ir: WorldIR,
+    plan: TaskPlanIR,
+    expected_diff: dict[str, dict[str, Any]],
+    t_rows: Sequence[dict[str, Any]],
+    tbl_ir: TableIR,
+    var_rows: dict[str, list[dict[str, Any]]],
+    var_source: dict[str, tuple[str, str]],
+    captured_answer: Any,
+    is_readonly: bool,
+) -> tuple[str, ...]:
+    """Collect downstream target PKs, unique labels, and prose-extracted values withheld from Turn 1."""
+    table_map = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
+    criterion_literals: set[str] = set()
+    limit_vals: set[str] = set()
+    for s in plan.steps:
+        p = s.params or {}
+        if s.op == "scan_all":
+            for v in (p.get("filter") or {}).values():
+                if v is not None:
+                    criterion_literals.add(str(v).strip().lower())
+        elif s.op == "filter":
+            for d_name in ("where", "contains"):
+                for v in (p.get(d_name) or {}).values():
+                    if v is not None:
+                        criterion_literals.add(str(v).strip().lower())
+            if "limit" in p:
+                limit_vals.add(str(int(p["limit"])))
+        elif s.op == "aggregate" and "limit" in p:
+            limit_vals.add(str(int(p["limit"])))
+        elif s.op == "mutate":
+            for v in (p.get("static_args") or {}).values():
+                if v is not None and not isinstance(v, bool) and not (isinstance(v, str) and v.startswith("$")):
+                    criterion_literals.add(str(v).strip().lower())
+
+    out: list[str] = []
+
+    def _add(tok: Any) -> None:
+        s = str(tok or "").strip()
+        if not s or s.lower() in criterion_literals:
+            return
+        if s.isdigit() and int(s) <= 20 and s in limit_vals:
+            s = f"#{s}"
+        out.append(s)
+
+    def _add_row_targets(t_obj: TableIR, row: dict[str, Any]) -> None:
+        _add(row.get(t_obj.primary_key))
+        for c in t_obj.columns:
+            if (
+                c.col_type == "str"
+                and c.name != t_obj.primary_key
+                and not c.foreign_key
+                and (
+                    any(k in c.name.lower() for k in ("title", "subject", "name", "label", "code", "sku"))
+                    or is_person_label_col(c.name, t_obj.name)
+                )
+            ):
+                val = str(row.get(c.name) or "").strip()
+                if len(val) >= 3 and sum(
+                    1 for r0 in t_obj.seed_rows if str(r0.get(c.name) or "").strip().lower() == val.lower()
+                ) <= 2:
+                    _add(val)
+
+    # 1. Existing target rows in expected_diff (across all mutated tables) or primary t_rows.
+    if expected_diff:
+        for ft, pk_map in expected_diff.items():
+            if "." not in ft:
+                continue
+            an, tn = ft.split(".", 1)
+            if t_obj := table_map.get((an, tn)):
+                by_pk = {str(r[t_obj.primary_key]): r for r in t_obj.seed_rows}
+                for pk_k in pk_map:
+                    if str(pk_k) in by_pk:
+                        _add_row_targets(t_obj, by_pk[str(pk_k)])
+    elif (not is_readonly) or plan.target_pk:
+        for r in t_rows:
+            _add_row_targets(tbl_ir, r)
+
+    # 2. Values extracted by parse_prose on active/joined rows.
+    prose_fields: list[str] = []
+    for s in plan.steps:
+        if s.op == "parse_prose":
+            pats = list(((s.params or {}).get("patterns") or {}).keys())
+            prose_fields.extend(pats)
+            ov = str((s.params or {}).get("out_var") or s.step_id)
+            rows = var_rows.get(ov) or []
+            if len(rows) <= 4:
+                for r in rows:
+                    for fn in pats:
+                        if len(str(r.get(fn) or "").strip()) >= 2:
+                            _add(r[fn])
+    if prose_fields:
+        for s in plan.steps:
+            if s.op in ("filter", "set_diff"):
+                ov = str((s.params or {}).get("out_var") or s.step_id)
+                rows = var_rows.get(ov) or []
+                if len(rows) <= 4:
+                    for r in rows:
+                        for fn in prose_fields:
+                            if len(str(r.get(fn) or "").strip()) >= 2:
+                                _add(r[fn])
+
+    # 3. Dynamically discovered intermediate rows (join_var / set_diff / ranked filter) for read-only or indirect selection.
+    for s in plan.steps:
+        p = s.params or {}
+        if s.op == "set_diff" or (
+            s.op == "filter" and (bool(p.get("join_var")) or ("sort_by" in p and "limit" in p))
+        ):
+            ov = str(p.get("out_var") or s.step_id)
+            src = var_source.get(ov)
+            if src and (t_obj := table_map.get(src)):
+                for r in (var_rows.get(ov) or ())[:4]:
+                    _add_row_targets(t_obj, r)
+
+    # 4. Read-only W8 scalar/list string answer tokens (non-numeric).
+    if is_readonly and isinstance(captured_answer, str):
+        for part in captured_answer.split(","):
+            ps = part.strip()
+            if len(ps) < 3:
+                continue
+            try:
+                float(ps.replace(",", ""))
+            except ValueError:
+                _add(ps)
+
+    # 5. Any planner-supplied discoverable_from_db tokens (filtered against criterion_literals).
+    for tok in plan.discoverable_from_db:
+        _add(tok)
+
+    return tuple(dict.fromkeys(out))
+
+
+def discover_hub_prose_links(
+    world_ir: WorldIR,
+    *,
+    exclude_apps: Sequence[str] = (),
+    max_links: int = 8,
+) -> list[dict[str, Any]]:
+    """Discover schema-driven cross-app prose-to-target extraction links with verified regex patterns."""
+    excl = set(exclude_apps)
+    apps = [a for a in world_ir.apps if a.name not in excl][:5]
+    hubs: list[tuple[int, Any, TableIR, str, str]] = []
+    targets: list[tuple[int, Any, TableIR, str]] = []
+
+    for app in apps:
+        read_eps = {ep.table: ep.name for ep in app.endpoints if ep.table and ep.kind in ("list_paginated", "search")}
+        mut_tbls = {
+            ep.table
+            for ep in app.endpoints
+            if ep.table and ep.kind in ("update", "state_transition", "delete", "create")
+        }
+        for tbl in app.tables:
+            r_ep = read_eps.get(tbl.name)
+            if not r_ep or not tbl.seed_rows:
+                continue
+            col_names = {c.name for c in tbl.columns}
+            p_col = tbl.prose_target_column if (tbl.prose_target_column in col_names) else (
+                tbl.prose_columns[0] if (tbl.prose_columns and tbl.prose_columns[0] in col_names) else next(
+                    (
+                        c.name
+                        for c in tbl.columns
+                        if c.col_type == "str" and set(humanize_identifier(c.name).split()) & _PROSE_COL_HINTS
+                    ),
+                    None,
+                )
+            )
+            if p_col is not None:
+                hub_prio = 0 if (tbl.prose_columns or tbl.prose_target_column) else 1
+                hubs.append((hub_prio, app, tbl, r_ep, p_col))
+            targets.append((0 if tbl.name in mut_tbls else 1, app, tbl, r_ep))
+
+    if not hubs or not targets:
+        return []
+
+    _anchor_stop = frozenset({
+        "id", "ids", "key", "ref", "code", "num", "number", "no",
+        "item", "items", "record", "records", "entry", "entries", "row", "rows",
+        "for", "the", "and", "app", "note", "notes",
+    })
+
+    def _singular_tok(word: str) -> str:
+        w = word.lower()
+        if w.endswith("ies") and len(w) > 4:
+            return w[:-3] + "y"
+        if re.search(r"(?:ch|sh|x|s|z)es$", w) and len(w) > 4:
+            return w[:-2]
+        if w.endswith("s") and not w.endswith("ss") and len(w) > 2:
+            return w[:-1]
+        return w
+
+    def _target_anchor_stems(t_tbl_name: str, t_col_name: str, t_app_name: str) -> set[str]:
+        stems: set[str] = set()
+        for src in (
+            humanize_identifier(t_tbl_name),
+            humanize_identifier(t_col_name),
+            humanize_identifier(t_app_name),
+        ):
+            for tok in re.findall(r"[a-z]{3,}", src.lower()):
+                if tok not in _anchor_stop:
+                    stems.add(tok)
+                    sing = _singular_tok(tok)
+                    if len(sing) >= 3 and sing not in _anchor_stop:
+                        stems.add(sing)
+        return stems
+
+    def _matches_anchor(word: str, stems: set[str]) -> bool:
+        w = word.lower().strip()
+        if not w:
+            return False
+        sing = _singular_tok(w)
+        if w in stems or sing in stems:
+            return True
+        for form in (w, sing):
+            if len(form) >= 4 and any(len(st) >= 4 and (form.startswith(st) or st.startswith(form)) for st in stems):
+                return True
+        return False
+
+    def _synthesize_pattern(body: str, val: str, target_stems: set[str]) -> str | None:
+        if val.isdigit():
+            val_cls = r"(\d+)"
+        elif re.fullmatch(r"[A-Za-z]+[-_][A-Za-z0-9_-]+", val):
+            val_cls = r"([A-Za-z]+[-_][A-Za-z0-9_-]+)"
+        else:
+            val_cls = r"([A-Za-z0-9_-]+)"
+        for m in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(val)}(?![A-Za-z0-9_])", body):
+            prefix = body[: m.start()]
+            prev_words = re.findall(r"[A-Za-z0-9_]+", prefix)[-2:]
+            if not prev_words:
+                continue
+            if val.isdigit() and not any(_matches_anchor(w.lower(), target_stems) for w in prev_words):
+                continue
+            cands: list[str] = []
+            if len(prev_words) >= 2 and (
+                not val.isdigit()
+                or _matches_anchor(prev_words[-2].lower(), target_stems)
+                or _matches_anchor(prev_words[-1].lower(), target_stems)
+            ):
+                cands.append(rf"(?i){re.escape(prev_words[-2])}\s+{re.escape(prev_words[-1])}\s*[:#-]?\s*{val_cls}")
+            if not val.isdigit() or _matches_anchor(prev_words[-1].lower(), target_stems):
+                cands.append(rf"(?i){re.escape(prev_words[-1])}\s*[:#-]?\s*{val_cls}")
+            for pat in cands:
+                pm = re.search(pat, body)
+                if pm is not None and pm.lastindex == 1 and pm.group(1) == val:
+                    return pat
+        return None
+
+    def _pick_hub_cue(tbl: TableIR, row: dict[str, Any], p_col: str, target_val: str) -> tuple[str, Any, bool]:
+        cue_cols = [
+            c.name
+            for c in tbl.columns
+            if c.col_type in ("str", "enum")
+            and c.name not in {tbl.primary_key, p_col, tbl.owner_column or ""}
+            and not c.foreign_key
+        ]
+        cue_cols.sort(
+            key=lambda cn: (
+                0 if any(k in cn.lower() for k in ("title", "subject", "name", "label", "topic")) else 1,
+                cn,
+            )
+        )
+        for cn in cue_cols:
+            v = str(row.get(cn) or "").strip()
+            if len(v) >= 3 and target_val.lower() not in v.lower():
+                cnt = sum(1 for r0 in tbl.seed_rows if str(r0.get(cn) or "").strip().lower() == v.lower())
+                if cnt == 1:
+                    return cn, row[cn], True
+        for cn in cue_cols:
+            v = str(row.get(cn) or "").strip()
+            if v and target_val.lower() not in v.lower():
+                return cn, row[cn], False
+        return tbl.primary_key, row[tbl.primary_key], True
+
+    raw_links: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    seen_keys: set[tuple[str, str, str, str, str]] = set()
+    for hub_prio, h_app, h_tbl, h_read, p_col in hubs:
+        for tgt_prio, t_app, t_tbl, t_read in targets:
+            if h_app.name == t_app.name:
+                continue
+            sm = next((s for s in t_app.state_machines if s.table == t_tbl.name), None)
+            term_states = set(sm.terminal_states) if sm else set()
+            init_states = set(sm.initial_states) if sm else set()
+            t_cols = [t_tbl.primary_key]
+            for c in t_tbl.columns:
+                if (
+                    c.name != t_tbl.primary_key
+                    and c.col_type == "str"
+                    and c.name != (t_tbl.owner_column or "")
+                    and c.name not in t_tbl.prose_columns
+                    and not c.foreign_key
+                ):
+                    vals = [str(r.get(c.name) or "").strip() for r in t_tbl.seed_rows]
+                    if vals and len(set(vals)) == len(vals) and all(len(v) >= 4 for v in vals):
+                        t_cols.append(c.name)
+            t_rows_ord = sorted(
+                t_tbl.seed_rows,
+                key=lambda r: (
+                    0 if (sm and r.get(sm.status_column) in init_states) else (1 if (not sm or r.get(sm.status_column) not in term_states) else 2),
+                    str(r.get(t_tbl.primary_key, "")),
+                ),
+            )
+            for row_a in h_tbl.seed_rows:
+                body = str(row_a.get(p_col) or "").strip()
+                if not body:
+                    continue
+                for t_col in t_cols:
+                    target_stems = _target_anchor_stems(t_tbl.name, t_col, t_app.name)
+                    for row_b in t_rows_ord:
+                        val_raw = row_b.get(t_col)
+                        val = str(val_raw or "").strip()
+                        if not val or (not isinstance(val_raw, int) and len(val) < 2):
+                            continue
+                        pat = _synthesize_pattern(body, val, target_stems)
+                        if not pat:
+                            continue
+                        cue_col, cue_val, cue_unique = _pick_hub_cue(h_tbl, row_a, p_col, val)
+                        dedup_k = (h_app.name, h_tbl.name, t_app.name, t_tbl.name, val)
+                        if dedup_k in seen_keys:
+                            continue
+                        seen_keys.add(dedup_k)
+                        non_term = 0 if (not sm or row_b.get(sm.status_column) not in term_states) else 1
+                        score = (tgt_prio, hub_prio, non_term, 0 if cue_unique else 1, h_app.name, t_app.name, val)
+                        raw_links.append((
+                            score,
+                            {
+                                "hub_app": h_app.name,
+                                "hub_table": h_tbl.name,
+                                "hub_read_ep": h_read,
+                                "prose_column": p_col,
+                                "hub_cue_col": cue_col,
+                                "hub_cue_value": cue_val,
+                                "target_app": t_app.name,
+                                "target_table": t_tbl.name,
+                                "target_read_ep": t_read,
+                                "target_col": t_col,
+                                "extract_pattern": pat,
+                                "sample_extracted": val,
+                            },
+                        ))
+                        break
+
+    raw_links.sort(key=lambda item: item[0])
+    return [entry for _, entry in raw_links[:max_links]]
+
+
+def has_hub_prose_capability(world_ir: WorldIR, *, exclude_apps: Sequence[str] = ()) -> bool:
+    """Return True when ``world_ir`` contains at least one verified cross-app hub prose link."""
+    return bool(discover_hub_prose_links(world_ir, exclude_apps=exclude_apps, max_links=1))
 
 
 _GENERIC_JOIN_EXCLUDE = frozenset({"status", "state", "priority", "active", "enabled", "deleted", "created_at", "updated_at", "notes", "note", "body", "description"})
@@ -892,11 +1507,13 @@ def _summarize_world(
             "endpoints": [{"name": e.name, "kind": e.kind, "table": e.table, "writable_fields": list(e.writable_fields), "required_fields": list(e.required_fields), "membership_spec": e.membership_spec.model_dump() if e.membership_spec else None, "blob_spec": e.blob_spec.model_dump() if e.blob_spec else None} for e in app.endpoints],
             "tables": [{"name": t.name, "primary_key": t.primary_key, "columns": [{"name": c.name, "col_type": c.col_type, "enum_values": list(c.enum_values), "foreign_key": c.foreign_key} for c in t.columns], "prose_columns": list(t.prose_columns), "prose_embedded_fields": list(t.prose_embedded_fields), "sample_rows": list(t.seed_rows[:2]) + list(t.seed_rows[ps : ps + 3])} for t in app.tables],
         })
+    hub_links = discover_hub_prose_links(world_ir, exclude_apps=exclude_apps)
     out: dict[str, Any] = {
         "world_id": world_ir.world_id,
         "world_now": world_ir.world_now,
         "apps": apps_out,
         "cross_app_links": discover_cross_app_links(world_ir, exclude_apps=exclude_apps),
+        **({"hub_prose_links": hub_links} if hub_links else {}),
     }
     if include_supervisor_preview:
         out["supervisor_preview"] = {
@@ -980,6 +1597,7 @@ def generate_task_plan(
     preferred_action_kind: str | None = None,
     include_supervisor_lookup: bool = False,
     app_topology: AppTopology | None = None,
+    discovery_mode: DiscoveryMode = "direct_named",
 ) -> BaseCompiledTask:
     """Generate and compile a verified ``BaseCompiledTask`` via ``ChatClient`` with repair retries."""
     summary = _summarize_world(
@@ -987,6 +1605,8 @@ def generate_task_plan(
         exclude_apps=exclude_apps,
         include_supervisor_preview=include_supervisor_lookup,
     )
+    if discovery_mode == "hub_note_message" and not summary.get("hub_prose_links"):
+        raise WorkflowCompileError("hub_note_message requested but world has zero verified cross-app hub_prose_links.")
     last_err = ""
     sup_details: dict[str, Any] | None = None
     if include_supervisor_lookup:
@@ -1002,6 +1622,7 @@ def generate_task_plan(
             "plan_id": f"{archetype[:2].lower()}_{complexity_tier}_{seed}_{attempt}",
             "archetype": archetype,
             "complexity_tier": complexity_tier,
+            "discovery_mode": discovery_mode,
         }
         if app_topology is not None:
             payload["app_topology"] = app_topology
@@ -1014,14 +1635,21 @@ def generate_task_plan(
         call_sys = _PLAN_SYSTEM_PROMPT
         if last_err:
             link_hint = ""
-            if summary.get("cross_app_links"):
+            if discovery_mode == "hub_note_message" and summary.get("hub_prose_links"):
+                link_hint = f" Verified hub_prose_links: {json.dumps(summary['hub_prose_links'][:3], ensure_ascii=False)}."
+            elif summary.get("cross_app_links"):
                 link_hint = f" Verified cross_app_links: {json.dumps(summary['cross_app_links'][:4], ensure_ascii=False)}."
+            ind_hint = (
+                " For indirect discovery, NEVER filter target tables by primary key and NEVER reveal downstream target IDs/labels in summary_goal."
+                if discovery_mode != "direct_named"
+                else ""
+            )
             call_sys = (
                 f"{_PLAN_SYSTEM_PROMPT}\n\n"
                 "[RETRY CORRECTION]\n"
                 f"Your previous TaskPlanIR failed compilation with: {last_err}\n"
                 f"Fix the failing step/filter/mutation/topology directly (avoid no-op writes, ensure non-empty filter results, "
-                f"use valid endpoint/column names, and satisfy app_topology={app_topology!r}).{link_hint} "
+                f"use valid endpoint/column names, satisfy app_topology={app_topology!r}, and obey discovery_mode={discovery_mode!r}).{ind_hint}{link_hint} "
                 "Output one valid TaskPlanIR JSON object."
             )
         raw, _ = client.complete_json(
@@ -1032,6 +1660,7 @@ def generate_task_plan(
                 "world_id": world_ir.world_id,
                 "archetype": archetype,
                 "app_topology": app_topology,
+                "discovery_mode": discovery_mode,
                 "attempt": attempt + 1,
                 "preferred_action_kind": preferred_action_kind,
             },
@@ -1046,8 +1675,13 @@ def generate_task_plan(
                             p_dict.setdefault(extra_k, st.pop(extra_k))
                         st["params"] = p_dict
             plan_obj = TaskPlanIR.model_validate(raw)
+            updates: dict[str, Any] = {}
             if app_topology is not None and plan_obj.app_topology != app_topology:
-                plan_obj = plan_obj.model_copy(update={"app_topology": app_topology})
+                updates["app_topology"] = app_topology
+            if plan_obj.discovery_mode != discovery_mode:
+                updates["discovery_mode"] = discovery_mode
+            if updates:
+                plan_obj = plan_obj.model_copy(update=updates)
             compiled = compile_task_plan(world_ir, plan_obj)
             if sup_details is not None:
                 oracle_str = "\n".join(compiled.oracle_code_turns)
