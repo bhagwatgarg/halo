@@ -19,8 +19,16 @@ from projects.appworld_ul.compiler.schema_helpers import contains_purpose_leak
 DEFAULT_PERSONA_CONFIG_PATH = Path(__file__).resolve().parents[1] / "configs" / "persona_levers.yaml"
 _ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?$")
 _SAFE_BLOCK_RE = re.compile(r"(?:\btest\d*\b|\bplaceholder\b|\blorem\b|\bipsum\b)", re.IGNORECASE)
-_PERSONAL_OCCS = ("independent illustrator", "elementary music teacher", "freelance photographer", "graduate student", "community baker", "physical therapist", "architectural drafter", "botanical gardener")
+_PERSONAL_OCCS = (
+    "software engineer", "registered nurse", "coffee shop barista", "high school teacher",
+    "product designer", "stay-at-home parent", "freelance chef", "independent illustrator",
+    "elementary music teacher", "freelance photographer", "graduate student", "community baker",
+    "physical therapist", "architectural drafter", "botanical gardener",
+)
 _WORK_OCCS = ("operations coordinator", "finance analyst", "facilities manager", "dispatch lead", "procurement specialist", "clinical compliance officer", "inventory supervisor", "customer operations manager")
+_PERSONAL_DOMAIN_CATS = frozenset({"consumer_everyday", "personal_finance_hobbies", "hospitality_travel", "creative_media"})
+_WORK_DOMAIN_CATS = frozenset({"ops_enterprise", "ops_logistics"})
+_DEFAULT_WRITING_NOISE: dict[str, float] = {"clean": 0.45, "lowercase_casual": 0.22, "typos_abbrev": 0.18, "rambling_voice": 0.15}
 
 
 def to_ascii_text(text: str) -> str:
@@ -115,6 +123,8 @@ class PersonaProfile:
     scrutiny: str
     patience_and_tone: str
     date_ref_style: str
+    writing_noise: str = "clean"
+    domain_category: str = ""
 
     def owner_profile_dict(self) -> dict[str, str]:
         return {"name": self.name, "email": self.email, "handle": self.handle, "role": self.occupation, "timezone": self.region.timezone}
@@ -139,12 +149,21 @@ class PersonaProfile:
             "owner_name": self.name, "preset": self.preset, "disclosure": self.disclosure,
             "memory_reliability": self.memory_reliability, "scrutiny": self.scrutiny,
             "patience_and_tone": self.patience_and_tone, "date_ref_style": self.date_ref_style,
-            "setting_kind": self.setting_kind, "occupation": self.occupation, "region": self.region.code,
+            "writing_noise": self.writing_noise, "setting_kind": self.setting_kind,
+            **({"domain_category": self.domain_category} if self.domain_category else {}),
+            "occupation": self.occupation, "region": self.region.code,
             "city": self.city, "currency": self.region.currency, "date_style": self.region.date_style,
             "world_now": self.world_now, "backstory": story,
         }
 
-    def with_task_levers(self, seed: int, *, config_path: str | Path | None = None) -> PersonaProfile:
+    def with_task_levers(
+        self,
+        seed: int,
+        *,
+        task_category: str | None = None,
+        has_non_confirm_k: bool = False,
+        config_path: str | Path | None = None,
+    ) -> PersonaProfile:
         """Return a copy keeping owner/region/city/occupation fixed while sampling fresh per-task behavioral levers."""
         cfg = load_persona_config(config_path)
         rng = random.Random(abs(seed) * 4099 + sum(ord(c) for c in self.name))
@@ -156,11 +175,19 @@ class PersonaProfile:
         else:
             disc, mem, scrut, pat = (str(_weighted_pick(rng, levers[k])) for k in ("disclosure", "memory_reliability", "scrutiny", "patience_and_tone"))
             pname = "custom_sampled"
+        if has_non_confirm_k:
+            disc = str(_weighted_pick(rng, {"drip_half_info": 0.40, "direct": 0.35, "over_explainer": 0.25}))
+        elif disc == "drip_half_info":
+            disc = "direct" if rng.random() < 0.65 else "over_explainer"
+        noise = str(_weighted_pick(rng, levers.get("writing_noise") or _DEFAULT_WRITING_NOISE))
+        if task_category == "compositional" and noise == "rambling_voice" and pat == "impatient_pushback":
+            noise = "clean" if rng.random() < 0.5 else "lowercase_casual"
         date_ref = str(_weighted_pick(rng, cfg.get("date_ref_style", {"exact_date": 0.5, "relative_human": 0.5})))
         return PersonaProfile(
             name=self.name, email=self.email, handle=self.handle, occupation=self.occupation,
             setting_kind=self.setting_kind, region=self.region, city=self.city, world_now=self.world_now,
-            preset=pname, disclosure=disc, memory_reliability=mem, scrutiny=scrut, patience_and_tone=pat, date_ref_style=date_ref,
+            preset=pname, disclosure=disc, memory_reliability=mem, scrutiny=scrut,
+            patience_and_tone=pat, date_ref_style=date_ref, writing_noise=noise, domain_category=self.domain_category,
         )
 
 
@@ -192,7 +219,14 @@ def fake_email(full_name: str, domain: str) -> str:
     return f"{'.'.join(parts[:2]) if parts else 'user'}@{domain}"
 
 
-def sample_persona(seed: int, domain_hint: str = "", *, preset: str | None = None, config_path: str | Path | None = None) -> PersonaProfile:
+def sample_persona(
+    seed: int,
+    domain_hint: str = "",
+    *,
+    preset: str | None = None,
+    domain_category: str | None = None,
+    config_path: str | Path | None = None,
+) -> PersonaProfile:
     cfg = load_persona_config(config_path)
     p_seed = abs(seed) * 7919 + sum(ord(c) for c in domain_hint)
     rng = random.Random(p_seed)
@@ -208,8 +242,14 @@ def sample_persona(seed: int, domain_hint: str = "", *, preset: str | None = Non
         disc, mem, scrut, pat = (str(_weighted_pick(rng, levers[k])) for k in ("disclosure", "memory_reliability", "scrutiny", "patience_and_tone"))
         skind, pname = str(_weighted_pick(rng, cfg["setting_mix"])), "custom_sampled"
 
+    if domain_category in _PERSONAL_DOMAIN_CATS:
+        skind = "personal"
+    elif domain_category in _WORK_DOMAIN_CATS:
+        skind = "work"
+    noise = str(_weighted_pick(rng, levers.get("writing_noise") or _DEFAULT_WRITING_NOISE))
     date_ref = str(_weighted_pick(rng, cfg.get("date_ref_style", {"exact_date": 0.5, "relative_human": 0.5})))
-    occ = (_PERSONAL_OCCS if skind == "personal" else _WORK_OCCS)[rng.randrange(8)]
+    occs = _PERSONAL_OCCS if skind == "personal" else _WORK_OCCS
+    occ = occs[rng.randrange(len(occs))]
     if region.fallback_cities:
         city = region.fallback_cities[rng.randrange(len(region.fallback_cities))]
     else:
@@ -221,7 +261,30 @@ def sample_persona(seed: int, domain_hint: str = "", *, preset: str | None = Non
     handle = to_ascii_slug(f"{parts[0][0]}{parts[-1]}") or "operator"
     email = fake_email(name, "mail-example.org" if skind == "personal" else edom)
     world_now = (datetime(2024, 3, 1, 8, 0, tzinfo=timezone(timedelta(hours=region.tz_offset_hours))) + timedelta(days=rng.randint(1, 820), minutes=rng.randint(0, 350))).isoformat()
-    return PersonaProfile(name=name, email=email, handle=handle, occupation=occ, setting_kind=skind, region=region, city=city, world_now=world_now, preset=pname, disclosure=disc, memory_reliability=mem, scrutiny=scrut, patience_and_tone=pat, date_ref_style=date_ref)
+    return PersonaProfile(name=name, email=email, handle=handle, occupation=occ, setting_kind=skind, region=region, city=city, world_now=world_now, preset=pname, disclosure=disc, memory_reliability=mem, scrutiny=scrut, patience_and_tone=pat, date_ref_style=date_ref, writing_noise=noise, domain_category=str(domain_category or ""))
+
+
+def sample_domain_entry(domains: list[dict[str, Any]], seed: int, *, config_path: str | Path | None = None) -> dict[str, Any]:
+    """Sample a domain entry weighted by ``datagen.domain_category_weights``."""
+    weights = load_persona_config(config_path).get("datagen", {}).get("domain_category_weights") or {}
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for d in domains:
+        by_cat.setdefault(str(d.get("category") or "other"), []).append(d)
+    active = {c: float(w) for c, w in weights.items() if c in by_cat and float(w) > 0}
+    rng = random.Random(abs(seed) * 211 + 37)
+    if not active:
+        return domains[rng.randrange(len(domains))]
+    cat = str(_weighted_pick(rng, active))
+    pool = by_cat[cat]
+    return pool[rng.randrange(len(pool))]
+
+
+def sample_target_category(seed: int, *, readonly: bool = False, config_path: str | Path | None = None) -> str:
+    """Sample a target task category from ``datagen.category_quotas`` (restricting read-only W8 safely)."""
+    quotas = dict(load_persona_config(config_path).get("datagen", {}).get("category_quotas") or {"underspecified": 0.25, "infeasible": 0.20, "confirmation": 0.15, "compositional": 0.25, "normal": 0.15})
+    if readonly:
+        quotas = {k: v for k, v in quotas.items() if k in ("normal", "underspecified", "infeasible")}
+    return str(_weighted_pick(random.Random(abs(seed) * 223 + 41), quotas))
 
 
 def sample_native_app_count(seed: int, *, config_path: str | Path | None = None) -> int:

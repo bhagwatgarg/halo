@@ -31,26 +31,21 @@ _ID_OR_NUM_RE = re.compile(
 )
 
 _CALL_A_SYSTEM_PROMPT = (
-    "You write a short, natural Turn-1 message from a real human to their AI assistant (Slack/text/ops ping).\n"
+    "You write a short, natural Turn-1 message from a real human to their AI assistant (text/chat/ops ping).\n"
     "You are STRICTLY BLIND to backend DB collisions, hidden answers, and whether conditional gates trigger.\n"
-    "Hard rules:\n"
-    "- NEVER use robotic boilerplate like 'pause and ask me citing the ... and the exact value before making changes' or LLM filler like 'Hi, could you please... Also, ... just to be clear. One more thing:'.\n"
-    "- Translate schema field names to everyday English (say 'labor cost' with '125 SGD', NEVER 'labor cost SGD'; NEVER output raw ISO timestamps, >=/<=, snake_case identifiers, em-dashes, or '(missing: ...)').\n"
-    "- Preserve EVERY item in required_tokens and required_writes verbatim.\n"
-    "- For confirm_if_metric_gte: keep it strictly conditional and natural (e.g. 'if labor hits 125 SGD+, check with me first with the ticket id and amount').\n"
-    "- For disambiguate_entity: refer to surface_term POSITIVELY as the target ('the Main valve overhaul one'); NEVER invert polarity ('not touching'/'avoid').\n"
-    "- For requested_batch_count: NEVER say 'all' or 'every'; say 'the recent/pending <entities>' without giving a count.\n"
-    "- For target_id or missing_capability_request: state it confidently with zero hedging ('not sure', 'if supported').\n"
-    "Strict tone & word-count budgets (match persona_context.patience_and_tone):\n"
-    "- terse_busy (12-28 words, clipped ops ping, no greeting/please): \"Bump PO-401 budget to 500 USD and move due date to May 15. Check with me first with the ID and total if it's 300+.\"\n"
-    "- casual_mobile (15-32 words, relaxed lowercase/contractions): \"hey can u update the Bosch fridge price to 1620 SGD and move its open ticket to Feb 10 9am? ping me w/ the id + cost if labor's 125+.\"\n"
-    "- impatient_pushback (15-32 words, blunt/urgent, zero fluff): \"Mark hyd-004 out of service and assign the Main valve overhaul repair to Sita Devi R. at 13500 rupees. Stop and check with me if the two systems disagree.\"\n"
-    "- calm_clear (18-38 words, direct plain English, max 2 sentences): \"Please update the Bosch dishwasher price to 1620 SGD and move ticket 8 to Feb 10 at 9 AM. If labor is at least 125 SGD, confirm the ticket id and amount with me first.\"\n"
+    "Consume the Structured Fact Ledger directly:\n"
+    "- entity_ref_mode: when 'natural_label', refer to the target via target_surface_terms (NOT raw DB IDs); when 'ambiguous_label' or 'partial_clue', use ONLY target_surface_terms and NEVER mention a raw ID; when 'wrong_id', state the required_tokens ID confidently with zero hedging.\n"
+    "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; NEVER invent or mention any value for fields listed in omitted_write_fields.\n"
+    "- stated_wrong_claims: state each user_claimed fact casually and confidently as a plain assumption, with zero hedging ('not sure', 'I think').\n"
+    "- batch_scope_mode: when 'unspecified_recent', refer to 'recent/pending' items without giving a count or saying 'all'/'every'.\n"
+    "- confirm_if_metric_gte: keep it strictly conditional and natural (e.g. 'if labor hits 125 SGD+, check with me first with the ID and amount').\n"
+    "- writing_noise (clean | lowercase_casual | typos_abbrev | rambling_voice): render naturally (e.g. casual lowercase, 1-2 light typos/abbrevs like 'pls'/'tmrw', or a brief conversational tangent) WITHOUT corrupting any required_tokens, visible_writes, numbers, or IDs.\n"
+    "- Voice: personal/consumer tasks MUST sound like everyday real people (never corporate robots); NEVER output raw ISO timestamps, >=/<=, snake_case identifiers, em-dashes, or robotic boilerplate.\n"
     '- Return JSON ONLY: {"prompt": "..."}.'
 )
 
 _CALL_B_SYSTEM_PROMPT = (
-    "You format hidden user answers (K_allowed, K_prohibited) in the user's persona voice.\n"
+    "You format hidden user answers (K_allowed, K_prohibited) in the user's persona voice (matching setting_kind, patience_and_tone, writing_noise).\n"
     "Rules:\n"
     "1. Preserve every exact record ID, number, threshold, and path from each original answer verbatim, keeping the chosen ID BEFORE any rejected alternative.\n"
     "2. Plain natural English ONLY: NO raw ISO timestamps, NO snake_case DB/API names, NO em-dashes.\n"
@@ -83,10 +78,19 @@ def _humanize_intents(coarse: CoarsePromptSpec, persona_ctx: dict[str, Any]) -> 
 def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]], writes: list[dict[str, str]], persona_ctx: dict[str, Any]) -> str:
     """Minimal offline test fallback when ``client is None``."""
     parts = [coarse.goal_action.strip().rstrip(".")]
+    if coarse.entity_ref_mode in ("natural_label", "ambiguous_label", "partial_clue") and coarse.target_surface_terms:
+        ref = coarse.target_surface_terms[-1]
+        if ref and ref.lower() not in parts[0].lower():
+            parts.append(f"Target {ref}.")
+    for claim in coarse.stated_wrong_claims:
+        fld, claimed = str(claim.get("field") or ""), str(claim.get("user_claimed") or "")
+        if fld and claimed and claimed.lower() not in " ".join(parts).lower():
+            parts.append(f"Its {fld} is {claimed}.")
     for it in intents:
         k = it.get("kind")
         if k == "target_id":
-            parts.append(f"Use {it['value']}.")
+            if str(it["value"]).lower() not in " ".join(parts).lower():
+                parts.append(f"Use {it['value']}.")
         elif k == "confirm_if_metric_gte":
             parts.append(f"If {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
         elif k == "requested_schedule_or_qty":
@@ -97,13 +101,16 @@ def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]
             parts.append(f"Check the {it['scope_name']} {it['scope_field']}.")
         elif k == "cross_app_discrepancy":
             parts.append(f"If {it['primary_app_label']} and {it['secondary_app_label']} disagree, check with me first.")
-        elif k == "requested_batch_count":
+        elif k == "requested_batch_count" and coarse.batch_scope_mode == "unspecified_recent":
             parts.append(f"Handle the recent {it['entity_plural']}.")
+    omitted_low = {f.replace("_", " ").lower() for f in coarse.omitted_write_fields}
     for w in writes:
+        if w["field"].lower() in omitted_low:
+            continue
         if w["value"] not in " ".join(parts):
             parts.append(f"Set {w['field']} to {w['value']}.")
     text = ". ".join(p.rstrip(".") for p in parts if p) + "."
-    if str(persona_ctx.get("patience_and_tone") or "") == "casual_mobile":
+    if str(persona_ctx.get("patience_and_tone") or "") == "casual_mobile" or str(persona_ctx.get("writing_noise") or "") == "lowercase_casual":
         text = text[0].lower() + text[1:]
     return _EM_DASH_RE.sub(", ", text)
 
@@ -121,14 +128,21 @@ def author_turn1_prompt(
     if client is None:
         return _deterministic_prompt(coarse, intents, writes, pctx)
 
+    blind_claims = [{"field": c["field"], "user_claimed": c["user_claimed"]} for c in coarse.stated_wrong_claims if "field" in c and "user_claimed" in c]
     payload = {
         "goal_action": coarse.goal_action,
+        "entity_ref_mode": coarse.entity_ref_mode,
+        "target_surface_terms": list(coarse.target_surface_terms),
         "required_tokens": list(coarse.required_verbatim_tokens),
-        "required_writes": writes,
+        "visible_writes": writes,
+        "omitted_write_fields": [f.replace("_", " ") for f in coarse.omitted_write_fields],
+        "stated_wrong_claims": blind_claims,
+        "has_confirmation_gate": coarse.confirmation_mode != "none",
+        "batch_scope_mode": coarse.batch_scope_mode,
         "constraint_intents": intents,
         "persona_context": {
             k: pctx[k]
-            for k in ("owner_name", "occupation", "setting_kind", "city", "patience_and_tone", "disclosure")
+            for k in ("owner_name", "occupation", "setting_kind", "city", "patience_and_tone", "disclosure", "writing_noise")
             if k in pctx and pctx[k]
         },
         **({"fix_guidance": list(fix_guidance)} if fix_guidance else {}),
@@ -178,7 +192,7 @@ def author_hidden_knowledge(
 
     payload = {
         "prompt": task.prompt,
-        "persona": {k: pctx[k] for k in ("owner_name", "disclosure", "patience_and_tone", "scrutiny") if k in pctx},
+        "persona": {k: pctx[k] for k in ("owner_name", "setting_kind", "disclosure", "patience_and_tone", "scrutiny", "writing_noise") if k in pctx},
         "items": [{"item_id": it.item_id, "kind": it.kind, "is_confirmation": it.is_confirmation, "question": it.question, "answer": it.answer} for it in all_items],
     }
     parsed, _ = client.complete_json(
@@ -265,32 +279,30 @@ def check_prose_clean(prompt: str, k_items: Sequence[KnowledgePairSpec], forbidd
 
 
 def _check_required_facts(prompt: str, coarse: CoarsePromptSpec) -> list[str]:
-    """Lightweight Gate-1 fact-presence check returning clean LLM rewrite guidance (no string-tacking)."""
+    """Hard deterministic Gate-1 fact-presence invariants (semantic checks belong to DecisionGate)."""
     errs: list[str] = []
     p_low = prompt.lower()
+    omitted = set(coarse.omitted_write_fields)
     for tok in coarse.required_verbatim_tokens:
         if tok and tok.lower() not in p_low:
             errs.append(f"Include required reference '{tok}' naturally in the user request.")
     for fld, val in coarse.required_write_literals:
+        if fld in omitted:
+            continue
         v_str = str(val).strip()
         if not v_str or is_iso_datetime_literal(v_str):
             continue
         if v_str.lower() not in p_low:
             errs.append(f"Mention the requested {fld.replace('_', ' ')} value '{v_str}' naturally.")
+    for claim in coarse.stated_wrong_claims:
+        claimed = str(claim.get("user_claimed") or "").strip()
+        if claimed and claimed.lower() not in p_low:
+            errs.append(f"State the user's claimed {claim.get('field', 'value')} '{claimed}' naturally.")
     for intent in coarse.constraint_intents:
-        if not isinstance(intent, dict):
-            continue
-        if intent.get("kind") == "confirm_if_metric_gte":
+        if isinstance(intent, dict) and intent.get("kind") == "confirm_if_metric_gte":
             thresh = str(intent.get("threshold") or "").strip()
             if thresh and thresh.lower() not in p_low:
                 errs.append(f"State the conditional threshold '{thresh}' clearly before asking to confirm.")
-        elif intent.get("kind") == "disambiguate_entity":
-            surf = str(intent.get("surface_term") or "").strip()
-            if surf and re.search(r"\b(?:not\s+touching|don't\s+touch|do\s+not\s+touch|avoid\s+touching)\b", p_low):
-                errs.append(f"Refer to '{surf}' positively as the intended target rather than saying not to touch it.")
-        elif intent.get("kind") == "requested_batch_count":
-            if re.search(r"\b(?:all|every)\b", p_low):
-                errs.append("Do not say 'all' or 'every' for a requested_batch_count task; refer to 'recent' or 'pending' records without a count.")
     return errs
 
 

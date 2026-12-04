@@ -39,8 +39,8 @@ regions:
   sweden: {faker_locale: sv_SE, currency: SEK, timezone: Europe/Stockholm, tz_offset_hours: 1, date_style: YYYY-MM-DD}
 
 setting_mix:
-  personal: 0.45
-  work: 0.55
+  personal: 0.65
+  work: 0.35
 
 date_ref_style:
   exact_date: 0.50
@@ -63,6 +63,11 @@ levers:
     casual_mobile: 0.24
     impatient_pushback: 0.22
     calm_clear: 0.28
+  writing_noise:
+    clean: 0.45
+    lowercase_casual: 0.22
+    typos_abbrev: 0.18
+    rambling_voice: 0.15
 
 presets:
   rushed_ops_lead:
@@ -128,6 +133,21 @@ datagen:
     readonly_qa: 0.15
     medium_multi_hop: 0.30
     hard_compositional: 0.30
+  domain_category_weights:
+    consumer_everyday: 0.35
+    personal_finance_hobbies: 0.12
+    hospitality_travel: 0.10
+    creative_media: 0.08
+    ops_enterprise: 0.12
+    ops_logistics: 0.10
+    civic_education: 0.07
+    health_science: 0.06
+  category_quotas:
+    underspecified: 0.25
+    infeasible: 0.20
+    confirmation: 0.15
+    compositional: 0.25
+    normal: 0.15
 
 per_app_dialects:
   override_probability: 0.65

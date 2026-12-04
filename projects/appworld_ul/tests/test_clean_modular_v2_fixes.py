@@ -494,19 +494,27 @@ def test_pass2_bug4_f2_never_emits_pending_triage() -> None:
 
 
 def test_pass2_bug5_u1_inverted_polarity_rejected() -> None:
-    """Bug 5: _check_required_facts flags inverted U1 disambiguate_entity polarity ('not touching ...')."""
+    """Hard deterministic Gate-1 fact-presence invariants (semantic polarity moved to DecisionGate in Pass 4B)."""
     coarse = CoarsePromptSpec(
         task_id="t_u1",
         world_id="w1",
         archetype="W1_multi_hop_join_mutate",
         owner_name="Maya Lin",
-        goal_action="Approve invoice INV-100.",
-        constraint_intents=({"kind": "disambiguate_entity", "surface_term": "pending invoice"},),
+        goal_action="Approve invoice.",
+        required_verbatim_tokens=("INV-100",),
+        required_write_literals=(("budget", "500"), ("note", "hidden_note")),
+        omitted_write_fields=("note",),
+        stated_wrong_claims=({"field": "amount", "user_claimed": "90", "actual_db": "120"},),
+        constraint_intents=({"kind": "confirm_if_metric_gte", "metric": "total", "threshold": "200"},),
     )
-    errs_bad = _check_required_facts("Please approve the open invoice, not touching the pending invoice.", coarse)
-    assert any("positively" in e for e in errs_bad)
-    errs_ok = _check_required_facts("Please approve the pending invoice.", coarse)
-    assert not any("positively" in e for e in errs_ok)
+    errs_bad = _check_required_facts("Please approve the open invoice.", coarse)
+    assert any("INV-100" in e for e in errs_bad)
+    assert any("500" in e for e in errs_bad)
+    assert any("90" in e for e in errs_bad)
+    assert any("200" in e for e in errs_bad)
+    assert not any("hidden_note" in e for e in errs_bad)
+    errs_ok = _check_required_facts("Approve INV-100 (currently 90), set budget to 500, confirm if total >= 200.", coarse)
+    assert errs_ok == []
 
 
 def test_pass3_rc1_u1_u2_pk_leak_and_gate1_rejection() -> None:
@@ -585,9 +593,9 @@ def test_pass3_rc3_cascade_strips_all_and_gate1_rejects_all() -> None:
         ],
     )
     casc = apply_perturbations(compile_task_plan(w, plan), ("CASCADE_user_mistake",), seed=11)
+    assert casc.coarse_prompt.batch_scope_mode == "unspecified_recent"
     assert "all" not in casc.coarse_prompt.goal_action.lower().split()
-    errs = _check_required_facts("Cancel all open purchase orders.", casc.coarse_prompt)
-    assert any("requested_batch_count" in e for e in errs)
+    assert casc.category == "compositional"
 
 
 def test_pass3_rc4_rc5_personas_and_api_docs_no_dup_pk() -> None:

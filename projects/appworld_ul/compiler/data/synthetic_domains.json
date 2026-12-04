@@ -899,6 +899,66 @@
       "domain_id": "event_staging_truss_trucking",
       "domain_hint": "concert_staging_truss_and_generator_fleet (rigging cases, truck packs, loadin times)",
       "category": "ops_logistics"
+    },
+    {
+      "domain_id": "online_clothing_orders_returns",
+      "domain_hint": "online_clothing_orders_and_returns (apparel orders, size exchanges, courier dropoffs)",
+      "category": "consumer_everyday"
+    },
+    {
+      "domain_id": "roommate_bill_splitting_wallet",
+      "domain_hint": "roommate_shared_expenses_and_wallet (shared rent tabs, utility splits, household reimbursements)",
+      "category": "personal_finance_hobbies"
+    },
+    {
+      "domain_id": "personal_inbox_notes_reminders",
+      "domain_hint": "personal_mail_notes_and_reminders (inbox threads, quick memos, daily errands)",
+      "category": "consumer_everyday"
+    },
+    {
+      "domain_id": "music_playlists_podcast_queue",
+      "domain_hint": "music_playlists_and_podcast_listening_queue (curated mixes, saved episodes, listening history)",
+      "category": "creative_media"
+    },
+    {
+      "domain_id": "grocery_delivery_pantry_cart",
+      "domain_hint": "grocery_delivery_and_pantry_shopping_cart (weekly baskets, pantry staples, delivery slots)",
+      "category": "consumer_everyday"
+    },
+    {
+      "domain_id": "secondhand_marketplace_closet",
+      "domain_hint": "secondhand_marketplace_and_closet_listings (preowned items, buyer offers, shipping labels)",
+      "category": "consumer_everyday"
+    },
+    {
+      "domain_id": "weekend_trip_flights_expenses",
+      "domain_hint": "weekend_trip_flights_lodging_and_expenses (flight bookings, hotel stays, trip receipts)",
+      "category": "hospitality_travel"
+    },
+    {
+      "domain_id": "dining_takeout_group_orders",
+      "domain_hint": "dining_takeout_and_group_food_orders (restaurant menus, group carts, delivery tips)",
+      "category": "consumer_everyday"
+    },
+    {
+      "domain_id": "apartment_utilities_maintenance",
+      "domain_hint": "apartment_utilities_and_maintenance_requests (electric bills, repair tickets, landlord notices)",
+      "category": "consumer_everyday"
+    },
+    {
+      "domain_id": "gift_registry_wishlist_budget",
+      "domain_hint": "gift_registry_wishlist_and_holiday_budget (saved gifts, recipient lists, spending caps)",
+      "category": "consumer_everyday"
+    },
+    {
+      "domain_id": "commuter_transit_passes_receipts",
+      "domain_hint": "commuter_transit_passes_and_fare_receipts (rail cards, reload balances, trip receipts)",
+      "category": "consumer_everyday"
+    },
+    {
+      "domain_id": "friend_event_rsvp_carpool",
+      "domain_hint": "friend_gatherings_rsvp_and_carpool_rides (party invites, guest counts, ride shares)",
+      "category": "consumer_everyday"
     }
   ],
   "heldout": [

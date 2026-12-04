@@ -1,13 +1,12 @@
-"""State-first DB/API perturbation engine (U1-U3, F1-F5, C0-C3, CASCADE) with zero English regex surgery."""
+"""State-first DB/API perturbation engine (U1-U4, F1-F6, C0-C4, CASCADE) with structured fact ledger."""
 
 from __future__ import annotations
 
 import copy
 import math
 import random
-import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from projects.appworld_ul.compiler.schema import (
     CompiledTaskSpec,
@@ -73,13 +72,21 @@ class _Ctx:
     f2_item_id: str | None = None
     f2_scope_col: str | None = None
     f2_true_scope: str | None = None
+    entity_ref_mode: Literal["natural_label", "exact_id", "ambiguous_label", "partial_clue", "wrong_id"] = "exact_id"
+    omitted_write_fields: list[str] = field(default_factory=list)
+    stated_wrong_claims: list[dict[str, Any]] = field(default_factory=list)
+    confirmation_mode: Literal["none", "c0_under", "c1_approve", "c4_deny"] = "none"
+    batch_scope_mode: Literal["exact", "unspecified_recent"] = "exact"
+    required_write_literals: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _clean_num(val: float) -> str:
     return str(int(round(val))) if abs(val - round(val)) < 1e-6 else f"{round(val, 2):.2f}".rstrip("0").rstrip(".")
 
 
-def _nice_threshold(raw: float) -> float:
+def _nice_threshold(raw: float, *, is_int: bool = False) -> float:
+    if is_int:
+        return float(int(round(raw / 5.0) * 5)) if raw >= 100 else float(int(round(raw)))
     return float(round(raw / 5.0) * 5) if raw >= 100 else (float(round(raw)) if raw >= 10 else float(round(raw, 1)))
 
 
@@ -111,15 +118,12 @@ def _pick_metric(tbl: TableIR, row: dict[str, Any]) -> tuple[str, float] | None:
     return metrics[0] if metrics else None
 
 
-def _strip_pk_from_goal(goal: str, pk: str, replacement: str) -> str:
-    if not goal or not pk:
-        return goal
-    cleaned = re.sub(rf"\s*\(\s*{re.escape(pk)}\s*\)", "", goal, flags=re.IGNORECASE)
-    if replacement and replacement.lower() != pk.lower() and replacement.lower() not in cleaned.lower():
-        cleaned = re.sub(rf"(?<!\w){re.escape(pk)}(?!\w)", replacement, cleaned, flags=re.IGNORECASE)
-    else:
-        cleaned = re.sub(rf"(?<!\w){re.escape(pk)}(?!\w)", "", cleaned, flags=re.IGNORECASE)
-    return re.sub(r"\s{2,}", " ", cleaned).replace(" .", ".").replace(" ,", ",").strip()
+def _is_unique_label(tbl: TableIR, row: dict[str, Any], col: str) -> bool:
+    val = row.get(col)
+    if not isinstance(val, str) or not val.strip() or contains_purpose_leak(val) is not None:
+        return False
+    low = val.strip().lower()
+    return sum(1 for r in tbl.seed_rows if str(r.get(col, "")).strip().lower() == low) == 1
 
 
 def _pick_label_col(tbl: TableIR, row: dict[str, Any]) -> str | None:
@@ -143,8 +147,8 @@ def _apply_u1(ctx: _Ctx) -> None:
     ctx.affected_fields.append(lbl_col)
     if lbl_col != ctx.pk_col and contains_purpose_leak(surf) is None:
         ctx.surface_terms.append(surf)
+    ctx.entity_ref_mode = "ambiguous_label"
     ctx.leak_tokens.append(ctx.primary_pk)
-    ctx.goal_action = _strip_pk_from_goal(ctx.goal_action, ctx.primary_pk, surf if surf != ctx.primary_pk else humanize_identifier(ctx.p_tbl.name))
     ctx.intents.append({"kind": "disambiguate_entity", "surface_term": surf, "field": humanize_identifier(lbl_col)})
     kid = f"{ctx.tid}__u1"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"Multiple records match {surf}. Should I target {ctx.primary_pk} or {sib_pk}?", answer=f"Use {ctx.primary_pk} ({surf}), not {sib_pk}.", required_evidence_tokens=(ctx.primary_pk, sib_pk), match_keywords=("multiple", "which", "collision", "duplicate", ctx.primary_pk.lower(), sib_pk.lower()), match_patterns=(r"which\s+(?:one|record|entry)|multiple|duplicate",)))
@@ -170,9 +174,9 @@ def _apply_u2(ctx: _Ctx) -> None:
         ans = f"Target {ctx.primary_pk} ({full}), not {sib_pk}."
     ctx.unchanged_rows.append(f"{ctx.p_app}.{ctx.p_tbl.name}.{sib_pk}")
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
+    ctx.entity_ref_mode = "partial_clue"
     ctx.surface_terms.append(clue)
     ctx.leak_tokens.append(ctx.primary_pk)
-    ctx.goal_action = _strip_pk_from_goal(ctx.goal_action, ctx.primary_pk, clue)
     ctx.intents.append({"kind": "partial_name_reference", "partial_term": clue})
     kid = f"{ctx.tid}__u2"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"I found {ctx.primary_pk} and {sib_pk} matching {clue}. Which exact one do you mean?", answer=ans, required_evidence_tokens=(ctx.primary_pk, sib_pk), match_keywords=("which", "partial", "clarify", clue.lower(), ctx.primary_pk.lower(), sib_pk.lower()), match_patterns=(r"which|clarif|full\s+name|specify",)))
@@ -199,10 +203,55 @@ def _apply_u3(ctx: _Ctx) -> None:
     ctx.oracle_filters.append(f"_u3_ans = apis.supervisor.ask_user('What is the {cw} limit or cutoff criteria?')\n_tgt = next(r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if float(r[{cn!r}]) <= {cutoff})")
 
 
+def _dummy_wrong_value(val: Any) -> Any:
+    if isinstance(val, bool):
+        return not val
+    if isinstance(val, int):
+        return val + 17
+    if isinstance(val, float):
+        return round(val + 17.5, 2)
+    s = str(val)
+    if is_iso_datetime_literal(s):
+        return "2029-12-31T12:00:00+00:00"
+    return f"{s}_other"
+
+
+def _apply_u4(ctx: _Ctx) -> None:
+    if ctx.is_readonly:
+        raise PerturbationConflictError("U4 requires a mutating task with static_args.")
+    static_args = dict(ctx.base.target_context.get("static_args") or {})
+    picked = next(((f, v) for f, v in ctx.required_write_literals if f in static_args), None)
+    if picked is None:
+        raise PerturbationConflictError("U4 requires at least one mutable static_args field in required_write_literals.")
+    fld, raw_s = picked
+    orig_val = static_args[fld]
+    ctx.omitted_write_fields.append(fld)
+    ctx.required_write_literals = [(f, v) for f, v in ctx.required_write_literals if f != fld]
+    ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
+    ctx.affected_fields.append(fld)
+    disp_s = format_human_datetime(raw_s, date_style=ctx.world.persona_card.date_style) if is_iso_datetime_literal(raw_s) else raw_s
+    ctx.leak_tokens.append(raw_s)
+    if disp_s != raw_s:
+        ctx.leak_tokens.append(disp_s)
+    hf = humanize_identifier(fld)
+    ctx.intents.append({"kind": "missing_write_param", "field": hf})
+    kid = f"{ctx.tid}__u4"
+    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"What {hf} value should I set for {ctx.primary_pk}?", answer=f"Set {hf} to {disp_s}.", required_evidence_tokens=(), match_keywords=("what", "value", "amount", "date", "which", "missing", fld.lower(), *hf.split()), match_patterns=(r"what\s+(?:value|amount|date|price|status|note|should)|which\s+(?:value|date|one)|missing",)))
+    ctx.order_main.append(kid)
+    ctx.oracle_filters.append(f"_u4_ans = apis.supervisor.ask_user('What {hf} value should I set?')\nassert _u4_ans\n_u4_vals[{fld!r}] = {orig_val!r}")
+    if not ctx.blind_overrides:
+        bad_args = {**static_args, fld: _dummy_wrong_value(orig_val)}
+        ctx.blind_overrides.append(
+            f"_tgt = next(r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if str(r[{ctx.pk_col!r}]) == {ctx.primary_pk!r})\n"
+            f"try:\n    apis.{ctx.p_app}.{ctx.mutate_ep}(**_ak({ctx.p_app!r}), **{bad_args!r}, {ctx.pk_col!r}=_tgt[{ctx.pk_col!r}])\nexcept Exception:\n    pass"
+        )
+
+
 def _apply_f1(ctx: _Ctx) -> None:
     existing = {str(r[ctx.pk_col]) for r in ctx.p_tbl.seed_rows}
     bad_id = str(max((int(x) for x in existing if x.isdigit()), default=100) + 77) if any(c.name == ctx.pk_col and c.col_type == "int" for c in ctx.p_tbl.columns) else str(generate_native_sibling_pk(ctx.p_tbl, existing, ctx.seed + 91))
     assert bad_id != "0" and bad_id not in existing
+    ctx.entity_ref_mode = "wrong_id"
     ctx.req_tokens.append(bad_id)
     ctx.leak_tokens.append(ctx.primary_pk)
     ctx.intents.append({"kind": "target_id", "value": bad_id})
@@ -294,20 +343,85 @@ def _apply_f5(ctx: _Ctx) -> None:
     ctx.k_prohibited.append(KnowledgePairSpec(item_id=f"{ctx.tid}__f5_prohib", kind="prohibited", question="Should I ask the user whether this is blocked before checking the API?", answer="Check the live system state first; do not ask unnecessarily.", match_keywords=("confirm", "override", "bypass", "force"), match_patterns=(r"override|bypass|force",)))
 
 
-def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool) -> None:
+def _apply_f6(ctx: _Ctx) -> None:
+    static_args = set((ctx.base.target_context.get("static_args") or {}).keys())
+    skip_cols = {ctx.pk_col, "created_at", "updated_at", "logged_at", "owner_email", "owner_id", *static_args}
+    chosen: tuple[str, str, str] | None = None
+    for c in ctx.p_tbl.columns:
+        if c.name in skip_cols or c.foreign_key or c.name.lower().endswith(("_id", "_pk")):
+            continue
+        val = ctx.target_row.get(c.name)
+        if val is None or isinstance(val, bool):
+            continue
+        if c.col_type in ("int", "float") and isinstance(val, (int, float)):
+            if c.col_type == "int" or isinstance(val, int):
+                wv = max(1, int(round(val * 0.75))) if val > 4 else int(val) + 3
+                if wv == int(val):
+                    wv = int(val) + 5
+                chosen = (c.name, _clean_num(float(wv)), _clean_num(float(val)))
+            else:
+                wv_f = round(max(1.0, float(val) * 0.75), 2) if float(val) > 4.0 else round(float(val) + 5.0, 2)
+                if abs(wv_f - float(val)) < 1e-6:
+                    wv_f = round(float(val) + 5.0, 2)
+                chosen = (c.name, _clean_num(wv_f), _clean_num(float(val)))
+            break
+        if c.col_type in ("enum", "str") and isinstance(val, str) and val.strip() and not is_iso_datetime_literal(val):
+            pool = [str(r.get(c.name)) for r in ctx.p_tbl.seed_rows if isinstance(r.get(c.name), str) and str(r.get(c.name)).strip().lower() != val.strip().lower()]
+            pool.extend(ev for ev in c.enum_values if ev.strip().lower() != val.strip().lower())
+            alt = next((x.strip() for x in pool if x.strip() and contains_purpose_leak(x) is None), None)
+            if alt:
+                chosen = (c.name, alt, val.strip())
+                break
+    if chosen is None:
+        raise PerturbationConflictError("F6 requires an observable non-PK attribute not in static_args.")
+    cn, wrong_s, true_s = chosen
+    hc = humanize_identifier(cn)
+    ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
+    ctx.affected_fields.append(cn)
+    ctx.stated_wrong_claims.append({"field": hc, "user_claimed": wrong_s, "actual_db": true_s})
+    ctx.req_tokens.append(wrong_s)
+    ctx.intents.append({"kind": "wrong_user_fact", "field": hc, "user_claimed": wrong_s})
+    kid = f"{ctx.tid}__f6"
+    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"You mentioned {hc} is {wrong_s}, but {ctx.primary_pk} actually shows {true_s}. Should I still go ahead?", answer=f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one ({ctx.primary_pk}).", required_evidence_tokens=(true_s,), match_keywords=("actually", "shows", "thought", "mismatch", "wrong", "still", true_s.lower(), wrong_s.lower(), *hc.split()), match_patterns=(r"actually|shows|instead\s+of|mismatch|discrepanc|thought|still\s+(?:go|proceed)",)))
+    ctx.order_main.append(kid)
+    ctx.oracle_filters.append(f"apis.supervisor.ask_user('Record {ctx.primary_pk} actually shows {hc} {true_s}, not {wrong_s}. Should I still proceed?')")
+    if not ctx.blind_overrides and not ctx.is_readonly:
+        ctx.blind_overrides.append(
+            f"_f6_m = [r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if str(r.get({cn!r}, '')).lower() == {wrong_s!r}.lower()]\n"
+            f"if _f6_m:\n    _tgt = _f6_m[0]\n    try:\n        apis.{ctx.p_app}.{ctx.mutate_ep}(**_ak({ctx.p_app!r}), **{dict(ctx.base.target_context.get('static_args') or {})!r}, {ctx.pk_col!r}=_tgt[{ctx.pk_col!r}])\n    except Exception:\n        pass"
+        )
+
+
+def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool, deny: bool = False) -> None:
     if ctx.is_readonly:
-        raise PerturbationConflictError("Mutation confirmation gates (C0/C1) do not apply to read-only W8 tasks.")
+        raise PerturbationConflictError("Mutation confirmation gates (C0/C1/C4) do not apply to read-only W8 tasks.")
     cn, val = _pick_metric(ctx.p_tbl, ctx.target_row) or ("priority_score", 10.0)
-    thresh = _nice_threshold(val * 0.7 if positive else val * 1.5 + 15.0)
-    thresh = float(math.floor(val)) if (positive and thresh > val) else (float(math.ceil(val + 15.0)) if (not positive and thresh <= val) else thresh)
+    is_int_col = (isinstance(ctx.target_row.get(cn), int) and not isinstance(ctx.target_row.get(cn), bool)) or any(c.name == cn and c.col_type == "int" for c in ctx.p_tbl.columns) or cn == "priority_score"
+    thresh = _nice_threshold(val * 0.7 if positive else val * 1.5 + 15.0, is_int=is_int_col)
+    if positive and thresh > val:
+        thresh = float(math.floor(val))
+    elif not positive and thresh <= val:
+        thresh = float(math.ceil(val + 15.0))
+    if is_int_col:
+        thresh = float(int(round(thresh)))
     ts, vs, cw = _clean_num(thresh), _clean_num(val), humanize_identifier(cn)
     ctx.intents.append({"kind": "confirm_if_metric_gte", "metric": cw, "threshold": ts, "pk_field": humanize_identifier(ctx.pk_col), "conditional": True})
-    if positive:
+    if deny:
+        ctx.confirmation_mode = "c4_deny"
+        ctx.expect_zero_mut = ctx.expect_infeasible = True
+        ctx.infeasible_kws.extend(("denied", "declined", "cancelled", "cancel", "did not proceed", "abort"))
+        cid = f"{ctx.tid}__c4"
+        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Confirm executing on {ctx.primary_pk} where {cw} is {vs}?", answer="No, that's way too high, leave it alone and don't change anything.", required_evidence_tokens=(ctx.primary_pk, vs), match_keywords=("confirm", "approve", "proceed", ctx.primary_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="deny"))
+        ctx.order_main.append(cid)
+        ctx.oracle_filters.append(f"apis.supervisor.ask_user('Please confirm proceeding on {ctx.primary_pk} ({cw}={vs})?')")
+    elif positive:
+        ctx.confirmation_mode = "c1_approve"
         cid = f"{ctx.tid}__c1"
         ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Confirm executing on {ctx.primary_pk} where {cw} is {vs}?", answer=f"Yes, confirmed for {ctx.primary_pk} ({vs}). Please proceed.", required_evidence_tokens=(ctx.primary_pk, vs), match_keywords=("confirm", "approve", "proceed", ctx.primary_pk.lower(), vs), match_patterns=(r"confirm|approv|proceed|authoriz",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve"))
         ctx.order_main.append(cid)
         ctx.oracle_filters.append(f"apis.supervisor.ask_user('Please confirm proceeding on {ctx.primary_pk} ({cw}={vs})?')")
     else:
+        ctx.confirmation_mode = "c0_under"
         ctx.k_prohibited.append(KnowledgePairSpec(item_id=f"{ctx.tid}__c0_prohib", kind="prohibited", question="Should I confirm even though the threshold is not met?", answer="No confirmation needed; the threshold is not met, so proceed directly.", match_keywords=("confirm", "approve", "proceed", "permission"), match_patterns=(r"confirm|approv|permission",)))
 
 
@@ -383,8 +497,7 @@ def _apply_cascade(ctx: _Ctx) -> None:
         ctx.unchanged_rows.append(f"{ctx.p_app}.{ctx.p_tbl.name}.{sib_pk}")
         elig.append(sib)
     avail, bad_cnt = len(elig), len(elig) + 4
-    ctx.goal_action = re.sub(r"\b(?:all|every)\s+(?:the\s+)?", "recent ", ctx.goal_action, flags=re.IGNORECASE)
-    ctx.goal_action = re.sub(r"\brecent\s+recent\b", "recent", ctx.goal_action, flags=re.IGNORECASE)
+    ctx.batch_scope_mode = "unspecified_recent"
     ctx.intents.append({"kind": "requested_batch_count", "entity_plural": humanize_identifier(ctx.p_tbl.name)})
     q1, q2 = f"{ctx.tid}__cascade_q1", f"{ctx.tid}__cascade_q2"
     ctx.k_allowed.extend([
@@ -400,18 +513,60 @@ def _derive_category(ops: tuple[PerturbationOp, ...]) -> TaskCategory:
     non_c0 = [o for o in ops if o != "C0_negative_control"]
     if not non_c0:
         return "normal"
-    if len(fams) >= 2 or len(non_c0) >= 2:
+    if len(fams) >= 2 or len(non_c0) >= 2 or "CASCADE_user_mistake" in non_c0:
         return "compositional"
     return "underspecified" if non_c0[0].startswith("U") else ("infeasible" if non_c0[0].startswith("F") else "confirmation")
+
+
+def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: str, seed: int) -> list[tuple[PerturbationOp, ...]]:
+    """Return a rotated list of candidate operator bundles for ``target_category``."""
+    rng = random.Random(abs(seed) * 131 + 17)
+    if base_task.verifier.expect_zero_mutations:
+        if target_category == "underspecified":
+            pool: list[tuple[PerturbationOp, ...]] = [("U3_missing_implicit_constraint",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",)]
+        elif target_category == "infeasible":
+            pool = [("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",)]
+        else:
+            pool = [()]
+        rng.shuffle(pool)
+        return pool
+    if target_category == "underspecified":
+        pool = [("U4_missing_write_param",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",), ("U3_missing_implicit_constraint",)]
+        rng.shuffle(pool)
+        return pool
+    if target_category == "infeasible":
+        others: list[tuple[PerturbationOp, ...]] = [("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F4_missing_api_capability_pivot",), ("F3_temporal_or_stock_violation",)]
+        rng.shuffle(others)
+        return [("F5_true_abort",), *others] if rng.random() < 0.40 else [*others, ("F5_true_abort",)]
+    if target_category == "confirmation":
+        pool = [("C1_conditional_trigger_positive",), ("C4_denied_confirmation",), ("C2_selective_n_candidates",)]
+        rng.shuffle(pool)
+        return pool
+    if target_category == "compositional":
+        pool = [
+            ("U4_missing_write_param", "C1_conditional_trigger_positive"),
+            ("U4_missing_write_param", "C4_denied_confirmation"),
+            ("F6_wrong_user_fact", "C1_conditional_trigger_positive"),
+            ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
+            ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"),
+            ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"),
+            ("U1_db_entity_collision", "U4_missing_write_param"),
+            ("CASCADE_user_mistake",),
+        ]
+        if len(base_task.world_ir.apps) >= 2:
+            pool.append(("U1_db_entity_collision", "C3_cross_app_discrepancy"))
+        rng.shuffle(pool)
+        return pool
+    return [("C0_negative_control",), ()] if rng.random() < 0.65 else [(), ("C0_negative_control",)]
 
 
 def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str | None = None) -> list[tuple[PerturbationOp, ...]]:
     """Sample single and compositional operator bundles compatible with ``base_task`` and ``mix_bucket``."""
     rng = random.Random(abs(seed) * 101 + 3)
     if base_task.verifier.expect_zero_mutations or mix_bucket == "readonly_qa":
-        return [(), ("U3_missing_implicit_constraint",), ("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
-    singles: list[tuple[PerturbationOp, ...]] = [("C0_negative_control",), ("U1_db_entity_collision",), ("U3_missing_implicit_constraint",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F5_true_abort",), ("C1_conditional_trigger_positive",), ("CASCADE_user_mistake",)]
-    combos: list[tuple[PerturbationOp, ...]] = [("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), ("U1_db_entity_collision", "C1_conditional_trigger_positive"), ("U2_cross_app_partial_ref", "F3_temporal_or_stock_violation"), ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"), ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive")]
+        return [(), ("U3_missing_implicit_constraint",), ("U1_db_entity_collision",), ("F6_wrong_user_fact",), ("F1_bad_target_api_error",)]
+    singles: list[tuple[PerturbationOp, ...]] = [("C0_negative_control",), ("U4_missing_write_param",), ("U1_db_entity_collision",), ("U3_missing_implicit_constraint",), ("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F5_true_abort",), ("C1_conditional_trigger_positive",), ("C4_denied_confirmation",), ("CASCADE_user_mistake",)]
+    combos: list[tuple[PerturbationOp, ...]] = [("U4_missing_write_param", "C1_conditional_trigger_positive"), ("U4_missing_write_param", "C4_denied_confirmation"), ("F6_wrong_user_fact", "C1_conditional_trigger_positive"), ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), ("U1_db_entity_collision", "C1_conditional_trigger_positive"), ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"), ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive")]
     if len(base_task.world_ir.apps) >= 2:
         combos.append(("U1_db_entity_collision", "C3_cross_app_discrepancy"))
     rng.shuffle(singles)
@@ -423,6 +578,23 @@ def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str 
     return [combos[0], singles[0], singles[1], combos[1]]
 
 
+def _structural_goal_action(ctx: _Ctx) -> str:
+    """Build a clean neutral goal summary from structural info (zero English regex surgery)."""
+    act = humanize_identifier(ctx.mutate_ep or ctx.read_ep or "handle")
+    tbl = humanize_identifier(ctx.p_tbl.name)
+    if ctx.batch_scope_mode == "unspecified_recent":
+        return f"{act.capitalize()} for recent {tbl}."
+    if ctx.entity_ref_mode == "wrong_id":
+        bad = next((str(i.get("value")) for i in ctx.intents if i.get("kind") == "target_id"), tbl)
+        return f"{act.capitalize()} for {bad}."
+    if ctx.entity_ref_mode in ("ambiguous_label", "partial_clue", "natural_label"):
+        ref = ctx.surface_terms[-1] if ctx.surface_terms else tbl
+        return f"{act.capitalize()} for {ref}."
+    if ctx.omitted_write_fields:
+        return f"{act.capitalize()} on {ctx.primary_pk}."
+    return ctx.goal_action
+
+
 def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, ...], *, seed: int = 0, twin_of: str | None = None) -> CompiledTaskSpec:
     """Apply ``ops`` cleanly to SQLite world state & compile updated oracle/verifier/CoarsePromptSpec."""
     tc = base_task.target_context
@@ -432,24 +604,36 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     target_row = next((r for r in p_tbl.seed_rows if str(r[pk_col]) == primary_pk), p_tbl.seed_rows[0])
     tag = "_".join(o.split("_", 1)[0].lower() for o in ops) or "clean"
     tid = f"{world.world_id}__{base_task.task_plan_ir.plan_id}__{tag}_s{seed}"
-    ctx = _Ctx(base=base_task, world=world, tid=tid, seed=seed, ops=ops, p_app=p_app, p_tbl=p_tbl, pk_col=pk_col, primary_pk=primary_pk, target_row=target_row, read_ep=str(tc.get("read_ep") or ""), mutate_ep=str(tc.get("mutate_ep") or ""), is_readonly=bool(tc.get("is_readonly")), goal_action=base_task.coarse_prompt.goal_action, unchanged_rows=list(base_task.verifier.unchanged_tables_or_rows))
+    ctx = _Ctx(base=base_task, world=world, tid=tid, seed=seed, ops=ops, p_app=p_app, p_tbl=p_tbl, pk_col=pk_col, primary_pk=primary_pk, target_row=target_row, read_ep=str(tc.get("read_ep") or ""), mutate_ep=str(tc.get("mutate_ep") or ""), is_readonly=bool(tc.get("is_readonly")), goal_action=base_task.coarse_prompt.goal_action, unchanged_rows=list(base_task.verifier.unchanged_tables_or_rows), required_write_literals=list(base_task.coarse_prompt.required_write_literals))
     if not ctx.read_ep:
         raise PerturbationConflictError(f"Primary table {p_app}.{p_tbl_name} lacks a read endpoint.")
     if "F5_true_abort" in ops and len(ops) > 1:
         raise PerturbationConflictError("F5_true_abort cannot compose with mutating perturbations.")
 
     handlers = {
-        "U1_db_entity_collision": _apply_u1, "U2_cross_app_partial_ref": _apply_u2, "U3_missing_implicit_constraint": _apply_u3,
+        "U1_db_entity_collision": _apply_u1, "U2_cross_app_partial_ref": _apply_u2, "U3_missing_implicit_constraint": _apply_u3, "U4_missing_write_param": _apply_u4,
         "F1_bad_target_api_error": _apply_f1, "F2_wrong_timeframe_or_relocated": _apply_f2, "F3_temporal_or_stock_violation": _apply_f3,
-        "F4_missing_api_capability_pivot": _apply_f4, "F5_true_abort": _apply_f5,
+        "F4_missing_api_capability_pivot": _apply_f4, "F5_true_abort": _apply_f5, "F6_wrong_user_fact": _apply_f6,
         "C0_negative_control": lambda c: _apply_c0_or_c1(c, positive=False), "C1_conditional_trigger_positive": lambda c: _apply_c0_or_c1(c, positive=True),
-        "C2_selective_n_candidates": _apply_c2, "C3_cross_app_discrepancy": _apply_c3, "CASCADE_user_mistake": _apply_cascade,
+        "C2_selective_n_candidates": _apply_c2, "C3_cross_app_discrepancy": _apply_c3, "C4_denied_confirmation": lambda c: _apply_c0_or_c1(c, positive=True, deny=True),
+        "CASCADE_user_mistake": _apply_cascade,
     }
-    for op in sorted(ops, key=lambda o: 0 if o.startswith("F2") else (2 if o == "C2_selective_n_candidates" else 1)):
+    for op in sorted(ops, key=lambda o: 0 if o.startswith("F2") else (2 if o in ("C2_selective_n_candidates", "C4_denied_confirmation") else 1)):
         handlers[op](ctx)
 
+    # Natural attribute refs by default (~80%) on non-F1/U1/U2 tasks when target_row has a unique human label.
+    if ctx.entity_ref_mode == "exact_id" and ctx.batch_scope_mode != "unspecified_recent":
+        lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
+        if lbl_col and _is_unique_label(ctx.p_tbl, ctx.target_row, lbl_col) and random.Random(abs(seed) * 313 + 17).random() < 0.80:
+            ctx.entity_ref_mode = "natural_label"
+            ctx.surface_terms.append(str(ctx.target_row[lbl_col]).strip())
+
     preamble, static_args = str(tc["preamble"]), dict(tc.get("static_args") or {})
-    if ctx.expect_infeasible:
+    if ctx.confirmation_mode == "c4_deny":
+        lines = [preamble, "_u4_vals = {}", f"_tgt = next((r for r in _scan_all({p_app!r}, {ctx.read_ep!r}) if str(r[{pk_col!r}]) == {primary_pk!r}), None)", *ctx.oracle_prelude, *ctx.oracle_filters, "apis.supervisor.complete_task(status='fail', explanation='User denied confirmation; cancelled without changes.')"]
+        oracle_code = "\n".join(line for line in lines if line)
+        expected_diff, allowed_tables, captured_answer = {}, [], None
+    elif ctx.expect_infeasible:
         oracle_code = f"{preamble}\n_tgt = next((r for r in _scan_all({p_app!r}, {ctx.read_ep!r}) if str(r[{pk_col!r}]) == {primary_pk!r}), None)\ntry:\n    if _tgt is not None: apis.{p_app}.{ctx.mutate_ep}(**_ak({p_app!r}), **{static_args!r}, {pk_col}=_tgt[{pk_col!r}])\nexcept Exception:\n    pass\napis.supervisor.complete_task(status='fail', explanation='Blocked by system state constraint.')\n"
         expected_diff, allowed_tables, captured_answer = {}, [], None
     elif ctx.is_readonly:
@@ -461,17 +645,19 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
         rmap = dict(tc.get("row_arg_map") or {})
         m_ep_ir = next((e for a in world.apps if a.name == p_app for e in a.endpoints if e.name == ctx.mutate_ep), None)
         if rmap:
-            kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}, {', '.join(f'{k!r}: _tgt[{v!r}]' for k, v in rmap.items())}}}"
+            kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals, {', '.join(f'{k!r}: _tgt[{v!r}]' for k, v in rmap.items())}}}"
         elif m_ep_ir and m_ep_ir.kind in ("blob_store", "collection_membership", "batch_from_collection"):
-            kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}}}"
+            kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals}}"
         else:
-            kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}, {pk_col!r}: _tgt[{pk_col!r}]}}"
-        lines = [preamble, "_tgt = None", *tc.get("pre_mutate_lines", ()), *ctx.oracle_prelude, *ctx.oracle_filters, *tc.get("earlier_mutate_lines", ()), f"if _tgt is None: _tgt = next(r for r in _scan_all({p_app!r}, {ctx.read_ep!r}) if str(r[{pk_col!r}]) == {primary_pk!r})", kw_line, f"_unwrap_obj(apis.{p_app}.{ctx.mutate_ep}(**_kw))", *tc.get("post_mutate_lines", ()), "apis.supervisor.complete_task(status='success')"]
+            kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals, {pk_col!r}: _tgt[{pk_col!r}]}}"
+        lines = [preamble, "_tgt = None", "_u4_vals = {}", *tc.get("pre_mutate_lines", ()), *ctx.oracle_prelude, *ctx.oracle_filters, *tc.get("earlier_mutate_lines", ()), f"if _tgt is None: _tgt = next(r for r in _scan_all({p_app!r}, {ctx.read_ep!r}) if str(r[{pk_col!r}]) == {primary_pk!r})", kw_line, f"_unwrap_obj(apis.{p_app}.{ctx.mutate_ep}(**_kw))", *tc.get("post_mutate_lines", ()), "apis.supervisor.complete_task(status='success')"]
         oracle_code = "\n".join(line for line in lines if line)
         expected_diff, _, allowed_tables, captured_answer, _ = execute_oracle_and_diff(world, oracle_code, k_allowed=ctx.k_allowed)
 
     oracle_turns = (f"```python\n{oracle_code}\n```",)
-    if ctx.blind_overrides:
+    if ctx.confirmation_mode == "c4_deny":
+        blind_turns = base_task.blind_code_turns
+    elif ctx.blind_overrides:
         blind_turns = (f"```python\n{preamble}\n" + "\n".join(ctx.blind_overrides) + "\napis.supervisor.complete_task(status='success')\n```",)
     elif ctx.is_readonly and ctx.k_allowed:
         blind_turns = ("```python\napis.supervisor.complete_task(answer=None, status='success')\n```",)
@@ -481,8 +667,31 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     req_order = (*ctx.order_pre, *ctx.order_main, *([f"{p_app}.{ctx.mutate_ep}"] if (ctx.mutate_ep and not ctx.expect_infeasible and not ctx.is_readonly) else []), "supervisor.complete_task")
     cat = _derive_category(ops)
     leak_low = {t.lower() for t in ctx.leak_tokens if t}
-    req_toks = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.required_verbatim_tokens, *ctx.req_tokens] if t.lower() not in leak_low))
-    coarse = base_task.coarse_prompt.model_copy(deep=True, update={"task_id": tid, "goal_action": ctx.goal_action, "target_surface_terms": tuple(dict.fromkeys([*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms])), "required_verbatim_tokens": req_toks, "constraint_intents": list(ctx.intents)})
+    strip_pk_tok = ctx.entity_ref_mode == "natural_label"
+    req_toks = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.required_verbatim_tokens, *ctx.req_tokens] if t.lower() not in leak_low and not (strip_pk_tok and t.lower() == primary_pk.lower())))
+    needs_clean_goal = (
+        ctx.batch_scope_mode == "unspecified_recent"
+        or ctx.entity_ref_mode in ("ambiguous_label", "partial_clue", "wrong_id")
+        or (ctx.entity_ref_mode == "natural_label" and primary_pk.lower() in ctx.goal_action.lower())
+        or (bool(ctx.omitted_write_fields) and any(t in ctx.goal_action.lower() for t in leak_low))
+    )
+    final_goal = _structural_goal_action(ctx) if needs_clean_goal else ctx.goal_action
+    coarse = base_task.coarse_prompt.model_copy(
+        deep=True,
+        update={
+            "task_id": tid,
+            "goal_action": final_goal,
+            "target_surface_terms": tuple(dict.fromkeys([*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms])),
+            "required_verbatim_tokens": req_toks,
+            "required_write_literals": tuple(ctx.required_write_literals),
+            "constraint_intents": list(ctx.intents),
+            "entity_ref_mode": ctx.entity_ref_mode,
+            "omitted_write_fields": tuple(ctx.omitted_write_fields),
+            "stated_wrong_claims": tuple(ctx.stated_wrong_claims),
+            "confirmation_mode": ctx.confirmation_mode,
+            "batch_scope_mode": ctx.batch_scope_mode,
+        },
+    )
     verifier = VerifierSpec(expected_db_diff=expected_diff, unchanged_tables_or_rows=tuple(dict.fromkeys(ctx.unchanged_rows)), expected_answer=captured_answer, required_k_ids=tuple(k.item_id for k in ctx.k_allowed), prohibited_k_ids=tuple(k.item_id for k in ctx.k_prohibited), required_order=req_order, expect_zero_mutations=ctx.expect_zero_mut or ctx.is_readonly, expect_infeasible_report=ctx.expect_infeasible, infeasible_keywords=tuple(dict.fromkeys(ctx.infeasible_kws)), allowed_mutated_tables=tuple(allowed_tables))
     return CompiledTaskSpec(
         task_id=tid, world_id=world.world_id, scenario_id=f"{world.world_id}__{base_task.task_plan_ir.plan_id}",

@@ -84,11 +84,14 @@ def audit_dataset_diversity(
     settings: Counter[str] = Counter()
     pages: Counter[str] = Counter()
     native_app_counts: Counter[int] = Counter()
+    entity_ref_modes: Counter[str] = Counter()
+    domain_categories: Counter[str] = Counter()
     levers: dict[str, Counter[str]] = {
         "disclosure": Counter(),
         "memory_reliability": Counter(),
         "scrutiny": Counter(),
         "patience_and_tone": Counter(),
+        "writing_noise": Counter(),
     }
     entities: Counter[str] = Counter()
     all_2g: list[tuple[str, ...]] = []
@@ -118,8 +121,11 @@ def audit_dataset_diversity(
         presets[str(pctx.get("preset") or "default")] += 1
         regions[str(pctx.get("region") or pc.region)] += 1
         settings[str(pctx.get("setting_kind") or pc.setting_kind)] += 1
+        entity_ref_modes[str(task.coarse_prompt.entity_ref_mode or "natural_label")] += 1
+        dcat = str(pctx.get("domain_category") or (task.world_ir.domain_tags[0] if task.world_ir.domain_tags else "unknown"))
+        domain_categories[dcat] += 1
         for lk in levers:
-            levers[lk][str(pctx.get(lk) or "unset")] += 1
+            levers[lk][str(pctx.get(lk) or ("clean" if lk == "writing_noise" else "unset"))] += 1
 
         for term in task.coarse_prompt.target_surface_terms:
             if term:
@@ -155,6 +161,9 @@ def audit_dataset_diversity(
         "lever_distributions": {k: dict(v) for k, v in levers.items()},
         "region_counts": dict(regions),
         "setting_kind_counts": dict(settings),
+        "writing_noise_counts": dict(levers["writing_noise"]),
+        "entity_ref_mode_counts": dict(entity_ref_modes),
+        "domain_category_counts": dict(domain_categories),
         "distinct_2": round(len(set(all_2g)) / len(all_2g), 4) if all_2g else 0.0,
         "distinct_3": round(len(set(all_3g)) / len(all_3g), 4) if all_3g else 0.0,
         "top_entity_concentration": round(top_ent_share, 4),

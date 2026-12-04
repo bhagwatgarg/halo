@@ -76,15 +76,18 @@ PerturbationOp = Literal[
     "U1_db_entity_collision",
     "U2_cross_app_partial_ref",
     "U3_missing_implicit_constraint",
+    "U4_missing_write_param",
     "F1_bad_target_api_error",
     "F2_wrong_timeframe_or_relocated",
     "F3_temporal_or_stock_violation",
     "F4_missing_api_capability_pivot",
     "F5_true_abort",
+    "F6_wrong_user_fact",
     "C0_negative_control",
     "C1_conditional_trigger_positive",
     "C2_selective_n_candidates",
     "C3_cross_app_discrepancy",
+    "C4_denied_confirmation",
     "CASCADE_user_mistake",
 ]
 
@@ -572,6 +575,11 @@ class CoarsePromptSpec(_StrictModel):
     constraint_intents: list[dict[str, Any]] = Field(default_factory=list)
     persona_context: dict[str, Any] = Field(default_factory=dict)
     natural_target_hints: dict[str, Any] = Field(default_factory=dict)
+    entity_ref_mode: Literal["natural_label", "exact_id", "ambiguous_label", "partial_clue", "wrong_id"] = "natural_label"
+    omitted_write_fields: tuple[str, ...] = ()
+    stated_wrong_claims: tuple[dict[str, Any], ...] = ()
+    confirmation_mode: Literal["none", "c0_under", "c1_approve", "c4_deny"] = "none"
+    batch_scope_mode: Literal["exact", "unspecified_recent"] = "exact"
 
 
 class CompiledTaskSpec(_StrictModel):

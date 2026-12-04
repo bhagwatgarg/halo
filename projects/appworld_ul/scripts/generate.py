@@ -26,12 +26,17 @@ from projects.appworld_ul.datagen.diversity import (  # noqa: E402
     format_sample_inspection_markdown,
 )
 from projects.appworld_ul.datagen.firecrawl import load_domain_blueprints, pick_blueprint  # noqa: E402
-from projects.appworld_ul.datagen.personas import sample_persona  # noqa: E402
+from projects.appworld_ul.datagen.personas import (  # noqa: E402
+    sample_domain_entry,
+    sample_persona,
+    sample_target_category,
+)
 from projects.appworld_ul.datagen.perturb import (  # noqa: E402
     PerturbationConflictError,
     apply_perturbations,
     build_counterfactual_twins,
     sample_op_combos,
+    sample_op_combos_for_category,
 )
 from projects.appworld_ul.datagen.task_plan import (  # noqa: E402
     WorkflowCompileError,
@@ -93,9 +98,10 @@ def _generate_one_world(
     ckpt_dir: Path,
 ) -> list[CompiledTaskSpec]:
     w_seed = args.seed + world_idx * 101
-    dom = domains[w_seed % len(domains)]
-    persona = sample_persona(w_seed, str(dom.get("domain_hint", "")))
-    use_fc = bool(blueprints) and ((world_idx / max(1, args.num_worlds)) < args.firecrawl_ratio)
+    dom = sample_domain_entry(domains, w_seed)
+    dom_cat = str(dom.get("category") or "")
+    persona = sample_persona(w_seed, str(dom.get("domain_hint", "")), domain_category=dom_cat or None)
+    use_fc = bool(blueprints) and dom_cat in {"ops_enterprise", "ops_logistics"} and ((world_idx / max(1, args.num_worlds)) < args.firecrawl_ratio)
     bp = pick_blueprint(w_seed, blueprints) if use_fc else None
     features = {
         "require_temporal_columns": True,
@@ -133,21 +139,26 @@ def _generate_one_world(
         if borrowed:
             base_task.world_ir = world_ir
         built: list[CompiledTaskSpec] = []
-        if slot_idx == 0 and not base_task.verifier.expect_zero_mutations:
+        if world_idx % 4 == 0 and slot_idx == 0 and not base_task.verifier.expect_zero_mutations:
             try:
                 c1, c0 = build_counterfactual_twins(base_task, seed=s_seed)
                 built.extend([c1, c0])
             except PerturbationConflictError:
                 pass
-        for op_i, ops in enumerate(sample_op_combos(base_task, s_seed, mix_bucket=mix_bucket)):
+        for sub_i in range(2):
             if len(built) >= 2:
                 break
-            try:
-                built.append(apply_perturbations(base_task, ops, seed=s_seed + op_i * 7))
-            except PerturbationConflictError:
-                continue
+            q_seed = s_seed + sub_i * 31
+            t_cat = sample_target_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
+            candidates = sample_op_combos_for_category(base_task, t_cat, q_seed) + sample_op_combos(base_task, q_seed, mix_bucket=mix_bucket)
+            for op_i, ops in enumerate(candidates):
+                try:
+                    built.append(apply_perturbations(base_task, ops, seed=q_seed + op_i * 7))
+                    break
+                except PerturbationConflictError:
+                    continue
         surviving: list[CompiledTaskSpec] = []
-        slot_persona = persona.with_task_levers(s_seed)
+        slot_persona = persona.with_task_levers(s_seed, task_category=built[0].category if built else None, has_non_confirm_k=any(not k.is_confirmation for k in built[0].k_allowed) if built else False)
         for task_i, raw_task in enumerate(built):
             if borrowed:
                 raw_task = raw_task.model_copy(update={"borrowed_distractors": borrowed})
@@ -155,7 +166,8 @@ def _generate_one_world(
             is_twin = raw_task.perturbation.twin_of is not None or (
                 task_i == 0 and len(built) > 1 and built[1].perturbation.twin_of == raw_task.task_id
             )
-            task_persona = slot_persona if is_twin else persona.with_task_levers(s_seed + (task_i + 1) * 53)
+            has_nc_k = any(not k.is_confirmation for k in raw_task.k_allowed)
+            task_persona = slot_persona if is_twin else persona.with_task_levers(s_seed + (task_i + 1) * 53, task_category=raw_task.category, has_non_confirm_k=has_nc_k)
             authored, _ = author_and_gate_task(
                 raw_task,
                 llm_client=prose_client,
