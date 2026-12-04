@@ -1,6 +1,6 @@
 # Halo 1.3.0 Async Environmental GRPO template for AppWorld-UL v2 compiled Arrow JSONL worlds.
 # Export v2 Arrow JSONL offline via:
-#   python projects/appworld_ul/scripts/inspect_compiled_samples.py --out /tmp/appworld_ul_compiled_v2_train.jsonl
+#   python projects/appworld_ul/scripts/generate.py --output-dir /tmp/appworld_ul_compiled_v2
 # Launch via the wrapper that registers `appworld_ul_synthetic` first:
 #   CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --nproc_per_node=4 \
 #       projects/appworld_ul/scripts/train_grpo_wrapper.py \

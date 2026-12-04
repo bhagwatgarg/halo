@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from projects.appworld_ul.compiler.firecrawl_grounding import (
+from projects.appworld_ul.datagen.firecrawl import (
     FirecrawlBudgetError,
     abstract_scrape_to_blueprint,
     crawl_domain_blueprints,

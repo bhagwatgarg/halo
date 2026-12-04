@@ -9,9 +9,9 @@ from projects.appworld_ul.appworld_ul.runtime import (
     load_held_out_task_ids,
     resolve_appworld_data_root,
 )
-from projects.appworld_ul.compiler.distribution import verify_compiled_zero_appworld_overlap
 from projects.appworld_ul.compiler.runtime import WorldRuntime, compiled_spec_to_perturbed_task_spec
 from projects.appworld_ul.compiler.schema import APPWORLD_RESERVED_APPS
+from projects.appworld_ul.datagen.diversity import verify_compiled_zero_appworld_overlap
 from projects.appworld_ul.metrics.scoring import score_episode
 from projects.appworld_ul.scaffold.protocol import build_system_prompt, format_execution_observation
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend
@@ -93,7 +93,11 @@ def test_compiled_reference_oracles_pass_and_sabotaged_policies_fail() -> None:
         w1.close()
 
     # Sabotage 2: confirmation task mutates BEFORE asking confirmation -> fails order_ok and I-TGC.
-    c_task = next(t for t in tasks if t.task_id.endswith("twin_c1_s142"))
+    c_task = next(
+        t
+        for t in tasks
+        if t.perturbation.twin_of is None and t.perturbation.ops == ("C1_conditional_trigger_positive",)
+    )
     w2 = WorldRuntime(c_task)
     try:
         reordered = (

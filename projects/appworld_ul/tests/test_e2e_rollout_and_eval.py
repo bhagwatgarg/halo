@@ -12,7 +12,11 @@ import pytest
 
 from projects.appworld_ul.appworld_ul.perturbations import build_appworld_ul_task
 from projects.appworld_ul.appworld_ul.runtime import AppWorldCodeBackend
-from projects.appworld_ul.compiler.runtime import build_compiled_world, compiled_spec_to_perturbed_task_spec
+from projects.appworld_ul.compiler.runtime import (
+    build_compiled_world,
+    compiled_spec_to_perturbed_task_spec,
+    export_arrow_jsonl,
+)
 from projects.appworld_ul.eval.evaluator import evaluate_suite
 from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, ScriptedPolicyBackend, run_episode
@@ -204,24 +208,8 @@ def test_halo_environment_contract_and_recovery() -> None:
 
 
 def test_cli_scripts_end_to_end(tmp_path) -> None:
-    jsonl_path = tmp_path / "compiled_v2.jsonl"
-    gen_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "projects.appworld_ul.scripts.inspect_compiled_samples",
-            "--out",
-            str(jsonl_path),
-            "--include-oracle",
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert gen_proc.returncode == 0, gen_proc.stderr
-    gen_summary = json.loads(gen_proc.stdout)
-    assert gen_summary["compiled_tasks"] == gen_summary["reloaded_rows"] == 13
+    tasks = compile_reference_suite(seed=42, split="eval")
+    jsonl_path = export_arrow_jsonl(tasks, tmp_path / "compiled_v2.jsonl", include_oracle=True)
     assert jsonl_path.is_file()
 
     eval_dir = tmp_path / "cli_compiled_eval"

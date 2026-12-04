@@ -1,0 +1,509 @@
+"""Clean 1-pass WorldIR generation, Faker row hydration, Page-2+ shuffling, and distractor AppPool."""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import threading
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, validate_world_ir
+from projects.appworld_ul.compiler.schema import (
+    ALL_API_MESSINESS,
+    ALL_ERROR_DIALECTS,
+    ALL_PAGE_SIZES,
+    ALL_RESPONSE_DIALECTS,
+    AppIR,
+    OwnerProfileIR,
+    StateMachineIR,
+    TableIR,
+    WorldIR,
+)
+from projects.appworld_ul.compiler.schema_helpers import (
+    contains_purpose_leak,
+    humanize_identifier,
+    is_person_label_col,
+    parse_foreign_key_ref,
+)
+from projects.appworld_ul.datagen.personas import (
+    PersonaProfile,
+    fake_email,
+    fake_org_identity,
+    fake_person_name,
+    is_safe_synthetic_text,
+    sample_app_dialect_overrides,
+    sample_distractor_count,
+    sample_native_app_count,
+    sample_persona,
+)
+from projects.appworld_ul.llm.client import ChatClient
+
+DEFAULT_DOMAINS_PATH = Path(__file__).resolve().parents[1] / "compiler" / "data" / "synthetic_domains.json"
+_PROSE_COL_HINT = frozenset("body content note notes message comment description memo details".split())
+_METRIC_COL_HINT = frozenset("amount total subtotal price cost fee balance limit budget stock qty quantity hours points count score".split())
+_GROUP_COL_HINT = frozenset("category tag tags department tier region bay zone queue location folder channel team".split())
+
+_WORLD_SYSTEM_PROMPT = (
+    "You are WorldGen for a synthetic multi-app tool-use benchmark. Output ONE valid JSON object matching WorldIR.\n"
+    "Required top-level fields: schema_version ('v2'), world_id, domain, domain_tags, world_now, owner_profile, "
+    "response_dialect, error_dialect, api_messiness, page_size, naming_style ('snake_case'|'camelCase'), "
+    "id_style ('prefixed'|'numeric'|'slug'), apps (EXACTLY {target_num_apps} domain-authentic apps), "
+    "world_lexicon ({record_titles: [], row_modifiers: [], qualifier_pairs: [], missing_capabilities: [1-2 strings]}), persona_card.\n"
+    "AppIR: {name, description, domain_tags, requires_login (bool), tables (1-2 tables/app), state_machines, endpoints}. "
+    "Omit per-app dialect fields; NEVER emit an 'optional' key.\n"
+    "TableIR: {name, primary_key, columns (5-7 columns; MUST include owner_column if non-null, and every prose_embedded_field), "
+    "owner_column ('owner_email' or null), prose_columns, prose_embedded_fields, prose_target_column, seed_rows (3-4 complete, natural rows)}.\n"
+    "ColumnIR: {name, col_type ('str'|'int'|'float'|'bool'|'datetime'|'enum'), nullable (bool), "
+    "enum_values ([] unless enum), foreign_key (null or 'table.col'|'app.table.col'), default}.\n"
+    "StateMachineIR: {name, table, status_column, states, initial_states, terminal_states, "
+    "transitions: [{from_state, to_state, action_name, allow_self_loop: false, guards: [], delta: [], also_update: [], emit_row: [], idempotent: false}]}.\n"
+    "EndpointIR: {name, kind ('login'|'list_paginated'|'search'|'get_by_id'|'aggregate_compute'|'create'|'update'|'delete'|'state_transition'|'collection_membership'|'blob_store'), "
+    "description, table ('' ONLY for login), requires_auth, date_column, filterable_columns, search_columns, "
+    "required_fields, optional_fields, writable_fields, validators: [], state_machine, action_name, "
+    "membership_spec (null or {table, action:'list'|'add'|'remove', container_fk, member_fk}), "
+    "blob_spec (null or {table, action:'list_path'|'read'|'write'|'delete', path_column, content_column})}.\n"
+    "Strict invariants:\n"
+    "1. Copy world_persona.owner_profile, world_persona.world_now, and world_persona.persona_card verbatim.\n"
+    "2. Every table has >= 3 seed_rows; every StateMachine table has >= 2 rows in initial_states and EVERY terminal state with no outgoing edges listed in terminal_states.\n"
+    "3. Emit ONE generic 'state_transition' endpoint (action_name=null, state_machine='<sm>') per StateMachineIR.\n"
+    "4. NEVER expose status_column in update.writable_fields or create required/optional/writable_fields.\n"
+    "5. Keep all historical dates (created_at, updated_at, sent_at) <= world_now, created_at <= updated_at <= scheduled_at. "
+    "If require_temporal_columns is true, include a future datetime column (e.g. scheduled_at/due_at) with >= 1 future seed row (> world_now) and an update endpoint.\n"
+    "6. If require_container_endpoint is true, include a dedicated blob_store table (list_path/read/write endpoints) OR a 2-FK collection_membership table (list_paginated + add/remove endpoints).\n"
+    "7. If require_prose_embedded is true, include 1 note/comment table with 'update' or 'state_transition' endpoint, prose_columns=['body'], prose_target_column='body', "
+    "prose_embedded_fields=[1-2 hidden column names], and write COMPLETE natural domain prose directly in seed_rows['body'] that already contains those hidden field values (NEVER output '<FILL_PROSE>' or '<FILL_BG_PROSE>').\n"
+    "8. Every primary domain table (non-join/non-blob) MUST have a string label column AND a non-negative numeric metric column.\n"
+    "9. NEVER use names in banned_names or synthetic markers like 'decoy', 'dummy', 'auto-generated', or '-alt1'."
+)
+
+
+def get_domains(split: str = "train", path: Path | str = DEFAULT_DOMAINS_PATH) -> list[dict[str, Any]]:
+    """Load non-AppWorld domain seeds for ``train`` or ``heldout`` splits."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if split == "heldout":
+        return list(data.get("heldout_eval") or data.get("heldout") or [])
+    return list(data.get("train") or [])
+
+
+def _clean_fill_markers(world: WorldIR) -> WorldIR:
+    """Strip any stray template markers if an LLM emitted one despite instructions."""
+    copied = world.model_copy(deep=True)
+    for app in copied.apps:
+        for tbl in app.tables:
+            for idx, row in enumerate(tbl.seed_rows):
+                for col_n, val in list(row.items()):
+                    if isinstance(val, str) and ("<FILL_PROSE>" in val or "<FILL_BG_PROSE>" in val):
+                        cleaned = val.replace("<FILL_PROSE>", "").replace("<FILL_BG_PROSE>", "").strip()
+                        row[col_n] = cleaned or f"{humanize_identifier(tbl.name)} memo {idx + 1}."
+    return copied
+
+
+def _hydrate_prose_fields(tbl: TableIR, row: dict[str, Any], idx: int) -> None:
+    if not tbl.prose_embedded_fields:
+        return
+    target_col = tbl.prose_target_column or (tbl.prose_columns[0] if tbl.prose_columns else None)
+    if not target_col:
+        return
+    base = str(row.get(target_col) or "").replace("<FILL_PROSE>", "").replace("<FILL_BG_PROSE>", "").strip()
+    extras = [
+        f"{humanize_identifier(ef)}: {row[ef]}"
+        for ef in tbl.prose_embedded_fields
+        if row.get(ef) not in (None, "") and str(row[ef]) not in base
+    ]
+    if extras:
+        prefix = base.rstrip(". ")
+        joined = "; ".join(extras)
+        row[target_col] = f"{prefix}. {joined}." if prefix else f"Record note: {joined}."
+    elif not base:
+        row[target_col] = f"Operational memo #{idx + 1} for {humanize_identifier(tbl.name)}."
+
+
+def _next_pk(tbl: TableIR, existing: set[Any], idx: int) -> Any:
+    pk_col = next(c for c in tbl.columns if c.name == tbl.primary_key)
+    if pk_col.col_type == "int":
+        cand = max((int(v) for v in existing if isinstance(v, int) and not isinstance(v, bool)), default=100) + 1
+        while cand in existing:
+            cand += 1
+        return cand
+    strs = [str(v) for v in existing if v not in (None, "")]
+    sample = strs[0] if strs else f"{tbl.name[:3].upper()}-100"
+    if m := re.fullmatch(r"(.+?[-_]|[A-Za-z]*)(\d+)", sample):
+        prefix, digits = m.groups()
+        width = len(digits)
+        num = max((int(re.search(r"(\d+)$", s).group(1)) for s in strs if re.search(r"(\d+)$", s)), default=int(digits)) + 1
+        while (cand := f"{prefix}{num:0{width}d}") in existing:
+            num += 1
+        return cand
+    stem = re.sub(r"-\d+$", "", sample)
+    n = len(existing) + idx + 1
+    while (cand := f"{stem}-{n}") in existing:
+        n += 1
+    return cand
+
+
+def _table_dependencies(world: WorldIR) -> list[tuple[str, str]]:
+    """Topologically order ``(app, table)`` pairs so FK parents expand before children."""
+    nodes = [(a.name, t.name) for a in world.apps for t in a.tables]
+    deps: dict[tuple[str, str], set[tuple[str, str]]] = {n: set() for n in nodes}
+    for app in world.apps:
+        for tbl in app.tables:
+            for col in tbl.columns:
+                if col.foreign_key:
+                    ta, tt, _ = parse_foreign_key_ref(col.foreign_key, app.name)
+                    if (ta, tt) in deps and (ta, tt) != (app.name, tbl.name):
+                        deps[(app.name, tbl.name)].add((ta, tt))
+    ordered: list[tuple[str, str]] = []
+    remaining = set(nodes)
+    while remaining:
+        ready = sorted(n for n in remaining if not (deps[n] & remaining))
+        pick = ready[0] if ready else sorted(remaining)[0]
+        ordered.append(pick)
+        remaining.remove(pick)
+    return ordered
+
+
+def expand_world_rows(
+    world_ir: WorldIR,
+    *,
+    seed: int = 0,
+    min_rows: int = 10,
+    max_rows: int = 18,
+    locale: str = "en_US",
+) -> WorldIR:
+    """Expand every table in 1 clean Faker pass to ``10-18`` rows and shuffle row order for Page-2+ diversity."""
+    copied = _clean_fill_markers(world_ir)
+    rng = random.Random(abs(seed) * 131 + 17)
+    world_now_dt = datetime.fromisoformat(copied.world_now)
+    table_map = {(a.name, t.name): (a, t) for a in copied.apps for t in a.tables}
+    _, email_domain = fake_org_identity(seed + 19, locale=locale)
+
+    unique_cols: dict[tuple[str, str], set[str]] = {}
+    lte_pairs: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    blob_cols: dict[tuple[str, str], tuple[str, str]] = {}
+    sm_by_tbl: dict[tuple[str, str], StateMachineIR] = {}
+    for app in copied.apps:
+        for sm in app.state_machines:
+            sm_by_tbl[(app.name, sm.table)] = sm
+        for ep in app.endpoints:
+            if ep.blob_spec:
+                blob_cols[(app.name, ep.blob_spec.table)] = (ep.blob_spec.path_column, ep.blob_spec.content_column)
+                unique_cols.setdefault((app.name, ep.blob_spec.table), set()).add(ep.blob_spec.path_column)
+            for v in ep.validators:
+                if ep.table and v.kind == "unique_key" and v.field:
+                    unique_cols.setdefault((app.name, ep.table), set()).add(v.field)
+                elif ep.table and v.kind == "lte_field" and v.field and v.compare_field:
+                    lte_pairs.setdefault((app.name, ep.table), []).append((v.field, v.compare_field))
+
+    for app_name, tbl_name in _table_dependencies(copied):
+        app, tbl = table_map[(app_name, tbl_name)]
+        if not tbl.seed_rows:
+            continue
+        target_count = rng.randint(min_rows, max_rows)
+        sm = sm_by_tbl.get((app_name, tbl_name))
+        ucols = unique_cols.get((app_name, tbl_name), set())
+        bpair = blob_cols.get((app_name, tbl_name))
+        existing_pks = {r[tbl.primary_key] for r in tbl.seed_rows}
+        existing_vals: dict[str, set[str]] = {
+            c.name: {str(r.get(c.name, "")).lower() for r in tbl.seed_rows if r.get(c.name) not in (None, "")}
+            for c in tbl.columns
+        }
+        for row in tbl.seed_rows:
+            _hydrate_prose_fields(tbl, row, 0)
+
+        while len(tbl.seed_rows) < target_count:
+            idx = len(tbl.seed_rows)
+            template = dict(tbl.seed_rows[idx % len(tbl.seed_rows)])
+            template[tbl.primary_key] = _next_pk(tbl, existing_pks, idx)
+            existing_pks.add(template[tbl.primary_key])
+
+            created_dt = world_now_dt - timedelta(days=rng.randint(5, 40), hours=rng.randint(1, 12))
+            updated_dt = min(world_now_dt - timedelta(minutes=15), created_dt + timedelta(days=rng.randint(1, 4)))
+            sched_dt = (
+                world_now_dt + timedelta(days=rng.randint(2, 25))
+                if idx % 3 == 0
+                else min(world_now_dt - timedelta(minutes=5), updated_dt + timedelta(hours=rng.randint(1, 36)))
+            )
+
+            for col in tbl.columns:
+                if col.name == tbl.primary_key:
+                    continue
+                if col.name == tbl.owner_column:
+                    template[col.name] = copied.owner_profile.email
+                elif col.foreign_key:
+                    ta, tt, tc = parse_foreign_key_ref(col.foreign_key, app_name)
+                    ref_pair = table_map.get((ta, tt))
+                    if ref_pair and ref_pair[1].seed_rows:
+                        ref_rows = ref_pair[1].seed_rows
+                        template[col.name] = ref_rows[(idx + rng.randint(0, len(ref_rows) - 1)) % len(ref_rows)][tc]
+                elif sm is not None and col.name == sm.status_column:
+                    pool = sm.initial_states if idx % 2 == 0 or not sm.terminal_states else sm.terminal_states
+                    template[col.name] = pool[idx % len(pool)]
+                elif col.col_type == "datetime":
+                    low = col.name.lower()
+                    if "created" in low or "sent" in low:
+                        template[col.name] = created_dt.isoformat()
+                    elif "updated" in low:
+                        template[col.name] = updated_dt.isoformat()
+                    else:
+                        template[col.name] = sched_dt.isoformat()
+                elif col.col_type == "enum" and col.enum_values:
+                    template[col.name] = col.enum_values[(idx + rng.randrange(len(col.enum_values))) % len(col.enum_values)]
+                elif col.col_type in ("int", "float"):
+                    cur = template.get(col.name)
+                    base_num = float(cur) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 10.0
+                    scaled = max(1.0, base_num * rng.uniform(0.65, 1.45))
+                    template[col.name] = int(round(scaled)) if col.col_type == "int" else round(scaled, 2)
+                elif col.col_type == "bool":
+                    template[col.name] = bool((idx + rng.randint(0, 1)) % 2 == 0)
+                elif col.col_type == "str":
+                    low = col.name.lower()
+                    if bpair and col.name == bpair[0]:
+                        base_p = str(template.get(col.name) or "/docs/item.txt")
+                        cand_p = re.sub(r"(\.[A-Za-z0-9]+)?$", f"-{idx + 1}\\1", base_p, count=1)
+                        while cand_p.lower() in existing_vals[col.name]:
+                            cand_p = f"/docs/item-{idx + 10}.txt"
+                        template[col.name] = cand_p
+                    elif "email" in low:
+                        person = fake_person_name(seed + idx * 17, locale=locale)
+                        template[col.name] = fake_email(person, email_domain)
+                    elif is_person_label_col(col.name, tbl_name):
+                        template[col.name] = fake_person_name(seed + idx * 23, locale=locale, existing=existing_vals[col.name])
+                    elif set(humanize_identifier(col.name).split()) & _GROUP_COL_HINT:
+                        seed_pool = [r.get(col.name) for r in tbl.seed_rows[:3] if r.get(col.name)]
+                        if seed_pool:
+                            template[col.name] = seed_pool[idx % len(seed_pool)]
+                    elif set(humanize_identifier(col.name).split()) & _PROSE_COL_HINT:
+                        template[col.name] = f"Note for {template[tbl.primary_key]} in {humanize_identifier(tbl.name)}."
+                    elif col.name in ucols or not set(humanize_identifier(col.name).split()) & _METRIC_COL_HINT:
+                        base_s = str(template.get(col.name) or humanize_identifier(tbl.name)).strip()
+                        cand_s = f"{base_s} #{idx + 1}" if base_s.lower() in existing_vals[col.name] else base_s
+                        while cand_s.lower() in existing_vals[col.name]:
+                            cand_s = f"{base_s} #{idx + rng.randint(20, 99)}"
+                        template[col.name] = cand_s
+                    existing_vals[col.name].add(str(template.get(col.name) or "").lower())
+
+            for left_f, right_f in lte_pairs.get((app_name, tbl_name), ()):
+                lv, rv = template.get(left_f), template.get(right_f)
+                if isinstance(lv, (int, float)) and isinstance(rv, (int, float)) and lv > rv:
+                    template[left_f] = int(rv) if isinstance(lv, int) else round(float(rv) * 0.8, 2)
+
+            _hydrate_prose_fields(tbl, template, idx)
+            tbl.seed_rows.append(template)
+
+        # Deterministically shuffle row order so target records also appear on Page 2+.
+        page_sz = app.page_size if app.page_size is not None else copied.page_size
+        if len(tbl.seed_rows) > page_sz:
+            rng.shuffle(tbl.seed_rows)
+    return copied
+
+
+class AppPool:
+    """Thread-safe pool of clean compiled apps attached as 1-3 distractors per generated world."""
+
+    def __init__(self, pool_path: Path | str | None = None) -> None:
+        self._lock = threading.Lock()
+        self._apps: dict[str, AppIR] = {}
+        self.pool_path = Path(pool_path) if pool_path is not None else None
+        if self.pool_path and self.pool_path.is_file():
+            raw = json.loads(self.pool_path.read_text(encoding="utf-8"))
+            for item in raw if isinstance(raw, list) else []:
+                app = AppIR.model_validate(item)
+                self._apps[app.name] = app
+
+    def register_world(self, world: WorldIR, *, primary_count: int = 3) -> None:
+        """Store verified apps from ``world`` in the distractor pool (excluding already-borrowed distractors)."""
+        with self._lock:
+            for app in world.apps[:primary_count]:
+                if app.name not in self._apps and not any(
+                    "<FILL" in json.dumps(t.seed_rows) or contains_purpose_leak(json.dumps(t.seed_rows))
+                    for t in app.tables
+                ):
+                    self._apps[app.name] = app.model_copy(deep=True)
+            if self.pool_path is not None:
+                self.pool_path.parent.mkdir(parents=True, exist_ok=True)
+                self.pool_path.write_text(
+                    json.dumps([a.model_dump() for a in list(self._apps.values())[:24]], ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+    def sample_distractors(
+        self,
+        world: WorldIR,
+        *,
+        count: int = 2,
+        seed: int = 0,
+    ) -> list[AppIR]:
+        """Return up to ``count`` collision-free distractor apps re-anchored to ``world.owner_profile.email``."""
+        existing_names = {a.name for a in world.apps}
+        with self._lock:
+            cands = [a for name, a in sorted(self._apps.items()) if name not in existing_names]
+        if not cands:
+            return []
+        rng = random.Random(abs(seed) * 43 + 7)
+        rng.shuffle(cands)
+        out: list[AppIR] = []
+        for raw_app in cands[:count]:
+            app = raw_app.model_copy(deep=True)
+            for tbl in app.tables:
+                if tbl.owner_column:
+                    for row in tbl.seed_rows:
+                        row[tbl.owner_column] = world.owner_profile.email
+            out.append(app)
+        return out
+
+
+def generate_world(
+    client: ChatClient,
+    *,
+    seed: int = 0,
+    domain_entry: dict[str, Any] | None = None,
+    persona: PersonaProfile | None = None,
+    blueprint: dict[str, Any] | None = None,
+    features: dict[str, bool] | None = None,
+    app_pool: AppPool | None = None,
+    target_num_apps: int | None = None,
+    distractor_count: int | None = None,
+    max_attempts: int = 3,
+) -> tuple[WorldIR, tuple[str, ...]]:
+    """Generate, Faker-expand, validate, and distractor-equip a ``WorldIR`` with variable 1-5 native apps."""
+    rng = random.Random(abs(seed) * 29 + 5)
+    dom = domain_entry or {"domain_id": "operations_dispatch", "domain_hint": "operations dispatch and tracking"}
+    prof = persona or sample_persona(seed, str(dom.get("domain_hint", "")))
+    feat = dict(features or {})
+    n_native = max(1, min(5, int(target_num_apps if target_num_apps is not None else sample_native_app_count(seed))))
+    n_distractors = max(0, min(6, int(distractor_count if distractor_count is not None else sample_distractor_count(seed))))
+    sys_prompt = _WORLD_SYSTEM_PROMPT.replace("{target_num_apps}", str(n_native))
+
+    base_user_payload = {
+        "world_id": f"{dom['domain_id']}_w{seed}",
+        "domain_hint": dom.get("domain_hint", dom["domain_id"]),
+        "target_num_apps": n_native,
+        "world_features": feat,
+        "world_persona": {
+            "owner_profile": prof.owner_profile_dict(),
+            "world_now": prof.world_now,
+            "persona_card": prof.persona_card_dict(),
+        },
+        "defaults": {
+            "response_dialect": ALL_RESPONSE_DIALECTS[rng.randrange(len(ALL_RESPONSE_DIALECTS))],
+            "error_dialect": ALL_ERROR_DIALECTS[rng.randrange(len(ALL_ERROR_DIALECTS))],
+            "api_messiness": ALL_API_MESSINESS[rng.randrange(len(ALL_API_MESSINESS))],
+            "page_size": ALL_PAGE_SIZES[rng.randrange(len(ALL_PAGE_SIZES))],
+            "naming_style": "snake_case" if seed % 3 != 0 else "camelCase",
+            "id_style": ("prefixed", "numeric", "slug")[seed % 3],
+        },
+        "banned_names": sorted(APPWORLD_BANLIST),
+        **({"blueprint_hint": {k: blueprint[k] for k in ("summary", "suggested_apps", "core_entities") if k in blueprint}} if blueprint else {}),
+    }
+
+    last_issues: list[str] = []
+    for attempt in range(max_attempts):
+        user_payload = dict(base_user_payload)
+        if last_issues:
+            user_payload["fix_validation_issues"] = last_issues[:10]
+        raw, _ = client.complete_json(
+            [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ],
+            stage="WORLD_GEN",
+            trace_meta={"seed": seed, "attempt": attempt + 1, "target_num_apps": n_native},
+        )
+        # Enforce exact owner_profile, world_now, persona_card, and normalize minor LLM schema slips.
+        raw["schema_version"] = "v2"
+        raw["world_now"] = prof.world_now
+        raw["owner_profile"] = OwnerProfileIR.model_validate(prof.owner_profile_dict()).model_dump()
+        backstory = str((raw.get("persona_card") or {}).get("backstory") or "")
+        if not is_safe_synthetic_text(backstory):
+            backstory = f"{prof.name} works as a {prof.occupation} in {prof.city}."
+        raw["persona_card"] = prof.persona_card_dict(backstory=backstory)
+        if isinstance(raw.get("world_lexicon"), dict):
+            lex = raw["world_lexicon"]
+            raw["world_lexicon"] = {
+                k: lex[k] for k in ("record_titles", "row_modifiers", "qualifier_pairs", "missing_capabilities") if k in lex
+            }
+        for app_obj in raw.get("apps") or ():
+            if not isinstance(app_obj, dict):
+                continue
+            for tbl_obj in app_obj.get("tables") or ():
+                if not isinstance(tbl_obj, dict):
+                    continue
+                cols = tbl_obj.get("columns") or []
+                col_names = {c.get("name") for c in cols if isinstance(c, dict)}
+                oc = tbl_obj.get("owner_column")
+                if oc and oc not in col_names:
+                    cols.append({"name": oc, "col_type": "str", "nullable": False, "enum_values": [], "foreign_key": None, "default": None})
+                    col_names.add(oc)
+                    for row in tbl_obj.get("seed_rows") or ():
+                        if isinstance(row, dict) and oc not in row:
+                            row[oc] = prof.email
+                if isinstance(tbl_obj.get("prose_embedded_fields"), list):
+                    tbl_obj["prose_embedded_fields"] = [ef for ef in tbl_obj["prose_embedded_fields"] if ef in col_names]
+                if tbl_obj.get("prose_target_column") == "":
+                    tbl_obj["prose_target_column"] = None
+            if isinstance(app_obj.get("endpoints"), list):
+                app_obj["endpoints"] = [
+                    ep
+                    for ep in app_obj["endpoints"]
+                    if not (isinstance(ep, dict) and ep.get("kind") == "aggregate_compute" and not ep.get("aggregate_spec"))
+                ]
+            for ep_obj in app_obj.get("endpoints") or ():
+                if isinstance(ep_obj, dict) and isinstance(ep_obj.get("validators"), list):
+                    ep_obj["validators"] = [
+                        v for v in ep_obj["validators"] if isinstance(v, dict) and "kind" in v and not ({"type", "rule", "value", "op"} & set(v))
+                    ]
+            for sm_obj in app_obj.get("state_machines") or ():
+                if not isinstance(sm_obj, dict):
+                    continue
+                for tr_obj in sm_obj.get("transitions") or ():
+                    if isinstance(tr_obj, dict):
+                        if isinstance(tr_obj.get("guards"), list):
+                            tr_obj["guards"] = [g for g in tr_obj["guards"] if isinstance(g, dict) and "kind" in g and not ({"type", "rule", "value", "op"} & set(g))]
+                        if isinstance(tr_obj.get("delta"), list):
+                            tr_obj["delta"] = [d for d in tr_obj["delta"] if isinstance(d, dict) and {"target_table", "target_column", "lookup_key_column", "source_key_field", "amount_expr"}.issubset(d)]
+                        if isinstance(tr_obj.get("also_update"), list):
+                            tr_obj["also_update"] = [
+                                u
+                                for u in tr_obj["also_update"]
+                                if isinstance(u, dict) and {"target_table", "lookup_key_column", "source_key_field", "set_fields"}.issubset(u)
+                            ]
+
+        try:
+            world_ir = WorldIR.model_validate(raw)
+        except ValidationError as exc:
+            last_issues = [f"Schema error: {e['loc']}: {e['msg']}" for e in exc.errors()[:8]]
+            continue
+
+        overrides = sample_app_dialect_overrides(seed + attempt, len(world_ir.apps))
+        patched_apps = [app.model_copy(update=ov) if ov else app for app, ov in zip(world_ir.apps, overrides, strict=True)]
+        world_ir = expand_world_rows(
+            world_ir.model_copy(update={"apps": patched_apps}),
+            seed=seed + attempt,
+            locale=prof.region.faker_locale,
+        )
+
+        report = validate_world_ir(world_ir, min_apps=1, max_apps=5, run_runtime_smoke=True)
+        if not report.ok:
+            last_issues = [f"{iss.code} ({iss.path}): {iss.message}" for iss in report.issues[:8]]
+            continue
+
+        native_count = len(world_ir.apps)
+        borrowed: tuple[str, ...] = ()
+        if app_pool is not None:
+            if n_distractors > 0:
+                distractors = app_pool.sample_distractors(world_ir, count=n_distractors, seed=seed)
+                if distractors:
+                    augmented = world_ir.model_copy(update={"apps": [*world_ir.apps, *distractors]})
+                    d_rep = validate_world_ir(augmented, min_apps=1, max_apps=11, run_runtime_smoke=False)
+                    if d_rep.ok:
+                        world_ir = augmented
+                        borrowed = tuple(d.name for d in distractors)
+            app_pool.register_world(world_ir, primary_count=native_count)
+        return world_ir, borrowed
+
+    raise RuntimeError(f"generate_world failed after {max_attempts} attempts: {last_issues}")

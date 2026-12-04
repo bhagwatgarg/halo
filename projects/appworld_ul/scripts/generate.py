@@ -1,0 +1,313 @@
+#!/usr/bin/env python
+"""Parallel AppWorld-UL clean modular dataset generator with checkpoints, budget caps, and diversity audit."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from projects.appworld_ul.compiler.providers import BudgetExceededError, CallBudgetTracker  # noqa: E402
+from projects.appworld_ul.compiler.runtime import export_arrow_jsonl, load_arrow_jsonl  # noqa: E402
+from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec  # noqa: E402
+from projects.appworld_ul.datagen.authoring import author_and_gate_task  # noqa: E402
+from projects.appworld_ul.datagen.diversity import (  # noqa: E402
+    audit_dataset_diversity,
+    format_diversity_markdown,
+    format_sample_inspection_markdown,
+)
+from projects.appworld_ul.datagen.firecrawl import load_domain_blueprints, pick_blueprint  # noqa: E402
+from projects.appworld_ul.datagen.personas import sample_persona  # noqa: E402
+from projects.appworld_ul.datagen.perturb import (  # noqa: E402
+    PerturbationConflictError,
+    apply_perturbations,
+    build_counterfactual_twins,
+    sample_op_combos,
+)
+from projects.appworld_ul.datagen.task_plan import (  # noqa: E402
+    WorkflowCompileError,
+    generate_task_plan,
+    sample_plan_specs,
+)
+from projects.appworld_ul.datagen.world_gen import AppPool, generate_world, get_domains  # noqa: E402
+from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment  # noqa: E402
+from projects.appworld_ul.llm.client import ChatClient  # noqa: E402
+from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
+from projects.appworld_ul.scripts._cli_common import (  # noqa: E402
+    add_provider_and_budget_args,
+    load_budget_ledger,
+    make_tracker_from_ledger,
+)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate clean modular AppWorld-UL synthetic dataset.")
+    add_provider_and_budget_args(
+        parser,
+        default_max_calls=200,
+        default_max_total_tokens=1_200_000,
+        default_max_cost_usd=0.20,
+    )
+    parser.add_argument("--num-worlds", type=int, default=5)
+    parser.add_argument("--tasks-per-world", type=int, default=4)
+    parser.add_argument("--world-workers", type=int, default=2)
+    parser.add_argument("--slot-workers", type=int, default=2)
+    parser.add_argument("--model", default=None, help="Optional LLM model override across generation roles.")
+    parser.add_argument("--decision-gate", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--firecrawl-ratio", type=float, default=0.4)
+    parser.add_argument("--output-dir", type=Path, default=Path("/tmp/appworld_ul_gen"))
+    parser.add_argument("--export-jsonl", type=Path, default=None)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--verify-halo-env", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args(argv)
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _generate_one_world(
+    world_idx: int,
+    *,
+    args: argparse.Namespace,
+    domains: list[dict[str, Any]],
+    blueprints: list[dict[str, Any]],
+    app_pool: AppPool,
+    world_client: ChatClient,
+    plan_client: ChatClient,
+    prose_client: ChatClient,
+    decision_gate: DecisionGate | None,
+    ckpt_dir: Path,
+) -> list[CompiledTaskSpec]:
+    w_seed = args.seed + world_idx * 101
+    dom = domains[w_seed % len(domains)]
+    persona = sample_persona(w_seed, str(dom.get("domain_hint", "")))
+    use_fc = bool(blueprints) and ((world_idx / max(1, args.num_worlds)) < args.firecrawl_ratio)
+    bp = pick_blueprint(w_seed, blueprints) if use_fc else None
+    features = {
+        "require_temporal_columns": True,
+        "require_prose_embedded": world_idx % 2 == 0,
+        "require_container_endpoint": world_idx % 3 == 0,
+        "require_search_and_date": True,
+    }
+    world_ir, borrowed = generate_world(
+        world_client,
+        seed=w_seed,
+        domain_entry=dom,
+        persona=persona,
+        blueprint=bp,
+        features=features,
+        app_pool=app_pool,
+    )
+    plan_specs = sample_plan_specs(
+        world_ir,
+        max(1, (args.tasks_per_world + 1) // 2),
+        w_seed,
+        exclude_apps=borrowed,
+    )
+    tasks: list[CompiledTaskSpec] = []
+
+    def _run_slot(slot_idx: int, arch: Any, tier: Any, mix_bucket: str) -> list[CompiledTaskSpec]:
+        s_seed = w_seed + slot_idx * 17
+        base_task = generate_task_plan(
+            plan_client,
+            world_ir,
+            archetype=arch,
+            complexity_tier=tier,
+            seed=s_seed,
+            exclude_apps=borrowed,
+        )
+        if borrowed:
+            base_task.world_ir = world_ir
+        built: list[CompiledTaskSpec] = []
+        if slot_idx == 0 and not base_task.verifier.expect_zero_mutations:
+            try:
+                c1, c0 = build_counterfactual_twins(base_task, seed=s_seed)
+                built.extend([c1, c0])
+            except PerturbationConflictError:
+                pass
+        for op_i, ops in enumerate(sample_op_combos(base_task, s_seed, mix_bucket=mix_bucket)):
+            if len(built) >= 2:
+                break
+            try:
+                built.append(apply_perturbations(base_task, ops, seed=s_seed + op_i * 7))
+            except PerturbationConflictError:
+                continue
+        surviving: list[CompiledTaskSpec] = []
+        for raw_task in built:
+            if borrowed:
+                raw_task = raw_task.model_copy(update={"borrowed_distractors": borrowed})
+            authored, _ = author_and_gate_task(
+                raw_task,
+                llm_client=prose_client,
+                persona=persona,
+                decision_gate=decision_gate,
+            )
+            if authored is not None:
+                surviving.append(authored)
+        return surviving
+
+    with ThreadPoolExecutor(max_workers=max(1, args.slot_workers)) as pool:
+        futs = [pool.submit(_run_slot, idx, arch, tier, bucket) for idx, (arch, tier, bucket) in enumerate(plan_specs)]
+        for fut in as_completed(futs):
+            try:
+                tasks.extend(fut.result())
+            except (WorkflowCompileError, PerturbationConflictError):
+                continue
+
+    tasks = tasks[: args.tasks_per_world]
+    if tasks:
+        _write_json_atomic(
+            ckpt_dir / f"world_{world_idx:03d}_{world_ir.world_id}.json",
+            {"world_idx": world_idx, "world_id": world_ir.world_id, "tasks": [t.model_dump() for t in tasks]},
+        )
+    return tasks
+
+
+def _verify_halo_env_rows(rows: list[ArrowTaskRow]) -> dict[str, Any]:
+    if not rows:
+        return {"checked": 0, "passed": 0}
+    env = AppWorldULSyntheticEnvironment(max_turns=6)
+    passed = 0
+    for row in rows[:4]:
+        ep_ids, steps = env.reset([row.prompt], [row.model_dump()])
+        out = env.step(ep_ids, ['```python\napis.supervisor.complete_task(status="success")\n```'])
+        if out and out[0].done and steps[0].trajectory is not None:
+            passed += 1
+        env.cleanup(ep_ids)
+    return {"checked": min(4, len(rows)), "passed": passed}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    out_dir: Path = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir = out_dir / "worlds"
+    ledger_path = out_dir / "budget_ledger.json"
+    jsonl_path = args.export_jsonl or (out_dir / "train.jsonl")
+    trace_path = out_dir / "llm_traces.jsonl"
+
+    ledger = load_budget_ledger(ledger_path, reset=args.reset_ledger)
+    tracker: CallBudgetTracker = make_tracker_from_ledger(
+        ledger,
+        max_calls=args.max_calls,
+        max_total_tokens=args.max_total_tokens,
+        max_cost_usd=args.max_cost_usd,
+    )
+    sem = threading.Semaphore(max(2, args.world_workers * args.slot_workers))
+
+    def _client(role: str) -> ChatClient:
+        return ChatClient(
+            role=role,
+            provider=args.provider,
+            model=args.model,
+            config_path=args.provider_config,
+            secrets_dir=args.secrets_dir,
+            fallback_provider=args.fallback_provider,
+            budget=tracker,
+            trace_path=trace_path,
+            concurrency_semaphore=sem,
+            require_api_key=True,
+        )
+
+    decision_gate = (
+        DecisionGate(
+            config_path=args.provider_config,
+            secrets_dir=args.secrets_dir,
+            budget=tracker,
+            trace_path=trace_path,
+            concurrency_semaphore=sem,
+        )
+        if args.decision_gate
+        else None
+    )
+
+    domains = get_domains("train")
+    blueprints = load_domain_blueprints()
+    app_pool = AppPool(out_dir / "app_pool.json")
+    all_tasks: list[CompiledTaskSpec] = []
+    done_indices: set[int] = set()
+    if args.resume and ckpt_dir.is_dir():
+        for ck in sorted(ckpt_dir.glob("world_*.json")):
+            data = json.loads(ck.read_text(encoding="utf-8"))
+            done_indices.add(int(data.get("world_idx", -1)))
+            for raw_t in data.get("tasks", []):
+                t = CompiledTaskSpec.model_validate(raw_t)
+                all_tasks.append(t)
+                app_pool.register_world(t.world_ir)
+
+    errors: list[str] = []
+    try:
+        w_cli, p_cli, pr_cli = _client("world_codegen"), _client("task_codegen"), _client("prose_gen")
+        todo = [i for i in range(args.num_worlds) if i not in done_indices]
+        with ThreadPoolExecutor(max_workers=max(1, args.world_workers)) as wpool:
+            futs = {
+                wpool.submit(
+                    _generate_one_world,
+                    idx,
+                    args=args,
+                    domains=domains,
+                    blueprints=blueprints,
+                    app_pool=app_pool,
+                    world_client=w_cli,
+                    plan_client=p_cli,
+                    prose_client=pr_cli,
+                    decision_gate=decision_gate,
+                    ckpt_dir=ckpt_dir,
+                ): idx
+                for idx in todo
+            }
+            for fut in as_completed(futs):
+                try:
+                    all_tasks.extend(fut.result())
+                except BudgetExceededError as exc:
+                    errors.append(str(exc))
+                    break
+                except Exception as exc:
+                    errors.append(f"world_{futs[fut]}: {exc}")
+    finally:
+        export_arrow_jsonl(all_tasks, jsonl_path, include_oracle=False)
+        rows = load_arrow_jsonl(jsonl_path)
+        schema_keys = {tuple(sorted(r.model_dump().keys())) for r in rows}
+        assert len(schema_keys) <= 1, f"Non-uniform ArrowTaskRow schema: {schema_keys}"
+        halo_dry = _verify_halo_env_rows(rows) if args.verify_halo_env else {}
+        audit = audit_dataset_diversity(all_tasks)
+        audit["halo_env_dry_run"] = halo_dry
+        audit["errors"] = errors
+        _write_json_atomic(out_dir / "diversity_audit.json", audit)
+        (out_dir / "diversity_summary.md").write_text(format_diversity_markdown(audit), encoding="utf-8")
+        (out_dir / "sample_inspection.md").write_text(format_sample_inspection_markdown(all_tasks), encoding="utf-8")
+        _write_json_atomic(ledger_path, {"cumulative": tracker.summary(), "errors": errors})
+
+    sys.stdout.write(
+        json.dumps(
+            {
+                "tasks": len(all_tasks),
+                "worlds": audit.get("total_worlds", 0),
+                "jsonl": str(jsonl_path),
+                "halo_env_dry_run": audit.get("halo_env_dry_run", {}),
+                "budget": tracker.summary(),
+                "errors": errors,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return 0 if all_tasks else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

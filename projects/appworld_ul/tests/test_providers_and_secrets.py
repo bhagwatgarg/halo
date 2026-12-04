@@ -13,7 +13,6 @@ import pytest
 
 import projects.appworld_ul.appworld_ul.runtime as aw_runtime
 from projects.appworld_ul.appworld_ul.runtime import resolve_appworld_data_root
-from projects.appworld_ul.compiler.prose import OpenAICompatibleLLM
 from projects.appworld_ul.compiler.providers import (
     BudgetExceededError,
     CallBudgetTracker,
@@ -27,6 +26,7 @@ from projects.appworld_ul.compiler.secrets import (
     redact_secrets,
     resolve_secret,
 )
+from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.scripts.run_eval import _resolve_local_endpoints
 from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
 from projects.appworld_ul.user_sim.simulator import LocalVLLMUserBackend, OpenAICompatibleUserBackend
@@ -44,7 +44,7 @@ _PERSONAL_PATH_RE = re.compile(r"(?:/home/|/Users/)[A-Za-z0-9._-]+/")
 
 
 def test_zero_hardcoded_urls_models_and_personal_paths_in_project() -> None:
-    prod_dirs = ("compiler", "user_sim", "appworld_ul", "scripts", "eval", "metrics", "scaffold")
+    prod_dirs = ("compiler", "datagen", "llm", "user_sim", "appworld_ul", "scripts", "eval", "metrics", "scaffold")
     prod_files: list[Path] = [PROJECT_ROOT / "halo_env.py"]
     for d in prod_dirs:
         prod_files.extend(sorted((PROJECT_ROOT / d).rglob("*.py")))
@@ -152,7 +152,7 @@ def test_providers_yaml_catalog_roles_overrides_and_keyless_eval() -> None:
     assert sim_model == "local-user-sim"
 
     # Instantiating wrappers without args pulls defaults from providers.yaml.
-    llm = OpenAICompatibleLLM(role="world_codegen")
+    llm = ChatClient(role="world_codegen")
     assert llm.base_url == resolve_provider_config("world_codegen").base_url
     assert llm.model == resolve_provider_config("world_codegen").model
     assert LocalVLLMUserBackend().base_url.endswith(":8001/v1")
@@ -409,7 +409,7 @@ def test_multi_dir_secrets_search_and_nebius_to_jarvislabs_failover(
 
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
 
-    llm = OpenAICompatibleLLM(
+    llm = ChatClient(
         role="world_codegen",
         provider="nebius",
         secrets_dir=search_spec,
@@ -417,7 +417,7 @@ def test_multi_dir_secrets_search_and_nebius_to_jarvislabs_failover(
         max_retries=0,
         require_api_key=True,
     )
-    out = llm.complete(system="sys", user='{"stage": "1_WORLD_IR_GEN"}', json_mode=True)
+    out = llm.complete([{"role": "system", "content": "sys"}, {"role": "user", "content": '{"stage": "1_WORLD_IR_GEN"}'}], json_mode=True).content
     assert json.loads(out) == {"ok": True}
     assert llm.provider == "jarvislabs"
     assert llm.model == "deepseek-v4.1-flash-1017"

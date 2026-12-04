@@ -3,20 +3,6 @@
 from typing import Any
 
 from projects.appworld_ul.compiler.consistency import validate_world_ir
-from projects.appworld_ul.compiler.linter import lint_compiled_task
-from projects.appworld_ul.compiler.perturbations import apply_perturbations, build_counterfactual_twins
-from projects.appworld_ul.compiler.pool import CompiledAppPool
-from projects.appworld_ul.compiler.proof_gate import run_proof_gate
-from projects.appworld_ul.compiler.prose import (
-    LLMClient,
-    OfflineTemplateLLM,
-    ensure_required_verbatim_tokens_in_prompt,
-    ensure_required_write_literals_in_prompt,
-    hydrate_db_prose_6b,
-    phrase_knowledge_6c,
-    repair_prompt_identifiers,
-    write_prompt_6a,
-)
 from projects.appworld_ul.compiler.schema import (
     AggregateSpec,
     AppIR,
@@ -38,7 +24,10 @@ from projects.appworld_ul.compiler.schema import (
     ValidatorRule,
     WorldIR,
 )
-from projects.appworld_ul.compiler.workflows import compile_task_plan
+from projects.appworld_ul.datagen.authoring import author_and_gate_task
+from projects.appworld_ul.datagen.perturb import apply_perturbations, build_counterfactual_twins
+from projects.appworld_ul.datagen.task_plan import compile_task_plan
+from projects.appworld_ul.datagen.world_gen import AppPool, _clean_fill_markers, _hydrate_prose_fields
 
 
 def build_deskops_studio_world() -> WorldIR:
@@ -1226,89 +1215,44 @@ def build_logistics_dispatch_world() -> WorldIR:
     )
 
 
-def _finalize_with_blind_prose(
-    candidate: CompiledTaskSpec,
-    *,
-    pre_6b_world: WorldIR,
-    post_6b_world: WorldIR,
-    llm: LLMClient,
-) -> CompiledTaskSpec:
-    # 6A Prompt Writer receives ONLY CoarsePromptSpec
-    prompt_text = write_prompt_6a(candidate.coarse_prompt, llm)
-    schema_idents = [a.name for a in candidate.world_ir.apps] + [
-        t.name for a in candidate.world_ir.apps for t in a.tables
-    ]
-    prompt_text = repair_prompt_identifiers(
-        prompt_text,
-        schema_identifiers=schema_idents,
-        preserve_tokens=[
-            *candidate.coarse_prompt.required_verbatim_tokens,
-            *(v for _, v in candidate.coarse_prompt.required_write_literals),
-        ],
-    )
-    prompt_text = ensure_required_write_literals_in_prompt(
-        prompt_text, candidate.coarse_prompt.required_write_literals
-    )
-    prompt_text = ensure_required_verbatim_tokens_in_prompt(
-        prompt_text, candidate.coarse_prompt.required_verbatim_tokens
-    )
-    # 6C K Phraser runs strictly after 6A/6B freeze
-    verifier_summary = {
-        "expect_zero_mutations": candidate.verifier.expect_zero_mutations,
-        "expect_infeasible_report": candidate.verifier.expect_infeasible_report,
-    }
-    k_allowed_phrased = phrase_knowledge_6c(prompt_text, verifier_summary, candidate.k_allowed, llm)
-    k_prohib_phrased = phrase_knowledge_6c(prompt_text, verifier_summary, candidate.k_prohibited, llm)
-    final_task = candidate.model_copy(
-        update={
-            "prompt": prompt_text,
-            "k_allowed": k_allowed_phrased,
-            "k_prohibited": k_prohib_phrased,
-        }
-    )
-    lint = lint_compiled_task(
-        final_task,
-        pre_6b_world_ir=pre_6b_world,
-        post_6b_world_ir=post_6b_world,
-        rerun_oracle=True,
-    )
-    if not lint.ok:
-        raise AssertionError(f"Linter rejected {final_task.task_id}: {[i.message for i in lint.issues]}")
-    return final_task
+def _hydrate_world_cleanly(w: WorldIR) -> WorldIR:
+    clean = _clean_fill_markers(w)
+    for app in clean.apps:
+        for tbl in app.tables:
+            for idx, row in enumerate(tbl.seed_rows):
+                _hydrate_prose_fields(tbl, row, idx)
+    return clean
 
 
 def compile_reference_suite(
     *,
     seed: int = 42,
     split: str = "train_synth",
-    llm: LLMClient | None = None,
 ) -> list[CompiledTaskSpec]:
     """Compile a full reference suite spanning all 3 worlds, 8 workflows (W1-W8), and all UL operators."""
-    active_llm: LLMClient = llm if llm is not None else OfflineTemplateLLM()
     raw_worlds = {
         "deskops": build_deskops_studio_world(),
         "clinic": build_clinic_ops_world(),
         "logistics": build_logistics_dispatch_world(),
     }
 
-    pre_6b_worlds = {k: w.model_copy(deep=True) for k, w in raw_worlds.items()}
     hydrated_worlds: dict[str, WorldIR] = {}
-    pool = CompiledAppPool()
+    pool = AppPool()
     for name, w in raw_worlds.items():
-        val_rep = validate_world_ir(w)
+        hyd = _hydrate_world_cleanly(w)
+        val_rep = validate_world_ir(hyd)
         if not val_rep.ok:
             raise AssertionError(f"World {name} failed consistency check: {val_rep.issues}")
-        hyd = hydrate_db_prose_6b(w, active_llm)
         hydrated_worlds[name] = hyd
-        pool.register_world(hyd)
+        pool.register_world(hyd, primary_count=len(hyd.apps))
 
-    # Mount 3 borrowed distractor apps (incl. >=1 near-neighbor confuser) onto each world
+    # Mount up to 3 borrowed distractor apps onto each world
     mounted_worlds: dict[str, WorldIR] = {}
     borrowed_by_world: dict[str, tuple[str, ...]] = {}
     for idx, (name, hyd) in enumerate(hydrated_worlds.items()):
-        m_world, borrowed = pool.mount_onto_world(
-            hyd, count=3, seed=seed + idx * 17, include_near_neighbor=True, inject_decoy_record=True
-        )
+        distractors = pool.sample_distractors(hyd, count=3, seed=seed + idx * 17)
+        borrowed = tuple(d.name for d in distractors)
+        m_world = hyd.model_copy(update={"apps": [*hyd.apps, *distractors]}) if distractors else hyd
         mounted_worlds[name] = m_world
         borrowed_by_world[name] = borrowed
 
@@ -1714,47 +1658,31 @@ def compile_reference_suite(
 
         # Build Counterfactual Twins (C1 + C0) on the DeskOps W1 scenario
         if plan_idx == 0:
-            c1_cand, c0_cand = build_counterfactual_twins(
-                base,
-                seed=seed + 100,
-                threshold=250.0,
-                split=split,
-                borrowed_distractors=borrowed,
-                doc_shuffle_seed=seed + 100,
-            )
+            c1_cand, c0_cand = build_counterfactual_twins(base, seed=seed + 100)
             for cand in (c1_cand, c0_cand):
-                gate = run_proof_gate(cand)
-                if not gate.passed:
-                    raise AssertionError(f"Proof gate failed on {cand.task_id}: {gate.failures}")
-                compiled_tasks.append(
-                    _finalize_with_blind_prose(
-                        cand,
-                        pre_6b_world=pre_6b_worlds[w_key],
-                        post_6b_world=hydrated_worlds[w_key],
-                        llm=active_llm,
-                    )
+                cand = cand.model_copy(
+                    update={"split": split, "borrowed_distractors": borrowed, "doc_shuffle_seed": seed + 100}
                 )
+                authored, errs = author_and_gate_task(cand, llm_client=None)
+                if authored is None:
+                    raise AssertionError(f"Gate failed on {cand.task_id}: {errs}")
+                compiled_tasks.append(authored)
 
-        for cfg_idx, (ops, op_params) in enumerate(configs):
+        for cfg_idx, (ops, _op_params) in enumerate(configs):
             cand = apply_perturbations(
                 base,
-                ops,
+                tuple(ops),
                 seed=seed + plan_idx * 31 + cfg_idx * 7,
-                split=split,
-                borrowed_distractors=borrowed,
-                doc_shuffle_seed=seed + plan_idx * 11 + cfg_idx,
-                op_params=op_params,
+            ).model_copy(
+                update={
+                    "split": split,
+                    "borrowed_distractors": borrowed,
+                    "doc_shuffle_seed": seed + plan_idx * 11 + cfg_idx,
+                }
             )
-            gate = run_proof_gate(cand)
-            if not gate.passed:
-                raise AssertionError(f"Proof gate failed on {cand.task_id}: {gate.failures}")
-            compiled_tasks.append(
-                _finalize_with_blind_prose(
-                    cand,
-                    pre_6b_world=pre_6b_worlds[w_key],
-                    post_6b_world=hydrated_worlds[w_key],
-                    llm=active_llm,
-                )
-            )
+            authored, errs = author_and_gate_task(cand, llm_client=None)
+            if authored is None:
+                raise AssertionError(f"Gate failed on {cand.task_id}: {errs}")
+            compiled_tasks.append(authored)
 
     return compiled_tasks

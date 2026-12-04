@@ -10,7 +10,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from projects.appworld_ul.compiler.firecrawl_grounding import (  # noqa: E402
+from projects.appworld_ul.datagen.firecrawl import (  # noqa: E402
     DEFAULT_BLUEPRINTS_PATH,
     DEFAULT_CACHE_DIR,
     DEFAULT_SEEDS_PATH,

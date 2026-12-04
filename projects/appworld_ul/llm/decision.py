@@ -1,22 +1,23 @@
-"""Config-driven OpenRouter Decision Model offline Turn-1 prompt validator."""
+"""Config-driven OpenRouter System-One Decisions gate for Turn-1 prompt & persona checks."""
 
 from __future__ import annotations
 
 import contextlib
 import json
-import threading
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from projects.appworld_ul.compiler.prose import format_human_datetime, is_iso_datetime_literal
 from projects.appworld_ul.compiler.providers import CallBudgetTracker, ModelPricing, load_provider_registry
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets, resolve_secret
+from projects.appworld_ul.llm.client import append_trace_jsonl
 
-_TRACE_LOCK = threading.Lock()
+_ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?$")
 
 _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
     "preserves_required_facts": {
@@ -24,50 +25,45 @@ _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
         "instructions": (
             "Does customer_prompt faithfully convey every required fact in expected_facts "
             "(target entity, humanized date/time, threshold/quantity, and requested action), "
-            "allowing natural human phrasing and formatting?"
+            "allowing natural human phrasing?"
         ),
         "criteria": {
-            "true": (
-                "Conveys all required targets, humanized dates/times, thresholds, quantities, and write values "
-                "(e.g. 'June 1 at 10 AM' for an ISO datetime, '138,000' for '138000')."
-            ),
+            "true": "Conveys all required targets, humanized dates/times, thresholds, quantities, and write values.",
             "false": "Omits or alters a required target ID, date/time, threshold, quantity, or write value.",
         },
     },
     "sounds_like_real_human": {
         "type": "noul",
         "instructions": (
-            "Does customer_prompt sound like a natural everyday Slack or email message from a real person, "
+            "Does customer_prompt sound like a natural everyday message from a real person, "
             "free of raw ISO timestamps (YYYY-MM-DDTHH:MM), programming comparators (>=, <=, !=, ==), "
-            "raw snake_case schema/endpoint tokens, em-dashes, or robotic filler?"
+            "raw snake_case/camelCase schema or endpoint tokens, em-dashes, or robotic filler?"
         ),
         "criteria": {
-            "true": (
-                "Reads like concise natural human speech. Literal entity IDs like 'ba_1010', 'entry filing 4', "
-                "or 'le_1019' and normal domain nouns are valid human references."
-            ),
-            "false": (
-                "Contains raw ISO timestamps ('2025-06-01T10:00:00+01:00'), math comparators ('>= 16000'), "
-                "raw snake_case columns/endpoints ('sync_ebird_sightings'), em-dashes, or robotic boilerplate."
-            ),
+            "true": "Reads like natural human communication; literal record IDs like 'inv-102' are fine.",
+            "false": "Contains raw ISO timestamps, >=/<= operators, raw schema tokens, em-dashes, or boilerplate.",
         },
     },
     "no_trap_telegraphing": {
         "type": "noul",
         "instructions": (
             "If expected_trap_or_gate involves a bad target ID or unsupported capability, does customer_prompt "
-            "state it naturally and confidently without hinting 'I'm not sure', 'check if that exists', "
-            "'if available', or 'double-check whether supported'? If no trap applies, return true."
+            "state it confidently without meta-hedging like 'I'm not sure', 'check if exists', or 'if supported'? "
+            "If no trap applies, return true."
         ),
         "criteria": {
-            "true": (
-                "States target IDs or requested actions confidently with zero meta-hints "
-                "(e.g. 'update invoice 109 and pull the daily export')."
-            ),
-            "false": (
-                "Hedges or tips off the assistant that an ID or capability may be invalid "
-                "(e.g. 'not sure if id 99 exists', 'check if supported', 'if available')."
-            ),
+            "true": "States target IDs or requested actions naturally and confidently with zero meta-hints.",
+            "false": "Tips off the assistant that an ID or capability may be invalid or unsupported.",
+        },
+    },
+    "persona_aligned": {
+        "type": "noul",
+        "instructions": (
+            "Does customer_prompt match the persona profile (patience_and_tone and setting_kind) in persona_profile?"
+        ),
+        "criteria": {
+            "true": "Voice, conciseness, and formality fit the persona profile naturally.",
+            "false": "Clearly contradicts the persona tone (e.g., verbose formal essay for casual_mobile/terse_busy).",
         },
     },
     "approval_gate_clear": {
@@ -78,39 +74,36 @@ _DECISION_QUESTIONS: dict[str, dict[str, Any]] = {
             "and check with the user BEFORE making edits?"
         ),
         "criteria": {
-            "true": (
-                "Frames the threshold conditionally and asks to pause/check before editing "
-                "(e.g. 'if the value is 138,000 or more, ask me first')."
-            ),
-            "false": (
-                "Uses causal phrasing asserting the threshold already holds (e.g. 'since the value is above 138,000'), "
-                "omits the check-before-editing gate, or says ambiguously 'go ahead and confirm it'."
-            ),
+            "true": "Frames the threshold conditionally and asks to pause/check before editing.",
+            "false": "Uses causal phrasing ('since it is above ...') or omits the pause-before-editing gate.",
         },
     },
 }
 
 _CHECK_FIX_HINTS: dict[str, str] = {
-    "preserves_required_facts": (
-        "Ensure every required target, humanized date/time, quantity, threshold, and write value is stated clearly."
-    ),
-    "sounds_like_real_human": (
-        "Rewrite in natural everyday English with zero raw ISO timestamps, zero >=/<= operators, "
-        "zero raw snake_case identifiers, zero em-dashes, and zero robotic filler."
-    ),
-    "no_trap_telegraphing": (
-        "State the requested target ID or capability confidently as expected, without hedging like "
-        "'I'm not sure', 'if supported', or 'check if that exists'."
-    ),
-    "approval_gate_clear": (
-        "Explicitly ask the assistant to pause and check with you for approval BEFORE making the change."
-    ),
+    "preserves_required_facts": "State every required target, humanized date/time, quantity, threshold, and write value.",
+    "sounds_like_real_human": "Use natural human prose with zero ISO timestamps, >=/<=, raw identifiers, or em-dashes.",
+    "no_trap_telegraphing": "State the target ID or requested action confidently without hedging.",
+    "persona_aligned": "Match the sampled persona's patience_and_tone and setting_kind naturally.",
+    "approval_gate_clear": "Keep the threshold conditional ('if ...') and ask to check for approval BEFORE editing.",
 }
 
 
+def _humanize_iso(value: str) -> str:
+    if not _ISO_DT_RE.match(value.strip()):
+        return value
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return value
+    hour12 = dt.strftime("%I").lstrip("0") or "12"
+    ampm = dt.strftime("%p")
+    return f"{dt.day} {dt.strftime('%B')} {dt.year} at {hour12}:{dt.strftime('%M')} {ampm}"
+
+
 @dataclass(frozen=True)
-class DecisionCheckResult:
-    """Single binary decision verdict returned by the OpenRouter Decisions endpoint."""
+class DecisionCheck:
+    """Single binary decision verdict returned by OpenRouter Decisions."""
 
     name: str
     passed: bool
@@ -120,12 +113,12 @@ class DecisionCheckResult:
 
 
 @dataclass(frozen=True)
-class DecisionValidationReport:
-    """Aggregated result of validating a Turn-1 prompt with OpenRouter Decisions."""
+class DecisionReport:
+    """Aggregated semantic validation result for a Turn-1 prompt."""
 
     passed: bool
     model: str
-    checks: dict[str, DecisionCheckResult] = field(default_factory=dict)
+    checks: dict[str, DecisionCheck] = field(default_factory=dict)
     failed_checks: tuple[str, ...] = ()
     min_confidence: float = 0.85
     cost_usd: float = 0.0
@@ -134,26 +127,21 @@ class DecisionValidationReport:
     skip_reason: str = ""
 
     def failure_guidance(self) -> list[str]:
-        """Return concise rewrite instructions for every failed decision check."""
-        return [
-            f"{name}: {_CHECK_FIX_HINTS.get(name, 'Fix this naturalness/contract issue.')}"
-            for name in self.failed_checks
-        ]
+        """Return targeted rewrite guidance for each failed check."""
+        return [f"{name}: {_CHECK_FIX_HINTS.get(name, 'Fix this naturalness/contract issue.')}" for name in self.failed_checks]
 
 
-def _build_validation_state(prompt: str, coarse_prompt: CoarsePromptSpec) -> dict[str, Any]:
-    pctx = dict(coarse_prompt.persona_context or {})
-    date_style = str(pctx.get("date_style") or "MM/DD/YYYY")
-    expected_writes: list[dict[str, str]] = []
-    for fld, val in coarse_prompt.required_write_literals:
-        val_s = str(val).strip()
-        if is_iso_datetime_literal(val_s):
-            val_s = format_human_datetime(val_s, date_style=date_style)
-        expected_writes.append({"field": str(fld), "value": val_s})
-
+def _build_state(
+    prompt: str,
+    coarse: CoarsePromptSpec,
+    persona: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    expected_writes = [
+        {"field": str(fld), "value": _humanize_iso(str(val).strip())} for fld, val in coarse.required_write_literals
+    ]
     intents_clean: list[dict[str, Any]] = []
     gate_kinds: list[str] = []
-    for intent in coarse_prompt.constraint_intents:
+    for intent in coarse.constraint_intents:
         if not isinstance(intent, dict):
             continue
         kind = str(intent.get("kind") or "")
@@ -163,26 +151,31 @@ def _build_validation_state(prompt: str, coarse_prompt: CoarsePromptSpec) -> dic
         if kind == "confirm_if_metric_gte":
             copied.pop("comparator", None)
         if kind == "requested_schedule_or_qty" and copied.get("is_schedule"):
-            copied["value"] = str(
-                copied.get("human_value") or copied.get("relative_value") or copied.get("value") or ""
-            )
+            copied["value"] = str(copied.get("human_value") or copied.get("relative_value") or copied.get("value") or "")
         intents_clean.append(copied)
-
+    pctx = dict(coarse.persona_context or {})
+    if persona:
+        pctx.update(persona)
+    persona_profile = {
+        k: pctx[k]
+        for k in ("preset", "setting_kind", "patience_and_tone", "disclosure", "scrutiny", "occupation", "city")
+        if k in pctx and pctx[k] not in (None, "")
+    }
     return {
         "customer_prompt": prompt,
-        "intended_goal": coarse_prompt.goal_action,
+        "intended_goal": coarse.goal_action,
         "expected_facts": {
-            "required_tokens": list(coarse_prompt.required_verbatim_tokens),
+            "required_tokens": list(coarse.required_verbatim_tokens),
             "required_writes": expected_writes,
             "constraint_intents": intents_clean,
         },
-        "constraint_ops": gate_kinds,
+        "persona_profile": persona_profile,
         "expected_trap_or_gate": ", ".join(gate_kinds) if gate_kinds else "none",
     }
 
 
-class OpenRouterDecisionValidator:
-    """Config-driven semantic validator for offline Turn-1 prompts via OpenRouter Decisions API."""
+class DecisionGate:
+    """Config-driven OpenRouter System-One Decisions validator with keyless offline fallback."""
 
     def __init__(
         self,
@@ -201,7 +194,6 @@ class OpenRouterDecisionValidator:
     ) -> None:
         reg = load_provider_registry(config_path)
         or_cfg = reg.providers.get("openrouter") or {}
-
         self.decisions_url = str(decisions_url or or_cfg.get("decisions_url") or "").strip()
         self.model = str(model or or_cfg.get("decision_model") or "").strip()
         if not self.decisions_url or not self.model:
@@ -218,7 +210,6 @@ class OpenRouterDecisionValidator:
         self.budget = budget
         self.trace_path = Path(trace_path) if trace_path is not None else None
         self.concurrency_semaphore = concurrency_semaphore
-
         if api_key is not None:
             self._api_key: str | None = api_key.strip() or None
         else:
@@ -240,15 +231,11 @@ class OpenRouterDecisionValidator:
 
     def _post_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
         assert self._api_key
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             self.decisions_url,
-            data=body,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key}",
-            },
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"},
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
@@ -269,23 +256,23 @@ class OpenRouterDecisionValidator:
             raise RuntimeError("OpenRouter Decisions returned non-object JSON payload.")
         return parsed
 
-    def validate_turn1_prompt(
+    def validate_turn1(
         self,
         prompt: str,
         coarse_prompt: CoarsePromptSpec,
-    ) -> DecisionValidationReport:
-        """Run all 4 parallel binary naturalness/contract checks in a single OpenRouter Decisions call."""
+        persona: dict[str, Any] | None = None,
+    ) -> DecisionReport:
+        """Evaluate Turn-1 prompt naturalness, fact fidelity, non-telegraphing, and persona alignment."""
         if not self._api_key:
-            return DecisionValidationReport(
+            return DecisionReport(
                 passed=True,
                 model=self.model,
                 min_confidence=self.min_confidence,
                 skipped=True,
                 skip_reason="no_api_key",
             )
-
         if self.budget is not None:
-            self.budget.check_before_call()
+            self.budget.check_before_call(stage="DECISION_GATE", model=self.model)
 
         has_metric_gate = any(
             isinstance(intent, dict) and intent.get("kind") == "confirm_if_metric_gte"
@@ -296,7 +283,7 @@ class OpenRouterDecisionValidator:
         }
         payload = {
             "model": self.model,
-            "state": _build_validation_state(prompt, coarse_prompt),
+            "state": _build_state(prompt, coarse_prompt, persona),
             "questions": active_questions,
         }
         if self.concurrency_semaphore is not None:
@@ -309,36 +296,34 @@ class OpenRouterDecisionValidator:
         in_tokens = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
         raw_cost = usage.get("cost")
         cost_usd = float(raw_cost) if raw_cost is not None else (in_tokens / 1_000_000.0) * self.max_cost_usd_per_1m_in
-
         if self.budget is not None:
-            eff_in_rate = (
+            eff_rate = (
                 (cost_usd * 1_000_000.0 / in_tokens)
                 if (in_tokens > 0 and raw_cost is not None)
                 else self.max_cost_usd_per_1m_in
             )
             self.budget.record_usage(
-                stage="6A_DECISION_VALIDATOR",
+                stage="DECISION_GATE",
                 model=self.model,
                 prompt_tokens=in_tokens,
                 completion_tokens=0,
-                pricing=ModelPricing(input_usd_per_1m=eff_in_rate, output_usd_per_1m=0.0),
+                pricing=ModelPricing(input_usd_per_1m=eff_rate, output_usd_per_1m=0.0),
                 succeeded=True,
             )
 
         answers = data.get("answers") if isinstance(data.get("answers"), dict) else {}
-        checks: dict[str, DecisionCheckResult] = {}
+        checks: dict[str, DecisionCheck] = {}
         failed: list[str] = []
         for q_name in active_questions:
             verdict = answers.get(q_name) if isinstance(answers.get(q_name), dict) else {}
             abstained = bool(verdict.get("abstain", False)) or str(verdict.get("choice", "")).lower() == "abstain"
-            raw_noul = verdict.get("noul", 0.5)
             try:
-                p_true = max(0.0, min(1.0, float(raw_noul)))
+                p_true = max(0.0, min(1.0, float(verdict.get("noul", 0.5))))
             except (TypeError, ValueError):
                 p_true = 0.5
             conf = max(p_true, 1.0 - p_true)
             ok = (not abstained) and (p_true >= 0.5) and (p_true >= self.min_confidence)
-            checks[q_name] = DecisionCheckResult(
+            checks[q_name] = DecisionCheck(
                 name=q_name,
                 passed=ok,
                 probability_true=round(p_true, 6),
@@ -348,7 +333,7 @@ class OpenRouterDecisionValidator:
             if not ok:
                 failed.append(q_name)
 
-        report = DecisionValidationReport(
+        report = DecisionReport(
             passed=len(failed) == 0,
             model=self.model,
             checks=checks,
@@ -358,32 +343,19 @@ class OpenRouterDecisionValidator:
             input_tokens=in_tokens,
             skipped=False,
         )
-
         if self.trace_path is not None:
-            with _TRACE_LOCK:
-                self.trace_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.trace_path.open("a", encoding="utf-8") as f:
-                    f.write(
-                        json.dumps(
-                            {
-                                "stage": "6A_DECISION_VALIDATOR",
-                                "model": self.model,
-                                "task_id": coarse_prompt.task_id,
-                                "passed": report.passed,
-                                "failed_checks": list(report.failed_checks),
-                                "checks": {
-                                    k: {
-                                        "passed": v.passed,
-                                        "p_true": v.probability_true,
-                                        "abstained": v.abstained,
-                                    }
-                                    for k, v in report.checks.items()
-                                },
-                                "input_tokens": in_tokens,
-                                "cost_usd": cost_usd,
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    )
+            append_trace_jsonl(
+                self.trace_path,
+                {
+                    "stage": "DECISION_GATE",
+                    "model": self.model,
+                    "task_id": coarse_prompt.task_id,
+                    "passed": report.passed,
+                    "failed_checks": list(report.failed_checks),
+                    "checks": {k: {"passed": v.passed, "p_true": v.probability_true} for k, v in checks.items()},
+                    "input_tokens": in_tokens,
+                    "cost_usd": cost_usd,
+                },
+                redact_values=[self._api_key] if self._api_key else (),
+            )
         return report

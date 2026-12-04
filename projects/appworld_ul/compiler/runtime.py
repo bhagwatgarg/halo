@@ -4,6 +4,7 @@ import ast
 import hashlib
 import json
 import math
+import random
 import re
 import sys
 import threading
@@ -16,7 +17,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from projects.appworld_ul.compiler.emitter import CompiledApp, CompiledWorld, compile_world, is_api_error_result
-from projects.appworld_ul.compiler.pool import CompiledAppPool
 from projects.appworld_ul.compiler.sandbox import (
     _API_DOCS_DOCS,
     _ISOLATED_EXEC,
@@ -110,15 +110,21 @@ class CompiledGrade:
         }
 
 
+def _shuffled_names(names: Sequence[str], seed: int) -> list[str]:
+    out = sorted(names)
+    random.Random(seed).shuffle(out)
+    return out
+
+
 class _V2ApiDocsProxy:
     """Opaque ``apis.api_docs`` proxy exposing deterministically shuffled apps & endpoints."""
 
     __slots__ = ("__weakref__",)
 
     def __init__(self, compiled_world: CompiledWorld, shuffle_seed: int) -> None:
-        app_order = CompiledAppPool.shuffled_app_order(list(compiled_world.apps.keys()), shuffle_seed)
+        app_order = _shuffled_names(list(compiled_world.apps.keys()), shuffle_seed)
         ep_orders = {
-            app_name: CompiledAppPool.shuffled_endpoint_order(
+            app_name: _shuffled_names(
                 compiled_world.apps[app_name].endpoint_names(),
                 shuffle_seed + idx * 13 + 1,
             )

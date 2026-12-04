@@ -14,9 +14,9 @@ import pytest
 import yaml
 
 from projects.appworld_ul.appworld_ul.runtime import load_held_out_task_ids, resolve_appworld_data_root
-from projects.appworld_ul.compiler.distribution import verify_compiled_zero_appworld_overlap
 from projects.appworld_ul.compiler.runtime import WorldRuntime, export_arrow_jsonl, load_arrow_jsonl
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec
+from projects.appworld_ul.datagen.diversity import verify_compiled_zero_appworld_overlap
 from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite

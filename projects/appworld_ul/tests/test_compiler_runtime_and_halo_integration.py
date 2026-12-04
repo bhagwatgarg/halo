@@ -57,8 +57,12 @@ def test_arrow_safe_jsonl_export_reload_and_world_runtime_boot(tmp_path: Path) -
 
 def test_halo_env_driver_and_environment_integration_for_v2_specs() -> None:
     tasks = compile_reference_suite(seed=42, split="train_synth")
-    c1_task = next(t for t in tasks if t.task_id.endswith("twin_c1_s142"))
-    c0_task = next(t for t in tasks if t.task_id.endswith("twin_c0_s142"))
+    c1_task = next(
+        t
+        for t in tasks
+        if t.perturbation.twin_of is None and t.perturbation.ops == ("C1_conditional_trigger_positive",)
+    )
+    c0_task = next(t for t in tasks if t.perturbation.twin_of == c1_task.task_id)
 
     env = AppWorldULSyntheticEnvironment(max_turns=8)
     # 1. Positive C1 twin via Halo environment adapter
@@ -121,7 +125,11 @@ def test_halo_env_driver_and_environment_integration_for_v2_specs() -> None:
 
 def test_world_runtime_ast_sandbox_timeout_call_events_and_usersim_modes() -> None:
     tasks = compile_reference_suite(seed=42, split="train_synth")
-    c1_task = next(t for t in tasks if t.task_id.endswith("twin_c1_s142"))
+    c1_task = next(
+        t
+        for t in tasks
+        if t.perturbation.twin_of is None and t.perturbation.ops == ("C1_conditional_trigger_positive",)
+    )
     rt = WorldRuntime(c1_task, timeout_seconds=0.1)
     try:
         # AST sandbox blocks os import, open, and private attribute escapes
@@ -184,25 +192,13 @@ def test_eight_thread_concurrent_world_runtime_isolation() -> None:
         assert shaping_sum > 0.0, tid
 
 
-def test_inspect_compiled_samples_cli_smoke(tmp_path: Path) -> None:
-    out_jsonl = tmp_path / "smoke.jsonl"
-    out_md = tmp_path / "samples.md"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "projects/appworld_ul/scripts/inspect_compiled_samples.py",
-            "--out",
-            str(out_jsonl),
-            "--markdown-out",
-            str(out_md),
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert out_jsonl.is_file() and out_jsonl.stat().st_size > 100
-    assert out_md.is_file() and "deskops_studio_v2" in out_md.read_text(encoding="utf-8")
-    summary = json.loads(proc.stdout)
-    assert summary["compiled_tasks"] == summary["reloaded_rows"] == 13
+def test_generate_and_rollout_cli_help_smoke() -> None:
+    for mod in ("projects.appworld_ul.scripts.generate", "projects.appworld_ul.scripts.rollout"):
+        proc = subprocess.run(
+            [sys.executable, "-m", mod, "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr

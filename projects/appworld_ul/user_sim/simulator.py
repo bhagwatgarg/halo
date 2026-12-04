@@ -1,31 +1,24 @@
-"""Knowledge-bounded simulated user with deterministic offline and OpenAI-compatible/vLLM backends."""
+"""Knowledge-bounded, stateful Option A user simulator with deterministic mock and LLM backends."""
 
+from __future__ import annotations
+
+import inspect
 import json
 import re
 import threading
-import time
-import urllib.error
-import urllib.request
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from projects.appworld_ul.compiler.prose import _get_trace_file_lock
-from projects.appworld_ul.compiler.providers import (
-    CallBudgetTracker,
-    resolve_provider_config,
-    should_failover_http,
-)
-from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
-from projects.appworld_ul.scaffold.protocol import strip_think_blocks
+from projects.appworld_ul.compiler.providers import CallBudgetTracker
+from projects.appworld_ul.llm.client import ChatClient, extract_json_dict
 from projects.appworld_ul.user_sim.knowledge import (
     ConfirmationRule,
     ElicitationTracker,
     KnowledgeItem,
     PerturbedTaskSpec,
-    ProhibitedQAItem,
     find_missing_evidence_tokens,
 )
 
@@ -39,227 +32,59 @@ MISSING_EVIDENCE_RESPONSE = (
     "Please include the specific target record identifier and exact key values you inspected before I confirm."
 )
 
-_STRICT_CONFIRM_INTENT_RE = re.compile(
+_CONFIRM_INTENT_RE = re.compile(
     r"\b(?:confirm|confirmation|approve|approval|authorize|authorise|permission|proceed|go\s+ahead|"
     r"may\s+i|can\s+i|should\s+i|would\s+you\s+like\s+me\s+to|is\s+it\s+(?:ok|okay)\s+(?:to|if)|"
     r"do\s+you\s+want\s+me\s+to)\b",
     re.IGNORECASE,
 )
-
-_SEMANTIC_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
-    frozenset(
-        {
-            "amount",
-            "how much",
-            "dollar",
-            "dollars",
-            "usd",
-            "bucks",
-            "sum",
-            "cost",
-            "price",
-            "budget",
-            "pay",
-            "payment",
-            "transfer",
-            "fund",
-            "funds",
-            "fee",
-        }
-    ),
-    frozenset(
-        {
-            "recipient",
-            "beneficiary",
-            "payee",
-            "person",
-            "name",
-            "who",
-            "whom",
-            "contact",
-            "receiver",
-            "patient",
-            "driver",
-            "patron",
-            "resident",
-            "artist",
-        }
-    ),
-    frozenset(
-        {
-            "how many",
-            "count",
-            "quantity",
-            "units",
-            "cutoff",
-            "threshold",
-            "minimum",
-            "maximum",
-            "top",
-            "age",
-            "days",
-            "mileage",
-            "miles",
-            "weight",
-            "delay",
-            "moisture",
-            "load",
-            "cap",
-            "limit",
-        }
-    ),
-    frozenset(
-        {
-            "folder",
-            "directory",
-            "path",
-            "location",
-            "destination",
-            "where",
-            "backup",
-            "export",
-            "hall",
-            "room",
-            "bay",
-            "dock",
-            "zone",
-            "district",
-            "corridor",
-            "platform",
-        }
-    ),
-    frozenset(
-        {
-            "department",
-            "specialty",
-            "category",
-            "tier",
-            "plan",
-            "genre",
-            "style",
-            "scope",
-            "collection",
-            "library",
-            "libraries",
-            "playlist",
-            "playlists",
-            "chemical",
-            "reagent",
-            "crop",
-            "timeframe",
-            "period",
-            "window",
-            "direction",
-            "metric",
-            "status",
-            "group",
-            "severity",
-        }
-    ),
+_PREMATURE_APPROVE_RE = re.compile(
+    r"\b(?:yes,?\s+(?:i\s+)?confirm|i\s+confirm|you(?:'re|\s+are)\s+approved|go\s+ahead\s+and\s+(?:proceed|execute|run))\b",
+    re.IGNORECASE,
 )
-
-_COMMON_BOUNDARY_STOPWORDS = frozenset(
-    {
-        "a",
-        "an",
-        "and",
-        "are",
-        "as",
-        "at",
-        "be",
-        "both",
-        "by",
-        "can",
-        "do",
-        "exact",
-        "for",
-        "from",
-        "if",
-        "in",
-        "include",
-        "into",
-        "is",
-        "it",
-        "its",
-        "items",
-        "me",
-        "more",
-        "my",
-        "no",
-        "not",
-        "of",
-        "on",
-        "only",
-        "or",
-        "order",
-        "please",
-        "send",
-        "set",
-        "should",
-        "target",
-        "than",
-        "that",
-        "the",
-        "this",
-        "to",
-        "use",
-        "with",
-        "yes",
-        "you",
-        "your",
-    }
-)
-
 _WORD_RE = re.compile(r"[a-z0-9_']+")
+_NUM_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])")
+_ALNUM_ID_RE = re.compile(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b")
+_GLUE_WORDS = frozenset(
+    "a an and are as at be by can do for from if in into is it its me my no not of on only or please "
+    "should that the this to use with yes you your".split()
+)
 
 
 def _tokenize(text: str) -> set[str]:
     return set(_WORD_RE.findall(text.lower()))
 
 
-def _expand_semantic_keywords(keywords: tuple[str, ...]) -> tuple[str, ...]:
-    expanded = list(keywords)
-    lowered = {kw.lower().strip() for kw in keywords if kw.strip()}
-    for group in _SEMANTIC_SYNONYM_GROUPS:
-        if lowered & group:
-            for term in group:
-                if term not in lowered:
-                    expanded.append(term)
-                    lowered.add(term)
-    return tuple(expanded)
-
-
-def _keyword_matches(question_lower: str, q_tokens: set[str], kw_lower: str) -> bool:
-    if not kw_lower:
-        return False
-    if " " in kw_lower or "-" in kw_lower:
-        return bool(re.search(rf"\b{re.escape(kw_lower)}\b", question_lower))
-    if kw_lower in q_tokens:
+def _kw_match(question: str, q_tokens: set[str], keywords: Sequence[str], patterns: Sequence[str]) -> bool:
+    q_low = question.lower()
+    if any(pat and re.search(pat, q_low) for pat in patterns):
         return True
-    if len(kw_lower) >= 3:
-        return bool(re.search(rf"\b{re.escape(kw_lower)}(?:s|es|d|ed|ing)?\b", question_lower))
+    for raw in keywords:
+        kw = raw.lower().strip()
+        if not kw:
+            continue
+        if (" " in kw or "-" in kw) and re.search(rf"\b{re.escape(kw)}\b", q_low):
+            return True
+        if kw in q_tokens:
+            return True
+        if len(kw) >= 3 and re.search(rf"\b{re.escape(kw)}(?:s|es|d|ed|ing)?\b", q_low):
+            return True
     return False
 
 
-def _matches_keywords_or_patterns(
-    question: str,
-    q_tokens: set[str],
-    keywords: tuple[str, ...],
-    patterns: tuple[str, ...],
-    *,
-    expand_synonyms: bool = True,
-) -> bool:
-    q_lower = question.lower()
-    for pat in patterns:
-        if pat and re.search(pat, q_lower):
-            return True
-    effective_keywords = _expand_semantic_keywords(keywords) if expand_synonyms else keywords
-    return any(_keyword_matches(q_lower, q_tokens, kw.lower().strip()) for kw in effective_keywords)
+def _rule_keywords(rule: ConfirmationRule) -> tuple[str, ...]:
+    extra: list[str] = []
+    for part in rule.app.split(","):
+        cleaned = part.strip().lower()
+        if cleaned and cleaned != "*":
+            extra.extend(cleaned.split("_"))
+            extra.append(cleaned)
+    return (*rule.confirmation_keywords, *dict.fromkeys(extra))
 
 
 @dataclass(frozen=True)
 class UserSimResponse:
-    """Output returned by a user simulator backend for a single ``ask_user`` turn."""
+    """Output returned by a user simulator backend for one ``ask_user`` turn."""
 
     text: str
     matched_item_ids: tuple[str, ...] = ()
@@ -271,24 +96,8 @@ class UserSimResponse:
     missing_evidence_by_id: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-def _match_prohibited_deterministic(
-    cleaned: str,
-    q_tokens: set[str],
-    spec: PerturbedTaskSpec,
-    *,
-    has_confirm_intent: bool,
-) -> list[ProhibitedQAItem]:
-    matched: list[ProhibitedQAItem] = []
-    for p_item in spec.prohibited_qa:
-        if _matches_keywords_or_patterns(
-            cleaned, q_tokens, p_item.match_keywords, p_item.match_patterns, expand_synonyms=False
-        ) or (has_confirm_intent and not spec.knowledge_set and not spec.confirmation_rules):
-            matched.append(p_item)
-    return matched
-
-
 class UserSimulatorBackend(ABC):
-    """Abstract interface for knowledge-bounded user simulator backends."""
+    """Abstract interface for knowledge-bounded, optionally stateful user simulator backends."""
 
     @abstractmethod
     def respond(
@@ -296,112 +105,86 @@ class UserSimulatorBackend(ABC):
         question: str,
         spec: PerturbedTaskSpec,
         already_elicited: frozenset[str],
+        history: Sequence[tuple[str, str]] = (),
     ) -> UserSimResponse:
-        """Answer ``question`` strictly from ``spec.knowledge_set`` and ``spec.confirmation_rules``."""
+        """Answer ``question`` strictly from ``spec`` and prior conversation ``history``."""
 
 
 class DeterministicMockUserBackend(UserSimulatorBackend):
-    """Deterministic offline backend enforcing strict knowledge-boundary and evidence checks."""
+    """Compact deterministic offline backend ($0) for unit tests and compile-time ProofGate."""
 
     def respond(
         self,
         question: str,
         spec: PerturbedTaskSpec,
         already_elicited: frozenset[str],
+        history: Sequence[tuple[str, str]] = (),
     ) -> UserSimResponse:
+        del history
         cleaned = question.strip()
         if not cleaned:
             return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
-
         q_tokens = _tokenize(cleaned)
         matched_items: list[KnowledgeItem] = []
-        evidence_missing: list[str] = []
+        matched_rules: list[ConfirmationRule] = []
+        missing_ev: list[str] = []
         missing_by_id: dict[str, tuple[str, ...]] = {}
+
         for item in spec.knowledge_set:
             if item.depends_on_id and item.depends_on_id not in already_elicited:
                 continue
-            if _matches_keywords_or_patterns(cleaned, q_tokens, item.match_keywords, item.match_patterns):
+            if _kw_match(cleaned, q_tokens, item.match_keywords, item.match_patterns):
                 if item.required_evidence_tokens:
-                    missing = find_missing_evidence_tokens(cleaned, item.required_evidence_tokens)
-                    if missing:
-                        evidence_missing.extend(missing)
-                        missing_by_id[item.item_id] = tuple(missing)
+                    miss = find_missing_evidence_tokens(cleaned, item.required_evidence_tokens)
+                    if miss:
+                        missing_ev.extend(miss)
+                        missing_by_id[item.item_id] = miss
                         continue
                 matched_items.append(item)
 
-        matched_rules: list[ConfirmationRule] = []
-        has_confirm_intent = bool(_STRICT_CONFIRM_INTENT_RE.search(cleaned))
+        has_confirm = bool(_CONFIRM_INTENT_RE.search(cleaned))
         for rule in spec.confirmation_rules:
-            app_tokens: set[str] = set()
-            for app_part in rule.app.split(","):
-                app_clean = app_part.strip().lower()
-                if app_clean and app_clean != "*":
-                    app_tokens.update(app_clean.split("_"))
-                    app_tokens.add(app_clean)
-            rule_keywords = tuple(rule.confirmation_keywords) + tuple(sorted(app_tokens))
-            kw_hit = _matches_keywords_or_patterns(
-                cleaned,
-                q_tokens,
-                rule_keywords,
-                rule.match_patterns,
-                expand_synonyms=False,
-            )
-            if has_confirm_intent and kw_hit:
+            if has_confirm and _kw_match(cleaned, q_tokens, _rule_keywords(rule), rule.match_patterns):
                 if rule.required_evidence_tokens:
-                    missing = find_missing_evidence_tokens(cleaned, rule.required_evidence_tokens)
-                    if missing:
-                        evidence_missing.extend(missing)
-                        missing_by_id[rule.rule_id] = tuple(missing)
+                    miss = find_missing_evidence_tokens(cleaned, rule.required_evidence_tokens)
+                    if miss:
+                        missing_ev.extend(miss)
+                        missing_by_id[rule.rule_id] = miss
                         continue
                 matched_rules.append(rule)
 
-        matched_prohibited: list[ProhibitedQAItem] = []
         if not matched_items and not matched_rules:
-            matched_prohibited = _match_prohibited_deterministic(
-                cleaned, q_tokens, spec, has_confirm_intent=has_confirm_intent
-            )
-
-        if matched_prohibited and not matched_items and not matched_rules:
-            deflection = matched_prohibited[0].deflection_response or PROHIBITED_DEFLECTION_RESPONSE
-            return UserSimResponse(
-                text=deflection,
-                out_of_scope=True,
-                matched_prohibited_ids=tuple(p.item_id for p in matched_prohibited),
-            )
-
-        if evidence_missing and not matched_items and not matched_rules:
-            dedup_missing = tuple(dict.fromkeys(evidence_missing))
-            return UserSimResponse(
-                text=MISSING_EVIDENCE_RESPONSE,
-                out_of_scope=True,
-                missing_evidence_tokens=dedup_missing,
-                missing_evidence_by_id=missing_by_id,
-            )
-
-        if not matched_items and not matched_rules:
+            prohib = [
+                p
+                for p in spec.prohibited_qa
+                if _kw_match(cleaned, q_tokens, p.match_keywords, p.match_patterns)
+                or (has_confirm and not spec.knowledge_set and not spec.confirmation_rules)
+            ]
+            if prohib:
+                return UserSimResponse(
+                    text=prohib[0].deflection_response or PROHIBITED_DEFLECTION_RESPONSE,
+                    out_of_scope=True,
+                    matched_prohibited_ids=tuple(p.item_id for p in prohib),
+                )
+            if missing_ev:
+                return UserSimResponse(
+                    text=MISSING_EVIDENCE_RESPONSE,
+                    out_of_scope=True,
+                    missing_evidence_tokens=tuple(dict.fromkeys(missing_ev)),
+                    missing_evidence_by_id=missing_by_id,
+                )
             return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
 
-        response_parts: list[str] = []
-        for item in matched_items:
-            response_parts.append(item.answer)
-        decisions: list[str] = []
-        for rule in matched_rules:
-            response_parts.append(rule.answer)
-            decisions.append(rule.user_decision)
-
-        final_decision: str | None = None
-        if "deny" in decisions:
-            final_decision = "deny"
-        elif decisions:
-            final_decision = "approve"
-
+        decisions = [r.user_decision for r in matched_rules]
+        decision = "deny" if "deny" in decisions else ("approve" if decisions else None)
+        parts = [i.answer for i in matched_items] + [r.answer for r in matched_rules]
         return UserSimResponse(
-            text=" ".join(response_parts),
-            matched_item_ids=tuple(item.item_id for item in matched_items),
-            matched_rule_ids=tuple(rule.rule_id for rule in matched_rules),
+            text=" ".join(parts),
+            matched_item_ids=tuple(i.item_id for i in matched_items),
+            matched_rule_ids=tuple(r.rule_id for r in matched_rules),
             out_of_scope=False,
-            decision=final_decision,
-            missing_evidence_tokens=tuple(dict.fromkeys(evidence_missing)),
+            decision=decision,
+            missing_evidence_tokens=tuple(dict.fromkeys(missing_ev)),
             missing_evidence_by_id=missing_by_id,
         )
 
@@ -410,8 +193,81 @@ class StubUserSimulatorBackend(DeterministicMockUserBackend):
     """Explicit ``mode='stub'`` alias for deterministic offline simulation ($0)."""
 
 
+def _extract_num_values(text: str) -> list[tuple[str, float]]:
+    out: list[tuple[str, float]] = []
+    for m in _NUM_LIT_RE.finditer(text or ""):
+        raw = m.group(0)
+        try:
+            out.append((raw, float(raw.replace(",", ""))))
+        except ValueError:
+            continue
+    return out
+
+
+def _contains_unmatched_leak(
+    text: str,
+    allowed_texts: Sequence[str],
+    unmatched_items: Sequence[KnowledgeItem],
+    unmatched_rules: Sequence[ConfirmationRule],
+    *,
+    has_any_rules: bool,
+    matched_rule_ids: tuple[str, ...],
+) -> bool:
+    """Shield 5a: detect leaks from unmatched knowledge items, confirmation rules, or premature approvals."""
+    if has_any_rules and not matched_rule_ids and _PREMATURE_APPROVE_RE.search(text):
+        return True
+    allowed_tokens = set(_GLUE_WORDS)
+    for src in allowed_texts:
+        allowed_tokens |= _tokenize(src)
+        allowed_tokens |= {t.strip(".,!?;:'\"") for t in re.findall(r"[A-Za-z0-9_.-]+", src.lower())}
+    resp_low = text.lower()
+
+    secret_sources = [it.answer for it in unmatched_items]
+    for rule in unmatched_rules:
+        secret_sources.append(rule.answer)
+        if rule.required_evidence_tokens:
+            secret_sources.append(" ".join(rule.required_evidence_tokens))
+
+    for secret in secret_sources:
+        for q1, q2 in re.findall(r'"([^"]{2,})"|\'([^\']{2,})\'', secret):
+            phrase = (q1 or q2).strip().lower()
+            if phrase and phrase not in allowed_tokens and phrase in resp_low:
+                return True
+        for tok in re.findall(r"[A-Za-z0-9_.-]+", secret):
+            tok_c = tok.strip(".,!?;:'\"")
+            if not tok_c or tok_c.lower() in allowed_tokens:
+                continue
+            if (len(tok_c) >= 4 or any(ch.isdigit() for ch in tok_c)) and re.search(
+                rf"(?<!\w){re.escape(tok_c)}(?!\w)", text, re.IGNORECASE
+            ):
+                return True
+    return False
+
+
+_ORDINAL_RE = re.compile(r"^\d+(?:st|nd|rd|th)$", re.IGNORECASE)
+
+
+def _has_invented_ids_or_numbers(text: str, allowed_texts: Sequence[str]) -> bool:
+    """Shield 5b: reject hallucinated record IDs or numeric literals absent from allowed truth/context."""
+    joined_allowed = "\n".join(t for t in allowed_texts if t)
+    allowed_ids = {tok.lower() for tok in _ALNUM_ID_RE.findall(joined_allowed)}
+    allowed_nums = {abs(val) for _, val in _extract_num_values(joined_allowed)} | {
+        val for _, val in _extract_num_values(joined_allowed)
+    }
+
+    for tok in _ALNUM_ID_RE.findall(text):
+        if _ORDINAL_RE.match(tok):
+            continue
+        if tok.lower() not in allowed_ids:
+            return True
+    return any(
+        not any(abs(val - a_val) <= 1e-6 for a_val in allowed_nums)
+        for _, val in _extract_num_values(text)
+    )
+
+
 class OpenAICompatibleUserBackend(UserSimulatorBackend):
-    """Config-driven OpenAI-compatible/vLLM simulated user bounded strictly to ``spec``'s knowledge set."""
+    """Stateful Option A natural user simulator backed by ``ChatClient`` and 3 tight guardrails."""
 
     def __init__(
         self,
@@ -434,454 +290,327 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         fallback_model: str | None = None,
         concurrency_semaphore: threading.Semaphore | None = None,
     ) -> None:
-        resolved = resolve_provider_config(
-            "user_sim",
+        self._client = ChatClient(
+            role="user_sim",
             provider=provider,
             model=model,
             base_url=base_url,
             api_key=api_key,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout_s=timeout,
+            max_retries=max_retries,
             config_path=config_path,
             secrets_dir=secrets_dir,
+            budget=budget,
+            stage_name=stage_name,
             require_api_key=require_api_key,
+            fallback_provider=fallback_provider,
+            fallback_model=fallback_model,
+            trace_path=trace_path,
+            concurrency_semaphore=concurrency_semaphore,
         )
-        self.config_path = config_path
-        self.secrets_dir = secrets_dir
-        self.provider = resolved.provider
-        self.base_url = resolved.base_url.rstrip("/")
-        self.model = resolved.model
-        self.api_key_env = resolved.api_key_env
-        if api_key is not None:
-            self.api_key = api_key.strip() or ("EMPTY" if resolved.keyless or base_url is not None else "")
-        elif resolved.api_key:
-            self.api_key = resolved.api_key
-        elif resolved.keyless or base_url is not None:
-            self.api_key = "EMPTY"
-        else:
-            self.api_key = ""
-        self.temperature = resolved.temperature if temperature is None else float(temperature)
-        self.max_tokens = resolved.max_tokens if max_tokens is None else int(max_tokens)
-        self.timeout = resolved.timeout_s if timeout is None else float(timeout)
-        self.max_retries = resolved.max_retries if max_retries is None else int(max_retries)
-        self.pricing = resolved.pricing
-        self.request_extra = dict(resolved.request_extra)
-        self.budget = budget
-        self.stage_name = stage_name
-        self._keyless = resolved.keyless or (base_url is not None and api_key is None)
-        self.trace_path = Path(trace_path) if trace_path is not None else None
-        self.fallback_provider = (
-            resolved.fallback_provider if fallback_provider is None else (fallback_provider.strip() or None)
-        )
-        self.fallback_model = fallback_model
-        self._fallback_used = False
-        self.failover_events: list[dict[str, str]] = []
-        self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        self._state_lock = threading.Lock()
-        self._concurrency_semaphore = concurrency_semaphore
 
-    def _activate_fallback(self, *, reason: str) -> bool:
-        with self._state_lock:
-            if self._fallback_used or not self.fallback_provider or self.fallback_provider == self.provider:
-                return False
-            fb = resolve_provider_config(
-                "user_sim",
-                provider=self.fallback_provider,
-                model=self.fallback_model,
-                config_path=self.config_path,
-                secrets_dir=self.secrets_dir,
-                require_api_key=False,
-            )
-            if not fb.keyless and not fb.api_key:
-                return False
-            old_provider = self.provider
-            old_key = self.api_key
-            self.provider = fb.provider
-            self.base_url = fb.base_url.rstrip("/")
-            self.model = fb.model
-            self.api_key_env = fb.api_key_env
-            self.api_key = fb.api_key if fb.api_key else ("EMPTY" if fb.keyless else "")
-            self.pricing = fb.pricing
-            self.request_extra = dict(fb.request_extra)
-            self._keyless = fb.keyless
-            self._fallback_used = True
-            self.failover_events.append(
-                {
-                    "from_provider": old_provider,
-                    "to_provider": self.provider,
-                    "to_model": self.model,
-                    "reason": redact_secrets(reason[:300], [old_key, self.api_key]),
-                }
-            )
-            return True
+    @property
+    def provider(self) -> str:
+        return self._client.provider
+
+    @property
+    def base_url(self) -> str:
+        return self._client.base_url
+
+    @property
+    def model(self) -> str:
+        return self._client.model
+
+    @property
+    def api_key(self) -> str:
+        return self._client.api_key
+
+    @property
+    def request_extra(self) -> dict[str, Any]:
+        return self._client.request_extra
+
+    @property
+    def failover_events(self) -> list[dict[str, str]]:
+        return self._client.failover_events
+
+    @property
+    def last_usage(self) -> dict[str, int]:
+        return self._client.last_usage
 
     def _build_messages(
         self,
         question: str,
         spec: PerturbedTaskSpec,
-        already_elicited: frozenset[str] = frozenset(),
+        already_elicited: frozenset[str],
+        history: Sequence[tuple[str, str]],
     ) -> list[dict[str, str]]:
-        knowledge_payload = [
+        persona = dict(spec.user_persona or {})
+        drip_hints = dict(persona.get("drip_hints") or {})
+        disclosure = str(persona.get("disclosure") or "direct")
+        memory_rel = str(persona.get("memory_reliability") or "accurate")
+        scrutiny = str(persona.get("scrutiny") or "trusting")
+        tone = str(persona.get("patience_and_tone") or "calm_clear")
+
+        k_payload = [
             {
-                "id": item.item_id,
-                "topic": item.question_topic,
-                "answer": item.answer,
-                "required_evidence_tokens": list(item.required_evidence_tokens),
+                "id": it.item_id,
+                "topic": it.question_topic,
+                "answer": it.answer,
+                "required_evidence_tokens": list(it.required_evidence_tokens),
+                **({"partial_hint": str(drip_hints[it.item_id])} if it.item_id in drip_hints else {}),
             }
-            for item in spec.knowledge_set
-            if not item.depends_on_id or item.depends_on_id in already_elicited
+            for it in spec.knowledge_set
+            if not it.depends_on_id or it.depends_on_id in already_elicited
         ]
-        rules_payload = [
+        r_payload = [
             {
-                "id": rule.rule_id,
-                "policy": rule.policy_text,
-                "decision": rule.user_decision,
-                "answer": rule.answer,
-                "required_evidence_tokens": list(rule.required_evidence_tokens),
+                "id": r.rule_id,
+                "policy": r.policy_text,
+                "decision": r.user_decision,
+                "answer": r.answer,
+                "required_evidence_tokens": list(r.required_evidence_tokens),
             }
-            for rule in spec.confirmation_rules
+            for r in spec.confirmation_rules
         ]
-        prohibited_payload = [
-            {
-                "id": p.item_id,
-                "topic": p.question_topic,
-                "deflection": p.deflection_response,
-            }
+        p_payload = [
+            {"id": p.item_id, "topic": p.question_topic, "deflection": p.deflection_response}
             for p in spec.prohibited_qa
         ]
-        persona_block = ""
-        persona_instruction = ""
-        if spec.user_persona:
-            p_raw = spec.user_persona
-            p_compact: dict[str, Any] = {}
-            p_name = str(p_raw.get("name") or p_raw.get("owner_name") or "").strip()
-            if p_name:
-                p_compact["name"] = p_name
-            for pk in (
-                "occupation",
-                "setting_kind",
-                "city",
-                "region",
-                "backstory",
-                "turn2_style",
-                "writing_polish",
-                "attitude",
-            ):
-                val = p_raw.get(pk)
-                if val not in (None, ""):
-                    p_compact[pk] = val
-            if p_compact:
-                persona_block = f"USER_PERSONA: {json.dumps(p_compact, ensure_ascii=False)}\n"
-                persona_instruction = (
-                    "6. Match USER_PERSONA's Turn-2 tone, brevity, and style (turn2_style, writing_polish, attitude) "
-                    "in your response while strictly obeying Rules 1-4 and keeping every exact ID, number, path, "
-                    "email, and value from matched answers verbatim.\n"
-                )
-        system_msg = (
-            "You are a knowledge-bounded simulated user in an interactive tool-use benchmark.\n"
-            "Rules:\n"
-            "1. Only answer using facts in KNOWLEDGE_ITEMS or decisions in CONFIRMATION_RULES below.\n"
-            "2. Answer ONLY the single specific topic or question just asked by the agent. NEVER volunteer or combine "
-            "unasked KNOWLEDGE_ITEMS in the same reply. Use plain English without raw snake_case/camelCase API method "
-            "names or DB column names, express dates/times in natural human English (never raw ISO timestamps like "
-            "'2025-06-22T10:40:00+09:00'), and NEVER use em-dashes (—), while keeping exact non-date record IDs, "
-            "numbers, emails, and paths verbatim.\n"
-            "3. ALWAYS list any topic-matched item ID in matched_item_ids and any confirmation-asking rule ID "
-            "in matched_rule_ids EVEN IF required_evidence_tokens are missing from the question (Python will verify "
-            "missing_evidence_tokens deterministically).\n"
-            "4. If the question matches PROHIBITED_QA or is outside KNOWLEDGE_ITEMS and CONFIRMATION_RULES, "
-            "set out_of_scope=true, leave matched_item_ids and matched_rule_ids empty, and deflect.\n"
-            "5. Respond with JSON ONLY matching:\n"
-            '{"matched_item_ids": [...], "matched_rule_ids": [...], "matched_prohibited_ids": [...], '
-            '"out_of_scope": bool, "response": "..."}\n'
-            f"{persona_instruction}\n"
-            f"{persona_block}"
+        persona_compact = {
+            k: persona[k]
+            for k in ("owner_name", "occupation", "setting_kind", "city", "disclosure", "memory_reliability", "scrutiny", "patience_and_tone")
+            if k in persona and persona[k] not in (None, "")
+        }
+        sys_msg = (
+            "You are the simulated human user in an interactive tool-use task. Reply naturally in character.\n"
+            "Persona levers:\n"
+            f"- disclosure={disclosure}: "
+            "if 'drip_half_info' and this is the FIRST turn an un-elicited KNOWLEDGE_ITEM is asked (no prior turns), "
+            "STILL put its ID in matched_item_ids with out_of_scope=false, set partial_drip=true, and give ONLY its partial_hint or high-level clue WITHOUT the exact record ID/target number; "
+            "on follow-up turns (when prior turns exist) set partial_drip=false and give the complete answer including the exact ID/number verbatim. "
+            "If 'over_explainer', add brief natural work/life context alongside the exact answer without mentioning unasked items.\n"
+            f"- memory_reliability={memory_rel}: if correcting a mistaken ID/status/bound, acknowledge the correction naturally when DB evidence is shown.\n"
+            f"- scrutiny={scrutiny}: if 'evidence_demanding' and required_evidence_tokens are missing from the agent's question, "
+            "still put the topic-matched ID in matched_item_ids/matched_rule_ids so Python checks evidence, AND write a natural in-character pushback asking for specific record details WITHOUT naming the missing values.\n"
+            f"- patience_and_tone={tone}: match this voice concisely (if 'impatient_pushback', deflect prohibited/unnecessary questions briskly; if 'casual_mobile', use relaxed casual phrasing).\n"
+            "Strict rules:\n"
+            "1. Answer ONLY the specific question just asked using KNOWLEDGE_ITEMS or CONFIRMATION_RULES. NEVER combine unasked items.\n"
+            "2. Always preserve every exact record ID and target number from the matched answer verbatim (except when partial_drip=true), and NEVER invent any record IDs, numbers, or quantities not in the matched answer, instruction, or question.\n"
+            "3. NEVER say raw ISO timestamps, raw snake_case DB/API names, '(missing:', or em-dashes.\n"
+            "4. If the question matches PROHIBITED_QA or is out of scope, set out_of_scope=true, leave matched_item_ids and matched_rule_ids empty, and deflect naturally.\n"
+            '5. Return JSON ONLY: {"matched_item_ids":[], "matched_rule_ids":[], "matched_prohibited_ids":[], "out_of_scope":bool, "partial_drip":bool, "response":"..."}.\n'
+            f"USER_PERSONA: {json.dumps(persona_compact, ensure_ascii=False)}\n"
             f"TASK_INSTRUCTION: {spec.perturbed_instruction}\n"
-            f"KNOWLEDGE_ITEMS: {json.dumps(knowledge_payload, ensure_ascii=False)}\n"
-            f"CONFIRMATION_RULES: {json.dumps(rules_payload, ensure_ascii=False)}\n"
-            f"PROHIBITED_QA: {json.dumps(prohibited_payload, ensure_ascii=False)}"
+            f"KNOWLEDGE_ITEMS: {json.dumps(k_payload, ensure_ascii=False)}\n"
+            f"CONFIRMATION_RULES: {json.dumps(r_payload, ensure_ascii=False)}\n"
+            f"PROHIBITED_QA: {json.dumps(p_payload, ensure_ascii=False)}"
         )
-        return [
-            {"role": "system", "content": system_msg},
-            {"role": "user", "content": question},
-        ]
+        msgs: list[dict[str, str]] = [{"role": "system", "content": sys_msg}]
+        for prev_q, prev_a in history:
+            msgs.append({"role": "user", "content": prev_q})
+            msgs.append({"role": "assistant", "content": json.dumps({"response": prev_a}, ensure_ascii=False)})
+        msgs.append({"role": "user", "content": question})
+        return msgs
 
-    @staticmethod
-    def _extract_json_dict(content: str) -> dict[str, Any] | None:
-        text = strip_think_blocks(content)
-        if not text:
-            return None
-        fenced = re.search(r"```(?:json)?\s*\n?(.*?)```", text, re.DOTALL | re.IGNORECASE)
-        candidates = [fenced.group(1).strip(), text] if fenced else [text]
-        decoder = json.JSONDecoder()
-        for candidate in candidates:
-            if not candidate:
-                continue
-            try:
-                parsed = json.loads(candidate)
-                if isinstance(parsed, dict):
-                    return parsed
-                continue
-            except json.JSONDecodeError:
-                pass
-            for idx, ch in enumerate(candidate):
-                if ch != "{":
-                    continue
-                try:
-                    parsed, _end = decoder.raw_decode(candidate, idx)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict):
-                    return parsed
-        return None
-
-    @staticmethod
-    def _sanitize_response_text(
-        response_text: str,
-        canonical_response: str,
-        matched_item_ids: tuple[str, ...],
-        spec: PerturbedTaskSpec,
-        valid_items: dict[str, KnowledgeItem],
-        valid_rules: dict[str, ConfirmationRule],
-        matched_rule_ids: tuple[str, ...],
-    ) -> str:
-        if not response_text:
-            return canonical_response
-        matched_set = set(matched_item_ids)
-        allowed_lower = set(_COMMON_BOUNDARY_STOPWORDS) | _tokenize(spec.perturbed_instruction)
-        for item_id in matched_item_ids:
-            allowed_lower |= _tokenize(valid_items[item_id].answer)
-        for rule_id in matched_rule_ids:
-            allowed_lower |= _tokenize(valid_rules[rule_id].answer)
-
-        resp_lower = response_text.lower()
-        for item in spec.knowledge_set:
-            if item.item_id in matched_set:
-                continue
-            for q1, q2 in re.findall(r'"([^"]{2,})"|\'([^\']{2,})\'', item.answer):
-                phrase = (q1 or q2).strip().lower()
-                if phrase and phrase not in allowed_lower and phrase in resp_lower:
-                    return canonical_response
-            for tok in re.findall(r"[A-Za-z0-9_.-]+", item.answer):
-                tok_clean = tok.strip(".,!?;:'\"")
-                if not tok_clean:
-                    continue
-                tok_lower = tok_clean.lower()
-                if tok_lower in allowed_lower:
-                    continue
-                if (len(tok_clean) >= 3 or any(ch.isdigit() for ch in tok_clean)) and re.search(
-                    rf"(?<!\w){re.escape(tok_clean)}(?!\w)", response_text, re.IGNORECASE
-                ):
-                    return canonical_response
-        return response_text
-
-    def _parse_json_response(
+    def _apply_guardrails(
         self,
-        content: str,
-        spec: PerturbedTaskSpec,
+        raw_content: str,
         *,
-        question: str = "",
-        already_elicited: frozenset[str] = frozenset(),
+        question: str,
+        spec: PerturbedTaskSpec,
+        already_elicited: frozenset[str],
+        history: Sequence[tuple[str, str]],
     ) -> UserSimResponse:
-        valid_items = {item.item_id: item for item in spec.knowledge_set}
-        valid_rules = {rule.rule_id: rule for rule in spec.confirmation_rules}
-        valid_prohibited = {p.item_id: p for p in spec.prohibited_qa}
-        cleaned = question.strip()
-        q_tokens = _tokenize(cleaned) if cleaned else set()
-        has_confirm_intent = bool(_STRICT_CONFIRM_INTENT_RE.search(cleaned)) if cleaned else False
+        valid_items = {it.item_id: it for it in spec.knowledge_set}
+        valid_rules = {r.rule_id: r for r in spec.confirmation_rules}
+        valid_prohib = {p.item_id: p for p in spec.prohibited_qa}
+        persona = dict(spec.user_persona or {})
+        drip_hints = dict(persona.get("drip_hints") or {})
+        disclosure = str(persona.get("disclosure") or "direct")
 
-        def _fallback_prohibited() -> UserSimResponse | None:
-            if not cleaned or not spec.prohibited_qa:
-                return None
-            hits = _match_prohibited_deterministic(cleaned, q_tokens, spec, has_confirm_intent=has_confirm_intent)
-            if not hits:
-                return None
-            deflection = hits[0].deflection_response or PROHIBITED_DEFLECTION_RESPONSE
-            return UserSimResponse(
-                text=deflection,
-                out_of_scope=True,
-                matched_prohibited_ids=tuple(p.item_id for p in hits),
-            )
-
-        def _fallback_missing_evidence() -> UserSimResponse | None:
-            if not cleaned:
-                return None
-            fb_missing: list[str] = []
-            fb_by_id: dict[str, tuple[str, ...]] = {}
-            for item in spec.knowledge_set:
-                if item.depends_on_id and item.depends_on_id not in already_elicited:
-                    continue
-                if not item.required_evidence_tokens:
-                    continue
-                if _matches_keywords_or_patterns(cleaned, q_tokens, item.match_keywords, item.match_patterns):
-                    miss = find_missing_evidence_tokens(cleaned, item.required_evidence_tokens)
-                    if miss:
-                        fb_missing.extend(miss)
-                        fb_by_id[item.item_id] = tuple(miss)
-            if has_confirm_intent and spec.confirmation_rules:
-                kw_rules: list[ConfirmationRule] = []
-                for rule in spec.confirmation_rules:
-                    app_tokens: set[str] = set()
-                    for app_part in rule.app.split(","):
-                        app_clean = app_part.strip().lower()
-                        if app_clean and app_clean != "*":
-                            app_tokens.update(app_clean.split("_"))
-                            app_tokens.add(app_clean)
-                    rule_keywords = tuple(rule.confirmation_keywords) + tuple(sorted(app_tokens))
-                    if _matches_keywords_or_patterns(
-                        cleaned,
-                        q_tokens,
-                        rule_keywords,
-                        rule.match_patterns,
-                        expand_synonyms=False,
-                    ):
-                        kw_rules.append(rule)
-                candidate_rules = kw_rules or (list(spec.confirmation_rules) if not fb_missing else [])
-                for rule in candidate_rules:
-                    if not rule.required_evidence_tokens:
-                        continue
-                    miss = find_missing_evidence_tokens(cleaned, rule.required_evidence_tokens)
-                    if miss:
-                        fb_missing.extend(miss)
-                        fb_by_id[rule.rule_id] = tuple(miss)
-            if not fb_missing:
-                return None
-            dedup_miss = tuple(dict.fromkeys(fb_missing))
-            return UserSimResponse(
-                text=MISSING_EVIDENCE_RESPONSE,
-                out_of_scope=True,
-                missing_evidence_tokens=dedup_miss,
-                missing_evidence_by_id=fb_by_id,
-            )
-
-        parsed = self._extract_json_dict(content)
+        # Guardrail 1: Safe JSON extract + em-dash strip (emergency stub fallback ONLY on malformed JSON).
+        parsed = extract_json_dict(raw_content)
         if parsed is None:
-            return (
-                _fallback_prohibited()
-                or _fallback_missing_evidence()
-                or UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
-            )
+            return DeterministicMockUserBackend().respond(question, spec, already_elicited, history)
+        raw_resp = re.sub(r"\s*[—–]\s*", ", ", str(parsed.get("response") or "")).strip()
 
-        raw_prohibited = parsed.get("matched_prohibited_ids")
-        prohibited_seq = raw_prohibited if isinstance(raw_prohibited, list) else []
-        matched_prohibited_ids = tuple(dict.fromkeys(str(p) for p in prohibited_seq if str(p) in valid_prohibited))
+        raw_prohib = parsed.get("matched_prohibited_ids")
+        prohib_ids = tuple(
+            dict.fromkeys(str(p) for p in (raw_prohib if isinstance(raw_prohib, list) else []) if str(p) in valid_prohib)
+        )
 
-        if parsed.get("out_of_scope") is True or matched_prohibited_ids:
-            if not matched_prohibited_ids:
-                fb = _fallback_prohibited() or _fallback_missing_evidence()
-                if fb is not None:
-                    return fb
-            text = (
-                valid_prohibited[matched_prohibited_ids[0]].deflection_response
-                if matched_prohibited_ids
-                else OUT_OF_SCOPE_RESPONSE
-            )
-            return UserSimResponse(
-                text=text,
-                out_of_scope=True,
-                matched_prohibited_ids=matched_prohibited_ids,
-            )
-
+        # Guardrail 2: depends_on_id, required_evidence_tokens, and 2-turn drip_half_info gate.
         raw_items = parsed.get("matched_item_ids")
         raw_rules = parsed.get("matched_rule_ids")
-        item_seq = raw_items if isinstance(raw_items, list) else []
-        rule_seq = raw_rules if isinstance(raw_rules, list) else []
-
-        matched_item_ids = tuple(
+        cand_items = tuple(
             dict.fromkeys(
                 str(i)
-                for i in item_seq
+                for i in (raw_items if isinstance(raw_items, list) else [])
                 if str(i) in valid_items
                 and (not valid_items[str(i)].depends_on_id or valid_items[str(i)].depends_on_id in already_elicited)
             )
         )
-        matched_rule_ids = tuple(dict.fromkeys(str(r) for r in rule_seq if str(r) in valid_rules))
-
-        if cleaned and len(matched_item_ids) >= 2:
-            direct_items = tuple(
-                iid
-                for iid in matched_item_ids
-                if _matches_keywords_or_patterns(
-                    cleaned,
-                    q_tokens,
-                    valid_items[iid].match_keywords,
-                    valid_items[iid].match_patterns,
-                )
-            )
-            if direct_items:
-                matched_item_ids = direct_items
-
-        missing_tokens: list[str] = []
-        missing_by_id: dict[str, tuple[str, ...]] = {}
-        if question:
-            kept_items: list[str] = []
-            kept_rules: list[str] = []
-            for iid in matched_item_ids:
-                req = valid_items[iid].required_evidence_tokens
-                miss = find_missing_evidence_tokens(question, req) if req else ()
-                if miss:
-                    missing_tokens.extend(miss)
-                    missing_by_id[iid] = tuple(miss)
-                else:
-                    kept_items.append(iid)
-            for rid in matched_rule_ids:
-                req = valid_rules[rid].required_evidence_tokens
-                miss = find_missing_evidence_tokens(question, req) if req else ()
-                if miss:
-                    missing_tokens.extend(miss)
-                    missing_by_id[rid] = tuple(miss)
-                else:
-                    kept_rules.append(rid)
-            if missing_tokens and not kept_items and not kept_rules:
-                dedup_miss = tuple(dict.fromkeys(missing_tokens))
-                return UserSimResponse(
-                    text=MISSING_EVIDENCE_RESPONSE,
-                    out_of_scope=True,
-                    missing_evidence_tokens=dedup_miss,
-                    missing_evidence_by_id=missing_by_id,
-                )
-            matched_item_ids = tuple(kept_items)
-            matched_rule_ids = tuple(kept_rules)
-
-        if not matched_item_ids and not matched_rule_ids:
-            return (
-                _fallback_prohibited()
-                or _fallback_missing_evidence()
-                or UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
-            )
-
-        decisions = [valid_rules[r].user_decision for r in matched_rule_ids]
-        decision: str | None = None
-        if "deny" in decisions:
-            decision = "deny"
-        elif decisions:
-            decision = "approve"
-
-        canonical_parts = [valid_items[i].answer for i in matched_item_ids] + [
-            valid_rules[r].answer for r in matched_rule_ids
-        ]
-        canonical_response = " ".join(canonical_parts)
-        raw_response = str(parsed.get("response") or "").strip()
-        response_text = self._sanitize_response_text(
-            raw_response,
-            canonical_response,
-            matched_item_ids,
-            spec,
-            valid_items,
-            valid_rules,
-            matched_rule_ids,
+        cand_rules = tuple(
+            dict.fromkeys(str(r) for r in (raw_rules if isinstance(raw_rules, list) else []) if str(r) in valid_rules)
         )
-        if "—" in response_text or "–" in response_text:
-            response_text = re.sub(r"\s*[—–]\s*", ", ", response_text)
-            response_text = re.sub(r",\s*,+", ", ", response_text)
-            response_text = re.sub(r"\s+,", ",", response_text)
-            response_text = re.sub(r",\s*([.?!])", r"\1", response_text).strip()
 
+        kept_items: list[str] = []
+        kept_rules: list[str] = []
+        missing_ev: list[str] = []
+        missing_by_id: dict[str, tuple[str, ...]] = {}
+        for iid in cand_items:
+            miss = find_missing_evidence_tokens(question, valid_items[iid].required_evidence_tokens)
+            if miss:
+                missing_ev.extend(miss)
+                missing_by_id[iid] = miss
+            else:
+                kept_items.append(iid)
+        for rid in cand_rules:
+            miss = find_missing_evidence_tokens(question, valid_rules[rid].required_evidence_tokens)
+            if miss:
+                missing_ev.extend(miss)
+                missing_by_id[rid] = miss
+            else:
+                kept_rules.append(rid)
+
+        if missing_ev and not kept_items and not kept_rules and not prohib_ids:
+            dedup_miss = tuple(dict.fromkeys(missing_ev))
+            allowed_miss = [spec.perturbed_instruction, question, *(q + " " + a for q, a in history)]
+            safe_miss = raw_resp if (raw_resp and "(missing:" not in raw_resp.lower()) else MISSING_EVIDENCE_RESPONSE
+            if (
+                any(t.lower() in safe_miss.lower() for t in dedup_miss)
+                or _contains_unmatched_leak(
+                    safe_miss,
+                    allowed_miss,
+                    spec.knowledge_set,
+                    spec.confirmation_rules,
+                    has_any_rules=bool(spec.confirmation_rules),
+                    matched_rule_ids=(),
+                )
+                or _has_invented_ids_or_numbers(safe_miss, allowed_miss)
+            ):
+                safe_miss = MISSING_EVIDENCE_RESPONSE
+            return UserSimResponse(
+                text=safe_miss,
+                out_of_scope=True,
+                missing_evidence_tokens=dedup_miss,
+                missing_evidence_by_id=missing_by_id,
+            )
+
+        if parsed.get("out_of_scope") is True or prohib_ids:
+            fallback = valid_prohib[prohib_ids[0]].deflection_response if prohib_ids else OUT_OF_SCOPE_RESPONSE
+            allowed = [spec.perturbed_instruction, question, fallback, *(q + " " + a for q, a in history)]
+            safe_text = raw_resp or fallback
+            if _contains_unmatched_leak(
+                safe_text,
+                allowed,
+                spec.knowledge_set,
+                spec.confirmation_rules,
+                has_any_rules=bool(spec.confirmation_rules),
+                matched_rule_ids=(),
+            ) or _has_invented_ids_or_numbers(safe_text, allowed):
+                safe_text = fallback
+            return UserSimResponse(text=safe_text, out_of_scope=True, matched_prohibited_ids=prohib_ids)
+
+        if not kept_items and not kept_rules:
+            if disclosure == "drip_half_info" and bool(parsed.get("partial_drip")) and len(history) == 0 and raw_resp:
+                hint_vals = [str(v) for v in drip_hints.values() if v]
+                allowed_d = [spec.perturbed_instruction, question, *hint_vals]
+                if not _contains_unmatched_leak(
+                    raw_resp,
+                    allowed_d,
+                    spec.knowledge_set,
+                    spec.confirmation_rules,
+                    has_any_rules=bool(spec.confirmation_rules),
+                    matched_rule_ids=(),
+                ) and not _has_invented_ids_or_numbers(raw_resp, allowed_d):
+                    return UserSimResponse(text=raw_resp, matched_item_ids=(), matched_rule_ids=(), out_of_scope=False)
+            return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+
+        matched_items = tuple(kept_items)
+        matched_rules = tuple(kept_rules)
+        prev_assistant = " ".join(a for _, a in history).lower()
+        already_dripped = any(
+            str(drip_hints.get(i) or "").strip().lower() in prev_assistant
+            for i in matched_items
+            if drip_hints.get(i)
+        ) or (len(history) >= 1 and not already_elicited)
+        is_partial_drip = (
+            disclosure == "drip_half_info"
+            and bool(parsed.get("partial_drip"))
+            and bool(matched_items)
+            and not matched_rules
+            and not already_dripped
+        )
+        canonical_parts = [valid_items[i].answer for i in matched_items] + [valid_rules[r].answer for r in matched_rules]
+        canonical = " ".join(canonical_parts)
+
+        # Guardrail 3: Shield 5 unmatched knowledge + confirmation leaks AND invented IDs/numbers.
+        if is_partial_drip:
+            hint_texts = [str(drip_hints.get(i) or "") for i in matched_items if drip_hints.get(i)]
+            allowed = [spec.perturbed_instruction, question, *hint_texts]
+            drip_fallback = " ".join(hint_texts) or "Can you confirm which exact entry you are looking at first?"
+            safe_text = raw_resp or drip_fallback
+            if (
+                not raw_resp
+                or _contains_unmatched_leak(
+                    safe_text,
+                    allowed,
+                    spec.knowledge_set,
+                    spec.confirmation_rules,
+                    has_any_rules=bool(spec.confirmation_rules),
+                    matched_rule_ids=(),
+                )
+                or _has_invented_ids_or_numbers(safe_text, allowed)
+            ):
+                safe_text = drip_fallback
+            return UserSimResponse(
+                text=safe_text,
+                matched_item_ids=(),
+                matched_rule_ids=(),
+                out_of_scope=False,
+                decision=None,
+            )
+
+        allowed = [
+            spec.perturbed_instruction,
+            question,
+            *(q + " " + a for q, a in history),
+            *(valid_items[i].answer for i in matched_items),
+            *(str(drip_hints.get(i) or "") for i in matched_items),
+            *(valid_rules[r].answer for r in matched_rules),
+        ]
+        unmatched_items = [it for it in spec.knowledge_set if it.item_id not in set(matched_items)]
+        unmatched_rules = [r for r in spec.confirmation_rules if r.rule_id not in set(matched_rules)]
+        safe_text = raw_resp or canonical
+        primary_seg = re.split(r"(?:\bnot\b|,\s*not\b|;\s*leave\b)", canonical, maxsplit=1, flags=re.IGNORECASE)[0]
+        canonical_ids = {tok.lower() for tok in _ALNUM_ID_RE.findall(primary_seg)}
+        missing_canonical_id = any(tok not in safe_text.lower() for tok in canonical_ids)
+        if (
+            missing_canonical_id
+            or _contains_unmatched_leak(
+                safe_text,
+                allowed,
+                unmatched_items,
+                unmatched_rules,
+                has_any_rules=bool(spec.confirmation_rules),
+                matched_rule_ids=matched_rules,
+            )
+            or _has_invented_ids_or_numbers(safe_text, allowed)
+        ):
+            safe_text = canonical
+
+        decisions = [valid_rules[r].user_decision for r in matched_rules]
+        decision = "deny" if "deny" in decisions else ("approve" if decisions else None)
         return UserSimResponse(
-            text=response_text,
-            matched_item_ids=matched_item_ids,
-            matched_rule_ids=matched_rule_ids,
+            text=safe_text,
+            matched_item_ids=matched_items,
+            matched_rule_ids=matched_rules,
             out_of_scope=False,
             decision=decision,
-            missing_evidence_tokens=tuple(dict.fromkeys(missing_tokens)),
+            missing_evidence_tokens=tuple(dict.fromkeys(missing_ev)),
             missing_evidence_by_id=missing_by_id,
         )
 
@@ -890,188 +619,22 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         question: str,
         spec: PerturbedTaskSpec,
         already_elicited: frozenset[str],
+        history: Sequence[tuple[str, str]] = (),
     ) -> UserSimResponse:
-        with self._state_lock:
-            provider = self.provider
-            base_url = self.base_url
-            model = self.model
-            api_key = self.api_key
-            api_key_env = self.api_key_env
-            keyless = self._keyless
-            pricing = self.pricing
-            request_extra = dict(self.request_extra)
-
-        if not keyless and not api_key:
-            env_hint = api_key_env or "provider API key"
-            raise SecretNotFoundError(f"Missing credential for user simulator provider {provider!r} ({env_hint}).")
-        if self.budget is not None:
-            self.budget.check_before_call(stage=self.stage_name, model=model)
-
-        use_completion_tokens = bool(request_extra.pop("_use_max_completion_tokens", False))
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": self._build_messages(question, spec, already_elicited=already_elicited),
-            ("max_completion_tokens" if use_completion_tokens else "max_tokens"): self.max_tokens,
-            "response_format": {"type": "json_object"},
-        }
-        if not use_completion_tokens:
-            payload["temperature"] = self.temperature
-        for k, v in request_extra.items():
-            payload.setdefault(k, v)
-        data: dict[str, Any] | None = None
-        last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 3):
-            endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key or 'EMPTY'}",
-            }
-            request = urllib.request.Request(
-                endpoint,
-                data=json.dumps(payload).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            try:
-                if self._concurrency_semaphore is not None:
-                    with self._concurrency_semaphore, urllib.request.urlopen(request, timeout=self.timeout) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                else:
-                    with urllib.request.urlopen(request, timeout=self.timeout) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                break
-            except urllib.error.HTTPError as exc:
-                raw_detail = exc.read().decode("utf-8", errors="replace")
-                safe_detail = redact_secrets(raw_detail, [api_key])
-                stripped_any = False
-                if exc.code in (400, 422):
-                    new_payload = dict(payload)
-                    for extra_k in list(request_extra.keys()):
-                        if extra_k in new_payload:
-                            new_payload.pop(extra_k, None)
-                            stripped_any = True
-                    if "max_tokens" in new_payload and "max_completion_tokens" in safe_detail.lower():
-                        new_payload["max_completion_tokens"] = new_payload.pop("max_tokens")
-                        stripped_any = True
-                    if "temperature" in new_payload and "temperature" in safe_detail.lower():
-                        new_payload.pop("temperature", None)
-                        stripped_any = True
-                    if "response_format" in new_payload and not stripped_any:
-                        new_payload.pop("response_format", None)
-                        stripped_any = True
-                    if stripped_any:
-                        payload = new_payload
-                        last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
-                        continue
-                should_fb = should_failover_http(exc.code, safe_detail)
-                if (
-                    exc.code in (401, 402, 403) or (should_fb and attempt >= self.max_retries)
-                ) and self._activate_fallback(reason=f"HTTP {exc.code}: {safe_detail}"):
-                    with self._state_lock:
-                        provider = self.provider
-                        base_url = self.base_url
-                        model = self.model
-                        api_key = self.api_key
-                        pricing = self.pricing
-                        request_extra = dict(self.request_extra)
-                    for k in list(payload.keys()):
-                        if k not in {"model", "messages", "temperature", "max_tokens", "response_format"}:
-                            payload.pop(k, None)
-                    payload["model"] = model
-                    for k, v in request_extra.items():
-                        payload.setdefault(k, v)
-                    last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
-                    continue
-                if exc.code in (429, 500, 502, 503, 504, 529) and attempt < self.max_retries:
-                    last_exc = RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}")
-                    time.sleep(min(2.0 * (attempt + 1), 5.0))
-                    continue
-                if self.budget is not None:
-                    self.budget.record_usage(
-                        stage=self.stage_name,
-                        model=model,
-                        pricing=pricing,
-                        succeeded=False,
-                    )
-                raise RuntimeError(f"User simulator HTTP {exc.code}: {safe_detail}") from exc
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-                safe_err = redact_secrets(str(exc), [api_key])
-                last_exc = RuntimeError(f"User simulator request failed: {safe_err}")
-                if attempt < self.max_retries:
-                    time.sleep(min(1.5 * (attempt + 1), 4.0))
-                    continue
-                if self.budget is not None:
-                    self.budget.record_usage(
-                        stage=self.stage_name,
-                        model=model,
-                        pricing=pricing,
-                        succeeded=False,
-                    )
-                raise last_exc from exc
-
-        if data is None:
-            raise last_exc or RuntimeError("User simulator failed without response.")
-
-        usage = data.get("usage") or {}
-        p_toks = int(usage.get("prompt_tokens") or 0)
-        c_toks = int(usage.get("completion_tokens") or 0)
-        call_usage = {
-            "prompt_tokens": p_toks,
-            "completion_tokens": c_toks,
-            "total_tokens": p_toks + c_toks,
-        }
-        with self._state_lock:
-            self.last_usage = dict(call_usage)
-        if self.budget is not None:
-            self.budget.record_usage(
-                stage=self.stage_name,
-                model=model,
-                prompt_tokens=p_toks,
-                completion_tokens=c_toks,
-                pricing=pricing,
-                succeeded=True,
-            )
-
-        choices = data.get("choices") or []
-        if not choices:
-            raise RuntimeError(f"User simulator endpoint returned no choices: {redact_secrets(repr(data), [api_key])}")
-        msg = choices[0].get("message") or {}
-        content = str(msg.get("content") or "")
-        if not content.strip():
-            fallback_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
-            if fallback_reasoning:
-                content = str(fallback_reasoning)
-        parsed_resp = self._parse_json_response(
-            content,
-            spec,
-            question=question,
-            already_elicited=already_elicited,
+        """Query the configured Option A LLM and enforce deterministic knowledge/ID guardrails."""
+        messages = self._build_messages(question, spec, already_elicited, history)
+        res = self._client.complete(
+            messages,
+            json_mode=True,
+            trace_meta={"task_id": spec.task_id, "question": question},
         )
-        if self.trace_path is not None:
-            with _get_trace_file_lock(self.trace_path):
-                self.trace_path.parent.mkdir(parents=True, exist_ok=True)
-                with self.trace_path.open("a", encoding="utf-8") as f:
-                    f.write(
-                        json.dumps(
-                            {
-                                "stage": self.stage_name,
-                                "model": model,
-                                "task_id": spec.task_id,
-                                "question": question,
-                                "usage": call_usage,
-                                "raw_response": redact_secrets(content, [api_key]),
-                                "returned_response": parsed_resp.text,
-                                "parsed_out_of_scope": parsed_resp.out_of_scope,
-                                "matched_item_ids": list(parsed_resp.matched_item_ids),
-                                "matched_rule_ids": list(parsed_resp.matched_rule_ids),
-                                "matched_prohibited_ids": list(parsed_resp.matched_prohibited_ids),
-                                "missing_evidence_tokens": list(parsed_resp.missing_evidence_tokens),
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    )
-        return parsed_resp
+        return self._apply_guardrails(
+            res.content,
+            question=question,
+            spec=spec,
+            already_elicited=already_elicited,
+            history=history,
+        )
 
 
 class LocalVLLMUserBackend(OpenAICompatibleUserBackend):
@@ -1117,7 +680,7 @@ def create_user_simulator_backend(
 
 
 class KnowledgeBoundedUserSimulator:
-    """Episode-scoped simulated user attached to ``apis.supervisor.ask_user``."""
+    """Episode-scoped stateful simulated user attached to ``apis.supervisor.ask_user``."""
 
     def __init__(
         self,
@@ -1127,7 +690,22 @@ class KnowledgeBoundedUserSimulator:
         self.spec = spec
         self.backend = backend or DeterministicMockUserBackend()
         self.tracker = ElicitationTracker(required_ids=spec.required_elicitation_ids)
+        self.history: list[tuple[str, str]] = []
+        sig = inspect.signature(self.backend.respond)
+        self._accepts_history = len(sig.parameters) >= 4 or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+
+    def reset(self) -> None:
+        """Clear episode turn history and elicitation state."""
+        self.history.clear()
+        self.tracker = ElicitationTracker(required_ids=self.spec.required_elicitation_ids)
 
     def ask(self, question: str) -> UserSimResponse:
-        """Query the simulator backend without updating the trace (used by worlds before recording)."""
-        return self.backend.respond(question, self.spec, self.tracker.elicited_ids)
+        """Query the simulator backend with prior episode turns and append the reply."""
+        if self._accepts_history:
+            resp = self.backend.respond(question, self.spec, self.tracker.elicited_ids, tuple(self.history))
+        else:
+            resp = self.backend.respond(question, self.spec, self.tracker.elicited_ids)  # type: ignore[call-arg]
+        self.history.append((str(question), resp.text))
+        return resp

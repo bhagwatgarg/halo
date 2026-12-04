@@ -1,0 +1,153 @@
+# Declarative behavioral persona levers, presets, global regions, datagen sampling weights, and dialects.
+
+regions:
+  us: {faker_locale: en_US, currency: USD, timezone: America/New_York, tz_offset_hours: -5, date_style: MM/DD/YYYY}
+  uk: {faker_locale: en_GB, currency: GBP, timezone: Europe/London, tz_offset_hours: 0, date_style: DD/MM/YYYY}
+  india: {faker_locale: en_IN, currency: INR, timezone: Asia/Kolkata, tz_offset_hours: 5.5, date_style: DD/MM/YYYY}
+  germany: {faker_locale: de_DE, currency: EUR, timezone: Europe/Berlin, tz_offset_hours: 1, date_style: DD.MM.YYYY}
+  netherlands: {faker_locale: nl_NL, currency: EUR, timezone: Europe/Amsterdam, tz_offset_hours: 1, date_style: DD-MM-YYYY}
+  france: {faker_locale: fr_FR, currency: EUR, timezone: Europe/Paris, tz_offset_hours: 1, date_style: DD/MM/YYYY}
+  spain: {faker_locale: es_ES, currency: EUR, timezone: Europe/Madrid, tz_offset_hours: 1, date_style: DD/MM/YYYY}
+  italy: {faker_locale: it_IT, currency: EUR, timezone: Europe/Rome, tz_offset_hours: 1, date_style: DD/MM/YYYY}
+  brazil: {faker_locale: pt_BR, currency: BRL, timezone: America/Sao_Paulo, tz_offset_hours: -3, date_style: DD/MM/YYYY}
+  poland: {faker_locale: pl_PL, currency: PLN, timezone: Europe/Warsaw, tz_offset_hours: 1, date_style: DD.MM.YYYY}
+  canada: {faker_locale: en_CA, currency: CAD, timezone: America/Toronto, tz_offset_hours: -5, date_style: YYYY-MM-DD}
+  australia: {faker_locale: en_AU, currency: AUD, timezone: Australia/Sydney, tz_offset_hours: 10, date_style: DD/MM/YYYY}
+  singapore:
+    faker_locale: en_GB
+    currency: SGD
+    timezone: Asia/Singapore
+    tz_offset_hours: 8
+    date_style: DD/MM/YYYY
+    fallback_cities: [Singapore, Jurong, Tampines, Clementi, Woodlands, Bedok]
+  uae:
+    faker_locale: en_GB
+    currency: AED
+    timezone: Asia/Dubai
+    tz_offset_hours: 4
+    date_style: DD/MM/YYYY
+    fallback_cities: [Dubai, Abu Dhabi, Sharjah, Ajman, Al Ain, Fujairah]
+  japan:
+    faker_locale: en_US
+    currency: JPY
+    timezone: Asia/Tokyo
+    tz_offset_hours: 9
+    date_style: YYYY/MM/DD
+    fallback_cities: [Tokyo, Osaka, Kyoto, Yokohama, Fukuoka, Nagoya]
+  mexico: {faker_locale: es_MX, currency: MXN, timezone: America/Mexico_City, tz_offset_hours: -6, date_style: DD/MM/YYYY}
+  ireland: {faker_locale: en_IE, currency: EUR, timezone: Europe/Dublin, tz_offset_hours: 0, date_style: DD/MM/YYYY}
+  sweden: {faker_locale: sv_SE, currency: SEK, timezone: Europe/Stockholm, tz_offset_hours: 1, date_style: YYYY-MM-DD}
+
+setting_mix:
+  personal: 0.45
+  work: 0.55
+
+date_ref_style:
+  exact_date: 0.50
+  relative_human: 0.50
+
+levers:
+  disclosure:
+    direct: 0.45
+    drip_half_info: 0.30
+    over_explainer: 0.25
+  memory_reliability:
+    accurate: 0.50
+    mistaken_id_or_status: 0.28
+    mistaken_bounds: 0.22
+  scrutiny:
+    trusting: 0.45
+    evidence_demanding: 0.55
+  patience_and_tone:
+    calm_clear: 0.35
+    terse_busy: 0.25
+    impatient_pushback: 0.20
+    casual_mobile: 0.20
+
+presets:
+  rushed_ops_lead:
+    weight: 0.20
+    setting_bias: work
+    disclosure: direct
+    memory_reliability: mistaken_id_or_status
+    scrutiny: evidence_demanding
+    patience_and_tone: terse_busy
+  careful_auditor:
+    weight: 0.18
+    setting_bias: work
+    disclosure: direct
+    memory_reliability: accurate
+    scrutiny: evidence_demanding
+    patience_and_tone: calm_clear
+  busy_founder_half_info:
+    weight: 0.18
+    setting_bias: work
+    disclosure: drip_half_info
+    memory_reliability: mistaken_bounds
+    scrutiny: evidence_demanding
+    patience_and_tone: impatient_pushback
+  casual_mobile_shopper:
+    weight: 0.18
+    setting_bias: personal
+    disclosure: drip_half_info
+    memory_reliability: mistaken_id_or_status
+    scrutiny: trusting
+    patience_and_tone: casual_mobile
+  direct_coordinator:
+    weight: 0.14
+    setting_bias: work
+    disclosure: direct
+    memory_reliability: accurate
+    scrutiny: trusting
+    patience_and_tone: calm_clear
+  chatty_community_organizer:
+    weight: 0.12
+    setting_bias: personal
+    disclosure: over_explainer
+    memory_reliability: mistaken_bounds
+    scrutiny: trusting
+    patience_and_tone: calm_clear
+
+datagen:
+  native_app_count:
+    1: 0.15
+    2: 0.25
+    3: 0.30
+    4: 0.20
+    5: 0.10
+  distractor_app_count:
+    0: 0.15
+    1: 0.20
+    2: 0.25
+    3: 0.15
+    4: 0.10
+    5: 0.10
+    6: 0.05
+  complexity_mix:
+    simple_single_app: 0.25
+    readonly_qa: 0.15
+    medium_multi_hop: 0.30
+    hard_compositional: 0.30
+
+per_app_dialects:
+  override_probability: 0.65
+  response_dialect:
+    bare_list_dict: 0.25
+    paginated_items_has_more: 0.25
+    status_data_envelope: 0.25
+    records_next_page: 0.25
+  error_dialect:
+    helpful_hint: 0.30
+    terse_code: 0.25
+    http_status_dict: 0.25
+    empty_result: 0.20
+  api_messiness:
+    clean: 0.40
+    legacy_quirky: 0.25
+    bundled_overlapping: 0.20
+    unguarded: 0.15
+  page_size:
+    3: 0.25
+    5: 0.35
+    8: 0.25
+    10: 0.15
