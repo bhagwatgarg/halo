@@ -8,20 +8,32 @@ from typing import Any
 
 import pytest
 
+from projects.appworld_ul.compiler.emitter import compile_world
 from projects.appworld_ul.compiler.runtime import _answers_equal
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
+    ColumnIR,
     PlanStepIR,
     TaskPlanIR,
 )
-from projects.appworld_ul.datagen.authoring import _check_required_facts, author_and_gate_task, author_turn1_prompt
+from projects.appworld_ul.datagen.authoring import (
+    _check_required_facts,
+    author_and_gate_task,
+    author_turn1_prompt,
+    check_prose_clean,
+)
 from projects.appworld_ul.datagen.personas import (
     sample_complexity_bucket,
     sample_distractor_count,
     sample_native_app_count,
     sample_persona,
 )
-from projects.appworld_ul.datagen.perturb import PerturbationConflictError, apply_perturbations, sample_op_combos
+from projects.appworld_ul.datagen.perturb import (
+    PerturbationConflictError,
+    _metric_unit_group,
+    apply_perturbations,
+    sample_op_combos,
+)
 from projects.appworld_ul.datagen.task_plan import WorkflowCompileError, compile_task_plan, sample_plan_specs
 from projects.appworld_ul.datagen.world_gen import expand_world_rows
 from projects.appworld_ul.llm.decision import DecisionGate
@@ -290,10 +302,10 @@ def test_fix3_usersim_decoupled_from_stub_stateful_drip_and_shield5(monkeypatch:
     r_ord = backend._apply_guardrails(ord_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history))
     assert "2nd" in r_ord.text and "PO-101" in r_ord.text
 
-    # 5. Empty valid matches with out_of_scope=False safely returns OUT_OF_SCOPE_RESPONSE without calling stub.
+    # 5. Empty valid matches with out_of_scope=False safely returns persona-keyed OOS deflection without calling stub.
     empty_json = json.dumps({"matched_item_ids": ["fake"], "matched_rule_ids": [], "out_of_scope": False, "response": "Nope"})
     r_empty = backend._apply_guardrails(empty_json, question="Random?", spec=spec, already_elicited=frozenset(), history=())
-    assert r_empty.out_of_scope is True and r_empty.text == OUT_OF_SCOPE_RESPONSE
+    assert r_empty.out_of_scope is True and r_empty.text and "check" in r_empty.text.lower()
 
 
 def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
@@ -330,7 +342,7 @@ def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
     assert c2_item.depends_on_id == f2_item.item_id
     assert len(c2_item.required_evidence_tokens) >= 2 and "PO-401" in c2_item.required_evidence_tokens
 
-    # C3 strictly pairs bound tables from the task plan (never a stray 3rd table).
+    # C3 strictly pairs unit-compatible bound tables (rejecting weight_kg vs cost_usd, accepting currency vs currency).
     lw = _hydrate_world_cleanly(build_logistics_dispatch_world())
     c3_plan = TaskPlanIR(
         plan_id="c3_pair_test",
@@ -348,7 +360,15 @@ def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
             PlanStepIR(step_id="s6", op="complete", params={"answer": None}),
         ],
     )
-    c3_task = apply_perturbations(compile_task_plan(lw, c3_plan), ("C3_cross_app_discrepancy",), seed=13)
+    with pytest.raises(PerturbationConflictError, match="unit-compatible"):
+        apply_perturbations(compile_task_plan(lw, c3_plan), ("C3_cross_app_discrepancy",), seed=13)
+    # Unit-compatible currency pair (freight_cost_usd vs cost_usd) succeeds cleanly.
+    lw_curr = lw.model_copy(deep=True)
+    shp_tbl = next(t for a in lw_curr.apps if a.name == "freight_routes" for t in a.tables if t.name == "shipments")
+    shp_tbl.columns.append(ColumnIR(name="freight_cost_usd", col_type="float", nullable=True, default=0.0))
+    for r in shp_tbl.seed_rows:
+        r["freight_cost_usd"] = 450.0
+    c3_task = apply_perturbations(compile_task_plan(lw_curr, c3_plan), ("C3_cross_app_discrepancy",), seed=13)
     c3_intent = next(i for i in c3_task.coarse_prompt.constraint_intents if i.get("kind") == "cross_app_discrepancy")
     assert {c3_intent["primary_table"], c3_intent["secondary_table"]} == {"freight_routes.shipments", "freight_ledger.requisitions"}
 
@@ -487,3 +507,127 @@ def test_pass2_bug5_u1_inverted_polarity_rejected() -> None:
     assert any("positively" in e for e in errs_bad)
     errs_ok = _check_required_facts("Please approve the pending invoice.", coarse)
     assert not any("positively" in e for e in errs_ok)
+
+
+def test_pass3_rc1_u1_u2_pk_leak_and_gate1_rejection() -> None:
+    """RC-1: U1/U2 add primary_pk to forbidden_leak_tokens, strip it from goal_action, and Gate 1 rejects Turn-1 leaks."""
+    w = _hydrate_world_cleanly(build_deskops_studio_world())
+    plan = TaskPlanIR(
+        plan_id="u1_pk_leak",
+        archetype="W2_paginated_scan_batch",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Cancel purchase order PO-401 for the Dell Monitor.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    base = compile_task_plan(w, plan)
+    for op in ("U1_db_entity_collision", "U2_cross_app_partial_ref"):
+        t = apply_perturbations(base, (op,), seed=7)
+        assert "PO-401" in t.forbidden_leak_tokens
+        assert "PO-401" not in t.coarse_prompt.goal_action
+        assert "PO-401" not in t.coarse_prompt.required_verbatim_tokens
+        assert check_prose_clean("Cancel PO-401 please.", t.k_allowed, t.forbidden_leak_tokens)
+
+
+def test_pass3_rc2_c3_cross_unit_rejection_and_noop_state_transition() -> None:
+    """RC-2: C3 refuses cross-unit metrics (flow_rate_lpm vs cost_inr); no-op state transitions are rejected."""
+    assert _metric_unit_group("flow_rate_lpm") != _metric_unit_group("cost_inr")
+    assert _metric_unit_group("estimated_cost_inr") == _metric_unit_group("labor_cost_sgd") == "currency"
+
+    # Mutate desk_procure PO-401 to already-cancelled and verify state_transition no-op is rejected.
+    w = _hydrate_world_cleanly(build_deskops_studio_world())
+    po_tbl = next(t for a in w.apps if a.name == "desk_procure" for t in a.tables if t.name == "purchase_orders")
+    for r in po_tbl.seed_rows:
+        if r["po_id"] == "PO-401":
+            r["status"] = "cancelled"
+    noop_sm = TaskPlanIR(
+        plan_id="noop_sm",
+        archetype="W1_multi_hop_join_mutate",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Cancel purchase order PO-401.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    with pytest.raises(WorkflowCompileError):
+        compile_task_plan(w, noop_sm)
+
+
+def test_pass3_rc3_cascade_strips_all_and_gate1_rejects_all() -> None:
+    """RC-3: CASCADE strips 'all'/'every' from goal_action and Gate 1 rejects 'all'/'every' on requested_batch_count."""
+    w = _hydrate_world_cleanly(build_deskops_studio_world())
+    plan = TaskPlanIR(
+        plan_id="casc_test",
+        archetype="W2_paginated_scan_batch",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Cancel all open purchase orders.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    casc = apply_perturbations(compile_task_plan(w, plan), ("CASCADE_user_mistake",), seed=11)
+    assert "all" not in casc.coarse_prompt.goal_action.lower().split()
+    errs = _check_required_facts("Cancel all open purchase orders.", casc.coarse_prompt)
+    assert any("requested_batch_count" in e for e in errs)
+
+
+def test_pass3_rc4_rc5_personas_and_api_docs_no_dup_pk() -> None:
+    """RC-4 protocol, RC-5 UserSim guards/OOS/markdown/role-bleed, per-task persona diversity, and api_docs PK dedup."""
+    # RC-4: protocol explicitly forbids unnecessary confirmation on routine mutations.
+    assert "Do NOT ask for confirmation on routine mutations" in SYSTEM_PROMPT_TEMPLATE
+
+    # RC-5: premature approval, Markdown stripping, role-bleed guard, persona-keyed OOS.
+    spec = PerturbedTaskSpec(
+        task_id="t_rc5", base_task_id="t_rc5", scenario_id="s_rc5", split="dev", category="compositional", sub_categories=(),
+        original_instruction="Cancel PO-101.", perturbed_instruction="Cancel PO-101 if >= 200.",
+        user_persona={"patience_and_tone": "casual_mobile"},
+        knowledge_set=(KnowledgeItem(item_id="k1", question_topic="which", answer="Use PO-101.", match_keywords=("which",)),),
+        confirmation_rules=(ConfirmationRule(rule_id="r1", app="a", endpoint_pattern="e", policy_text="p", user_decision="approve", answer="Yes, confirmed for PO-101 ($350).", required_evidence_tokens=("PO-101", "350"), confirmation_keywords=("confirm",)),),
+    )
+    be = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:9999/v1", model="m", api_key="DUMMY")
+    # Premature approval ("Yes, go ahead and update...") blocked by Shield 5a:
+    r_prem = be._apply_guardrails(json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "Use PO-101. Yes, go ahead and update it!"}), question="Which?", spec=spec, already_elicited=frozenset(), history=())
+    assert r_prem.text == "Use PO-101."
+    # Markdown stripped:
+    r_md = be._apply_guardrails(json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "Use **PO-101** `now`."}), question="Which?", spec=spec, already_elicited=frozenset(), history=())
+    assert "**" not in r_md.text and "`" not in r_md.text and "PO-101" in r_md.text
+    # Role-bleed guarded on OOS -> persona-keyed casual_mobile deflection; calm_clear returns OUT_OF_SCOPE_RESPONSE:
+    r_bleed = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": "I don't have direct access to that system."}), question="Weather?", spec=spec, already_elicited=frozenset(), history=())
+    assert r_bleed.out_of_scope is True and "direct access" not in r_bleed.text.lower() and "no idea" in r_bleed.text.lower()
+    calm_spec = PerturbedTaskSpec(task_id="t_c", base_task_id="t_c", scenario_id="s_c", split="dev", category="normal", sub_categories=(), original_instruction="Hi", perturbed_instruction="Hi", user_persona={"patience_and_tone": "calm_clear"})
+    r_calm = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}), question="Weather?", spec=calm_spec, already_elicited=frozenset(), history=())
+    assert r_calm.text == OUT_OF_SCOPE_RESPONSE
+
+    # Per-task persona diversity + non-empty backstory:
+    base_p = sample_persona(42, "hydrant_checks")
+    tones = {base_p.with_task_levers(s).patience_and_tone for s in range(25)}
+    assert len(tones) >= 3
+    assert base_p.with_task_levers(1).name == base_p.name
+    assert base_p.persona_context_dict()["backstory"]
+
+    # api_docs.py: no duplicate PK param on update/delete endpoints.
+    cw = compile_world(_hydrate_world_cleanly(build_deskops_studio_world()))
+    for app_obj in cw.apps.values():
+        for ep_name in app_obj.endpoint_names():
+            doc = app_obj.get_doc(ep_name)
+            p_names = [p["name"] for p in doc["parameters"]]
+            assert len(p_names) == len(set(p_names)), f"Duplicate params in {app_obj.app_name}.{ep_name}: {p_names}"

@@ -59,49 +59,49 @@ levers:
     trusting: 0.45
     evidence_demanding: 0.55
   patience_and_tone:
-    calm_clear: 0.35
-    terse_busy: 0.25
-    impatient_pushback: 0.20
-    casual_mobile: 0.20
+    terse_busy: 0.26
+    casual_mobile: 0.24
+    impatient_pushback: 0.22
+    calm_clear: 0.28
 
 presets:
   rushed_ops_lead:
-    weight: 0.20
+    weight: 0.26
     setting_bias: work
     disclosure: direct
     memory_reliability: mistaken_id_or_status
     scrutiny: evidence_demanding
     patience_and_tone: terse_busy
-  careful_auditor:
-    weight: 0.18
-    setting_bias: work
-    disclosure: direct
-    memory_reliability: accurate
-    scrutiny: evidence_demanding
-    patience_and_tone: calm_clear
   busy_founder_half_info:
-    weight: 0.18
+    weight: 0.22
     setting_bias: work
     disclosure: drip_half_info
     memory_reliability: mistaken_bounds
     scrutiny: evidence_demanding
     patience_and_tone: impatient_pushback
   casual_mobile_shopper:
-    weight: 0.18
+    weight: 0.24
     setting_bias: personal
     disclosure: drip_half_info
     memory_reliability: mistaken_id_or_status
     scrutiny: trusting
     patience_and_tone: casual_mobile
+  careful_auditor:
+    weight: 0.12
+    setting_bias: work
+    disclosure: direct
+    memory_reliability: accurate
+    scrutiny: evidence_demanding
+    patience_and_tone: calm_clear
   direct_coordinator:
-    weight: 0.14
+    weight: 0.08
     setting_bias: work
     disclosure: direct
     memory_reliability: accurate
     scrutiny: trusting
     patience_and_tone: calm_clear
   chatty_community_organizer:
-    weight: 0.12
+    weight: 0.08
     setting_bias: personal
     disclosure: over_explainer
     memory_reliability: mistaken_bounds

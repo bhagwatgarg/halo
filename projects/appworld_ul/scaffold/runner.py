@@ -102,33 +102,10 @@ class OpenAICompatiblePolicyBackend:
             trace_path=trace_path,
         )
 
-    @property
-    def provider(self) -> str:
-        return self._client.provider
-
-    @property
-    def base_url(self) -> str:
-        return self._client.base_url
-
-    @property
-    def model(self) -> str:
-        return self._client.model
-
-    @property
-    def api_key(self) -> str:
-        return self._client.api_key
-
-    @property
-    def request_extra(self) -> dict[str, Any]:
-        return self._client.request_extra
-
-    @property
-    def failover_events(self) -> list[dict[str, str]]:
-        return self._client.failover_events
-
-    @property
-    def last_usage(self) -> dict[str, int]:
-        return self._client.last_usage
+    def __getattr__(self, name: str) -> Any:
+        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage"}:
+            return getattr(self._client, name)
+        raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")
 
     def generate(self, messages: list[dict[str, str]]) -> str:
         """Generate one assistant turn given OpenAI chat messages."""

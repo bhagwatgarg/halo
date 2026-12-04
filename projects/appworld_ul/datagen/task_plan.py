@@ -418,11 +418,16 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         raise WorkflowCompileError(f"Plan mutates {max_mut_per_tbl} rows but summary_goal lacks batch criteria.")
     for ms in mut_steps:
         ep = _find_ep(world_ir, ms.app, ms.endpoint)
+        ft = f"{ms.app}.{ep.table}" if ep.table else ""
+        tbl_diff = expected_diff.get(ft, {}) if ft else {}
         if ep.kind == "update" and ep.table and (sa := ms.params.get("static_args")):
-            ft = f"{ms.app}.{ep.table}"
-            tbl_diff = expected_diff.get(ft, {})
             if not tbl_diff or not any(k in row_d for row_d in tbl_diff.values() for k in sa):
                 raise WorkflowCompileError(f"Update step {ms.step_id!r} on {ft} is a no-op (static_args already match seed values).")
+        elif ep.kind == "state_transition" and ep.table:
+            app_i = next(a for a in world_ir.apps if a.name == ms.app)
+            sm = next((s for s in app_i.state_machines if s.table == ep.table), None)
+            if sm and (not tbl_diff or not any(sm.status_column in row_d for row_d in tbl_diff.values())):
+                raise WorkflowCompileError(f"State transition step {ms.step_id!r} on {ft} is a no-op (target row already in destination state).")
 
     is_readonly = plan.archetype == "W8_readonly_analytical_qa" or (not mut_steps and not expected_diff)
     if is_readonly:

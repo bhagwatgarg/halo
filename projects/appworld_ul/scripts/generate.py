@@ -147,13 +147,19 @@ def _generate_one_world(
             except PerturbationConflictError:
                 continue
         surviving: list[CompiledTaskSpec] = []
-        for raw_task in built:
+        slot_persona = persona.with_task_levers(s_seed)
+        for task_i, raw_task in enumerate(built):
             if borrowed:
                 raw_task = raw_task.model_copy(update={"borrowed_distractors": borrowed})
+            # Keep C1/C0 counterfactual twins on the same persona; vary levers per non-twin task.
+            is_twin = raw_task.perturbation.twin_of is not None or (
+                task_i == 0 and len(built) > 1 and built[1].perturbation.twin_of == raw_task.task_id
+            )
+            task_persona = slot_persona if is_twin else persona.with_task_levers(s_seed + (task_i + 1) * 53)
             authored, _ = author_and_gate_task(
                 raw_task,
                 llm_client=prose_client,
-                persona=persona,
+                persona=task_persona,
                 decision_gate=decision_gate,
             )
             if authored is not None:

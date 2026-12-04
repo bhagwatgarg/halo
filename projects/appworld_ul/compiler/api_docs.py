@@ -244,7 +244,11 @@ def build_api_doc(
         if ep.kind in ("update", "delete"):
             params.append(p_dict(pk, "string", True, f"Target {pk}."))
             seen.add(pk)
-        params.extend(p_dict(f, "any", True, f"Required field {f}.") for f in ep.required_fields)
+        params.extend(
+            p_dict(f, "any", True, f"Required field {f}.")
+            for f in ep.required_fields
+            if not (ep.kind in ("update", "delete") and f == pk)
+        )
         for f in (*ep.writable_fields, *ep.optional_fields):
             if f not in seen:
                 params.append(p_dict(f, "any", False, f"Optional field {f}."))

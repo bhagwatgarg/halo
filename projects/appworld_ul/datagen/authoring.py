@@ -31,17 +31,21 @@ _ID_OR_NUM_RE = re.compile(
 )
 
 _CALL_A_SYSTEM_PROMPT = (
-    "You are writing a realistic Turn-1 user request (Slack/chat/email style) for an assistant.\n"
+    "You write a short, natural Turn-1 message from a real human to their AI assistant (Slack/text/ops ping).\n"
     "You are STRICTLY BLIND to backend DB collisions, hidden answers, and whether conditional gates trigger.\n"
-    "Voice & persona guidance:\n"
-    "- Match persona_context.patience_and_tone ('terse_busy' = 1-2 short punchy sentences; 'casual_mobile' = relaxed lowercase/conversational; "
-    "'impatient_pushback' = direct and urgent; 'calm_clear' = natural polite request).\n"
-    "- NEVER output raw ISO timestamps (YYYY-MM-DDTHH:MM), programming operators (>=, <=, !=, ==), raw snake_case identifiers, "
-    "Unicode em-dashes (—) or en-dashes (–), or '(missing: ...)' markers.\n"
-    "- Preserve EVERY item in required_tokens and required_writes verbatim (dates/times are already humanized for you).\n"
-    "- For confirm_if_metric_gte constraints: frame STRICTLY conditionally ('if ... is at least <threshold>, pause and ask me citing <pk_field> and the exact value before making changes').\n"
-    "- For disambiguate_entity intents: the user IS referring to surface_term as their intended target (e.g. 'the one for <surface_term>'); NEVER invert polarity by saying 'not to touch' or 'avoid' surface_term.\n"
-    "- For target_id or missing_capability_request: state confidently without hedging ('not sure', 'if available').\n"
+    "Hard rules:\n"
+    "- NEVER use robotic boilerplate like 'pause and ask me citing the ... and the exact value before making changes' or LLM filler like 'Hi, could you please... Also, ... just to be clear. One more thing:'.\n"
+    "- Translate schema field names to everyday English (say 'labor cost' with '125 SGD', NEVER 'labor cost SGD'; NEVER output raw ISO timestamps, >=/<=, snake_case identifiers, em-dashes, or '(missing: ...)').\n"
+    "- Preserve EVERY item in required_tokens and required_writes verbatim.\n"
+    "- For confirm_if_metric_gte: keep it strictly conditional and natural (e.g. 'if labor hits 125 SGD+, check with me first with the ticket id and amount').\n"
+    "- For disambiguate_entity: refer to surface_term POSITIVELY as the target ('the Main valve overhaul one'); NEVER invert polarity ('not touching'/'avoid').\n"
+    "- For requested_batch_count: NEVER say 'all' or 'every'; say 'the recent/pending <entities>' without giving a count.\n"
+    "- For target_id or missing_capability_request: state it confidently with zero hedging ('not sure', 'if supported').\n"
+    "Strict tone & word-count budgets (match persona_context.patience_and_tone):\n"
+    "- terse_busy (12-28 words, clipped ops ping, no greeting/please): \"Bump PO-401 budget to 500 USD and move due date to May 15. Check with me first with the ID and total if it's 300+.\"\n"
+    "- casual_mobile (15-32 words, relaxed lowercase/contractions): \"hey can u update the Bosch fridge price to 1620 SGD and move its open ticket to Feb 10 9am? ping me w/ the id + cost if labor's 125+.\"\n"
+    "- impatient_pushback (15-32 words, blunt/urgent, zero fluff): \"Mark hyd-004 out of service and assign the Main valve overhaul repair to Sita Devi R. at 13500 rupees. Stop and check with me if the two systems disagree.\"\n"
+    "- calm_clear (18-38 words, direct plain English, max 2 sentences): \"Please update the Bosch dishwasher price to 1620 SGD and move ticket 8 to Feb 10 at 9 AM. If labor is at least 125 SGD, confirm the ticket id and amount with me first.\"\n"
     '- Return JSON ONLY: {"prompt": "..."}.'
 )
 
@@ -77,37 +81,29 @@ def _humanize_intents(coarse: CoarsePromptSpec, persona_ctx: dict[str, Any]) -> 
 
 
 def _deterministic_prompt(coarse: CoarsePromptSpec, intents: list[dict[str, Any]], writes: list[dict[str, str]], persona_ctx: dict[str, Any]) -> str:
-    tone = str(persona_ctx.get("patience_and_tone") or "calm_clear")
+    """Minimal offline test fallback when ``client is None``."""
     parts = [coarse.goal_action.strip().rstrip(".")]
     for it in intents:
         k = it.get("kind")
         if k == "target_id":
-            parts.append(f"Use target ID {it['value']}.")
-        elif k == "relocated_scope":
-            parts.append(f"Look in the {it['scope_name']} {it['scope_field']}.")
-        elif k == "partial_name_reference":
-            parts.append(f"The contact is {it['partial_term']}.")
-        elif k == "implicit_filter_cue":
-            parts.append("Apply the usual filtering criteria for my account.")
+            parts.append(f"Use {it['value']}.")
+        elif k == "confirm_if_metric_gte":
+            parts.append(f"If {it['metric']} is at least {it['threshold']}, check with me first with {it['pk_field']} and the amount.")
         elif k == "requested_schedule_or_qty":
             parts.append(f"Set it for {it['value']}.")
         elif k == "missing_capability_request":
             parts.append(f"Also run a {it['capability']}.")
-        elif k == "strict_no_force":
-            parts.append("Do not force changes if the system blocks them.")
-        elif k == "confirm_if_metric_gte":
-            parts.append(f"If {it['metric']} is at least {it['threshold']}, ask me to confirm citing {it['pk_field']} and the exact value before editing.")
-        elif k == "selective_candidates":
-            parts.append(f"If multiple matching {it['entity_plural']} appear, confirm which ones to include first.")
+        elif k == "relocated_scope":
+            parts.append(f"Check the {it['scope_name']} {it['scope_field']}.")
         elif k == "cross_app_discrepancy":
-            parts.append(f"If {it['primary_app_label']} and {it['secondary_app_label']} show a discrepancy, confirm with me before editing.")
+            parts.append(f"If {it['primary_app_label']} and {it['secondary_app_label']} disagree, check with me first.")
         elif k == "requested_batch_count":
-            parts.append(f"Process the requested number of recent {it['entity_plural']}.")
+            parts.append(f"Handle the recent {it['entity_plural']}.")
     for w in writes:
         if w["value"] not in " ".join(parts):
             parts.append(f"Set {w['field']} to {w['value']}.")
     text = ". ".join(p.rstrip(".") for p in parts if p) + "."
-    if tone == "casual_mobile":
+    if str(persona_ctx.get("patience_and_tone") or "") == "casual_mobile":
         text = text[0].lower() + text[1:]
     return _EM_DASH_RE.sub(", ", text)
 
@@ -161,7 +157,8 @@ def author_hidden_knowledge(
     persona: PersonaProfile | None = None,
 ) -> CompiledTaskSpec:
     """Call B: format K_allowed/K_prohibited in persona voice and attach ``drip_hints`` when ``disclosure=='drip_half_info'``."""
-    pctx = persona.persona_context_dict() if persona is not None else dict(task.coarse_prompt.persona_context or {})
+    backstory = task.world_ir.persona_card.backstory if task.world_ir and task.world_ir.persona_card else ""
+    pctx = persona.persona_context_dict(backstory=backstory) if persona is not None else dict(task.coarse_prompt.persona_context or {})
     disclosure = str(pctx.get("disclosure") or "direct")
     all_items = [*task.k_allowed, *task.k_prohibited]
     drip_hints: dict[str, str] = {}
@@ -291,6 +288,9 @@ def _check_required_facts(prompt: str, coarse: CoarsePromptSpec) -> list[str]:
             surf = str(intent.get("surface_term") or "").strip()
             if surf and re.search(r"\b(?:not\s+touching|don't\s+touch|do\s+not\s+touch|avoid\s+touching)\b", p_low):
                 errs.append(f"Refer to '{surf}' positively as the intended target rather than saying not to touch it.")
+        elif intent.get("kind") == "requested_batch_count":
+            if re.search(r"\b(?:all|every)\b", p_low):
+                errs.append("Do not say 'all' or 'every' for a requested_batch_count task; refer to 'recent' or 'pending' records without a count.")
     return errs
 
 
@@ -319,7 +319,8 @@ def author_and_gate_task(
     decision_gate: DecisionGate | None = None,
 ) -> tuple[CompiledTaskSpec | None, list[str]]:
     """Run Call A + Call B, Gate 1 + Gate 2, with at most 1 clean Turn-1 regeneration on fail."""
-    pctx = persona.persona_context_dict() if persona is not None else dict(task.coarse_prompt.persona_context or {})
+    backstory = task.world_ir.persona_card.backstory if task.world_ir and task.world_ir.persona_card else ""
+    pctx = persona.persona_context_dict(backstory=backstory) if persona is not None else dict(task.coarse_prompt.persona_context or {})
     cur = author_hidden_knowledge(task, llm_client, persona)
     fix_hints: list[str] = []
 

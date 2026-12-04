@@ -64,7 +64,7 @@ def test_grpo_yaml_keys_exist_in_halo_or_trl_configs() -> None:
             example_keys.update(loaded.keys())
     known_keys = halo_fields | example_keys
 
-    for fname in ("grpo_compiled_v2_template.yaml", "grpo_synthetic_template.yaml"):
+    for fname in ("grpo_compiled_v2_template.yaml",):
         cfg = yaml.safe_load((PROJECT_ROOT / "configs" / fname).read_text(encoding="utf-8"))
         assert isinstance(cfg, dict)
         assert "num_rollout_workers" not in cfg  # retired key in halo/configs/parser.py

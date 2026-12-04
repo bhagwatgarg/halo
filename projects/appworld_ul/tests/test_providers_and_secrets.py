@@ -74,8 +74,6 @@ def test_zero_hardcoded_urls_models_and_personal_paths_in_project() -> None:
             or "__pycache__" in path.parts
         ):
             continue
-        if path.name == "AUDIT_REPORT.md":
-            continue
         if path.suffix in {".py", ".yaml", ".yml", ".md", ".sh", ".json", ".toml", ".txt", ".example"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
             if _PERSONAL_PATH_RE.search(text):

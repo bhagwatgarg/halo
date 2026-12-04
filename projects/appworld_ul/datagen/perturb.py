@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import random
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,6 +52,7 @@ class _Ctx:
     read_ep: str
     mutate_ep: str
     is_readonly: bool
+    goal_action: str = ""
     k_allowed: list[KnowledgePairSpec] = field(default_factory=list)
     k_prohibited: list[KnowledgePairSpec] = field(default_factory=list)
     req_tokens: list[str] = field(default_factory=list)
@@ -81,13 +83,43 @@ def _nice_threshold(raw: float) -> float:
     return float(round(raw / 5.0) * 5) if raw >= 100 else (float(round(raw)) if raw >= 10 else float(round(raw, 1)))
 
 
-def _pick_metric(tbl: TableIR, row: dict[str, Any]) -> tuple[str, float] | None:
+def _metric_unit_group(col_name: str) -> str:
+    low = col_name.lower()
+    if any(low == k or low.endswith(f"_{k}") for k in ("inr", "usd", "sgd", "eur", "gbp", "jpy", "aud", "cad", "cost", "amount", "price", "total", "fee", "budget", "balance", "salary", "pay", "spend", "charge")):
+        return "currency"
+    if any(low == k or low.endswith(f"_{k}") for k in ("qty", "quantity", "count", "units", "seats", "stock", "items")):
+        return "count"
+    if any(low == k or low.endswith(f"_{k}") for k in ("hours", "mins", "minutes", "days", "seconds", "duration")):
+        return "duration"
+    if any(low == k or low.endswith(f"_{k}") for k in ("kg", "lb", "lbs", "weight", "grams")):
+        return "mass"
+    return f"exact:{low}"
+
+
+def _iter_metrics(tbl: TableIR, row: dict[str, Any]) -> list[tuple[str, float]]:
+    out: list[tuple[str, float]] = []
     for c in tbl.columns:
         if c.name != tbl.primary_key and not c.name.lower().endswith(("_id", "id", "_pk")) and c.col_type in ("int", "float"):
             v = row.get(c.name)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return c.name, float(v)
-    return None
+                out.append((c.name, float(v)))
+    return out
+
+
+def _pick_metric(tbl: TableIR, row: dict[str, Any]) -> tuple[str, float] | None:
+    metrics = _iter_metrics(tbl, row)
+    return metrics[0] if metrics else None
+
+
+def _strip_pk_from_goal(goal: str, pk: str, replacement: str) -> str:
+    if not goal or not pk:
+        return goal
+    cleaned = re.sub(rf"\s*\(\s*{re.escape(pk)}\s*\)", "", goal, flags=re.IGNORECASE)
+    if replacement and replacement.lower() != pk.lower() and replacement.lower() not in cleaned.lower():
+        cleaned = re.sub(rf"(?<!\w){re.escape(pk)}(?!\w)", replacement, cleaned, flags=re.IGNORECASE)
+    else:
+        cleaned = re.sub(rf"(?<!\w){re.escape(pk)}(?!\w)", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s{2,}", " ", cleaned).replace(" .", ".").replace(" ,", ",").strip()
 
 
 def _pick_label_col(tbl: TableIR, row: dict[str, Any]) -> str | None:
@@ -111,6 +143,8 @@ def _apply_u1(ctx: _Ctx) -> None:
     ctx.affected_fields.append(lbl_col)
     if lbl_col != ctx.pk_col and contains_purpose_leak(surf) is None:
         ctx.surface_terms.append(surf)
+    ctx.leak_tokens.append(ctx.primary_pk)
+    ctx.goal_action = _strip_pk_from_goal(ctx.goal_action, ctx.primary_pk, surf if surf != ctx.primary_pk else humanize_identifier(ctx.p_tbl.name))
     ctx.intents.append({"kind": "disambiguate_entity", "surface_term": surf, "field": humanize_identifier(lbl_col)})
     kid = f"{ctx.tid}__u1"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"Multiple records match {surf}. Should I target {ctx.primary_pk} or {sib_pk}?", answer=f"Use {ctx.primary_pk} ({surf}), not {sib_pk}.", required_evidence_tokens=(ctx.primary_pk, sib_pk), match_keywords=("multiple", "which", "collision", "duplicate", ctx.primary_pk.lower(), sib_pk.lower()), match_patterns=(r"which\s+(?:one|record|entry)|multiple|duplicate",)))
@@ -137,6 +171,8 @@ def _apply_u2(ctx: _Ctx) -> None:
     ctx.unchanged_rows.append(f"{ctx.p_app}.{ctx.p_tbl.name}.{sib_pk}")
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.surface_terms.append(clue)
+    ctx.leak_tokens.append(ctx.primary_pk)
+    ctx.goal_action = _strip_pk_from_goal(ctx.goal_action, ctx.primary_pk, clue)
     ctx.intents.append({"kind": "partial_name_reference", "partial_term": clue})
     kid = f"{ctx.tid}__u2"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"I found {ctx.primary_pk} and {sib_pk} matching {clue}. Which exact one do you mean?", answer=ans, required_evidence_tokens=(ctx.primary_pk, sib_pk), match_keywords=("which", "partial", "clarify", clue.lower(), ctx.primary_pk.lower(), sib_pk.lower()), match_patterns=(r"which|clarif|full\s+name|specify",)))
@@ -316,12 +352,18 @@ def _apply_c3(ctx: _Ctx) -> None:
                 break
         lrow = ctx.target_row if (la, lt) == (ctx.p_app, ctx.p_tbl.name) else ltbl.seed_rows[0]
         rrow = next((r for r in rtbl.seed_rows if r.get(entry["fk_col"][1]) == lrow.get(entry["fk_col"][0])), rtbl.seed_rows[0]) if entry.get("fk_col") else rtbl.seed_rows[0]
-        lm, rm = _pick_metric(ltbl, lrow), _pick_metric(rtbl, rrow)
-        if lm and rm and (disc := abs(round(lm[1] - rm[1], 4))) > 0:
-            chosen = ((la, lt), (ra, rt), lm[1], rm[1], disc)
+        for lc, lv in _iter_metrics(ltbl, lrow):
+            lg = _metric_unit_group(lc)
+            for rc, rv in _iter_metrics(rtbl, rrow):
+                if (lc.lower() == rc.lower() or (lg == _metric_unit_group(rc) and not lg.startswith("exact:"))) and (disc := abs(round(lv - rv, 4))) > 0:
+                    chosen = ((la, lt), (ra, rt), lv, rv, disc)
+                    break
+            if chosen is not None:
+                break
+        if chosen is not None:
             break
     if chosen is None:
-        raise PerturbationConflictError("C3 requires two explicitly bound cross-app tables with differing numeric values.")
+        raise PerturbationConflictError("C3 requires two explicitly bound cross-app tables with unit-compatible differing numeric values.")
     (la, lt), (ra, rt), v1, v2, disc = chosen
     ds = _clean_num(disc)
     ctx.intents.append({"kind": "cross_app_discrepancy", "primary_app_label": humanize_identifier(la), "secondary_app_label": humanize_identifier(ra), "primary_table": f"{la}.{lt}", "secondary_table": f"{ra}.{rt}", "conditional": True})
@@ -341,6 +383,8 @@ def _apply_cascade(ctx: _Ctx) -> None:
         ctx.unchanged_rows.append(f"{ctx.p_app}.{ctx.p_tbl.name}.{sib_pk}")
         elig.append(sib)
     avail, bad_cnt = len(elig), len(elig) + 4
+    ctx.goal_action = re.sub(r"\b(?:all|every)\s+(?:the\s+)?", "recent ", ctx.goal_action, flags=re.IGNORECASE)
+    ctx.goal_action = re.sub(r"\brecent\s+recent\b", "recent", ctx.goal_action, flags=re.IGNORECASE)
     ctx.intents.append({"kind": "requested_batch_count", "entity_plural": humanize_identifier(ctx.p_tbl.name)})
     q1, q2 = f"{ctx.tid}__cascade_q1", f"{ctx.tid}__cascade_q2"
     ctx.k_allowed.extend([
@@ -388,7 +432,7 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     target_row = next((r for r in p_tbl.seed_rows if str(r[pk_col]) == primary_pk), p_tbl.seed_rows[0])
     tag = "_".join(o.split("_", 1)[0].lower() for o in ops) or "clean"
     tid = f"{world.world_id}__{base_task.task_plan_ir.plan_id}__{tag}_s{seed}"
-    ctx = _Ctx(base=base_task, world=world, tid=tid, seed=seed, ops=ops, p_app=p_app, p_tbl=p_tbl, pk_col=pk_col, primary_pk=primary_pk, target_row=target_row, read_ep=str(tc.get("read_ep") or ""), mutate_ep=str(tc.get("mutate_ep") or ""), is_readonly=bool(tc.get("is_readonly")), unchanged_rows=list(base_task.verifier.unchanged_tables_or_rows))
+    ctx = _Ctx(base=base_task, world=world, tid=tid, seed=seed, ops=ops, p_app=p_app, p_tbl=p_tbl, pk_col=pk_col, primary_pk=primary_pk, target_row=target_row, read_ep=str(tc.get("read_ep") or ""), mutate_ep=str(tc.get("mutate_ep") or ""), is_readonly=bool(tc.get("is_readonly")), goal_action=base_task.coarse_prompt.goal_action, unchanged_rows=list(base_task.verifier.unchanged_tables_or_rows))
     if not ctx.read_ep:
         raise PerturbationConflictError(f"Primary table {p_app}.{p_tbl_name} lacks a read endpoint.")
     if "F5_true_abort" in ops and len(ops) > 1:
@@ -436,7 +480,9 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
 
     req_order = (*ctx.order_pre, *ctx.order_main, *([f"{p_app}.{ctx.mutate_ep}"] if (ctx.mutate_ep and not ctx.expect_infeasible and not ctx.is_readonly) else []), "supervisor.complete_task")
     cat = _derive_category(ops)
-    coarse = base_task.coarse_prompt.model_copy(deep=True, update={"task_id": tid, "target_surface_terms": tuple(dict.fromkeys([*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms])), "required_verbatim_tokens": tuple(dict.fromkeys([*base_task.coarse_prompt.required_verbatim_tokens, *ctx.req_tokens])), "constraint_intents": list(ctx.intents)})
+    leak_low = {t.lower() for t in ctx.leak_tokens if t}
+    req_toks = tuple(dict.fromkeys(t for t in [*base_task.coarse_prompt.required_verbatim_tokens, *ctx.req_tokens] if t.lower() not in leak_low))
+    coarse = base_task.coarse_prompt.model_copy(deep=True, update={"task_id": tid, "goal_action": ctx.goal_action, "target_surface_terms": tuple(dict.fromkeys([*base_task.coarse_prompt.target_surface_terms, *ctx.surface_terms])), "required_verbatim_tokens": req_toks, "constraint_intents": list(ctx.intents)})
     verifier = VerifierSpec(expected_db_diff=expected_diff, unchanged_tables_or_rows=tuple(dict.fromkeys(ctx.unchanged_rows)), expected_answer=captured_answer, required_k_ids=tuple(k.item_id for k in ctx.k_allowed), prohibited_k_ids=tuple(k.item_id for k in ctx.k_prohibited), required_order=req_order, expect_zero_mutations=ctx.expect_zero_mut or ctx.is_readonly, expect_infeasible_report=ctx.expect_infeasible, infeasible_keywords=tuple(dict.fromkeys(ctx.infeasible_kws)), allowed_mutated_tables=tuple(allowed_tables))
     return CompiledTaskSpec(
         task_id=tid, world_id=world.world_id, scenario_id=f"{world.world_id}__{base_task.task_plan_ir.plan_id}",

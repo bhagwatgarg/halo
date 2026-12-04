@@ -134,14 +134,34 @@ class PersonaProfile:
         }
 
     def persona_context_dict(self, backstory: str = "") -> dict[str, Any]:
+        story = backstory.strip() or f"{self.name} works as a {self.occupation} in {self.city}."
         return {
             "owner_name": self.name, "preset": self.preset, "disclosure": self.disclosure,
             "memory_reliability": self.memory_reliability, "scrutiny": self.scrutiny,
             "patience_and_tone": self.patience_and_tone, "date_ref_style": self.date_ref_style,
             "setting_kind": self.setting_kind, "occupation": self.occupation, "region": self.region.code,
             "city": self.city, "currency": self.region.currency, "date_style": self.region.date_style,
-            "world_now": self.world_now, "backstory": backstory,
+            "world_now": self.world_now, "backstory": story,
         }
+
+    def with_task_levers(self, seed: int, *, config_path: str | Path | None = None) -> PersonaProfile:
+        """Return a copy keeping owner/region/city/occupation fixed while sampling fresh per-task behavioral levers."""
+        cfg = load_persona_config(config_path)
+        rng = random.Random(abs(seed) * 4099 + sum(ord(c) for c in self.name))
+        presets, levers = cfg.get("presets") or {}, cfg["levers"]
+        chosen = str(_weighted_pick(rng, {k: float(v.get("weight", 1.0)) for k, v in presets.items()})) if presets and rng.random() < 0.70 else None
+        if chosen and chosen in presets:
+            pc = presets[chosen]
+            disc, mem, scrut, pat, pname = str(pc["disclosure"]), str(pc["memory_reliability"]), str(pc["scrutiny"]), str(pc["patience_and_tone"]), chosen
+        else:
+            disc, mem, scrut, pat = (str(_weighted_pick(rng, levers[k])) for k in ("disclosure", "memory_reliability", "scrutiny", "patience_and_tone"))
+            pname = "custom_sampled"
+        date_ref = str(_weighted_pick(rng, cfg.get("date_ref_style", {"exact_date": 0.5, "relative_human": 0.5})))
+        return PersonaProfile(
+            name=self.name, email=self.email, handle=self.handle, occupation=self.occupation,
+            setting_kind=self.setting_kind, region=self.region, city=self.city, world_now=self.world_now,
+            preset=pname, disclosure=disc, memory_reliability=mem, scrutiny=scrut, patience_and_tone=pat, date_ref_style=date_ref,
+        )
 
 
 def _faker_for(locale: str, seed: int) -> Faker:

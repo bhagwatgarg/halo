@@ -193,237 +193,82 @@ def _infer_primary_app(instruction: str) -> str:
     return mutated[0] if mutated else primary_ctx
 
 
-def _strip_underspecified_slots(
-    instruction: str,
-    task_id: str,
-) -> tuple[str, tuple[KnowledgeItem, ...]]:
+_SLOT_RULES: tuple[tuple[re.Pattern[str], int, bool, str, str, str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (_DOLLAR_RE, 0, False, "the agreed amount", "payment or transaction amount", "The exact amount is {val}.", ("amount", "how much", "money", "price", "dollar", "pay", "send", "share"), (r"how\s+much|amount|dollar",)),
+    (_PHONE_RE, 1, False, "my designated contact's phone number", "recipient phone number", "The recipient's phone number is {val}.", ("phone", "number", "recipient", "contact"), (r"phone|number|recipient|who\b",)),
+    (_TOP_NUM_RE, 1, False, "the requested number of top", "number of items to include", "Return the top {val} items.", ("how many", "top", "number", "count", "limit"), (r"how\s+many|top|number|count",)),
+    (_GENRE_RE, 1, False, "preferred-genre", "music genre preference", "The genre is {val}.", ("genre", "style", "type of music"), (r"genre|style|which\s+(?:music|song|genre)",)),
+    (_DAYS_NUM_RE, 1, False, "the threshold number of days", "minimum age threshold in days", "Use {val} or more days.", ("days", "how old", "threshold", "minimum", "how long"), (r"how\s+(?:many\s+days|old|long)|threshold",)),
+    (_COUNT_OVER_RE, 1, False, "more than my play-count threshold", "minimum play count threshold", "Include songs played over {val} times.", ("threshold", "plays", "played", "how many times", "count"), (r"play\s*count|how\s+many\s+times|threshold",)),
+    (_PATH_RE, 1, False, "my target directory", "target folder path", "Use folder {val}.", ("folder", "directory", "path", "where"), (r"folder|directory|path",)),
+    (_DIRECTION_RE, 1, True, "Keep going to the specified direction song", "playback skip direction", "Skip to the {val} song.", ("direction", "previous", "next", "which way", "forward", "backward"), (r"previous\s+or\s+next|direction|which\s+way",)),
+    (_TX_DIRECTION_RE, 1, True, "I initiated or received in the chosen direction", "transaction direction filter", "Include transactions you {val}.", ("direction", "sent", "received", "incoming", "outgoing", "which transactions"), (r"sent|received|direction|incoming|outgoing",)),
+    (_TIMEFRAME_RE, 0, False, "during the target time window", "target timeframe filter", "Use timeframe: {val}.", ("timeframe", "period", "window", "year", "month", "when", "date"), (r"timeframe|period|window|which\s+(?:year|month)|when",)),
+    (_RELATIONSHIP_RE, 1, True, "selected contacts group", "target contact relationship group", "Target group: {val}.", ("group", "relationship", "who", "whom", "contact", "contacts", "recipient"), (r"which\s+(?:group|contacts|people)|who\b|relationship",)),
+    (_SPOTIFY_COLLECTION_RE, 0, False, "selected Spotify collections", "which Spotify libraries or playlists to include", "Include {val}.", ("library", "libraries", "playlist", "playlists", "album", "albums", "songs", "collection", "scope", "include"), (r"which\s+(?:librar|collection|playlist)|librar|playlist|album|scope|include",)),
+)
+
+
+def _strip_underspecified_slots(instruction: str, task_id: str) -> tuple[str, tuple[KnowledgeItem, ...]]:
     """Extract 1-2 disambiguating slots into ``K`` without touching ground truth."""
     perturbed = instruction
     items: list[KnowledgeItem] = []
 
     def add_item(topic: str, value: str, keywords: tuple[str, ...], patterns: tuple[str, ...] = ()) -> None:
-        idx = len(items) + 1
-        items.append(
-            KnowledgeItem(
-                item_id=f"{task_id}_k{idx}",
-                question_topic=topic,
-                answer=value,
-                match_keywords=keywords,
-                match_patterns=patterns,
-                kind="clarification",
-            )
-        )
+        items.append(KnowledgeItem(item_id=f"{task_id}_k{len(items) + 1}", question_topic=topic, answer=value, match_keywords=keywords, match_patterns=patterns, kind="clarification"))
 
-    # Slot pass 1: quoted strings (notes, messages, playlist titles, prefixes, directories).
-    quoted_matches = list(_QUOTED_RE.finditer(perturbed))
-    if quoted_matches and len(items) < 2:
-        m = quoted_matches[0]
+    # Pass 1: quoted strings (directories, notes, messages, titles, prefixes).
+    if (qm := list(_QUOTED_RE.finditer(perturbed))) and len(items) < 2:
+        m = qm[0]
         val = m.group(1)
         if val.startswith("~/"):
             perturbed = perturbed[: m.start()] + "my designated backup directory" + perturbed[m.end() :]
-            add_item(
-                "target directory path",
-                f'Use the directory "{val}".',
-                ("directory", "folder", "path", "export", "backup", "where"),
-                (r"dir|folder|path|where",),
-            )
+            add_item("target directory path", f'Use the directory "{val}".', ("directory", "folder", "path", "export", "backup", "where"), (r"dir|folder|path|where",))
         else:
-            context_window = perturbed[max(0, m.start() - 32) : m.start()].lower()
-            if "note" in context_window or "title" in context_window:
-                placeholder = "my chosen title or note text"
-            elif "message" in context_window or "text" in context_window or "reply" in context_window:
-                placeholder = "my intended message text"
-            elif "prefix" in context_window:
-                placeholder = "my chosen prefix"
-            else:
-                placeholder = "my chosen wording"
-            perturbed = perturbed[: m.start()] + placeholder + perturbed[m.end() :]
-            add_item(
-                "exact message, title, or note text",
-                f'Use the exact text "{val}".',
-                ("note", "message", "title", "text", "name", "prefix", "exact text", "wording"),
-                (r"what\s+(?:note|message|title|text|name|prefix)",),
-            )
+            cw = perturbed[max(0, m.start() - 32) : m.start()].lower()
+            ph = "my chosen title or note text" if ("note" in cw or "title" in cw) else ("my intended message text" if any(k in cw for k in ("message", "text", "reply")) else ("my chosen prefix" if "prefix" in cw else "my chosen wording"))
+            perturbed = perturbed[: m.start()] + ph + perturbed[m.end() :]
+            add_item("exact message, title, or note text", f'Use the exact text "{val}".', ("note", "message", "title", "text", "name", "prefix", "exact text", "wording"), (r"what\s+(?:note|message|title|text|name|prefix)",))
 
-    # Slot pass 2: paths outside quotes or top-N / thresholds / dollar / phone / genre / artist.
-    if len(items) < 2 and (m := _DOLLAR_RE.search(perturbed)):
-        val = m.group(0)
-        perturbed = perturbed[: m.start()] + "the agreed amount" + perturbed[m.end() :]
-        add_item(
-            "payment or transaction amount",
-            f"The exact amount is {val}.",
-            ("amount", "how much", "money", "price", "dollar", "pay", "send", "share"),
-            (r"how\s+much|amount|dollar",),
-        )
+    # Pass 2: declarative pattern-driven slot extraction.
+    for rx, grp, to_low, repl, topic, ans_tpl, kws, pats in _SLOT_RULES[:6]:
+        if len(items) < 2 and (m := rx.search(perturbed)):
+            val = m.group(grp).lower() if to_low else m.group(grp)
+            perturbed = perturbed[: m.start()] + repl + perturbed[m.end() :]
+            add_item(topic, ans_tpl.format(val=val), kws, pats)
 
-    if len(items) < 2 and (m := _PHONE_RE.search(perturbed)):
-        val = m.group(1)
-        perturbed = perturbed[: m.start()] + "my designated contact's phone number" + perturbed[m.end() :]
-        add_item(
-            "recipient phone number",
-            f"The recipient's phone number is {val}.",
-            ("phone", "number", "recipient", "contact"),
-            (r"phone|number|recipient|who\b",),
-        )
-
-    if len(items) < 2 and (m := _TOP_NUM_RE.search(perturbed)):
-        val = m.group(1)
-        perturbed = perturbed[: m.start()] + "the requested number of top" + perturbed[m.end() :]
-        add_item(
-            "number of items to include",
-            f"Return the top {val} items.",
-            ("how many", "top", "number", "count", "limit"),
-            (r"how\s+many|top|number|count",),
-        )
-
-    if len(items) < 2 and (m := _GENRE_RE.search(perturbed)):
-        val = m.group(1)
-        perturbed = perturbed[: m.start()] + "preferred-genre" + perturbed[m.end() :]
-        add_item(
-            "music genre preference",
-            f"The genre is {val}.",
-            ("genre", "style", "type of music"),
-            (r"genre|style|which\s+(?:music|song|genre)",),
-        )
-
-    if len(items) < 2 and (m := _DAYS_NUM_RE.search(perturbed)):
-        val = m.group(1)
-        perturbed = perturbed[: m.start()] + "the threshold number of days" + perturbed[m.end() :]
-        add_item(
-            "minimum age threshold in days",
-            f"Use {val} or more days.",
-            ("days", "how old", "threshold", "minimum", "how long"),
-            (r"how\s+(?:many\s+days|old|long)|threshold",),
-        )
-
-    if len(items) < 2 and (m := _COUNT_OVER_RE.search(perturbed)):
-        val = m.group(1)
-        perturbed = perturbed[: m.start()] + "more than my play-count threshold" + perturbed[m.end() :]
-        add_item(
-            "minimum play count threshold",
-            f"Include songs played over {val} times.",
-            ("threshold", "plays", "played", "how many times", "count"),
-            (r"play\s*count|how\s+many\s+times|threshold",),
-        )
-
-    if len(items) < 2 and (m := _PROPER_NAME_RE.search(perturbed)):
+    if len(items) < 2 and (m := _PROPER_NAME_RE.search(perturbed)) and m.group(1).lower() not in {"spotify", "venmo", "amazon", "gmail", "simple", "phone"}:
         name = m.group(1)
-        if name.lower() not in {"spotify", "venmo", "amazon", "gmail", "simple", "phone"}:
-            perturbed = perturbed.replace(name, "my chosen person/artist", 1)
-            add_item(
-                "target person or artist name",
-                f"The specific name is {name}.",
-                ("artist", "person", "name", "recipient", "which artist", "which person"),
-                (r"which\s+(?:artist|person)|name\b",),
-            )
+        perturbed = perturbed.replace(name, "my chosen person/artist", 1)
+        add_item("target person or artist name", f"The specific name is {name}.", ("artist", "person", "name", "recipient", "which artist", "which person"), (r"which\s+(?:artist|person)|name\b",))
 
-    if len(items) < 2 and (m := _PATH_RE.search(perturbed)):
-        path_val = m.group(1)
-        perturbed = perturbed[: m.start()] + "my target directory" + perturbed[m.end() :]
-        add_item(
-            "target folder path",
-            f"Use folder {path_val}.",
-            ("folder", "directory", "path", "where"),
-            (r"folder|directory|path",),
-        )
-
-    if len(items) < 2 and (m := _DIRECTION_RE.search(perturbed)):
-        direction = m.group(1).lower()
-        perturbed = perturbed[: m.start()] + "Keep going to the specified direction song" + perturbed[m.end() :]
-        add_item(
-            "playback skip direction",
-            f"Skip to the {direction} song.",
-            ("direction", "previous", "next", "which way", "forward", "backward"),
-            (r"previous\s+or\s+next|direction|which\s+way",),
-        )
-
-    if len(items) < 2 and (m := _TX_DIRECTION_RE.search(perturbed)):
-        tx_dir = m.group(1).lower()
-        perturbed = perturbed[: m.start()] + "I initiated or received in the chosen direction" + perturbed[m.end() :]
-        add_item(
-            "transaction direction filter",
-            f"Include transactions you {tx_dir}.",
-            ("direction", "sent", "received", "incoming", "outgoing", "which transactions"),
-            (r"sent|received|direction|incoming|outgoing",),
-        )
-
-    if len(items) < 2 and (m := _TIMEFRAME_RE.search(perturbed)):
-        tf_val = m.group(0)
-        perturbed = perturbed[: m.start()] + "during the target time window" + perturbed[m.end() :]
-        add_item(
-            "target timeframe filter",
-            f"Use timeframe: {tf_val}.",
-            ("timeframe", "period", "window", "year", "month", "when", "date"),
-            (r"timeframe|period|window|which\s+(?:year|month)|when",),
-        )
-
-    if len(items) < 2 and (m := _RELATIONSHIP_RE.search(perturbed)):
-        rel_val = m.group(1).lower()
-        perturbed = perturbed[: m.start()] + "selected contacts group" + perturbed[m.end() :]
-        add_item(
-            "target contact relationship group",
-            f"Target group: {rel_val}.",
-            ("group", "relationship", "who", "whom", "contact", "contacts", "recipient"),
-            (r"which\s+(?:group|contacts|people)|who\b|relationship",),
-        )
+    for rx, grp, to_low, repl, topic, ans_tpl, kws, pats in _SLOT_RULES[6:11]:
+        if len(items) < 2 and (m := rx.search(perturbed)):
+            val = m.group(grp).lower() if to_low else m.group(grp)
+            perturbed = perturbed[: m.start()] + repl + perturbed[m.end() :]
+            add_item(topic, ans_tpl.format(val=val), kws, pats)
 
     if len(items) < 2 and (m := _ARTIST_SCOPE_RE.search(perturbed)):
-        scope_val = m.group(1)
-        replacement_phrase = (
-            "my chosen target artists" if "artists i follow" in scope_val.lower() else "the specified target artist"
-        )
-        perturbed = perturbed[: m.start()] + replacement_phrase + perturbed[m.end() :]
-        add_item(
-            "which target artist scope to use",
-            f"Use {scope_val}.",
-            ("artist", "artists", "follow", "song", "playing", "which", "who"),
-            (r"which\s+artist|artist|follow|currently\s+playing",),
-        )
+        sv = m.group(1)
+        perturbed = perturbed[: m.start()] + ("my chosen target artists" if "artists i follow" in sv.lower() else "the specified target artist") + perturbed[m.end() :]
+        add_item("which target artist scope to use", f"Use {sv}.", ("artist", "artists", "follow", "song", "playing", "which", "who"), (r"which\s+artist|artist|follow|currently\s+playing",))
 
-    if len(items) < 2 and (m := _SPOTIFY_COLLECTION_RE.search(perturbed)):
-        coll_val = m.group(0)
-        perturbed = perturbed[: m.start()] + "selected Spotify collections" + perturbed[m.end() :]
-        add_item(
-            "which Spotify libraries or playlists to include",
-            f"Include {coll_val}.",
-            (
-                "library",
-                "libraries",
-                "playlist",
-                "playlists",
-                "album",
-                "albums",
-                "songs",
-                "collection",
-                "scope",
-                "include",
-            ),
-            (r"which\s+(?:librar|collection|playlist)|librar|playlist|album|scope|include",),
-        )
+    rx, grp, to_low, repl, topic, ans_tpl, kws, pats = _SLOT_RULES[11]
+    if len(items) < 2 and (m := rx.search(perturbed)):
+        val = m.group(grp).lower() if to_low else m.group(grp)
+        perturbed = perturbed[: m.start()] + repl + perturbed[m.end() :]
+        add_item(topic, ans_tpl.format(val=val), kws, pats)
 
-    # Final structural fallback: strip any remaining non-trivial scope noun phrase rather than leaving instruction whole.
+    # Final structural fallback: strip scope noun phrase rather than leaving instruction whole.
     if not items:
-        fallback_m = re.search(r"\b(all\s+my\s+[a-z\s]{4,35}|my\s+[a-z\s]{4,35})\b", perturbed, re.IGNORECASE)
-        if fallback_m:
-            val = fallback_m.group(1)
-            perturbed = perturbed[: fallback_m.start()] + "the specified user scope" + perturbed[fallback_m.end() :]
-            add_item(
-                "exact user scope",
-                f"Target scope is {val}.",
-                ("scope", "which", "target", "clarify", "detail", "specify"),
-                (r"scope|which|clarify|specify",),
-            )
+        if fb := re.search(r"\b(all\s+my\s+[a-z\s]{4,35}|my\s+[a-z\s]{4,35})\b", perturbed, re.IGNORECASE):
+            perturbed = perturbed[: fb.start()] + "the specified user scope" + perturbed[fb.end() :]
+            add_item("exact user scope", f"Target scope is {fb.group(1)}.", ("scope", "which", "target", "clarify", "detail", "specify"), (r"scope|which|clarify|specify",))
         else:
             words = perturbed.split()
-            split_idx = max(1, len(words) // 2)
-            omitted_tail = " ".join(words[split_idx:])
-            perturbed = " ".join(words[:split_idx]) + " using my intended criteria."
-            add_item(
-                "remaining task criteria",
-                f"Complete with criteria: {omitted_tail}",
-                ("criteria", "scope", "detail", "clarify", "specify", "exact"),
-                (r"criteria|scope|detail|clarify|specify",),
-            )
+            si = max(1, len(words) // 2)
+            perturbed = " ".join(words[:si]) + " using my intended criteria."
+            add_item("remaining task criteria", f"Complete with criteria: {' '.join(words[si:])}", ("criteria", "scope", "detail", "clarify", "specify", "exact"), (r"criteria|scope|detail|clarify|specify",))
 
     return perturbed, tuple(items)
 

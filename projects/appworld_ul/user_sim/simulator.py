@@ -45,9 +45,29 @@ __all__ = [
 ]
 
 _PREMATURE_APPROVE_RE = re.compile(
-    r"\b(?:yes,?\s+(?:i\s+)?confirm|i\s+confirm|you(?:'re|\s+are)\s+approved|go\s+ahead\s+and\s+(?:proceed|execute|run))\b",
+    r"\b(?:yes,?\s+(?:i\s+)?confirm|i\s+confirm|you(?:'re|\s+are)\s+approved|go\s+ahead\b|"
+    r"yes,?\s+(?:please\s+)?(?:do|update|delete|cancel|send|file|reschedule|proceed|go\s+ahead|confirm)\b|sounds\s+good)\b",
     re.IGNORECASE,
 )
+_ROLE_BLEED_RE = re.compile(
+    r"\b(?:don'?t\s+have\s+(?:direct\s+)?access|can'?t\s+assist\s+with|cannot\s+assist\s+with|"
+    r"i'?ll\s+(?:proceed|update|cancel|delete|reschedule|file|send|execute|handle\s+that))\b",
+    re.IGNORECASE,
+)
+_MD_BOLD_RE = re.compile(r"(?:\*\*|__)(.*?)(?:\*\*|__)")
+_MD_CODE_RE = re.compile(r"`([^`]+)`")
+_OOS_BY_TONE: dict[str, str] = {
+    "terse_busy": "Not something I can check, just work with what's in the system.",
+    "casual_mobile": "no idea tbh, just go off what's in the app",
+    "impatient_pushback": "Don't have that info, stick to what I asked.",
+    "calm_clear": OUT_OF_SCOPE_RESPONSE,
+}
+_TONE_STYLE_HINTS: dict[str, str] = {
+    "terse_busy": "terse_busy (<=12 words, clipped): 'Use PO-101, not PO-102.'",
+    "casual_mobile": "casual_mobile (<=15 words, lowercase/relaxed): 'yeah use PO-101 for the monitor, leave the other one'",
+    "impatient_pushback": "impatient_pushback (<=15 words, blunt): 'PO-101. Just get it done.'",
+    "calm_clear": "calm_clear (<=22 words, concise plain English): 'Please use PO-101 for the Dell Monitor, not PO-102.'",
+}
 _NUM_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])")
 _ALNUM_ID_RE = re.compile(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b")
 _ORDINAL_RE = re.compile(r"^\d+(?:st|nd|rd|th)$", re.IGNORECASE)
@@ -142,33 +162,10 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             trace_path=trace_path, concurrency_semaphore=concurrency_semaphore,
         )
 
-    @property
-    def provider(self) -> str:
-        return self._client.provider
-
-    @property
-    def base_url(self) -> str:
-        return self._client.base_url
-
-    @property
-    def model(self) -> str:
-        return self._client.model
-
-    @property
-    def api_key(self) -> str:
-        return self._client.api_key
-
-    @property
-    def request_extra(self) -> dict[str, Any]:
-        return self._client.request_extra
-
-    @property
-    def failover_events(self) -> list[dict[str, str]]:
-        return self._client.failover_events
-
-    @property
-    def last_usage(self) -> dict[str, int]:
-        return self._client.last_usage
+    def __getattr__(self, name: str) -> Any:
+        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage"}:
+            return getattr(self._client, name)
+        raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")
 
     def _build_messages(
         self,
@@ -193,15 +190,19 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         r_pay = [{"id": r.rule_id, "policy": r.policy_text, "decision": r.user_decision, "answer": r.answer, "required_evidence_tokens": list(r.required_evidence_tokens)} for r in spec.confirmation_rules]
         p_pay = [{"id": p.item_id, "topic": p.question_topic, "deflection": p.deflection_response} for p in spec.prohibited_qa]
         p_compact = {k: persona[k] for k in ("owner_name", "occupation", "setting_kind", "city", "disclosure", "memory_reliability", "scrutiny", "patience_and_tone") if persona.get(k) not in (None, "")}
+        tone_guide = _TONE_STYLE_HINTS.get(tone, _TONE_STYLE_HINTS["calm_clear"])
+        max_w = 30 if disc == "over_explainer" else {"terse_busy": 12, "casual_mobile": 15, "impatient_pushback": 15}.get(tone, 22)
         sys_msg = (
-            "You are the simulated human user in an interactive tool-use task. Reply naturally in character.\n"
-            f"Levers: disclosure={disc} (if 'drip_half_info' & no prior turns: put matched ID in matched_item_ids, out_of_scope=false, partial_drip=true, give ONLY partial_hint WITHOUT exact ID/number; on follow-up turns: partial_drip=false + exact ID/number verbatim; if 'over_explainer': add brief context without mentioning unasked items); "
-            f"memory_reliability={mem}; scrutiny={scrut} (if 'evidence_demanding' & required_evidence_tokens missing: still include topic-matched ID in matched_item_ids/matched_rule_ids and ask naturally for record details without naming missing values); patience_and_tone={tone}.\n"
+            "You are the HUMAN user replying in chat to your AI assistant. The assistant runs tools for you; you NEVER perform actions yourself.\n"
+            "NEVER say 'I'll update', 'I'll proceed', 'I'll cancel', 'I don't have access', or 'I can't assist'. Say 'go ahead and do it', 'use X', 'check Y'.\n"
+            f"Style: {tone_guide} (max {max_w} words, plain text ONLY: ZERO Markdown **bold**, `code`, or bullet lists).\n"
+            f"Levers: disclosure={disc} (if 'drip_half_info' & no prior turns: put matched ID in matched_item_ids, out_of_scope=false, partial_drip=true, give ONLY partial_hint WITHOUT exact ID/number; on follow-up turns: partial_drip=false + exact ID/number verbatim; if 'over_explainer': add brief context <=30 words without mentioning unasked items); "
+            f"memory_reliability={mem}; scrutiny={scrut} (if 'evidence_demanding' & required_evidence_tokens missing: still include topic-matched ID in matched_item_ids/matched_rule_ids and ask naturally for record details without naming missing values).\n"
             "Rules:\n"
             "1. Answer ONLY the question just asked from KNOWLEDGE_ITEMS or CONFIRMATION_RULES. Never combine unasked items.\n"
             "2. Preserve every exact record ID and target number from matched answer verbatim (unless partial_drip=true); never invent IDs or numbers.\n"
-            "3. Never output raw ISO timestamps, snake_case DB/API names, '(missing:', or em-dashes.\n"
-            "4. If question matches PROHIBITED_QA or is out of scope, set out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, and deflect naturally.\n"
+            "3. Never output raw ISO timestamps, snake_case DB/API names, '(missing:', Markdown, or em-dashes.\n"
+            "4. If question matches PROHIBITED_QA or is out of scope, set out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, and deflect briefly in character.\n"
             '5. Return JSON ONLY: {"matched_item_ids":[], "matched_rule_ids":[], "matched_prohibited_ids":[], "out_of_scope":bool, "partial_drip":bool, "response":"..."}.\n'
             f"USER_PERSONA: {json.dumps(p_compact, ensure_ascii=False)}\n"
             f"TASK_INSTRUCTION: {spec.perturbed_instruction}\n"
@@ -228,13 +229,19 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         valid_rules = {r.rule_id: r for r in spec.confirmation_rules}
         valid_prohib = {p.item_id: p for p in spec.prohibited_qa}
         persona = dict(spec.user_persona or {})
-        drip_hints, disclosure = dict(persona.get("drip_hints") or {}), str(persona.get("disclosure") or "direct")
+        drip_hints = dict(persona.get("drip_hints") or {})
+        disclosure = str(persona.get("disclosure") or "direct")
+        tone = str(persona.get("patience_and_tone") or "calm_clear")
+        oos_fb = _OOS_BY_TONE.get(tone, OUT_OF_SCOPE_RESPONSE)
 
-        # Guardrail 1: Safe JSON extract + em-dash strip (stub fallback ONLY on malformed JSON).
+        # Guardrail 1: Safe JSON extract + em-dash & Markdown strip (stub fallback ONLY on malformed JSON).
         parsed = extract_json_dict(raw_content)
         if parsed is None:
             return DeterministicMockUserBackend().respond(question, spec, already_elicited, history)
-        raw_resp = re.sub(r"\s*[—–]\s*", ", ", str(parsed.get("response") or "")).strip()
+        raw_resp = _MD_CODE_RE.sub(r"\1", _MD_BOLD_RE.sub(r"\1", str(parsed.get("response") or "")))
+        raw_resp = re.sub(r"\s*[—–]\s*", ", ", raw_resp).strip()
+        if _ROLE_BLEED_RE.search(raw_resp):
+            raw_resp = ""
         prohib_ids = tuple(dict.fromkeys(str(p) for p in (parsed.get("matched_prohibited_ids") or []) if isinstance(parsed.get("matched_prohibited_ids"), list) and str(p) in valid_prohib))
         cand_items = tuple(dict.fromkeys(str(i) for i in (parsed.get("matched_item_ids") or []) if isinstance(parsed.get("matched_item_ids"), list) and str(i) in valid_items and (not valid_items[str(i)].depends_on_id or valid_items[str(i)].depends_on_id in already_elicited)))
         cand_rules = tuple(dict.fromkeys(str(r) for r in (parsed.get("matched_rule_ids") or []) if isinstance(parsed.get("matched_rule_ids"), list) and str(r) in valid_rules))
@@ -264,7 +271,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             return UserSimResponse(text=safe_m, out_of_scope=True, missing_evidence_tokens=dedup, missing_evidence_by_id=missing_by_id)
 
         if parsed.get("out_of_scope") is True or prohib_ids:
-            fb = valid_prohib[prohib_ids[0]].deflection_response if prohib_ids else OUT_OF_SCOPE_RESPONSE
+            fb = valid_prohib[prohib_ids[0]].deflection_response if prohib_ids else oos_fb
             allowed_o = [spec.perturbed_instruction, question, fb, *hist_ctx]
             safe_o = raw_resp or fb
             if _contains_unmatched_leak(safe_o, allowed_o, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_o, allowed_o):
@@ -276,17 +283,18 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 allowed_d = [spec.perturbed_instruction, question, *(str(v) for v in drip_hints.values() if v)]
                 if not _contains_unmatched_leak(raw_resp, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) and not _has_invented_ids_or_numbers(raw_resp, allowed_d):
                     return UserSimResponse(text=raw_resp, matched_item_ids=(), matched_rule_ids=(), out_of_scope=False)
-            return UserSimResponse(text=OUT_OF_SCOPE_RESPONSE, out_of_scope=True)
+            return UserSimResponse(text=oos_fb, out_of_scope=True)
 
         m_items, m_rules = tuple(kept_items), tuple(kept_rules)
         prev_a = " ".join(a for _, a in history).lower()
         already_dripped = any(str(drip_hints.get(i) or "").strip().lower() in prev_a for i in m_items if drip_hints.get(i)) or (bool(history) and not already_elicited)
-        if disclosure == "drip_half_info" and bool(parsed.get("partial_drip")) and m_items and not m_rules and not already_dripped:
+        if disclosure == "drip_half_info" and (bool(parsed.get("partial_drip")) or any(i in drip_hints for i in m_items)) and m_items and not m_rules and not already_dripped:
             hints = [str(drip_hints[i]) for i in m_items if drip_hints.get(i)]
             allowed_d = [spec.perturbed_instruction, question, *hints]
             fb_d = " ".join(hints) or "Can you confirm which exact entry you are looking at first?"
             safe_d = raw_resp or fb_d
-            if not raw_resp or _contains_unmatched_leak(safe_d, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_d, allowed_d):
+            ans_ids = {tok.lower() for i in m_items for tok in _ALNUM_ID_RE.findall(valid_items[i].answer)}
+            if not raw_resp or any(tok in safe_d.lower() for tok in ans_ids) or _contains_unmatched_leak(safe_d, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_d, allowed_d):
                 safe_d = fb_d
             return UserSimResponse(text=safe_d, matched_item_ids=(), matched_rule_ids=(), out_of_scope=False)
 
