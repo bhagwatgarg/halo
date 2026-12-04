@@ -14,14 +14,20 @@ from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.providers import CallBudgetTracker, ModelPricing
 from projects.appworld_ul.compiler.runtime import WorldRuntime, _answers_equal
 from projects.appworld_ul.compiler.schema import (
+    ALL_WORKFLOW_ARCHETYPES,
     AppIR,
     CoarsePromptSpec,
     CollectionMembershipSpec,
     ColumnIR,
     EndpointIR,
+    OwnerProfileIR,
     PlanStepIR,
+    StateMachineIR,
     TableIR,
     TaskPlanIR,
+    TransitionRule,
+    WorldIR,
+    WorldLexiconIR,
 )
 from projects.appworld_ul.datagen import authoring as authoring_mod
 from projects.appworld_ul.datagen.authoring import (
@@ -31,6 +37,8 @@ from projects.appworld_ul.datagen.authoring import (
     author_and_gate_task,
     check_prose_clean,
 )
+from projects.appworld_ul.datagen.balancer import DiversityBalancer
+from projects.appworld_ul.datagen.diversity import audit_dataset_diversity
 from projects.appworld_ul.datagen.perturb import (
     PerturbationConflictError,
     apply_perturbations,
@@ -38,7 +46,7 @@ from projects.appworld_ul.datagen.perturb import (
     sample_op_combos_for_category,
 )
 from projects.appworld_ul.datagen.task_plan import compile_task_plan
-from projects.appworld_ul.datagen.world_gen import AppPool, expand_world_rows
+from projects.appworld_ul.datagen.world_gen import AppPool, expand_world_rows, get_domains
 from projects.appworld_ul.halo_env import AppWorldULStepDriver
 from projects.appworld_ul.llm.client import ChatClient, ChatResult
 from projects.appworld_ul.llm.decision import _STAGE1_QUESTIONS, DecisionGate
@@ -816,3 +824,296 @@ def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authorin
     snap = fnl.snapshot()
     assert snap["worlds_attempted"] == 1 and snap["fallback_slots_used"] == 2
     assert "proof_gate_candidates_skipped" in snap and "call_a_recovered_on_retry" in snap
+
+
+def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
+    """v7.3: DiversityBalancer, W6 container_fk forwarding, create/delete/state_transition, F4/U2 fixes, and agent-turn silent-skip gate."""
+    # 1. DiversityBalancer deficit picking, personal multi-app world share, and distribution_coverage
+    bal = DiversityBalancer()
+    domains = get_domains("train")
+    picked_settings = [bal.pick_setting_kind(i + 1) for i in range(10)]
+    assert "personal" in picked_settings
+    assert "work" in picked_settings
+    d1 = bal.pick_domain(domains, 11, setting_kind="personal")
+    assert d1["category"] in {"consumer_everyday", "personal_finance_hobbies", "hospitality_travel", "creative_media"}
+    # Personal worlds start at 0% multi-app -> pick_native_app_count guarantees >= 2
+    assert bal.pick_native_app_count(11, setting_kind="personal") >= 2
+    bal.record_world(d1["category"], "personal", 2)
+    arches = bal.pick_archetypes(list(ALL_WORKFLOW_ARCHETYPES), 4, seed=7)
+    assert len(arches) == 4 and len(set(arches)) == 4
+    act1 = bal.pick_action_kind(["update", "create", "delete", "state_transition"], seed=3)
+    act2 = bal.pick_action_kind(["update", "create", "delete", "state_transition"], seed=4)
+    assert act1 in {"update", "create", "delete", "state_transition"}
+    assert act2 in {"update", "create", "delete", "state_transition"}
+    assert act1 != act2
+    cat1 = bal.pick_category(1, readonly=False)
+    cat2 = bal.pick_category(2, readonly=False)
+    assert cat1 != cat2
+
+    # 2. Build a synthetic world with collection_membership (W6), create, delete, state_transition, and negative missing_capabilities
+    owner = OwnerProfileIR(name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="shopper", timezone="UTC")
+    world = WorldIR(
+        world_id="v73_unit_world",
+        domain="home_wishlist",
+        domain_tags=("consumer_everyday",),
+        world_now="2025-05-01T10:00:00+00:00",
+        response_dialect="bare_list_dict",
+        error_dialect="helpful_hint",
+        api_messiness="clean",
+        page_size=5,
+        naming_style="snake_case",
+        id_style="prefixed",
+        owner_profile=owner,
+        world_lexicon=WorldLexiconIR(
+            missing_capabilities=("no built-in price tracking or alerts",),
+        ),
+        apps=[
+            AppIR(
+                name="gift_box",
+                description="Personal wishlist and gift registry manager.",
+                tables=[
+                    TableIR(
+                        name="wishlists",
+                        primary_key="list_id",
+                        owner_column="owner_email",
+                        columns=[
+                            ColumnIR(name="list_id", col_type="str"),
+                            ColumnIR(name="owner_email", col_type="str"),
+                            ColumnIR(name="title", col_type="str"),
+                            ColumnIR(name="budget_usd", col_type="int"),
+                        ],
+                        seed_rows=[
+                            {"list_id": "WL-1", "owner_email": owner.email, "title": "Birthday Gifts", "budget_usd": 200},
+                            {"list_id": "WL-2", "owner_email": owner.email, "title": "Holiday Gifts", "budget_usd": 350},
+                            {"list_id": "WL-3", "owner_email": owner.email, "title": "Housewarming", "budget_usd": 150},
+                        ],
+                    ),
+                    TableIR(
+                        name="gift_items",
+                        primary_key="item_id",
+                        owner_column="owner_email",
+                        columns=[
+                            ColumnIR(name="item_id", col_type="str"),
+                            ColumnIR(name="owner_email", col_type="str"),
+                            ColumnIR(name="item_name", col_type="str"),
+                            ColumnIR(name="price_usd", col_type="int"),
+                            ColumnIR(name="status", col_type="enum", enum_values=("planned", "reserved", "bought")),
+                        ],
+                        seed_rows=[
+                            {"item_id": "GI-1", "owner_email": owner.email, "item_name": "Flexible TPU 95A", "price_usd": 45, "status": "planned"},
+                            {"item_id": "GI-2", "owner_email": owner.email, "item_name": "Ceramic Pour Over", "price_usd": 65, "status": "planned"},
+                            {"item_id": "GI-3", "owner_email": owner.email, "item_name": "Linen Table Runner", "price_usd": 35, "status": "bought"},
+                        ],
+                    ),
+                    TableIR(
+                        name="wishlist_links",
+                        primary_key="link_id",
+                        owner_column="owner_email",
+                        columns=[
+                            ColumnIR(name="link_id", col_type="str"),
+                            ColumnIR(name="owner_email", col_type="str"),
+                            ColumnIR(name="list_id", col_type="str", foreign_key="wishlists.list_id"),
+                            ColumnIR(name="item_id", col_type="str", foreign_key="gift_items.item_id"),
+                        ],
+                        seed_rows=[
+                            {"link_id": "LK-1", "owner_email": owner.email, "list_id": "WL-1", "item_id": "GI-1"},
+                            {"link_id": "LK-2", "owner_email": owner.email, "list_id": "WL-1", "item_id": "GI-2"},
+                            {"link_id": "LK-3", "owner_email": owner.email, "list_id": "WL-2", "item_id": "GI-3"},
+                        ],
+                    ),
+                ],
+                state_machines=[
+                    StateMachineIR(
+                        name="gift_status_sm",
+                        table="gift_items",
+                        status_column="status",
+                        states=("planned", "reserved", "bought"),
+                        initial_states=("planned",),
+                        terminal_states=("bought",),
+                        transitions=[
+                            TransitionRule(from_state="planned", to_state="reserved", action_name="reserve"),
+                            TransitionRule(from_state="reserved", to_state="bought", action_name="mark_bought"),
+                        ],
+                    )
+                ],
+                endpoints=[
+                    EndpointIR(name="login", kind="login", table="", requires_auth=False),
+                    EndpointIR(name="list_items", kind="list_paginated", table="gift_items"),
+                    EndpointIR(
+                        name="create_item",
+                        kind="create",
+                        table="gift_items",
+                        required_fields=("item_name", "price_usd"),
+                        writable_fields=("item_name", "price_usd"),
+                    ),
+                    EndpointIR(
+                        name="delete_item",
+                        kind="delete",
+                        table="gift_items",
+                        required_fields=("item_id",),
+                    ),
+                    EndpointIR(
+                        name="transition_item",
+                        kind="state_transition",
+                        table="gift_items",
+                        state_machine="gift_status_sm",
+                    ),
+                    EndpointIR(
+                        name="list_wishlist_items",
+                        kind="collection_membership",
+                        table="wishlist_links",
+                        membership_spec=CollectionMembershipSpec(
+                            table="wishlist_links",
+                            action="list",
+                            container_fk="list_id",
+                            member_fk="item_id",
+                        ),
+                    ),
+                    EndpointIR(
+                        name="add_wishlist_item",
+                        kind="collection_membership",
+                        table="wishlist_links",
+                        membership_spec=CollectionMembershipSpec(
+                            table="wishlist_links",
+                            action="add",
+                            container_fk="list_id",
+                            member_fk="item_id",
+                        ),
+                    ),
+                ],
+            )
+        ],
+    )
+
+    # 3. W6_container_lifecycle: top-level container_fk forwarded into scan_all fkw
+    w6_plan = TaskPlanIR(
+        plan_id="w6_top_fk",
+        archetype="W6_container_lifecycle",
+        complexity_tier="single_write",
+        primary_apps=("gift_box",),
+        target_table="wishlist_links",
+        target_pk="LK-1",
+        summary_goal="Check items in wishlist WL-1 and add GI-3 to wishlist WL-1.",
+        steps=(
+            PlanStepIR(step_id="s1", op="scan_all", app="gift_box", endpoint="list_wishlist_items", table="wishlist_links", params={"out_var": "cur", "list_id": "WL-1"}),
+            PlanStepIR(step_id="s2", op="mutate", app="gift_box", endpoint="add_wishlist_item", table="wishlist_links", params={"static_args": {"list_id": "WL-1", "item_id": "GI-3"}, "out_var": "added"}),
+            PlanStepIR(step_id="s3", op="complete", params={"status": "success"}),
+        ),
+    )
+    w6_base = compile_task_plan(world, w6_plan)
+    assert w6_base.verifier.expected_db_diff.get("gift_box.wishlist_links")
+
+    # 4. Non-update actions: create, delete, state_transition pass compile_task_plan, apply_perturbations, and ProofGate
+    create_plan = TaskPlanIR(
+        plan_id="create_item_plan",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("gift_box",),
+        target_table="gift_items",
+        target_pk="GI-1",
+        summary_goal="Create a new gift item named Cast Iron Skillet priced at 89.",
+        steps=(
+            PlanStepIR(step_id="s1", op="mutate", app="gift_box", endpoint="create_item", table="gift_items", params={"static_args": {"item_name": "Cast Iron Skillet", "price_usd": 89}, "out_var": "created"}),
+            PlanStepIR(step_id="s2", op="complete", params={"status": "success"}),
+        ),
+    )
+    create_base = compile_task_plan(world, create_plan)
+    assert create_base.target_context["mutate_ep_kind"] == "create"
+    # Pure create rejects target-row-only ops like U1, but passes U4 and ProofGate cleanly!
+    with pytest.raises(PerturbationConflictError):
+        apply_perturbations(create_base, ("U1_db_entity_collision",), seed=1)
+    create_u4 = apply_perturbations(create_base, ("U4_missing_write_param",), seed=2)
+    assert run_proof_gate(create_u4).passed is True
+
+    delete_plan = TaskPlanIR(
+        plan_id="delete_item_plan",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("gift_box",),
+        target_table="gift_items",
+        target_pk="GI-1",
+        summary_goal="Delete the Flexible TPU 95A gift item.",
+        steps=(
+            PlanStepIR(step_id="s1", op="scan_all", app="gift_box", endpoint="list_items", table="gift_items", params={"out_var": "items"}),
+            PlanStepIR(step_id="s2", op="filter", params={"in_var": "items", "out_var": "picked", "where": {"item_id": "GI-1"}}),
+            PlanStepIR(step_id="s3", op="mutate", app="gift_box", endpoint="delete_item", table="gift_items", params={"in_var": "picked", "row_arg_map": {"item_id": "item_id"}, "static_args": {}, "out_var": "del_out"}),
+            PlanStepIR(step_id="s4", op="complete", params={"status": "success"}),
+        ),
+    )
+    delete_base = compile_task_plan(world, delete_plan)
+    assert delete_base.verifier.expected_db_diff["gift_box.gift_items"]["GI-1"] == {"__deleted__": True}
+    delete_clean = apply_perturbations(delete_base, (), seed=3)
+    assert run_proof_gate(delete_clean).passed is True
+
+    st_plan = TaskPlanIR(
+        plan_id="st_item_plan",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("gift_box",),
+        target_table="gift_items",
+        target_pk="GI-1",
+        summary_goal="Reserve the Flexible TPU 95A gift item.",
+        steps=(
+            PlanStepIR(step_id="s1", op="scan_all", app="gift_box", endpoint="list_items", table="gift_items", params={"out_var": "items"}),
+            PlanStepIR(step_id="s2", op="filter", params={"in_var": "items", "out_var": "picked", "where": {"item_id": "GI-1"}}),
+            PlanStepIR(step_id="s3", op="mutate", app="gift_box", endpoint="transition_item", table="gift_items", params={"in_var": "picked", "row_arg_map": {"item_id": "item_id"}, "static_args": {"action_name": "reserve"}, "out_var": "st_out"}),
+            PlanStepIR(step_id="s4", op="complete", params={"status": "success"}),
+        ),
+    )
+    st_base = compile_task_plan(world, st_plan)
+    st_clean = apply_perturbations(st_base, (), seed=4)
+    assert run_proof_gate(st_clean).passed is True
+
+    # 5. _apply_f4 sanitizes negative missing_capabilities ("no built-in...") into clean affirmative fallback
+    f4_task = apply_perturbations(st_base, ("F4_missing_api_capability_pivot",), seed=5)
+    f4_intent = next(i for i in f4_task.coarse_prompt.constraint_intents if i.get("kind") == "missing_capability_request")
+    assert not str(f4_intent["capability"]).lower().startswith(("no ", "not ", "cannot ", "without ", "missing "))
+    assert run_proof_gate(f4_task).passed is True
+
+    # 6. _apply_u2 replaces full unique label ("Flexible TPU 95A") with partial clue ("Flexible") in goal_action and adds full label + remainder to leak tokens
+    u2_task = apply_perturbations(st_base, ("U2_cross_app_partial_ref",), seed=6)
+    assert "Flexible TPU 95A" not in u2_task.coarse_prompt.goal_action
+    assert "Flexible" in u2_task.coarse_prompt.goal_action
+    assert "Flexible TPU 95A" in u2_task.forbidden_leak_tokens
+    assert "TPU 95A" in u2_task.forbidden_leak_tokens
+    assert "Flexible TPU 95A" not in u2_task.coarse_prompt.target_surface_terms
+    assert "Flexible" in u2_task.coarse_prompt.target_surface_terms
+
+    # 7. Audit distribution_coverage & batch compositional combos
+    audit = audit_dataset_diversity([create_u4, delete_clean, st_clean, f4_task, u2_task])
+    dc = audit["distribution_coverage"]
+    assert "domain_category" in dc and "mutate_action_kind" in dc and "multi_app_personal_share" in dc and "supervisor_details_share" in dc
+    assert dc["mutate_action_kind"]["create"]["actual_count"] == 1
+    assert dc["mutate_action_kind"]["delete"]["actual_count"] == 1
+    assert dc["mutate_action_kind"]["state_transition"]["actual_count"] == 3
+    # Batch compositional combos include ("F6_wrong_user_fact", "U4_missing_write_param")
+    st_base.target_context["is_batch"] = True
+    batch_comp = sample_op_combos_for_category(st_base, "compositional", seed=9)
+    assert ("F6_wrong_user_fact", "U4_missing_write_param") in batch_comp
+
+    # 8. DecisionGate.validate_agent_turn catches silent-skip complete_task at default reject_threshold=0.45
+    class _SilentSkipGate(DecisionGate):
+        def __init__(self) -> None:
+            super().__init__(decisions_url="http://mock.local/decisions", model="liquid/d1.3-ultra", api_key="TEST")
+
+        def _post_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
+            assert "silently skipping" in payload["questions"]["sound_question_or_completion"]["instructions"]
+            return {
+                "answers": {
+                    "no_premature_or_blind_mutation": {"noul": 0.90},
+                    "sound_question_or_completion": {"noul": 0.40},  # < 0.45 -> reject! (would have passed at 0.35)
+                    "no_unprinted_inspection": {"noul": 0.95},
+                },
+                "usage": {"input_tokens": 120, "cost": 0.000005},
+            }
+
+    gate = _SilentSkipGate()
+    rep = gate.validate_agent_turn(
+        task_id="c4_silent_skip",
+        prompt="Rename job J-1 as long as estimated minutes is under 98.",
+        recent_messages=[{"role": "user", "content": "Observed estimatedMinutes=140"}],
+        assistant_turn="Did NOT rename J-1 because estimated minutes is 140.",
+        code="apis.supervisor.complete_task(status='success')",
+    )
+    assert rep.verdict == "reject"
+    assert "sound_question_or_completion" in rep.failed_checks

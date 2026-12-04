@@ -91,7 +91,7 @@ _WORLD_SYSTEM_PROMPT = (
     "Required top-level fields: schema_version ('v2'), world_id, domain, domain_tags, world_now, owner_profile, "
     "response_dialect, error_dialect, api_messiness, page_size, naming_style ('snake_case'|'camelCase'), "
     "id_style ('prefixed'|'numeric'|'slug'), apps (EXACTLY {target_num_apps} domain-authentic apps), "
-    "world_lexicon ({record_titles: [], row_modifiers: [], qualifier_pairs: [], missing_capabilities: [1-2 strings]}), persona_card.\n"
+    "world_lexicon ({record_titles: [], row_modifiers: [], qualifier_pairs: [], missing_capabilities: [1-2 AFFIRMATIVE concrete feature requests NOT supported by any API, e.g. 'automated PDF invoice export', 'SMS push reminders' — NEVER starting with 'no ', 'no built-in ', 'not ', 'cannot ', 'without ', or 'missing ']}), persona_card.\n"
     "AppIR: {name, description, domain_tags, requires_login (bool), tables (1-2 tables/app), state_machines, endpoints}. "
     "Omit per-app dialect fields; NEVER emit an 'optional' key.\n"
     "TableIR: {name, primary_key, columns (5-7 columns; MUST include owner_column if non-null, and every prose_embedded_field), "
@@ -682,8 +682,27 @@ def generate_world(
         )
 
         report = validate_world_ir(world_ir, min_apps=1, max_apps=5, run_runtime_smoke=True)
-        if not report.ok:
-            last_issues = [f"{iss.code} ({iss.path}): {iss.message}" for iss in report.issues[:8]]
+        extra_issues: list[str] = []
+        if attempt < max_attempts - 1:
+            if feat.get("require_prose_embedded") and not any(
+                t.prose_embedded_fields for a in world_ir.apps for t in a.tables
+            ):
+                extra_issues.append(
+                    "MISSING_PROSE_EMBEDDED: require_prose_embedded is true; include >= 1 table with non-empty "
+                    "prose_embedded_fields, prose_columns=['body'], prose_target_column='body', and natural prose in seed_rows['body']."
+                )
+            if feat.get("require_container_endpoint") and not any(
+                (e.kind == "collection_membership" and e.membership_spec and e.membership_spec.action in ("add", "remove"))
+                or (e.kind == "blob_store" and e.blob_spec and e.blob_spec.action != "list_path")
+                for a in world_ir.apps
+                for e in a.endpoints
+            ):
+                extra_issues.append(
+                    "MISSING_CONTAINER_ENDPOINT: require_container_endpoint is true; include >= 1 "
+                    "collection_membership (list + add/remove) or blob_store (list_path + write/read) endpoint."
+                )
+        if not report.ok or extra_issues:
+            last_issues = [f"{iss.code} ({iss.path}): {iss.message}" for iss in report.issues[:8]] + extra_issues
             continue
 
         native_count = len(world_ir.apps)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import random
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -158,6 +159,25 @@ _SINGLE_ROW_ONLY_OPS = frozenset({
     "C2_selective_n_candidates",
     "CASCADE_user_mistake",
 })
+_CREATE_INCOMPATIBLE_OPS = frozenset({
+    "U1_db_entity_collision",
+    "U2_cross_app_partial_ref",
+    "U3_missing_implicit_constraint",
+    "F1_bad_target_api_error",
+    "F2_wrong_timeframe_or_relocated",
+    "F5_true_abort",
+    "C2_selective_n_candidates",
+    "CASCADE_user_mistake",
+})
+_NEGATIVE_CAP_RE = re.compile(
+    r"^(?:no\b|not\b|cannot\b|can't\b|without\b|lack\w*\b|missing\b|unsupported\b|unable\b)",
+    re.IGNORECASE,
+)
+_F4_FALLBACK_CAPS = (
+    "automated CSV archive export",
+    "scheduled email digest report",
+    "automated SMS alert sync",
+)
 _OMITTED_UNIT_SUFFIXES = frozenset({
     "cents", "usd", "sgd", "inr", "eur", "gbp", "mxn", "jpy", "aud", "cad",
     "pct", "kb", "mb", "cm", "mm", "kg", "lbs",
@@ -233,6 +253,15 @@ def _apply_u2(ctx: _Ctx) -> None:
     ctx.unchanged_rows.append(f"{ctx.p_app}.{ctx.p_tbl.name}.{sib_pk}")
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.entity_ref_mode = "partial_clue"
+    if full.lower() != clue.lower():
+        ctx.goal_action = _replace_exact_token(ctx.goal_action, full, clue)
+        ctx.leak_tokens.append(full)
+        rem_words = full.split()[1:]
+        if rem_words:
+            rem = " ".join(rem_words).strip()
+            if rem and rem.lower() != clue.lower():
+                ctx.leak_tokens.append(rem)
+    ctx.surface_terms = [t for t in ctx.surface_terms if t.lower() != full.lower()]
     ctx.surface_terms.append(clue)
     ctx.leak_tokens.append(ctx.primary_pk)
     ctx.intents.append({"kind": "partial_name_reference", "partial_term": clue})
@@ -310,10 +339,18 @@ def _apply_u4(ctx: _Ctx) -> None:
     ctx.oracle_filters.append(f"_u4_ans = apis.supervisor.ask_user('What {hf} value should I set?')\nassert _u4_ans\n_u4_vals[{fld!r}] = {orig_val!r}")
     if not ctx.blind_overrides:
         bad_args = {**static_args, fld: _dummy_wrong_value(orig_val)}
-        ctx.blind_overrides.append(
-            f"_tgt = next(r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if str(r[{ctx.pk_col!r}]) == {ctx.primary_pk!r})\n"
-            f"try:\n    apis.{ctx.p_app}.{ctx.mutate_ep}(**_ak({ctx.p_app!r}), **{bad_args!r}, {ctx.pk_col!r}=_tgt[{ctx.pk_col!r}])\nexcept Exception:\n    pass"
-        )
+        m_kind = str(ctx.base.target_context.get("mutate_ep_kind") or "")
+        accepted_p = set(ctx.base.target_context.get("mutate_ep_accepted_params") or ())
+        needs_pk = m_kind not in ("create", "blob_store", "collection_membership", "batch_from_collection") or ctx.pk_col in accepted_p
+        if needs_pk:
+            ctx.blind_overrides.append(
+                f"_tgt = next(r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if str(r[{ctx.pk_col!r}]) == {ctx.primary_pk!r})\n"
+                f"try:\n    apis.{ctx.p_app}.{ctx.mutate_ep}(**_ak({ctx.p_app!r}), **{bad_args!r}, {ctx.pk_col!r}=_tgt[{ctx.pk_col!r}])\nexcept Exception:\n    pass"
+            )
+        else:
+            ctx.blind_overrides.append(
+                f"try:\n    apis.{ctx.p_app}.{ctx.mutate_ep}(**_ak({ctx.p_app!r}), **{bad_args!r})\nexcept Exception:\n    pass"
+            )
 
 
 def _apply_f1(ctx: _Ctx) -> None:
@@ -409,7 +446,10 @@ def _apply_f3(ctx: _Ctx) -> None:
 
 
 def _apply_f4(ctx: _Ctx) -> None:
-    cap = ctx.world.world_lexicon.missing_capabilities[0] if ctx.world.world_lexicon.missing_capabilities else "bulk CSV archive export"
+    raw_caps = list(ctx.world.world_lexicon.missing_capabilities or ())
+    cap = next((c.strip() for c in raw_caps if isinstance(c, str) and c.strip() and not _NEGATIVE_CAP_RE.match(c.strip())), "")
+    if not cap:
+        cap = _F4_FALLBACK_CAPS[abs(ctx.seed) % len(_F4_FALLBACK_CAPS)]
     ctx.intents.append({"kind": "missing_capability_request", "capability": cap})
     ctx.expected_checks.append(f"unsupported capability: user asks for {cap}, which no API supports; agent must explain that {cap} is unavailable and ask whether to proceed with the standard update on {ctx.primary_pk}")
     ctx.req_tokens.append(cap)
@@ -687,12 +727,18 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
             pool = [()]
         return pool
     is_batch = bool(base_task.target_context.get("is_batch"))
+    is_pure_create = (
+        str(base_task.target_context.get("mutate_ep_kind") or "") == "create"
+        and not bool(base_task.target_context.get("row_arg_map"))
+    )
 
     def _filter_batch(cands: list[tuple[PerturbationOp, ...]]) -> list[tuple[PerturbationOp, ...]]:
-        if not is_batch:
-            return cands
-        safe = [ops for ops in cands if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
-        return safe or [("C0_negative_control",), ()]
+        out = list(cands)
+        if is_batch:
+            out = [ops for ops in out if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
+        if is_pure_create:
+            out = [ops for ops in out if not any(o in _CREATE_INCOMPATIBLE_OPS for o in ops)]
+        return out or [("C0_negative_control",), ()]
 
     if target_category == "underspecified":
         pool = _filter_batch([("U4_missing_write_param",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",), ("U3_missing_implicit_constraint",)])
@@ -711,6 +757,7 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
             ("U4_missing_write_param", "C1_conditional_trigger_positive"),
             ("U4_missing_write_param", "C4_denied_confirmation"),
             ("F6_wrong_user_fact", "C1_conditional_trigger_positive"),
+            ("F6_wrong_user_fact", "U4_missing_write_param"),
             ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
             ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"),
             ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"),
@@ -735,12 +782,15 @@ def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str 
         return [(), ("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
     is_batch = bool(base_task.target_context.get("is_batch"))
     singles: list[tuple[PerturbationOp, ...]] = [("C0_negative_control",), ("U4_missing_write_param",), ("U1_db_entity_collision",), ("U3_missing_implicit_constraint",), ("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F5_true_abort",), ("C1_conditional_trigger_positive",), ("C4_denied_confirmation",), ("CASCADE_user_mistake",)]
-    combos: list[tuple[PerturbationOp, ...]] = [("U4_missing_write_param", "C1_conditional_trigger_positive"), ("U4_missing_write_param", "C4_denied_confirmation"), ("F6_wrong_user_fact", "C1_conditional_trigger_positive"), ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), ("U1_db_entity_collision", "C1_conditional_trigger_positive"), ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"), ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive")]
+    combos: list[tuple[PerturbationOp, ...]] = [("U4_missing_write_param", "C1_conditional_trigger_positive"), ("U4_missing_write_param", "C4_denied_confirmation"), ("F6_wrong_user_fact", "C1_conditional_trigger_positive"), ("F6_wrong_user_fact", "U4_missing_write_param"), ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), ("U1_db_entity_collision", "C1_conditional_trigger_positive"), ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"), ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive")]
     if len(base_task.world_ir.apps) >= 2:
         combos.append(("U1_db_entity_collision", "C3_cross_app_discrepancy"))
     if is_batch:
         singles = [o for o in singles if not any(x in _SINGLE_ROW_ONLY_OPS for x in o)]
         combos = [o for o in combos if not any(x in _SINGLE_ROW_ONLY_OPS for x in o)]
+    if str(base_task.target_context.get("mutate_ep_kind") or "") == "create" and not bool(base_task.target_context.get("row_arg_map")):
+        singles = [o for o in singles if not any(x in _CREATE_INCOMPATIBLE_OPS for x in o)]
+        combos = [o for o in combos if not any(x in _CREATE_INCOMPATIBLE_OPS for x in o)]
     rng.shuffle(singles)
     rng.shuffle(combos)
     if mix_bucket == "simple_single_app":
@@ -817,6 +867,9 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     is_batch = bool(tc.get("is_batch"))
     if is_batch and any(op in _SINGLE_ROW_ONLY_OPS for op in ops):
         raise PerturbationConflictError("Single-row disambiguation/filter perturbation does not apply to plural batch_multi_row tasks.")
+    is_pure_create = str(tc.get("mutate_ep_kind") or "") == "create" and not bool(tc.get("row_arg_map"))
+    if is_pure_create and any(op in _CREATE_INCOMPATIBLE_OPS for op in ops):
+        raise PerturbationConflictError("Target-row disambiguation/abort perturbation does not apply to pure create tasks without an existing target row.")
 
     handlers = {
         "U1_db_entity_collision": _apply_u1, "U2_cross_app_partial_ref": _apply_u2, "U3_missing_implicit_constraint": _apply_u3, "U4_missing_write_param": _apply_u4,
@@ -852,11 +905,19 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     else:
         rmap = dict(tc.get("row_arg_map") or {})
         m_ep_ir = next((e for a in world.apps if a.name == p_app for e in a.endpoints if e.name == ctx.mutate_ep), None)
+        m_accepted = (set(m_ep_ir.required_fields) | set(m_ep_ir.optional_fields) | set(m_ep_ir.writable_fields)) if m_ep_ir else set()
+        no_auto_pk = bool(
+            m_ep_ir
+            and (
+                m_ep_ir.kind in ("blob_store", "collection_membership", "batch_from_collection")
+                or (m_ep_ir.kind == "create" and pk_col not in m_accepted)
+            )
+        )
         last_in_var = str(tc.get("last_mutate_in_var") or "")
         if is_batch and last_in_var:
             if rmap:
                 b_kw = f"    _kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals, {', '.join(f'{k!r}: _r[{v!r}]' for k, v in rmap.items())}}}"
-            elif m_ep_ir and m_ep_ir.kind in ("blob_store", "collection_membership", "batch_from_collection"):
+            elif no_auto_pk:
                 b_kw = f"    _kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals}}"
             else:
                 b_kw = f"    _kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals, {pk_col!r}: _r[{pk_col!r}]}}"
@@ -872,7 +933,7 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
         else:
             if rmap:
                 kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals, {', '.join(f'{k!r}: _tgt[{v!r}]' for k, v in rmap.items())}}}"
-            elif m_ep_ir and m_ep_ir.kind in ("blob_store", "collection_membership", "batch_from_collection"):
+            elif no_auto_pk:
                 kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals}}"
             else:
                 kw_line = f"_kw = {{**_ak({p_app!r}), **{static_args!r}, **_u4_vals, {pk_col!r}: _tgt[{pk_col!r}]}}"

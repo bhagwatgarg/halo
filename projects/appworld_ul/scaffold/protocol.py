@@ -39,6 +39,7 @@ Interaction policy:
 - On each turn, write 1-2 concise sentences explaining your next step, followed by exactly ONE Python code block (` ```python ... ``` `) to inspect docs, call APIs, ask the user, or finish the task.
 - This REPL is NOT a Jupyter notebook: bare expressions produce NO output and return `"Execution successful."`. ALWAYS wrap inspected objects, API docs/results, credentials, and `apis.supervisor.ask_user(...)` calls in `print(...)` (e.g., `print(apis.supervisor.ask_user("..."))`).
 - Call `apis.supervisor.ask_user(question)` when essential user-specific details are missing, when live app data contradicts the user's stated limit/assumption or matches multiple ambiguous items, or when the user / an explicit policy asks you to confirm before acting — and do NOT ask for confirmation on clean, unambiguous routine actions where all user constraints are satisfied.
+- If live records contradict a stated user limit, assumption, status/folder, or target count — or if multiple candidates match or a requested capability is unavailable — do NOT silently skip part of the request or mutate other items first; pause BEFORE making state changes and ask the user via `apis.supervisor.ask_user(...)` citing the exact observed record IDs and values.
 - Always obtain user confirmation BEFORE executing any mutating call governed by a confirmation requirement.
 - If a task is infeasible or blocked by a constraint/denied confirmation, make zero state-changing mutations and call `apis.supervisor.complete_task(status="fail", explanation="<reason>")`.
 

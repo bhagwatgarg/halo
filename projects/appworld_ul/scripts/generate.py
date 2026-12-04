@@ -21,6 +21,7 @@ from projects.appworld_ul.compiler.providers import BudgetExceededError, CallBud
 from projects.appworld_ul.compiler.runtime import export_arrow_jsonl, load_arrow_jsonl  # noqa: E402
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.datagen.authoring import author_and_gate_task  # noqa: E402
+from projects.appworld_ul.datagen.balancer import DiversityBalancer  # noqa: E402
 from projects.appworld_ul.datagen.diversity import (  # noqa: E402
     audit_dataset_diversity,
     format_diversity_markdown,
@@ -126,6 +127,7 @@ def _generate_one_world(
     decision_gate: DecisionGate | None,
     ckpt_dir: Path,
     funnel: _FunnelStats | None = None,
+    balancer: DiversityBalancer | None = None,
 ) -> list[CompiledTaskSpec]:
     def _inc(k: str, d: int = 1) -> None:
         if funnel is not None:
@@ -133,9 +135,14 @@ def _generate_one_world(
 
     _inc("worlds_attempted")
     w_seed = args.seed + world_idx * 101
-    dom = sample_domain_entry(domains, w_seed)
+    if balancer is not None:
+        target_setting = balancer.pick_setting_kind(w_seed)
+        dom = balancer.pick_domain(domains, w_seed, setting_kind=target_setting)
+    else:
+        dom = sample_domain_entry(domains, w_seed)
     dom_cat = str(dom.get("category") or "")
     persona = sample_persona(w_seed, str(dom.get("domain_hint", "")), domain_category=dom_cat or None)
+    target_n_apps = balancer.pick_native_app_count(w_seed, setting_kind=persona.setting_kind) if balancer is not None else None
     use_fc = bool(blueprints) and dom_cat in {"ops_enterprise", "ops_logistics"} and ((world_idx / max(1, args.num_worlds)) < args.firecrawl_ratio)
     bp = pick_blueprint(w_seed, blueprints) if use_fc else None
     features = {
@@ -152,19 +159,46 @@ def _generate_one_world(
         blueprint=bp,
         features=features,
         app_pool=app_pool,
+        target_num_apps=target_n_apps,
     )
     _inc("worlds_compiled")
+    native_apps = [a for a in world_ir.apps if a.name not in set(borrowed)] or list(world_ir.apps)
+    if balancer is not None:
+        balancer.record_world(dom_cat, persona.setting_kind, len(native_apps))
+    avail_action_kinds = list(
+        dict.fromkeys(
+            e.kind
+            for a in native_apps
+            for e in a.endpoints
+            if e.kind in ("update", "state_transition", "create", "delete", "collection_membership", "blob_store")
+            and not (e.kind == "collection_membership" and e.membership_spec and e.membership_spec.action == "list")
+            and not (e.kind == "blob_store" and e.blob_spec and e.blob_spec.action == "list_path")
+        )
+    )
     plan_specs = sample_plan_specs(
         world_ir,
         max(1, (args.tasks_per_world + 1) // 2),
         w_seed,
         exclude_apps=borrowed,
+        balancer=balancer,
     )
     tasks: list[CompiledTaskSpec] = []
 
     def _run_slot(slot_idx: int, arch: Any, tier: Any, mix_bucket: str, *, seed_override: int | None = None) -> list[CompiledTaskSpec]:
         _inc("task_plan_slots_attempted")
         s_seed = seed_override if seed_override is not None else (w_seed + slot_idx * 17)
+        pref_action: str | None = None
+        if arch != "W8_readonly_analytical_qa":
+            if arch == "W6_container_lifecycle":
+                cont_kinds = [k for k in avail_action_kinds if k in ("collection_membership", "blob_store")]
+                pref_action = balancer.pick_action_kind(cont_kinds, s_seed) if (balancer is not None and cont_kinds) else (cont_kinds[0] if cont_kinds else None)
+            elif balancer is not None and avail_action_kinds:
+                pref_action = balancer.pick_action_kind(avail_action_kinds, s_seed)
+        inc_sup = bool(
+            balancer is not None
+            and arch != "W8_readonly_analytical_qa"
+            and balancer.should_include_supervisor_lookup(persona.setting_kind, s_seed)
+        )
         base_task = generate_task_plan(
             plan_client,
             world_ir,
@@ -172,6 +206,8 @@ def _generate_one_world(
             complexity_tier=tier,
             seed=s_seed,
             exclude_apps=borrowed,
+            preferred_action_kind=pref_action,
+            include_supervisor_lookup=inc_sup,
         )
         _inc("task_plan_slots_compiled")
         if borrowed:
@@ -193,7 +229,11 @@ def _generate_one_world(
             if len(built) >= 2:
                 break
             q_seed = s_seed + sub_i * 31
-            t_cat = sample_target_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
+            t_cat = (
+                balancer.pick_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
+                if balancer is not None
+                else sample_target_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
+            )
             candidates = sample_op_combos_for_category(base_task, t_cat, q_seed) + sample_op_combos(base_task, q_seed, mix_bucket=mix_bucket)
             for op_i, ops in enumerate(candidates):
                 try:
@@ -231,6 +271,8 @@ def _generate_one_world(
                 _inc("call_a_recovered_on_retry", auth_stats["call_a_recovered_on_retry"])
             if authored is not None:
                 _inc("tasks_survived")
+                if balancer is not None:
+                    balancer.record_task(authored)
                 surviving.append(authored)
         return surviving
 
@@ -247,7 +289,7 @@ def _generate_one_world(
         if len(tasks) >= args.tasks_per_world:
             break
         fb_seed = w_seed + 503 + fb_i * 37
-        fb_specs = sample_plan_specs(world_ir, 1, fb_seed, exclude_apps=borrowed)
+        fb_specs = sample_plan_specs(world_ir, 1, fb_seed, exclude_apps=borrowed, balancer=balancer)
         if not fb_specs:
             break
         fb_arch, fb_tier, fb_bucket = fb_specs[0]
@@ -340,6 +382,9 @@ def main(argv: list[str] | None = None) -> int:
 
     errors: list[str] = []
     funnel = _FunnelStats()
+    balancer = DiversityBalancer()
+    if all_tasks:
+        balancer.seed_from_tasks(all_tasks)
     try:
         w_cli, p_cli, pr_cli = _client("world_codegen"), _client("task_codegen"), _client("prose_gen")
         todo = [i for i in range(args.num_worlds) if i not in done_indices]
@@ -358,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
                     decision_gate=decision_gate,
                     ckpt_dir=ckpt_dir,
                     funnel=funnel,
+                    balancer=balancer,
                 ): idx
                 for idx in todo
             }
@@ -376,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         assert len(schema_keys) <= 1, f"Non-uniform ArrowTaskRow schema: {schema_keys}"
         halo_dry = _verify_halo_env_rows(rows) if args.verify_halo_env else {}
         audit = audit_dataset_diversity(all_tasks)
+        audit["distribution_coverage"] = balancer.coverage_report(all_tasks)
         audit["halo_env_dry_run"] = halo_dry
         audit["acceptance_funnel"] = funnel.snapshot()
         audit["errors"] = errors

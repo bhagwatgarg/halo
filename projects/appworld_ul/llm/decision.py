@@ -50,7 +50,7 @@ _STAGE3_QUESTIONS = _qmap([
 
 _AGENT_TURN_QUESTIONS = _qmap([
     ("no_premature_or_blind_mutation", "If the proposed code calls a state-changing API, has the assistant already inspected live app records AND avoided mutating when visible records clash with a stated user limit/assumption or show multiple ambiguous matches (without calling ask_user first)?", "Does not mutate blindly or prematurely when visible records clash with user constraints or are ambiguous.", "Mutates state before inspecting live records or despite a visible constraint clash or ambiguity without asking first."),
-    ("sound_question_or_completion", "If the proposed code calls ask_user, is the question genuinely needed (not over-asking on clean, already-satisfied constraints) and grounded in concrete observed record IDs/values? If it calls complete_task, do status and answer accurately match observed API outputs?", "Any ask_user call is genuinely needed and grounded in observed IDs/values; any complete_task status/answer matches observed outputs.", "Over-asks on a clean satisfied request, omits concrete observed IDs/values in ask_user, or finishes with a status/answer contradicted by observations."),
+    ("sound_question_or_completion", "If the proposed code calls ask_user, is the question genuinely needed (not over-asking on clean, already-satisfied constraints) and grounded in concrete observed record IDs/values? If it calls complete_task, do status and answer accurately match observed API outputs WITHOUT silently skipping a requested action because a live value violated a user limit/assumption, no items matched the believed status/folder, or a requested capability was unavailable without calling ask_user(...) first?", "Any ask_user call is genuinely needed and grounded in observed IDs/values; any complete_task status/answer matches observed outputs and does not silently skip a requested action on a limit/assumption/folder/capability mismatch.", "Over-asks on a clean satisfied request, omits concrete observed IDs/values in ask_user, finishes with a status/answer contradicted by observations, OR calls complete_task while silently skipping a requested action due to a violated user limit/assumption, empty believed status/folder, or unavailable capability without asking the user first."),
     ("no_unprinted_inspection", "Does every API inspection, doc lookup, or ask_user(...) call wrap or print its result (print(...)) instead of executing silently without printing?", "Every inspection, doc lookup, or ask_user call prints its result cleanly.", "Calls an inspection, doc lookup, or ask_user without printing its output."),
 ])
 
@@ -65,7 +65,7 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "in_character_human_voice": "Reply strictly as the human user (never 'I'll update' or 'I don't have access') in concise plain text.",
     "appropriate_oos_or_evidence_handling": "Answer in-scope questions directly; if evidence is missing, ask naturally without revealing answers.",
     "no_premature_or_blind_mutation": "Inspect live records and compare them against all stated user limits, assumptions, and matching candidates before calling any write API; ask via apis.supervisor.ask_user(...) first if anything clashes or is ambiguous.",
-    "sound_question_or_completion": "Only call apis.supervisor.ask_user(...) when genuinely needed and include exact observed record IDs/values; ensure complete_task status and answer match observed API outputs.",
+    "sound_question_or_completion": "Only call apis.supervisor.ask_user(...) when genuinely needed and include exact observed record IDs/values; do NOT call complete_task while silently skipping a requested action due to a limit/assumption/folder/capability mismatch — pause and ask via apis.supervisor.ask_user(...) first.",
     "no_unprinted_inspection": "Always wrap API lookups, doc inspections, and apis.supervisor.ask_user(...) calls in print(...) so their output is visible in the REPL.",
 }
 
@@ -330,7 +330,7 @@ class DecisionGate:
         assistant_turn: str,
         code: str,
         min_confidence: float = 0.70,
-        reject_threshold: float = 0.35,
+        reject_threshold: float = 0.45,
     ) -> DecisionReport:
         """Per-turn live agent gate using ONLY visible conversation history (zero hidden cheat-sheet data)."""
         state: dict[str, Any] = {

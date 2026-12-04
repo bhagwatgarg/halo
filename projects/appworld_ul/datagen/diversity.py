@@ -9,6 +9,7 @@ from typing import Any
 
 from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec
+from projects.appworld_ul.datagen.balancer import DiversityBalancer, extract_task_action_kind
 
 _TOK_RE = re.compile(r"[a-z0-9']+")
 
@@ -86,6 +87,7 @@ def audit_dataset_diversity(
     native_app_counts: Counter[int] = Counter()
     entity_ref_modes: Counter[str] = Counter()
     domain_categories: Counter[str] = Counter()
+    action_kinds: Counter[str] = Counter()
     levers: dict[str, Counter[str]] = {
         "disclosure": Counter(),
         "memory_reliability": Counter(),
@@ -105,6 +107,7 @@ def audit_dataset_diversity(
         native_app_counts[native_cnt] += 1
         cats[task.category] += 1
         arches[task.archetype] += 1
+        action_kinds[extract_task_action_kind(task)] += 1
         tiers[task.task_plan_ir.complexity_tier] += 1
         for op in task.perturbation.ops:
             ops[op] += 1
@@ -164,6 +167,8 @@ def audit_dataset_diversity(
         "writing_noise_counts": dict(levers["writing_noise"]),
         "entity_ref_mode_counts": dict(entity_ref_modes),
         "domain_category_counts": dict(domain_categories),
+        "mutate_action_kind_counts": dict(action_kinds),
+        "distribution_coverage": DiversityBalancer().coverage_report(tasks),
         "distinct_2": round(len(set(all_2g)) / len(all_2g), 4) if all_2g else 0.0,
         "distinct_3": round(len(set(all_3g)) / len(all_3g), 4) if all_3g else 0.0,
         "top_entity_concentration": round(top_ent_share, 4),

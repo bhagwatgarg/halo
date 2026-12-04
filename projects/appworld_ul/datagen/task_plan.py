@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
+from projects.appworld_ul.compiler.runtime import _build_supervisor_addresses, _build_supervisor_payment_cards
 from projects.appworld_ul.compiler.sandbox import _build_frozen_datetime_module
 from projects.appworld_ul.compiler.schema import (
     ALL_WORKFLOW_ARCHETYPES,
@@ -62,7 +63,11 @@ _PLAN_SYSTEM_PROMPT = (
     "9. For W7_prose_extraction_action, ALWAYS scan a table with prose_embedded_fields, run parse_prose, and pass an extracted field into mutate (set target_pk to an actual row PK value, not a column name). "
     "IMPORTANT: seed_rows['body'] ALREADY embeds that row's existing prose_embedded_field value, so NEVER write an extracted prose_embedded_field back into the SAME column on the SAME row (that produces a 0-byte no-op!). "
     "Instead, write the extracted value to a DIFFERENT writable column or a DIFFERENT target row/table, OR include an additional real change in static_args so the DB diff is always non-empty. "
-    "Example: scan_all(out_var:'notes') -> parse_prose(in_var:'notes',out_var:'parsed',prose_column:'body',patterns:{'ref_code':'([A-Z]+-\\d+)'}) -> filter(in_var:'parsed',out_var:'picked',where:{pk:'ROW_1'}) -> mutate(in_var:'picked',row_arg_map:{pk:pk,'other_writable_col':'ref_code'},static_args:{}) -> complete(answer:null)."
+    "Example: scan_all(out_var:'notes') -> parse_prose(in_var:'notes',out_var:'parsed',prose_column:'body',patterns:{'ref_code':'([A-Z]+-\\d+)'}) -> filter(in_var:'parsed',out_var:'picked',where:{pk:'ROW_1'}) -> mutate(in_var:'picked',row_arg_map:{pk:pk,'other_writable_col':'ref_code'},static_args:{}) -> complete(answer:null).\n"
+    "10. When preferred_action_kind is provided and an endpoint of that kind exists, use it for the primary mutate step! "
+    "For 'create' endpoints, supply required_fields in static_args/row_arg_map (do NOT invent primary_key unless accepted). "
+    "For 'delete' endpoints, pass the target row's primary key via row_arg_map. "
+    "When supervisor_details is provided, you may reference a concrete owner address/payment-card/phone field from apis.supervisor in a note, order, or billing write."
 )
 
 
@@ -175,8 +180,16 @@ def _compile_step(world_ir: WorldIR, step: PlanStepIR) -> list[str]:
         if ep.kind == "get_by_id":
             return [f"vars_[{out_v!r}] = _unwrap_obj(apis.{step.app}.{step.endpoint}(**_ak({step.app!r}), **{dict(p.get('kwargs', {}))!r}))"]
         fkw = {**dict(p.get("filter", {})), **{k: p[k] for k in ("query", "tag", "date_from", "date_to") if k in p}}
-        if ep.kind == "collection_membership" and ep.membership_spec and ep.membership_spec.action == "list" and ep.membership_spec.container_fk not in fkw and _to_camel(ep.membership_spec.container_fk) not in fkw:
-            raise WorkflowCompileError("scan_all on collection_membership 'list' requires container_fk filter.")
+        if ep.kind == "collection_membership" and ep.membership_spec:
+            for ck in (ep.membership_spec.container_fk, _to_camel(ep.membership_spec.container_fk)):
+                if ck in p and ck not in fkw:
+                    fkw[ck] = p[ck]
+        if ep.kind == "collection_membership" and ep.membership_spec and ep.membership_spec.action == "list":
+            if ep.membership_spec.container_fk not in fkw and _to_camel(ep.membership_spec.container_fk) not in fkw:
+                raise WorkflowCompileError("scan_all on collection_membership 'list' requires container_fk filter.")
+            return [f"vars_[{out_v!r}] = _unwrap_list(apis.{step.app}.{step.endpoint}(**_ak({step.app!r}), **{fkw!r}))[0]"]
+        if ep.kind == "blob_store" and ep.blob_spec and ep.blob_spec.action == "list_path":
+            return [f"vars_[{out_v!r}] = _unwrap_list(apis.{step.app}.{step.endpoint}(**_ak({step.app!r}), **{fkw!r}))[0]"]
         return [f"vars_[{out_v!r}] = _scan_all({step.app!r}, {step.endpoint!r}, **{fkw!r})"]
     if op == "filter":
         lines = [f"_src = list(vars_[{p['in_var']!r}])"]
@@ -286,8 +299,10 @@ def execute_oracle_and_diff(
     elicited: set[str] = set()
     try:
         pre_snap = cw.snapshot_tables()
-        prof = world_ir.owner_profile.to_supervisor_dict(world_now=world_ir.world_now)
+        prof = world_ir.owner_profile.to_supervisor_dict(world_id=world_ir.world_id)
         creds = [a.credentials for a in cw.apps.values()]
+        addrs = _build_supervisor_addresses(world_ir)
+        cards = _build_supervisor_payment_cards(world_ir)
 
         class _Docs:
             show_app_descriptions = staticmethod(lambda: [{"name": a.name, "description": a.description} for a in world_ir.apps])
@@ -297,6 +312,8 @@ def execute_oracle_and_diff(
         class _Sup:
             show_profile = staticmethod(lambda: dict(prof))
             show_account_passwords = staticmethod(lambda: [dict(c) for c in creds])
+            show_addresses = staticmethod(lambda: [dict(a) for a in addrs])
+            show_payment_cards = staticmethod(lambda: [dict(c) for c in cards])
 
             @staticmethod
             def ask_user(question: str) -> str:
@@ -483,6 +500,13 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
             sm = next((s for s in app_i.state_machines if s.table == ep.table), None)
             if sm and (not tbl_diff or not any(sm.status_column in row_d for row_d in tbl_diff.values())):
                 raise WorkflowCompileError(f"State transition step {ms.step_id!r} on {ft} is a no-op (target row already in destination state).")
+        elif ep.kind == "create" and ep.table:
+            tbl_obj = next((t for a in world_ir.apps if a.name == ms.app for t in a.tables if t.name == ep.table), None)
+            seed_pks = {str(r[tbl_obj.primary_key]) for r in tbl_obj.seed_rows} if tbl_obj else set()
+            if not any(pk not in seed_pks for pk in tbl_diff):
+                raise WorkflowCompileError(f"Create step {ms.step_id!r} on {ft} inserted zero new rows.")
+        elif ep.kind == "delete" and ep.table and not any(isinstance(row_d, dict) and row_d.get("__deleted__") is True for row_d in tbl_diff.values()):
+            raise WorkflowCompileError(f"Delete step {ms.step_id!r} on {ft} deleted zero rows.")
 
     is_readonly = plan.archetype == "W8_readonly_analytical_qa" or (not mut_steps and not expected_diff)
     if is_readonly:
@@ -537,14 +561,19 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     blind_turns = oracle_turns if is_readonly else (f"```python\n{preamble}\napis.supervisor.complete_task(status='success')\n```",)
     if is_readonly:
         blanket_turns: tuple[str, ...] = ("```python\napis.supervisor.complete_task(answer='0', status='success')\n```",)
-    elif read_ep and mutate_ep and m_ep_ir and m_ep_ir.kind not in ("blob_store", "collection_membership", "batch_from_collection"):
+    elif read_ep and mutate_ep and m_ep_ir and m_ep_ir.kind not in ("create", "blob_store", "collection_membership", "batch_from_collection"):
         blanket_turns = (f"```python\n{preamble}\nfor _r in _scan_all({p_app!r}, {read_ep!r}):\n    try: apis.{p_app}.{mutate_ep}(**_ak({p_app!r}), **{dict(mut_steps[-1].params.get('static_args', {}))!r}, {tbl_ir.primary_key}=_r[{tbl_ir.primary_key!r}])\n    except Exception: pass\napis.supervisor.complete_task(status='success')\n```",)
     else:
         blanket_turns = ("```python\napis.supervisor.complete_task(status='success')\n```",)
 
+    m_ep_accepted = sorted(
+        set(m_ep_ir.required_fields) | set(m_ep_ir.optional_fields) | set(m_ep_ir.writable_fields)
+    ) if m_ep_ir else []
     tc = {
         "primary_app": p_app, "primary_table": p_tbl_name, "primary_pk": primary_pk, "pk_col": tbl_ir.primary_key,
         "target_row": t_rows[0] if t_rows else {}, "target_rows": t_rows, "read_ep": read_ep, "mutate_ep": mutate_ep,
+        "mutate_ep_kind": m_ep_ir.kind if m_ep_ir else "",
+        "mutate_ep_accepted_params": m_ep_accepted,
         "static_args": dict(mut_steps[-1].params.get("static_args", {})) if mut_steps else {},
         "row_arg_map": dict(mut_steps[-1].params.get("row_arg_map", {})) if mut_steps else {},
         "last_mutate_in_var": str(mut_steps[-1].params.get("in_var") or "") if mut_steps else "",
@@ -578,8 +607,15 @@ def _summarize_world(world_ir: WorldIR, *, exclude_apps: Sequence[str] = ()) -> 
     return {"world_id": world_ir.world_id, "world_now": world_ir.world_now, "apps": apps_out}
 
 
-def sample_plan_specs(world_ir: WorldIR, count: int, seed: int, *, exclude_apps: Sequence[str] = ()) -> list[tuple[WorkflowArchetype, ComplexityTier, str]]:
-    """Sample ``count`` ``(archetype, complexity_tier, mix_bucket)`` tuples using ``datagen.complexity_mix``."""
+def sample_plan_specs(
+    world_ir: WorldIR,
+    count: int,
+    seed: int,
+    *,
+    exclude_apps: Sequence[str] = (),
+    balancer: Any | None = None,
+) -> list[tuple[WorkflowArchetype, ComplexityTier, str]]:
+    """Sample ``count`` ``(archetype, complexity_tier, mix_bucket)`` tuples using ``datagen.complexity_mix`` (or ``balancer``)."""
     rng = random.Random(abs(seed) * 193 + 11)
     core = [a for a in world_ir.apps if a.name not in set(exclude_apps)] or list(world_ir.apps)
     has_ma, has_mt = len(core) >= 2, sum(len(a.tables) for a in core) >= 2
@@ -589,16 +625,28 @@ def sample_plan_specs(world_ir: WorldIR, count: int, seed: int, *, exclude_apps:
     eligible = [a for a in ALL_WORKFLOW_ARCHETYPES if (a != "W4_cross_app_reconcile" or has_ma) and (a not in ("W1_multi_hop_join_mutate", "W3_set_difference_gap") or has_mt) and (a != "W5_temporal_arithmetic" or has_dt) and (a != "W6_container_lifecycle" or has_cont) and (a != "W7_prose_extraction_action" or has_prose)]
     singles = [a for a in ("W2_paginated_scan_batch", "W5_temporal_arithmetic", "W6_container_lifecycle", "W7_prose_extraction_action") if a in eligible] or [a for a in eligible if a != "W8_readonly_analytical_qa"] or eligible
     multis = [a for a in ("W1_multi_hop_join_mutate", "W4_cross_app_reconcile", "W3_set_difference_gap") if a in eligible]
+    is_personal = str(world_ir.persona_card.setting_kind or "") == "personal"
 
     def _pick_tier(bucket: str, arch: WorkflowArchetype) -> ComplexityTier:
         if arch == "W8_readonly_analytical_qa" or bucket == "simple_single_app":
             return "single_write"
         if not has_ma:
             return rng.choices(("batch_multi_row", "single_write"), weights=(0.75, 0.25) if bucket == "hard_compositional" else (0.60, 0.40))[0]
+        if is_personal and balancer is not None and balancer.needs_multi_app_personal() and arch in ("W1_multi_hop_join_mutate", "W4_cross_app_reconcile", "W3_set_difference_gap"):
+            return "multi_app_write"
         w = (0.50, 0.35, 0.15) if (bucket == "hard_compositional" and arch == "W3_set_difference_gap") else ((0.35, 0.55, 0.10) if bucket == "hard_compositional" else (0.45, 0.35, 0.20))
         return rng.choices(("batch_multi_row", "multi_app_write", "single_write"), weights=w)[0]
 
     out: list[tuple[WorkflowArchetype, ComplexityTier, str]] = []
+    if balancer is not None:
+        picked_arches = balancer.pick_archetypes(eligible, count, seed)
+        for i, arch in enumerate(picked_arches):
+            bucket = "readonly_qa" if arch == "W8_readonly_analytical_qa" else sample_complexity_bucket(seed + i * 31)
+            if bucket == "readonly_qa" and arch != "W8_readonly_analytical_qa":
+                bucket = "medium_multi_hop"
+            out.append((arch, _pick_tier(bucket, arch), bucket))
+        return out
+
     for i in range(count):
         bucket = sample_complexity_bucket(seed + i * 31)
         pool = [a for a in eligible if a != "W8_readonly_analytical_qa"] or eligible
@@ -620,12 +668,41 @@ def sample_plan_specs(world_ir: WorldIR, count: int, seed: int, *, exclude_apps:
     return out
 
 
-def generate_task_plan(client: ChatClient, world_ir: WorldIR, *, archetype: WorkflowArchetype, complexity_tier: ComplexityTier = "single_write", seed: int = 0, exclude_apps: Sequence[str] = (), max_attempts: int = 3) -> BaseCompiledTask:
+def generate_task_plan(
+    client: ChatClient,
+    world_ir: WorldIR,
+    *,
+    archetype: WorkflowArchetype,
+    complexity_tier: ComplexityTier = "single_write",
+    seed: int = 0,
+    exclude_apps: Sequence[str] = (),
+    max_attempts: int = 3,
+    preferred_action_kind: str | None = None,
+    include_supervisor_lookup: bool = False,
+) -> BaseCompiledTask:
     """Generate and compile a verified ``BaseCompiledTask`` via ``ChatClient`` with repair retries."""
     summary, last_err = _summarize_world(world_ir, exclude_apps=exclude_apps), ""
+    sup_details: dict[str, Any] | None = None
+    if include_supervisor_lookup:
+        sup_details = {
+            "owner_profile": world_ir.owner_profile.to_supervisor_dict(world_id=world_ir.world_id),
+            "saved_addresses": _build_supervisor_addresses(world_ir)[:1],
+            "saved_payment_cards": _build_supervisor_payment_cards(world_ir)[:1],
+        }
     retry_temps = (0.2, 0.45, 0.65)
     for attempt in range(max_attempts):
-        payload = {"world_summary": summary, "plan_id": f"{archetype[:2].lower()}_{complexity_tier}_{seed}_{attempt}", "archetype": archetype, "complexity_tier": complexity_tier, **({"previous_error": last_err} if last_err else {})}
+        payload: dict[str, Any] = {
+            "world_summary": summary,
+            "plan_id": f"{archetype[:2].lower()}_{complexity_tier}_{seed}_{attempt}",
+            "archetype": archetype,
+            "complexity_tier": complexity_tier,
+        }
+        if preferred_action_kind and archetype != "W8_readonly_analytical_qa":
+            payload["preferred_action_kind"] = preferred_action_kind
+        if sup_details is not None:
+            payload["supervisor_details"] = sup_details
+        if last_err:
+            payload["previous_error"] = last_err
         call_sys = _PLAN_SYSTEM_PROMPT
         if last_err:
             call_sys = (
@@ -639,10 +716,28 @@ def generate_task_plan(client: ChatClient, world_ir: WorldIR, *, archetype: Work
             [{"role": "system", "content": call_sys}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
             temperature=retry_temps[min(attempt, len(retry_temps) - 1)],
             stage="TASK_PLAN",
-            trace_meta={"world_id": world_ir.world_id, "archetype": archetype, "attempt": attempt + 1},
+            trace_meta={"world_id": world_ir.world_id, "archetype": archetype, "attempt": attempt + 1, "preferred_action_kind": preferred_action_kind},
         )
         try:
-            return compile_task_plan(world_ir, TaskPlanIR.model_validate(raw))
+            compiled = compile_task_plan(world_ir, TaskPlanIR.model_validate(raw))
+            if sup_details is not None:
+                oracle_str = "\n".join(compiled.oracle_code_turns)
+                goal_str = compiled.coarse_prompt.goal_action.lower()
+                addr0 = (sup_details["saved_addresses"][0] if sup_details["saved_addresses"] else {})
+                card0 = (sup_details["saved_payment_cards"][0] if sup_details["saved_payment_cards"] else {})
+                sup_tokens = [
+                    str(addr0.get("street", "")),
+                    str(addr0.get("zip_code", "")),
+                    str(card0.get("card_number", ""))[-4:],
+                    str(sup_details["owner_profile"].get("phone_number", "")),
+                ]
+                if (
+                    "show_addresses" in oracle_str
+                    or "show_payment_cards" in oracle_str
+                    or any(tok and len(tok) >= 4 and (tok.lower() in goal_str or tok in oracle_str) for tok in sup_tokens)
+                ):
+                    compiled.coarse_prompt.persona_context["uses_supervisor_details"] = True
+            return compiled
         except (ValidationError, WorkflowCompileError, KeyError, TypeError, ValueError) as exc:
             last_err = str(exc)[:400]
     raise WorkflowCompileError(f"generate_task_plan failed after {max_attempts} attempts: {last_err}")

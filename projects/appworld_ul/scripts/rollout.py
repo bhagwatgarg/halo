@@ -213,6 +213,7 @@ def build_agent_turn_check_fn(
             recent_messages=messages_so_far,
             assistant_turn=assistant_text,
             code=code,
+            reject_threshold=0.45,
         )
         if rep.verdict == "reject" and rep.failed_checks:
             stats["rewinds"] = stats.get("rewinds", 0) + 1
