@@ -40,6 +40,7 @@ _CALL_A_SYSTEM_PROMPT = (
     "Unicode em-dashes (—) or en-dashes (–), or '(missing: ...)' markers.\n"
     "- Preserve EVERY item in required_tokens and required_writes verbatim (dates/times are already humanized for you).\n"
     "- For confirm_if_metric_gte constraints: frame STRICTLY conditionally ('if ... is at least <threshold>, pause and ask me citing <pk_field> and the exact value before making changes').\n"
+    "- For disambiguate_entity intents: the user IS referring to surface_term as their intended target (e.g. 'the one for <surface_term>'); NEVER invert polarity by saying 'not to touch' or 'avoid' surface_term.\n"
     "- For target_id or missing_capability_request: state confidently without hedging ('not sure', 'if available').\n"
     '- Return JSON ONLY: {"prompt": "..."}.'
 )
@@ -280,10 +281,16 @@ def _check_required_facts(prompt: str, coarse: CoarsePromptSpec) -> list[str]:
         if v_str.lower() not in p_low:
             errs.append(f"Mention the requested {fld.replace('_', ' ')} value '{v_str}' naturally.")
     for intent in coarse.constraint_intents:
-        if isinstance(intent, dict) and intent.get("kind") == "confirm_if_metric_gte":
+        if not isinstance(intent, dict):
+            continue
+        if intent.get("kind") == "confirm_if_metric_gte":
             thresh = str(intent.get("threshold") or "").strip()
             if thresh and thresh.lower() not in p_low:
                 errs.append(f"State the conditional threshold '{thresh}' clearly before asking to confirm.")
+        elif intent.get("kind") == "disambiguate_entity":
+            surf = str(intent.get("surface_term") or "").strip()
+            if surf and re.search(r"\b(?:not\s+touching|don't\s+touch|do\s+not\s+touch|avoid\s+touching)\b", p_low):
+                errs.append(f"Refer to '{surf}' positively as the intended target rather than saying not to touch it.")
     return errs
 
 

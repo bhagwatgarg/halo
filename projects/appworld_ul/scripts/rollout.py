@@ -78,15 +78,19 @@ def _run_attempt(
     max_turns: int,
     arm: str,
     attempt_idx: int,
+    tracker: CallBudgetTracker,
 ) -> dict[str, Any]:
+    cost_before = float(tracker.summary().get("estimated_cost_usd", 0.0))
     world = WorldRuntime(spec, user_sim_backend=user_backend)
     try:
         tr = run_episode(world, policy, max_turns=max_turns)
         grade = world.grade()
+        env_eval = world.evaluate_environment()
         ep = grade.episode_score
         recall = (ep.num_elicited_required / ep.num_required) if ep.num_required > 0 else 1.0
         prec = (ep.num_relevant_asks / ep.num_asks) if ep.num_asks > 0 else 1.0
         f1 = (2.0 * prec * recall / (prec + recall)) if (prec + recall) > 0 else 0.0
+        cost_delta = round(max(0.0, float(tracker.summary().get("estimated_cost_usd", 0.0)) - cost_before), 6)
         return {
             "task_id": spec.task_id,
             "scenario_id": spec.scenario_id,
@@ -107,6 +111,14 @@ def _run_attempt(
             "collateral": grade.collateral,
             "prohibited_asks": grade.prohibited_asks,
             "reward": round(grade.reward, 4),
+            "cost_usd": cost_delta,
+            "env_eval": {
+                "passed": env_eval.passed,
+                "num_passed": env_eval.num_passed,
+                "num_total": env_eval.num_total,
+                "failed_details": [d for d in env_eval.details if not d.get("passed")][:6],
+                "collateral_mutations": list(env_eval.collateral_mutations)[:6],
+            },
             "messages": list(tr.messages),
             "episode_score": ep,
         }
@@ -194,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_turns=args.max_turns,
                     arm="primary",
                     attempt_idx=k_idx,
+                    tracker=tracker,
                 )
                 attempts_by_task[spec.task_id].append(rec)
                 if rec["i_tgc"] == 1.0:
@@ -209,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
                         max_turns=args.max_turns,
                         arm="escalate",
                         attempt_idx=1,
+                        tracker=tracker,
                     )
                     attempts_by_task[spec.task_id].append(rec)
     except BudgetExceededError as exc:

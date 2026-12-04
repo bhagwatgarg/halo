@@ -47,6 +47,44 @@ DEFAULT_DOMAINS_PATH = Path(__file__).resolve().parents[1] / "compiler" / "data"
 _PROSE_COL_HINT = frozenset("body content note notes message comment description memo details".split())
 _METRIC_COL_HINT = frozenset("amount total subtotal price cost fee balance limit budget stock qty quantity hours points count score".split())
 _GROUP_COL_HINT = frozenset("category tag tags department tier region bay zone queue location folder channel team".split())
+_CODE_COL_HINT = frozenset("code sku serial plate shelf bin bay lot ref number num badge".split())
+_ORG_COL_HINT = frozenset("vendor supplier org organization company clinic shelter home studio facility branch".split())
+_NATURAL_QUALIFIERS = (
+    "North", "South", "East", "West", "Central", "Prime", "Express", "Core", "Direct", "Select",
+    "Standard", "Compact", "Annex", "Reserve", "Regional", "Field", "Main", "Upper", "Lower", "Metro",
+)
+
+
+def _distinct_natural_label(base: str, col_name: str, idx: int, seed: int, locale: str, existing: set[str]) -> str:
+    """Produce a realistic non-duplicated string value with zero mechanical '#idx' suffixes."""
+    low = col_name.lower()
+    words = set(humanize_identifier(col_name).split())
+    if words & _ORG_COL_HINT:
+        for off in range(12):
+            org, _ = fake_org_identity(seed + idx * 31 + off * 17, locale=locale)
+            if org.lower() not in existing:
+                return org
+    if m := re.fullmatch(r"(.+?[-_])(\d+)", base.strip()):
+        prefix, digits = m.groups()
+        num = int(digits) + idx + 1
+        while (cand := f"{prefix}{num:0{len(digits)}d}").lower() in existing:
+            num += 1
+        return cand
+    if words & _CODE_COL_HINT:
+        stem = re.sub(r"[\s#_-]+\d+$", "", base).strip() or col_name[:3].upper()
+        n = idx + 101
+        while (cand := f"{stem}-{n}").lower() in existing:
+            n += 1
+        return cand
+    if any(k in low for k in ("name", "owner", "member", "contact", "patron", "foster", "author", "diver", "driver", "client", "patient", "staff", "lead", "assignee")):
+        return fake_person_name(seed + idx * 29, locale=locale, existing=existing)
+    clean_base = re.sub(r"\s+#\d+$", "", base).strip() or humanize_identifier(col_name).title()
+    for q_off in range(len(_NATURAL_QUALIFIERS)):
+        qual = _NATURAL_QUALIFIERS[(idx + q_off + abs(seed)) % len(_NATURAL_QUALIFIERS)]
+        cand = f"{clean_base} {qual}"
+        if cand.lower() not in existing:
+            return cand
+    return f"{clean_base} {chr(65 + (idx % 26))}{chr(65 + ((idx // 26) % 26))}"
 
 _WORLD_SYSTEM_PROMPT = (
     "You are WorldGen for a synthetic multi-app tool-use benchmark. Output ONE valid JSON object matching WorldIR.\n"
@@ -281,10 +319,11 @@ def expand_world_rows(
                         template[col.name] = f"Note for {template[tbl.primary_key]} in {humanize_identifier(tbl.name)}."
                     elif col.name in ucols or not set(humanize_identifier(col.name).split()) & _METRIC_COL_HINT:
                         base_s = str(template.get(col.name) or humanize_identifier(tbl.name)).strip()
-                        cand_s = f"{base_s} #{idx + 1}" if base_s.lower() in existing_vals[col.name] else base_s
-                        while cand_s.lower() in existing_vals[col.name]:
-                            cand_s = f"{base_s} #{idx + rng.randint(20, 99)}"
-                        template[col.name] = cand_s
+                        template[col.name] = (
+                            _distinct_natural_label(base_s, col.name, idx, seed, locale, existing_vals[col.name])
+                            if base_s.lower() in existing_vals[col.name]
+                            else base_s
+                        )
                     existing_vals[col.name].add(str(template.get(col.name) or "").lower())
 
             for left_f, right_f in lte_pairs.get((app_name, tbl_name), ()):
@@ -453,10 +492,31 @@ def generate_world(
                     if not (isinstance(ep, dict) and ep.get("kind") == "aggregate_compute" and not ep.get("aggregate_spec"))
                 ]
             for ep_obj in app_obj.get("endpoints") or ():
-                if isinstance(ep_obj, dict) and isinstance(ep_obj.get("validators"), list):
+                if not isinstance(ep_obj, dict):
+                    continue
+                if isinstance(ep_obj.get("validators"), list):
                     ep_obj["validators"] = [
                         v for v in ep_obj["validators"] if isinstance(v, dict) and "kind" in v and not ({"type", "rule", "value", "op"} & set(v))
                     ]
+                # Make auxiliary non-filled columns nullable on blob_store / collection_membership tables (especially camelCase timestamps).
+                bs = ep_obj.get("blob_spec")
+                if isinstance(bs, dict) and bs.get("table"):
+                    keep = {bs.get("path_column"), bs.get("content_column")}
+                    for tbl_obj in app_obj.get("tables") or ():
+                        if isinstance(tbl_obj, dict) and tbl_obj.get("name") == bs.get("table"):
+                            pk = tbl_obj.get("primary_key")
+                            for c in tbl_obj.get("columns") or ():
+                                if isinstance(c, dict) and c.get("name") not in keep and c.get("name") != pk and c.get("default") is None:
+                                    c["nullable"] = True
+                ms = ep_obj.get("membership_spec")
+                if isinstance(ms, dict) and ms.get("table"):
+                    keep = {ms.get("container_fk"), ms.get("member_fk"), *(ms.get("extra_fields") or ())}
+                    for tbl_obj in app_obj.get("tables") or ():
+                        if isinstance(tbl_obj, dict) and tbl_obj.get("name") == ms.get("table"):
+                            pk = tbl_obj.get("primary_key")
+                            for c in tbl_obj.get("columns") or ():
+                                if isinstance(c, dict) and c.get("name") not in keep and c.get("name") != pk and c.get("default") is None:
+                                    c["nullable"] = True
             for sm_obj in app_obj.get("state_machines") or ():
                 if not isinstance(sm_obj, dict):
                     continue

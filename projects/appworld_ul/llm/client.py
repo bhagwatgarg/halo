@@ -13,11 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from projects.appworld_ul.compiler.providers import (
-    CallBudgetTracker,
-    resolve_provider_config,
-    should_failover_http,
-)
+from projects.appworld_ul.compiler.providers import CallBudgetTracker, resolve_provider_config, should_failover_http
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 
@@ -29,19 +25,10 @@ _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.DOTALL | re.IGNOR
 def _trace_lock(path: Path) -> threading.Lock:
     resolved = path.resolve()
     with _TRACE_LOCKS_GUARD:
-        lock = _TRACE_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.Lock()
-            _TRACE_LOCKS[resolved] = lock
-        return lock
+        return _TRACE_LOCKS.setdefault(resolved, threading.Lock())
 
 
-def append_trace_jsonl(
-    path: Path,
-    record: dict[str, Any],
-    *,
-    redact_values: Sequence[str] = (),
-) -> None:
+def append_trace_jsonl(path: Path, record: dict[str, Any], *, redact_values: Sequence[str] = ()) -> None:
     """Thread-safely append one redacted JSON record to ``path``."""
     line = json.dumps(record, ensure_ascii=False)
     if redact_values:
@@ -58,9 +45,8 @@ def extract_json_dict(content: str) -> dict[str, Any] | None:
     if not text:
         return None
     fenced = _FENCED_JSON_RE.search(text)
-    candidates = [fenced.group(1).strip(), text] if fenced else [text]
     decoder = json.JSONDecoder()
-    for cand in candidates:
+    for cand in ([fenced.group(1).strip(), text] if fenced else [text]):
         if not cand:
             continue
         try:
@@ -70,15 +56,13 @@ def extract_json_dict(content: str) -> dict[str, Any] | None:
             continue
         except json.JSONDecodeError:
             pass
-        first_brace = cand.find("{")
-        if first_brace < 0:
-            continue
-        try:
-            parsed, _ = decoder.raw_decode(cand, first_brace)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
+        if (idx := cand.find("{")) >= 0:
+            try:
+                parsed, _ = decoder.raw_decode(cand, idx)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
     return None
 
 
@@ -123,118 +107,54 @@ class ChatClient:
         trace_path: Path | str | None = None,
         concurrency_semaphore: threading.Semaphore | None = None,
     ) -> None:
-        explicit_local_url = base_url is not None and provider is None
-        effective_provider = "local_vllm" if explicit_local_url else provider
-        resolved = resolve_provider_config(
-            role,
-            provider=effective_provider,
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            config_path=config_path,
-            secrets_dir=secrets_dir,
-            require_api_key=False if explicit_local_url else require_api_key,
+        explicit_local = base_url is not None and provider is None
+        r = resolve_provider_config(
+            role, provider="local_vllm" if explicit_local else provider, model=model, base_url=base_url,
+            api_key=api_key, config_path=config_path, secrets_dir=secrets_dir, require_api_key=False if explicit_local else require_api_key,
         )
-        self.config_path = config_path
-        self.secrets_dir = secrets_dir
-        self.role = role
-        self.provider = resolved.provider
-        self.base_url = resolved.base_url.rstrip("/")
-        self.model = resolved.model
-        self.api_key_env = resolved.api_key_env
-        if api_key is not None:
-            self.api_key = api_key.strip() or ("EMPTY" if resolved.keyless or base_url is not None else "")
-        elif resolved.api_key:
-            self.api_key = resolved.api_key
-        elif resolved.keyless or base_url is not None:
-            self.api_key = "EMPTY"
-        else:
-            self.api_key = ""
-        self.temperature = resolved.temperature if temperature is None else float(temperature)
-        self.max_tokens = resolved.max_tokens if max_tokens is None else int(max_tokens)
-        self.timeout_s = resolved.timeout_s if timeout_s is None else float(timeout_s)
-        self.max_retries = resolved.max_retries if max_retries is None else int(max_retries)
-        self.pricing = resolved.pricing
-        self.request_extra = {} if explicit_local_url else dict(resolved.request_extra)
-        self.budget = budget
-        self.stage_name = stage_name or role
-        self._keyless = resolved.keyless or (base_url is not None and api_key is None)
-        if explicit_local_url and fallback_provider is None:
-            self.fallback_provider: str | None = None
-        elif fallback_provider is None:
-            self.fallback_provider = resolved.fallback_provider
-        else:
-            self.fallback_provider = fallback_provider.strip() or None
-        self.fallback_model = fallback_model
-        self._fallback_used = False
+        self.config_path, self.secrets_dir, self.role = config_path, secrets_dir, role
+        self.provider, self.base_url, self.model, self.api_key_env = r.provider, r.base_url.rstrip("/"), r.model, r.api_key_env
+        default_k = "EMPTY" if (r.keyless or base_url is not None) else ""
+        self.api_key = (api_key.strip() or default_k) if api_key is not None else (r.api_key or default_k)
+        self.temperature = r.temperature if temperature is None else float(temperature)
+        self.max_tokens = r.max_tokens if max_tokens is None else int(max_tokens)
+        self.timeout_s = r.timeout_s if timeout_s is None else float(timeout_s)
+        self.max_retries = r.max_retries if max_retries is None else int(max_retries)
+        self.pricing, self.request_extra = r.pricing, ({} if explicit_local else dict(r.request_extra))
+        self.budget, self.stage_name = budget, stage_name or role
+        self._keyless = r.keyless or (base_url is not None and api_key is None)
+        self.fallback_provider = None if (explicit_local and fallback_provider is None) else (r.fallback_provider if fallback_provider is None else (fallback_provider.strip() or None))
+        self.fallback_model, self._fallback_used = fallback_model, False
         self.failover_events: list[dict[str, str]] = []
-        self.last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self.trace_path = Path(trace_path) if trace_path is not None else None
-        self._state_lock = threading.Lock()
-        self._semaphore = concurrency_semaphore
+        self._state_lock, self._semaphore = threading.Lock(), concurrency_semaphore
 
     def _activate_fallback(self, *, reason: str) -> bool:
         with self._state_lock:
             if self._fallback_used or not self.fallback_provider or self.fallback_provider == self.provider:
                 return False
-            fb = resolve_provider_config(
-                self.role,
-                provider=self.fallback_provider,
-                model=self.fallback_model,
-                config_path=self.config_path,
-                secrets_dir=self.secrets_dir,
-                require_api_key=False,
-            )
+            fb = resolve_provider_config(self.role, provider=self.fallback_provider, model=self.fallback_model, config_path=self.config_path, secrets_dir=self.secrets_dir, require_api_key=False)
             if not fb.keyless and not fb.api_key:
                 return False
-            old_provider, old_key = self.provider, self.api_key
-            self.provider = fb.provider
-            self.base_url = fb.base_url.rstrip("/")
-            self.model = fb.model
-            self.api_key_env = fb.api_key_env
-            self.api_key = fb.api_key if fb.api_key else ("EMPTY" if fb.keyless else "")
-            self.pricing = fb.pricing
-            self.request_extra = dict(fb.request_extra)
-            self._keyless = fb.keyless
-            self._fallback_used = True
-            self.failover_events.append(
-                {
-                    "from_provider": old_provider,
-                    "to_provider": self.provider,
-                    "to_model": self.model,
-                    "reason": redact_secrets(reason[:300], [old_key, self.api_key]),
-                }
-            )
+            old_p, old_k = self.provider, self.api_key
+            self.provider, self.base_url, self.model, self.api_key_env = fb.provider, fb.base_url.rstrip("/"), fb.model, fb.api_key_env
+            self.api_key = fb.api_key or ("EMPTY" if fb.keyless else "")
+            self.pricing, self.request_extra, self._keyless, self._fallback_used = fb.pricing, dict(fb.request_extra), fb.keyless, True
+            self.failover_events.append({"from_provider": old_p, "to_provider": self.provider, "to_model": self.model, "reason": redact_secrets(reason[:300], [old_k, self.api_key])})
             return True
 
     def _snapshot(self) -> tuple[str, str, str, str, str, bool, Any, dict[str, Any]]:
         with self._state_lock:
-            return (
-                self.provider,
-                self.base_url,
-                self.model,
-                self.api_key_env,
-                self.api_key,
-                self._keyless,
-                self.pricing,
-                dict(self.request_extra),
-            )
+            return (self.provider, self.base_url, self.model, self.api_key_env, self.api_key, self._keyless, self.pricing, dict(self.request_extra))
 
     def _post(self, endpoint: str, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key or 'EMPTY'}",
-            },
-            method="POST",
-        )
+        req = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key or 'EMPTY'}"}, method="POST")
         if self._semaphore is not None:
             with self._semaphore, urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return json.loads(resp.read().decode())
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return json.loads(resp.read().decode())
 
     def complete(
         self,
@@ -248,30 +168,21 @@ class ChatClient:
         trace_meta: dict[str, Any] | None = None,
     ) -> ChatResult:
         """Send chat messages to the configured endpoint and return a ``ChatResult``."""
-        provider, base_url, model, api_key_env, api_key, keyless, pricing, request_extra = self._snapshot()
+        provider, base_url, model, api_key_env, api_key, keyless, pricing, req_extra = self._snapshot()
         eff_stage = stage or self.stage_name
         if not keyless and not api_key:
-            env_hint = api_key_env or "provider API key"
-            raise SecretNotFoundError(
-                f"Missing credential for {self.role} provider {provider!r} ({env_hint}); "
-                "pass --secrets-dir or set environment variable."
-            )
+            raise SecretNotFoundError(f"Missing credential for {self.role} provider {provider!r} ({api_key_env or 'API key'}).")
         if self.budget is not None:
             self.budget.check_before_call(stage=eff_stage, model=model)
 
-        eff_temp = self.temperature if temperature is None else float(temperature)
-        eff_max_toks = self.max_tokens if max_tokens is None else int(max_tokens)
-        extra = dict(request_extra)
-        use_completion_tokens = bool(extra.pop("_use_max_completion_tokens", False))
+        extra = dict(req_extra)
+        use_comp = bool(extra.pop("_use_max_completion_tokens", False))
         payload: dict[str, Any] = {
-            "model": model,
-            "messages": list(messages),
-            ("max_completion_tokens" if use_completion_tokens else "max_tokens"): eff_max_toks,
+            "model": model, "messages": list(messages),
+            ("max_completion_tokens" if use_comp else "max_tokens"): self.max_tokens if max_tokens is None else int(max_tokens),
+            **({} if use_comp else {"temperature": self.temperature if temperature is None else float(temperature)}),
+            **({"response_format": {"type": "json_object"}} if json_mode else {}),
         }
-        if not use_completion_tokens:
-            payload["temperature"] = eff_temp
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
         for k, v in extra.items():
             payload.setdefault(k, v)
 
@@ -283,56 +194,45 @@ class ChatClient:
                 data = self._post(endpoint, payload, api_key)
                 break
             except urllib.error.HTTPError as exc:
-                raw_detail = exc.read().decode("utf-8", errors="replace")
-                safe_detail = redact_secrets(raw_detail, [api_key])
+                safe_detail = redact_secrets(exc.read().decode("utf-8", errors="replace"), [api_key])
                 if exc.code in (400, 422):
-                    new_payload = dict(payload)
                     stripped = False
-                    for ek in list(request_extra.keys()):
-                        if ek in new_payload:
-                            new_payload.pop(ek, None)
+                    for ek in list(req_extra):
+                        if ek in payload:
+                            payload.pop(ek, None)
                             stripped = True
-                    if "max_tokens" in new_payload and "max_completion_tokens" in safe_detail.lower():
-                        new_payload["max_completion_tokens"] = new_payload.pop("max_tokens")
+                    if "max_tokens" in payload and "max_completion_tokens" in safe_detail.lower():
+                        payload["max_completion_tokens"], stripped = payload.pop("max_tokens"), True
+                    if "temperature" in payload and "temperature" in safe_detail.lower():
+                        payload.pop("temperature", None)
                         stripped = True
-                    if "temperature" in new_payload and "temperature" in safe_detail.lower():
-                        new_payload.pop("temperature", None)
-                        stripped = True
-                    if "response_format" in new_payload and not stripped:
-                        new_payload.pop("response_format", None)
+                    if "response_format" in payload and not stripped:
+                        payload.pop("response_format", None)
                         stripped = True
                     if stripped:
-                        payload = new_payload
-                        last_exc = RuntimeError(f"{eff_stage} endpoint HTTP {exc.code}: {safe_detail}")
+                        last_exc = RuntimeError(f"{eff_stage} HTTP {exc.code}: {safe_detail}")
                         continue
-                should_fb = should_failover_http(exc.code, safe_detail)
-                if (
-                    exc.code in (401, 402, 403) or (should_fb and attempt >= self.max_retries)
-                ) and self._activate_fallback(reason=f"HTTP {exc.code}: {safe_detail}"):
-                    provider, base_url, model, api_key_env, api_key, keyless, pricing, request_extra = self._snapshot()
-                    keep = {"model", "messages", "temperature", "max_tokens", "max_completion_tokens", "response_format"}
-                    for k in [key for key in payload if key not in keep]:
-                        payload.pop(k, None)
+                if (exc.code in (401, 402, 403) or (should_failover_http(exc.code, safe_detail) and attempt >= self.max_retries)) and self._activate_fallback(reason=f"HTTP {exc.code}: {safe_detail}"):
+                    provider, base_url, model, api_key_env, api_key, keyless, pricing, req_extra = self._snapshot()
+                    payload = {k: v for k, v in payload.items() if k in {"model", "messages", "temperature", "max_tokens", "max_completion_tokens", "response_format"}}
                     payload["model"] = model
-                    fb_extra = dict(request_extra)
-                    fb_use_comp = bool(fb_extra.pop("_use_max_completion_tokens", False))
-                    if fb_use_comp and "max_tokens" in payload:
+                    fb_extra = dict(req_extra)
+                    if fb_extra.pop("_use_max_completion_tokens", False) and "max_tokens" in payload:
                         payload["max_completion_tokens"] = payload.pop("max_tokens")
                         payload.pop("temperature", None)
                     for k, v in fb_extra.items():
                         payload.setdefault(k, v)
-                    last_exc = RuntimeError(f"{eff_stage} endpoint HTTP {exc.code}: {safe_detail}")
+                    last_exc = RuntimeError(f"{eff_stage} HTTP {exc.code}: {safe_detail}")
                     continue
                 if exc.code in (429, 500, 502, 503, 504, 529) and attempt < self.max_retries:
-                    last_exc = RuntimeError(f"{eff_stage} endpoint HTTP {exc.code}: {safe_detail}")
+                    last_exc = RuntimeError(f"{eff_stage} HTTP {exc.code}: {safe_detail}")
                     time.sleep(min(2.0 * (attempt + 1), 5.0))
                     continue
                 if self.budget is not None:
                     self.budget.record_usage(stage=eff_stage, model=model, pricing=pricing, succeeded=False)
                 raise RuntimeError(f"{eff_stage} endpoint HTTP {exc.code}: {safe_detail}") from exc
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-                safe_err = redact_secrets(str(exc), [api_key])
-                last_exc = RuntimeError(f"{eff_stage} request failed: {safe_err}")
+                last_exc = RuntimeError(f"{eff_stage} request failed: {redact_secrets(str(exc), [api_key])}")
                 if attempt < self.max_retries:
                     time.sleep(min(1.5 * (attempt + 1), 4.0))
                     continue
@@ -341,82 +241,29 @@ class ChatClient:
                 raise last_exc from exc
 
         if data is None:
-            raise last_exc or RuntimeError(f"{eff_stage} endpoint failed without response.")
-
-        usage = data.get("usage") or {}
-        p_toks = int(usage.get("prompt_tokens") or 0)
-        c_toks = int(usage.get("completion_tokens") or 0)
-        usage_dict = {"prompt_tokens": p_toks, "completion_tokens": c_toks, "total_tokens": p_toks + c_toks}
+            raise last_exc or RuntimeError(f"{eff_stage} failed without response.")
+        u = data.get("usage") or {}
+        pt, ct = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+        usage_d = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
         with self._state_lock:
-            self.last_usage = usage_dict
+            self.last_usage = usage_d
         if self.budget is not None:
-            self.budget.record_usage(
-                stage=eff_stage,
-                model=model,
-                prompt_tokens=p_toks,
-                completion_tokens=c_toks,
-                pricing=pricing,
-                succeeded=True,
-            )
-
+            self.budget.record_usage(stage=eff_stage, model=model, prompt_tokens=pt, completion_tokens=ct, pricing=pricing, succeeded=True)
         choices = data.get("choices") or []
         if not choices:
-            raise RuntimeError(f"{eff_stage} returned no choices: {redact_secrets(repr(data), [api_key])}")
-        choice = choices[0]
-        finish_reason = str(choice.get("finish_reason") or "")
-        msg = choice.get("message") or {}
-        content = str(msg.get("content") or "")
-        if not content.strip():
-            fallback_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
-            if fallback_reasoning:
-                content = str(fallback_reasoning)
-
+            raise RuntimeError(f"{eff_stage} returned no choices.")
+        ch = choices[0]
+        fr, msg = str(ch.get("finish_reason") or ""), ch.get("message") or {}
+        content = str(msg.get("content") or "") or str(msg.get("reasoning_content") or msg.get("reasoning") or "")
         if self.trace_path is not None:
-            append_trace_jsonl(
-                self.trace_path,
-                {
-                    "stage": eff_stage,
-                    "provider": provider,
-                    "model": model,
-                    "finish_reason": finish_reason,
-                    "usage": usage_dict,
-                    **(trace_meta or {}),
-                    "content": content,
-                },
-                redact_values=[api_key],
-            )
-
-        if raise_on_truncation and finish_reason == "length":
+            append_trace_jsonl(self.trace_path, {"stage": eff_stage, "provider": provider, "model": model, "finish_reason": fr, "usage": usage_d, **(trace_meta or {}), "content": content}, redact_values=[api_key])
+        if raise_on_truncation and fr == "length":
             raise RuntimeError(f"{eff_stage} response truncated (finish_reason='length') for model {model!r}.")
+        return ChatResult(content=content, prompt_tokens=pt, completion_tokens=ct, finish_reason=fr, model=model, provider=provider)
 
-        return ChatResult(
-            content=content,
-            prompt_tokens=p_toks,
-            completion_tokens=c_toks,
-            finish_reason=finish_reason,
-            model=model,
-            provider=provider,
-        )
-
-    def complete_json(
-        self,
-        messages: Sequence[dict[str, str]],
-        *,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        stage: str | None = None,
-        trace_meta: dict[str, Any] | None = None,
-    ) -> tuple[dict[str, Any], ChatResult]:
+    def complete_json(self, messages: Sequence[dict[str, str]], *, temperature: float | None = None, max_tokens: int | None = None, stage: str | None = None, trace_meta: dict[str, Any] | None = None) -> tuple[dict[str, Any], ChatResult]:
         """Request a JSON object response and parse the root dictionary."""
-        res = self.complete(
-            messages,
-            json_mode=True,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stage=stage,
-            raise_on_truncation=True,
-            trace_meta=trace_meta,
-        )
+        res = self.complete(messages, json_mode=True, temperature=temperature, max_tokens=max_tokens, stage=stage, raise_on_truncation=True, trace_meta=trace_meta)
         parsed = extract_json_dict(res.content)
         if parsed is None:
             raise ValueError(f"Expected JSON object in {stage or self.stage_name} output; got: {res.content[:240]!r}")

@@ -3,24 +3,27 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import pytest
 
+from projects.appworld_ul.compiler.runtime import _answers_equal
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
     PlanStepIR,
     TaskPlanIR,
 )
-from projects.appworld_ul.datagen.authoring import author_and_gate_task, author_turn1_prompt
+from projects.appworld_ul.datagen.authoring import _check_required_facts, author_and_gate_task, author_turn1_prompt
 from projects.appworld_ul.datagen.personas import (
     sample_complexity_bucket,
     sample_distractor_count,
     sample_native_app_count,
     sample_persona,
 )
-from projects.appworld_ul.datagen.perturb import apply_perturbations, sample_op_combos
-from projects.appworld_ul.datagen.task_plan import compile_task_plan, sample_plan_specs
+from projects.appworld_ul.datagen.perturb import PerturbationConflictError, apply_perturbations, sample_op_combos
+from projects.appworld_ul.datagen.task_plan import WorkflowCompileError, compile_task_plan, sample_plan_specs
+from projects.appworld_ul.datagen.world_gen import expand_world_rows
 from projects.appworld_ul.llm.decision import DecisionGate
 from projects.appworld_ul.scaffold.protocol import SYSTEM_PROMPT_TEMPLATE
 from projects.appworld_ul.tests.fixtures.reference_worlds import (
@@ -348,3 +351,139 @@ def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
     c3_task = apply_perturbations(compile_task_plan(lw, c3_plan), ("C3_cross_app_discrepancy",), seed=13)
     c3_intent = next(i for i in c3_task.coarse_prompt.constraint_intents if i.get("kind") == "cross_app_discrepancy")
     assert {c3_intent["primary_table"], c3_intent["secondary_table"]} == {"freight_routes.shipments", "freight_ledger.requisitions"}
+
+
+def test_pass2_bug1_no_synthetic_hash_suffixes_in_row_expansion() -> None:
+    """Bug 1: expand_world_rows must never append synthetic '#1/#2/...' suffixes to expanded rows."""
+    w = expand_world_rows(build_deskops_studio_world(), seed=17, min_rows=14, max_rows=14)
+    for app in w.apps:
+        for tbl in app.tables:
+            for row in tbl.seed_rows:
+                for col, val in row.items():
+                    if isinstance(val, str):
+                        assert not re.search(r"#\d+\b", val), f"Synthetic #idx suffix in {app.name}.{tbl.name}.{col}: {val!r}"
+
+
+def test_pass2_bug2_batch_mismatch_and_noop_update_rejected() -> None:
+    """Bug 2: compile_task_plan rejects single_write mutating >1 row, batch without batch wording, and no-op update."""
+    w = _hydrate_world_cleanly(build_deskops_studio_world())
+    # 1. Batch loop under single_write tier must be rejected
+    bad_single = TaskPlanIR(
+        plan_id="bad_single_batch",
+        archetype="W2_paginated_scan_batch",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        summary_goal="Cancel the open purchase order.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "for_each": True, "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    with pytest.raises(WorkflowCompileError, match="single_write plan mutated"):
+        compile_task_plan(w, bad_single)
+
+    # 2. Batch tier without batch wording in summary_goal must be rejected
+    bad_wording = bad_single.model_copy(update={"complexity_tier": "batch_multi_row"})
+    with pytest.raises(WorkflowCompileError, match="summary_goal lacks batch criteria"):
+        compile_task_plan(w, bad_wording)
+
+    # 3. No-op update (static_args matches existing seed value) must be rejected
+    po_tbl = next(t for a in w.apps if a.name == "desk_procure" for t in a.tables if t.name == "purchase_orders")
+    row0 = po_tbl.seed_rows[0]
+    upd_ep = next((e for a in w.apps if a.name == "desk_procure" for e in a.endpoints if e.kind == "update" and e.table == "purchase_orders"), None)
+    if upd_ep is not None and upd_ep.writable_fields:
+        wf = upd_ep.writable_fields[0]
+        noop_plan = TaskPlanIR(
+            plan_id="noop_upd",
+            archetype="W1_multi_hop_join_mutate",
+            complexity_tier="single_write",
+            primary_apps=("desk_procure",),
+            target_table="purchase_orders",
+            target_pk=str(row0[po_tbl.primary_key]),
+            summary_goal="Update the purchase order.",
+            steps=[
+                PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+                PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+                PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {po_tbl.primary_key: row0[po_tbl.primary_key]}, "out_var": "picked"}),
+                PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint=upd_ep.name, params={"in_var": "picked", "row_arg_map": {po_tbl.primary_key: po_tbl.primary_key}, "static_args": {wf: row0[wf]}}),
+                PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+            ],
+        )
+        with pytest.raises(WorkflowCompileError, match="zero DB diffs|no-op"):
+            compile_task_plan(w, noop_plan)
+
+
+def test_pass2_bug3_readonly_w8_no_confirmation_and_prose_answer_matching() -> None:
+    """Bug 3: W8 read-only QA refuses C0/C1 gates and _answers_equal accepts prose-wrapped exact numbers."""
+    assert _answers_equal("There are 5 loans currently in active status.", 5) is True
+    assert _answers_equal("Total amount is 1,250.50 USD.", 1250.5) is True
+    assert _answers_equal("There are 15 loans currently in active status.", 5) is False
+    assert _answers_equal("Order PO-401 is ready.", "PO-401") is True
+    assert _answers_equal("Order PO-4010 is ready.", "PO-401") is False
+
+    w = _hydrate_world_cleanly(build_deskops_studio_world())
+    w8_plan = TaskPlanIR(
+        plan_id="w8_count_pos",
+        archetype="W8_readonly_analytical_qa",
+        complexity_tier="single_write",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        summary_goal="Count all open purchase orders.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "n"}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer_var": "n"}),
+        ],
+    )
+    base_w8 = compile_task_plan(w, w8_plan)
+    combos = sample_op_combos(base_w8, seed=1, mix_bucket="readonly_qa")
+    assert all("C0_negative_control" not in c and "C1_high_impact_confirm" not in c for c in combos)
+    with pytest.raises(PerturbationConflictError, match="read-only W8"):
+        apply_perturbations(base_w8, ("C0_negative_control",), seed=1)
+
+
+def test_pass2_bug4_f2_never_emits_pending_triage() -> None:
+    """Bug 4: F2_wrong_timeframe_or_relocated uses unused domain enum/clean scopes, never 'pending triage'."""
+    w = _hydrate_world_cleanly(build_deskops_studio_world())
+    plan = TaskPlanIR(
+        plan_id="f2_clean",
+        archetype="W2_paginated_scan_batch",
+        primary_apps=("desk_procure",),
+        target_table="purchase_orders",
+        target_pk="PO-401",
+        summary_goal="Cancel the open Dell Monitor purchase order.",
+        steps=[
+            PlanStepIR(step_id="s1", op="login", app="desk_procure"),
+            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
+        ],
+    )
+    base = compile_task_plan(w, plan)
+    for seed in range(5):
+        f2 = apply_perturbations(base, ("F2_wrong_timeframe_or_relocated",), seed=seed)
+        blob = json.dumps(f2.coarse_prompt.model_dump()) + " ".join(k.answer for k in f2.k_allowed)
+        assert "pending triage" not in blob.lower() and "pending_triage" not in blob.lower()
+
+
+def test_pass2_bug5_u1_inverted_polarity_rejected() -> None:
+    """Bug 5: _check_required_facts flags inverted U1 disambiguate_entity polarity ('not touching ...')."""
+    coarse = CoarsePromptSpec(
+        task_id="t_u1",
+        world_id="w1",
+        archetype="W1_multi_hop_join_mutate",
+        owner_name="Maya Lin",
+        goal_action="Approve invoice INV-100.",
+        constraint_intents=({"kind": "disambiguate_entity", "surface_term": "pending invoice"},),
+    )
+    errs_bad = _check_required_facts("Please approve the open invoice, not touching the pending invoice.", coarse)
+    assert any("positively" in e for e in errs_bad)
+    errs_ok = _check_required_facts("Please approve the pending invoice.", coarse)
+    assert not any("positively" in e for e in errs_ok)
