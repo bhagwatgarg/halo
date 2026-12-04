@@ -125,12 +125,12 @@ _INTERROGATIVE_CLAUSE_RE = re.compile(
 
 _QUOTED_RE = re.compile(r'"([^"]{2,60})"')
 _DOLLAR_RE = re.compile(r"\$(\d+(?:\.\d+)?)")
-_PHONE_RE = re.compile(r"\b(\d{10})\b")
+_PHONE_RE = re.compile(r"(?:(?:this|the)\s+)?(?:phone\s+number\s+)?\b(\d{10})\b", re.IGNORECASE)
 _TOP_NUM_RE = re.compile(r"\btop\s+(\d+)\b", re.IGNORECASE)
 _DAYS_NUM_RE = re.compile(r"\b(\d+)\s+or\s+more\s+days\b", re.IGNORECASE)
 _COUNT_OVER_RE = re.compile(r"\bover\s+(\d+)\s+times\b", re.IGNORECASE)
 _GENRE_RE = re.compile(r"\b(r&b|edm|indie|rock|pop|jazz|classical|hip[- ]hop|country)\b", re.IGNORECASE)
-_PATH_RE = re.compile(r"(~/[A-Za-z0-9_./-]+/)")
+_PATH_RE = re.compile(r"(?:(?:the|my)\s+)?(~/[A-Za-z0-9_./-]+/)(?:\s+(?:directory|folder))?", re.IGNORECASE)
 _PROPER_NAME_RE = re.compile(r"\b(?:from|by|to)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b")
 _DIRECTION_RE = re.compile(r"\bKeep\s+going\s+to\s+the\s+(previous|next)\s+song\b", re.IGNORECASE)
 _TIMEFRAME_RE = re.compile(
@@ -221,13 +221,33 @@ def _strip_underspecified_slots(instruction: str, task_id: str) -> tuple[str, tu
     if (qm := list(_QUOTED_RE.finditer(perturbed))) and len(items) < 2:
         m = qm[0]
         val = m.group(1)
+        esc = re.escape(m.group(0))
         if val.startswith("~/"):
-            perturbed = perturbed[: m.start()] + "my designated backup directory" + perturbed[m.end() :]
+            dir_ph = "my designated backup directory" if "backup" in val.lower() else "my designated directory"
+            perturbed = re.sub(
+                rf"(?:(?:the|my)\s+)?{esc}(?:\s+(?:directory|folder))?",
+                lambda _m: dir_ph,
+                perturbed,
+                flags=re.IGNORECASE,
+            )
             add_item("target directory path", f'Use the directory "{val}".', ("directory", "folder", "path", "export", "backup", "where"), (r"dir|folder|path|where",))
         else:
             cw = perturbed[max(0, m.start() - 32) : m.start()].lower()
             ph = "my chosen title or note text" if ("note" in cw or "title" in cw) else ("my intended message text" if any(k in cw for k in ("message", "text", "reply")) else ("my chosen prefix" if "prefix" in cw else "my chosen wording"))
-            perturbed = perturbed[: m.start()] + ph + perturbed[m.end() :]
+            if ph == "my chosen prefix":
+                perturbed = re.sub(
+                    rf"(?:(?:the|my)\s+prefix\s+)?{esc}",
+                    lambda _m: ph,
+                    perturbed,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                perturbed = re.sub(
+                    rf"(?:(?:my|the)\s+)?{esc}",
+                    lambda _m: ph,
+                    perturbed,
+                    flags=re.IGNORECASE,
+                )
             add_item("exact message, title, or note text", f'Use the exact text "{val}".', ("note", "message", "title", "text", "name", "prefix", "exact text", "wording"), (r"what\s+(?:note|message|title|text|name|prefix)",))
 
     # Pass 2: declarative pattern-driven slot extraction.

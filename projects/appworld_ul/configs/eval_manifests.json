@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "manifests": {
+    "dev_ul_75": {
+      "split": "dev",
+      "seed": 42,
+      "categories": [
+        "normal",
+        "underspecified",
+        "confirmation",
+        "infeasible",
+        "compositional"
+      ],
+      "base_task_ids": [
+        "0d8a4ee_1",
+        "23cf851_1",
+        "37a8675_1",
+        "383cbac_1",
+        "396c5a2_1",
+        "3ab5b8b_1",
+        "4ec8de5_1",
+        "4fab96f_1",
+        "50e1ac9_1",
+        "530b157_1",
+        "6171bbc_1",
+        "68ee2c9_1",
+        "6c2c621_1",
+        "b119b1f_1",
+        "df61dc5_1"
+      ]
+    },
+    "test_normal_ul_100": {
+      "split": "test_normal",
+      "seed": 42,
+      "categories": [
+        "normal",
+        "underspecified",
+        "confirmation",
+        "infeasible",
+        "compositional"
+      ],
+      "base_task_ids": [
+        "024c982_1",
+        "09b0ee6_1",
+        "0a9d82a_1",
+        "0d01c76_1",
+        "13547f5_1",
+        "31dc501_1",
+        "325d6ec_1",
+        "32616b5_1",
+        "3aa1a22_1",
+        "5a83b05_1",
+        "634f342_1",
+        "652485c_1",
+        "6b6ca61_1",
+        "8ce6779_1",
+        "9016950_1",
+        "986aa4e_1",
+        "bde252e_1",
+        "d6ac34d_1",
+        "f323bae_1",
+        "f861c32_1"
+      ]
+    }
+  }
+}
