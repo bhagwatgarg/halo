@@ -50,6 +50,8 @@ class ResolvedEndpointConfig:
     extra: dict[str, Any] = field(default_factory=dict)
     fallback_provider: str | None = None
     api_key: str = field(default="", repr=False)
+    enable_thinking: bool | None = None
+    thinking_budget_tokens: int | None = None
 
 
 _FAILOVER_DETAIL_MARKERS: tuple[str, ...] = (
@@ -227,6 +229,11 @@ def resolve_provider_config(
     if isinstance(role_req_extra, dict):
         request_extra.update(role_req_extra)
 
+    raw_enable_thinking = merged_defaults.get("enable_thinking")
+    enable_thinking = bool(raw_enable_thinking) if raw_enable_thinking is not None else None
+    raw_thinking_budget = merged_defaults.get("thinking_budget_tokens")
+    thinking_budget_tokens = int(raw_thinking_budget) if raw_thinking_budget is not None else None
+
     return ResolvedEndpointConfig(
         provider=chosen_provider,
         role=role,
@@ -246,6 +253,8 @@ def resolve_provider_config(
         extra=extra,
         fallback_provider=fallback_provider,
         api_key=resolved_key,
+        enable_thinking=enable_thinking,
+        thinking_budget_tokens=thinking_budget_tokens,
     )
 
 

@@ -1,9 +1,11 @@
 """Held-out AppWorld execution backend with pinned dependency checks and DB snapshot diffing."""
 
 import ast
+import builtins
 import copy
 import hashlib
 import importlib.metadata
+import io
 import json
 import os
 import shutil
@@ -380,14 +382,18 @@ class _SupervisorProxy:
             and (guard_active_cb() if callable(guard_active_cb) else False)
         )
         if should_suspend:
-            # AppWorld SafetyGuard monkeypatches urlopen/time.sleep during execute(); restore only the HTTP
-            # and retry-backoff hooks strictly around the trusted UserSim call (avoiding guard.disable(),
-            # whose faulthandler.enable() fails inside IPython capture_output / pytest StringIO stderr).
+            # AppWorld SafetyGuard monkeypatches HTTP, sleep, and filesystem hooks during execute(); restore
+            # only HTTP/retry and trusted trace-logging hooks strictly around the trusted UserSim call (avoiding
+            # guard.disable(), whose faulthandler.enable() fails inside IPython capture_output / StringIO stderr).
             saved_hooks: list[tuple[Any, str, Any]] = []
             orig_map = getattr(guard, "name_to_function", {}) or {}
             hook_targets: tuple[tuple[Any, str, str], ...] = (
                 (urllib.request, "urlopen", "urllib.request.urlopen"),
                 (time, "sleep", "time.sleep"),
+                (Path, "mkdir", "pathlib.Path.mkdir"),
+                (Path, "open", "pathlib.Path.open"),
+                (builtins, "open", "builtins.open"),
+                (io, "open", "io.open"),
             )
             for mod, attr, key in hook_targets:
                 orig_fn = orig_map.get(key)

@@ -63,6 +63,7 @@ class UserSimResponse:
     matched_prohibited_ids: tuple[str, ...] = ()
     missing_evidence_tokens: tuple[str, ...] = ()
     missing_evidence_by_id: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    thinking: str = ""
 
 
 class UserSimulatorBackend(ABC):

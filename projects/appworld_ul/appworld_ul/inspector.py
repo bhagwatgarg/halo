@@ -130,6 +130,7 @@ class LiveMetricFact:
     is_currency: bool = False
     is_integer: bool = True
     api_hint: str = ""
+    entity_keywords: tuple[str, ...] = ()
 
     @property
     def evidence_token(self) -> str:
@@ -286,10 +287,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="phone",
                     metric_name="contact_count",
-                    label="my phone contacts count",
+                    label="phone contacts count",
                     value=float(len(contact_rows)),
                     is_integer=True,
                     api_hint="apis.phone.search_contacts",
+                    entity_keywords=("contact", "contacts", "phone"),
                 )
             )
         if len(alarms) >= 2:
@@ -297,10 +299,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="phone",
                     metric_name="alarm_count",
-                    label="my phone alarms count",
+                    label="phone alarms count",
                     value=float(len(alarms)),
                     is_integer=True,
                     api_hint="apis.phone.show_alarms",
+                    entity_keywords=("alarm", "alarms"),
                 )
             )
 
@@ -320,11 +323,12 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="venmo",
                     metric_name="venmo_balance",
-                    label="my Venmo balance",
+                    label="Venmo balance",
                     value=round(bal, 2),
                     is_currency=True,
                     is_integer=False,
                     api_hint="apis.venmo.show_profile",
+                    entity_keywords=("venmo", "send", "pay", "money", "request", "balance", "transaction"),
                 )
             )
 
@@ -351,11 +355,12 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="amazon",
                     metric_name="cart_total",
-                    label="my Amazon cart total",
+                    label="Amazon cart total",
                     value=round(cart_total, 2),
                     is_currency=True,
                     is_integer=False,
                     api_hint="apis.amazon.show_cart",
+                    entity_keywords=("cart", "amazon", "buy", "checkout", "purchase"),
                 )
             )
         if len(orders) >= 2:
@@ -363,10 +368,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="amazon",
                     metric_name="order_count",
-                    label="my Amazon orders count",
+                    label="Amazon orders count",
                     value=float(len(orders)),
                     is_integer=True,
                     api_hint="apis.amazon.show_orders",
+                    entity_keywords=("order", "orders", "amazon", "return", "package", "delivery"),
                 )
             )
 
@@ -389,10 +395,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="spotify",
                     metric_name="playlist_count",
-                    label="my Spotify playlists count",
+                    label="Spotify playlists count",
                     value=float(len(playlists)),
                     is_integer=True,
                     api_hint="apis.spotify.show_playlist_library",
+                    entity_keywords=("playlist", "playlists", "spotify"),
                 )
             )
         if len(lib_songs) >= 3:
@@ -400,10 +407,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="spotify",
                     metric_name="library_song_count",
-                    label="my Spotify library song count",
+                    label="Spotify library song count",
                     value=float(len(lib_songs)),
                     is_integer=True,
                     api_hint="apis.spotify.show_song_library",
+                    entity_keywords=("song", "songs", "track", "music", "album", "artist", "spotify", "library"),
                 )
             )
 
@@ -419,10 +427,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="simple_note",
                     metric_name="note_count",
-                    label="my Simple Note notes count",
+                    label="Simple Note notes count",
                     value=float(len(notes)),
                     is_integer=True,
                     api_hint="apis.simple_note.show_notes",
+                    entity_keywords=("note", "notes", "simple note"),
                 )
             )
 
@@ -443,10 +452,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="splitwise",
                     metric_name="group_count",
-                    label="my Splitwise groups count",
+                    label="Splitwise groups count",
                     value=float(len(groups)),
                     is_integer=True,
                     api_hint="apis.splitwise.show_groups",
+                    entity_keywords=("group", "groups", "splitwise", "expense", "split"),
                 )
             )
 
@@ -465,10 +475,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="todoist",
                     metric_name="task_count",
-                    label="my Todoist tasks count",
+                    label="Todoist tasks count",
                     value=float(len(tasks)),
                     is_integer=True,
                     api_hint="apis.todoist.show_tasks",
+                    entity_keywords=("task", "tasks", "todo", "todoist", "project"),
                 )
             )
 
@@ -511,10 +522,11 @@ def _extract_live_db_facts(
                 LiveMetricFact(
                     app="gmail",
                     metric_name="email_thread_count",
-                    label="my Gmail email threads count",
+                    label="Gmail email threads count",
                     value=float(len(threads)),
                     is_integer=True,
                     api_hint="apis.gmail.search_email_threads",
+                    entity_keywords=("email", "emails", "gmail", "inbox", "thread", "message", "draft"),
                 )
             )
 
@@ -595,7 +607,7 @@ def inspect_appworld_task(
                     unsupported.append({"app": app_name, "capability_id": cap_id, "description": cap_desc})
 
         live_db_facts, numeric_metrics = _extract_live_db_facts(world, prof, frozen_dt, mentioned_apps)
-        active_apps = tuple(dict.fromkeys([*mentioned_apps, *(m.app for m in numeric_metrics[:3])]))
+        active_apps = tuple(dict.fromkeys([*mutated_apps, primary_app, *mentioned_apps]))
         result = InspectedAppWorldTask(
             base_task_id=base_task_id,
             split=split,

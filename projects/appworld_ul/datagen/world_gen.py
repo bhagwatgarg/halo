@@ -188,6 +188,20 @@ _WORLD_SYSTEM_PROMPT = (
 )
 
 
+def build_world_system_prompt(target_num_apps: int) -> str:
+    """Return the WorldGen system prompt tuned for ``target_num_apps`` (compact 2-3 seed rows when >=4 apps)."""
+    if target_num_apps >= 4:
+        seed_desc = "2-3 distinct, complete, natural rows (expanded deterministically to 10-18 rows)"
+        min_seed_rule = "Every table has >= 2 seed_rows"
+    else:
+        seed_desc = "4-5 distinct, complete, natural rows"
+        min_seed_rule = "Every table has >= 3 seed_rows"
+    return (
+        _WORLD_SYSTEM_PROMPT
+        .replace("{target_num_apps}", str(target_num_apps))
+        .replace("seed_rows (4-5 distinct, complete, natural rows)", f"seed_rows ({seed_desc})")
+        .replace("Every table has >= 3 seed_rows", min_seed_rule)
+    )
 def get_domains(split: str = "train", path: Path | str = DEFAULT_DOMAINS_PATH) -> list[dict[str, Any]]:
     """Load non-AppWorld domain seeds for ``train`` or ``heldout`` splits."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -411,7 +425,20 @@ def expand_world_rows(
                                 continue
                         template[col.name] = ref_rows[(idx + rng.randint(0, len(ref_rows) - 1)) % len(ref_rows)][tc]
                 elif sm is not None and col.name == sm.status_column:
-                    pool = sm.initial_states if idx % 2 == 0 or not sm.terminal_states else sm.terminal_states
+                    init_set = set(sm.initial_states)
+                    term_set = set(sm.terminal_states)
+                    inter_states = [
+                        tr.from_state
+                        for tr in sm.transitions
+                        if tr.from_state != tr.to_state and tr.from_state not in init_set and tr.from_state not in term_set
+                    ]
+                    inter_states = list(dict.fromkeys(inter_states))
+                    if inter_states and idx % 4 == 1:
+                        pool = inter_states
+                    elif sm.terminal_states and idx % 4 == 3:
+                        pool = sm.terminal_states
+                    else:
+                        pool = sm.initial_states or list(sm.states)
                     template[col.name] = pool[idx % len(pool)]
                 elif col.col_type == "datetime":
                     low = col.name.lower()
@@ -595,7 +622,7 @@ def generate_world(
     feat = dict(features or {})
     n_native = max(1, min(5, int(target_num_apps if target_num_apps is not None else sample_native_app_count(seed))))
     n_distractors = max(0, min(6, int(distractor_count if distractor_count is not None else sample_distractor_count(seed))))
-    sys_prompt = _WORLD_SYSTEM_PROMPT.replace("{target_num_apps}", str(n_native))
+    sys_prompt = build_world_system_prompt(n_native)
 
     base_user_payload = {
         "world_id": f"{dom['domain_id']}_w{seed}",

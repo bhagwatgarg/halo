@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -21,8 +22,23 @@ from projects.appworld_ul.appworld_ul.perturbations import (  # noqa: E402
 )
 from projects.appworld_ul.appworld_ul.runtime import resolve_appworld_data_root  # noqa: E402
 from projects.appworld_ul.compiler.providers import CallBudgetTracker  # noqa: E402
+from projects.appworld_ul.datagen.authoring import check_prompt_quality_guards  # noqa: E402
 from projects.appworld_ul.llm.client import ChatClient  # noqa: E402
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
+
+_DOUBLE_POSSESSIVE_RE = re.compile(r"\bcurrent\s+my\b", re.IGNORECASE)
+_HARDCODED_CONTAINER_RE = re.compile(r"\b(?:legacy\s+favorites\s+2021|old\s+archive\s+2021)\b", re.IGNORECASE)
+_BOGUS_TAIL_UPDATE_RE = re.compile(
+    r"(?:^|[.?!;,]\s*)(?:and\s+|also\s+)?(?:please\s+)?(?:go\s+ahead\s+and\s+)?(?:update|set|modify|change)\s+"
+    r"(?:the|my)\s+(?:target\s+)?(?:criteria|filter|scope|timeframe|threshold|limit|choice|details|direction|item\s+count|skip\s+direction|transaction\s+direction|song\s+limit)"
+    r"(?:\s+for\s+me|\s+too)?(?:,\s*(?:thanks|thx|please))?[.!?]?$",
+    re.IGNORECASE,
+)
+_INVERTED_POLARITY_AUDIT_RE = re.compile(
+    r"\b(?:should|must|supposed\s+to)\s+still\s+be\s+(?:at\s+or\s+above|or\s+more|at\s+least)\b|"
+    r"\bstill\s+(?:at\s+or\s+above|or\s+more)\b",
+    re.IGNORECASE,
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -34,17 +50,52 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--provider", default="nebius", help="Call A authoring provider (or 'mock' for offline).")
     parser.add_argument("--model", default=None, help="Optional Call A model override.")
     parser.add_argument("--max-cost-usd", type=float, default=0.25, help="Hard USD budget cap.")
+    parser.add_argument("--secrets-dir", type=str, default=None, help="Colon/comma-separated secrets dir list.")
     parser.add_argument("--no-decision-gate", action="store_true", help="Disable OpenRouter Stage-1 DecisionGate.")
     parser.add_argument("--data-root", type=Path, default=None)
     return parser.parse_args(argv)
 
 
 def audit_overlay_jsonl(path: Path) -> dict[str, Any]:
-    """Run automated compliance and leak checks on a written overlay JSONL file."""
+    """Run automated compliance, prose quality, and leak checks on a written overlay JSONL file."""
     rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     forbidden_keys = {"original_instruction", "solution", "ground_truth", "bundle"}
     key_violations = [r["task_id"] for r in rows if any(k in r for k in forbidden_keys)]
     missing_canary = [r["task_id"] for r in rows if r.get("canary") != APPWORLD_CANARY]
+
+    double_possessive_violations: list[str] = []
+    hardcoded_container_violations: list[str] = []
+    telegraph_or_bogus_update_violations: list[str] = []
+    inverted_polarity_violations: list[str] = []
+    container_owners: dict[str, list[str]] = {}
+
+    for r in rows:
+        tid = str(r["task_id"])
+        prompt = str(r.get("perturbed_prompt") or "")
+        all_texts = [prompt]
+        for cr in r.get("confirmation_rules", ()):
+            all_texts.append(str(cr.get("policy_text") or ""))
+            all_texts.append(str(cr.get("answer") or ""))
+        for hk in r.get("hidden_knowledge", ()):
+            all_texts.append(str(hk.get("answer") or ""))
+            qt = str(hk.get("question_topic") or "").strip()
+            if qt.lower().startswith("nonexistent "):
+                container_owners.setdefault(qt.lower(), []).append(tid)
+        blob = "\n".join(all_texts)
+
+        if _DOUBLE_POSSESSIVE_RE.search(blob):
+            double_possessive_violations.append(tid)
+        if _HARDCODED_CONTAINER_RE.search(blob):
+            hardcoded_container_violations.append(tid)
+        if check_prompt_quality_guards(prompt) or _BOGUS_TAIL_UPDATE_RE.search(prompt):
+            telegraph_or_bogus_update_violations.append(tid)
+        if _INVERTED_POLARITY_AUDIT_RE.search(prompt):
+            inverted_polarity_violations.append(tid)
+
+    duplicate_container_violations = sorted(
+        {tid for tids in container_owners.values() if len(tids) > 1 for tid in tids}
+    )
+
     return {
         "num_rows": len(rows),
         "unique_base_tasks": len({r["base_task_id"] for r in rows}),
@@ -56,6 +107,11 @@ def audit_overlay_jsonl(path: Path) -> dict[str, Any]:
         "negative_controls": sum(1 for r in rows if "C0_negative_control" in r.get("perturbation_types", ())),
         "forbidden_key_violations": key_violations,
         "missing_canary_violations": missing_canary,
+        "double_possessive_violations": double_possessive_violations,
+        "hardcoded_container_violations": hardcoded_container_violations,
+        "duplicate_container_violations": duplicate_container_violations,
+        "telegraph_or_bogus_update_violations": telegraph_or_bogus_update_violations,
+        "inverted_polarity_violations": inverted_polarity_violations,
     }
 
 
@@ -71,6 +127,7 @@ def main(argv: list[str] | None = None) -> None:
             role="prose_gen",
             provider=args.provider,
             model=args.model,
+            secrets_dir=args.secrets_dir,
             budget=budget,
             stage_name="REAL_AW_CALL_A",
             require_api_key=True,
@@ -79,7 +136,7 @@ def main(argv: list[str] | None = None) -> None:
 
     decision_gate: DecisionGate | None = None
     if not args.no_decision_gate and llm_client is not None:
-        dg = DecisionGate(budget=budget, trace_path=trace_path)
+        dg = DecisionGate(secrets_dir=args.secrets_dir, budget=budget, trace_path=trace_path)
         if dg.available:
             decision_gate = dg
 

@@ -460,11 +460,26 @@ def execute_oracle_and_diff(
     return expected_diff, unchanged, allowed_tables, captured_answer, {k: v for k, v in captured_vars.items() if isinstance(v, list)}
 
 
+def _format_sm_transitions(world_ir: WorldIR, app_name: str, table_name: str = "") -> str:
+    app = next((a for a in world_ir.apps if a.name == app_name), None)
+    if app is None:
+        return ""
+    sms = [sm for sm in app.state_machines if not table_name or sm.table == table_name]
+    parts: list[str] = []
+    for sm in sms:
+        rules = ", ".join(f"{tr.action_name} ({tr.from_state} -> {tr.to_state})" for tr in sm.transitions)
+        parts.append(f"{app_name}.{sm.table}.{sm.status_column}: [{rules}]")
+    return "; ".join(parts)
+
+
 def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> dict[str, tuple[str, str]]:
     var_source: dict[str, tuple[str, str]] = {}
+    var_where: dict[str, dict[str, Any]] = {}
     referenced: set[str] = set()
     tmap = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
+    ep_map = {(a.name, e.name): e for a in world_ir.apps for e in a.endpoints}
     ep_tbl = {(a.name, e.name): e.table for a in world_ir.apps for e in a.endpoints if e.table}
+    sm_map = {(a.name, sm.table): sm for a in world_ir.apps for sm in a.state_machines}
     for s in plan.steps:
         p = s.params or {}
         referenced.update(p[k] for k in ("in_var", "join_var", "left_var", "right_var", "other_var") if isinstance(p.get(k), str) and p[k])
@@ -479,11 +494,19 @@ def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> dict[str, t
             var_source[ov] = ("supervisor", sup_ep)
         elif s.op == "scan_all" and s.app and tn:
             var_source[ov] = (s.app, tn)
+            if isinstance(p.get("filter"), dict):
+                var_where[ov] = dict(p["filter"])
         elif s.op in ("filter", "parse_prose") or (s.op == "aggregate" and bool(p.get("return_rows"))):
-            if src := var_source.get(str(p.get("in_var", ""))):
+            iv = str(p.get("in_var", ""))
+            if src := var_source.get(iv):
                 var_source[ov] = src
             elif s.app and tn:
                 var_source[ov] = (s.app, tn)
+            merged_w = dict(var_where.get(iv) or {})
+            if s.op == "filter" and isinstance(p.get("where"), dict):
+                merged_w.update(p["where"])
+            if merged_w:
+                var_where[ov] = merged_w
     for s in plan.steps:
         p = s.params or {}
         if s.op == "set_diff":
@@ -494,6 +517,24 @@ def _validate_plan_semantics(world_ir: WorldIR, plan: TaskPlanIR) -> dict[str, t
                 and not ({r.get(lk) for r in tl.seed_rows if r.get(lk) is not None} & {r.get(rk) for r in tr.seed_rows if r.get(rk) is not None})
             ):
                 raise WorkflowCompileError(f"set_diff {sl[1]}.{lk} vs {sr[1]}.{rk} shares zero values.")
+        if s.op == "mutate" and (ep_ir := ep_map.get((s.app, s.endpoint))) and ep_ir.kind == "state_transition" and (sm := sm_map.get((s.app, ep_ir.table))):
+            sa = p.get("static_args") or {}
+            act = str(ep_ir.action_name or sa.get("action_name") or sa.get("actionName") or "").strip()
+            sm_desc = _format_sm_transitions(world_ir, s.app, ep_ir.table)
+            if act:
+                trs = [tr for tr in sm.transitions if tr.action_name == act]
+                if not trs:
+                    raise WorkflowCompileError(f"Step {s.step_id!r} requests unknown state_transition action {act!r} on {s.app}.{ep_ir.table}. Valid schema transitions: {sm_desc}")
+                iv = str(p.get("in_var") or "")
+                filt_w = var_where.get(iv) or {}
+                if sm.status_column in filt_w:
+                    req_state = str(filt_w[sm.status_column])
+                    valid_from = sorted({tr.from_state for tr in trs})
+                    if req_state not in valid_from:
+                        raise WorkflowCompileError(
+                            f"Step {s.step_id!r} filters {sm.status_column}={req_state!r} before {act!r}, "
+                            f"which requires from_state in {valid_from}. Valid schema transitions: {sm_desc}"
+                        )
         if plan.archetype == "W4_cross_app_reconcile" and s.op == "aggregate" and p.get("mode") in ("sum", "count") and str(p.get("out_var") or s.step_id) not in referenced:
             raise WorkflowCompileError(f"W4 aggregate {s.step_id!r} is never consumed.")
     return var_source
@@ -543,7 +584,13 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
     try:
         expected_diff, unchanged, allowed_tables, captured_answer, var_rows = execute_oracle_and_diff(world_ir, oracle_code)
     except (CompiledApiError, KeyError, IndexError, ValueError, AttributeError, TypeError, re.error, StopIteration, ZeroDivisionError) as exc:
-        raise WorkflowCompileError(f"Oracle failed during TaskPlan verification: {exc}") from exc
+        sm_hints = [
+            _format_sm_transitions(world_ir, s.app, s.table)
+            for s in plan.steps
+            if s.op == "mutate" and s.app
+        ]
+        sm_suffix = f" Valid state transitions: {'; '.join(h for h in sm_hints if h)}" if any(sm_hints) and "TRANSITION" in str(exc).upper() else ""
+        raise WorkflowCompileError(f"Oracle failed during TaskPlan verification: {exc}{sm_suffix}") from exc
 
     mut_steps = [s for s in plan.steps if s.op == "mutate"]
     if plan.archetype != "W8_readonly_analytical_qa" and mut_steps and not expected_diff:

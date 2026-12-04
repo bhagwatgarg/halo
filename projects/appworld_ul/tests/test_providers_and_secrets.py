@@ -133,8 +133,11 @@ def test_providers_yaml_catalog_roles_overrides_and_keyless_eval() -> None:
         assert jl_cfg.api_key_env == "JARVISLABS_API_KEY"
         assert jl_cfg.secret_file == "jarvislabs.key"
 
-    assert resolve_provider_config("world_codegen", provider="nebius").max_tokens == 12288
-    assert resolve_provider_config("user_sim", provider="nebius").max_tokens == 512
+    assert resolve_provider_config("world_codegen", provider="nebius").max_tokens == 16384
+    user_sim_cfg = resolve_provider_config("user_sim", provider="nebius")
+    assert user_sim_cfg.max_tokens == 1024
+    assert user_sim_cfg.enable_thinking is True
+    assert user_sim_cfg.thinking_budget_tokens == 384
 
     # Keyless local_vllm evaluation profile requires zero API keys.
     policy_url, policy_model, sim_url, sim_model = _resolve_local_endpoints(

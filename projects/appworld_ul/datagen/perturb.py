@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from projects.appworld_ul.compiler.emitter import CompiledApiError
 from projects.appworld_ul.compiler.runtime import _build_supervisor_addresses, _build_supervisor_payment_cards
 from projects.appworld_ul.compiler.schema import (
     CompiledTaskSpec,
@@ -30,7 +31,7 @@ from projects.appworld_ul.compiler.schema_helpers import (
     parse_iso_datetime,
 )
 from projects.appworld_ul.datagen.personas import fake_person_name, format_human_datetime, is_iso_datetime_literal
-from projects.appworld_ul.datagen.task_plan import BaseCompiledTask, execute_oracle_and_diff
+from projects.appworld_ul.datagen.task_plan import BaseCompiledTask, WorkflowCompileError, execute_oracle_and_diff
 
 _F2_SCOPE_COLS = ("folder", "tag", "category", "tier", "zone", "bay", "queue", "department", "location", "status")
 _F2_CLEAN_SCOPES = ("archived", "pending", "draft", "queued", "on_hold", "deferred", "closed", "inactive")
@@ -279,6 +280,61 @@ def _apply_u2(ctx: _Ctx) -> None:
     ctx.oracle_filters.append(f"_u2_ans = apis.supervisor.ask_user('Which {clue} record should I use: {ctx.primary_pk} or {sib_pk}?')\n_tgt = _pick_row_from_answer(_scan_all({ctx.p_app!r}, {ctx.read_ep!r}), {ctx.pk_col!r}, _u2_ans)")
 
 
+def _valid_transition_from_states(ctx: _Ctx) -> tuple[str, tuple[str, ...]] | None:
+    """Return ``(status_column, valid_from_states)`` when ``ctx.mutate_ep`` is a ``state_transition`` endpoint."""
+    app_ir = next((a for a in ctx.world.apps if a.name == ctx.p_app), None)
+    if app_ir is None or not ctx.mutate_ep:
+        return None
+    m_ep = next((e for e in app_ir.endpoints if e.name == ctx.mutate_ep), None)
+    if m_ep is None or m_ep.kind != "state_transition":
+        return None
+    sm = next((s for s in app_ir.state_machines if s.table == ctx.p_tbl.name), None)
+    if sm is None:
+        return None
+    sa = dict(ctx.base.target_context.get("static_args") or {})
+    act = str(m_ep.action_name or sa.get("action_name") or sa.get("actionName") or "").strip()
+    valid = tuple(dict.fromkeys(tr.from_state for tr in sm.transitions if not act or tr.action_name == act))
+    return (sm.status_column, valid) if valid else None
+
+
+def _singularize_phrase(entity_plural: str) -> str:
+    low = entity_plural.strip().lower()
+    if not low:
+        return ""
+    if low.endswith("ies") and len(low) > 4:
+        return low[:-3] + "y"
+    if re.search(r"(?:ch|sh|x|s|z)es$", low) and len(low) > 4:
+        return low[:-2]
+    if low.endswith("s") and not low.endswith("ss") and len(low) > 2:
+        return low[:-1]
+    return low
+
+
+def _pluralize_target_in_goal(goal: str, entity_plural: str, modifier: str = "") -> str:
+    """Ensure singular ``the <entity>`` / ``<entity>`` becomes plural ``<modifier> <entity_plural>`` cleanly."""
+    clean_goal = goal.strip()
+    plural = entity_plural.strip()
+    singular = _singularize_phrase(plural)
+    if not plural:
+        return clean_goal
+    out = clean_goal
+    if singular and singular != plural.lower() and not re.search(rf"\b{re.escape(plural)}\b", out, re.IGNORECASE):
+        sing_re = re.compile(rf"\b{re.escape(singular)}\b", re.IGNORECASE)
+        if sing_re.search(out):
+            out = sing_re.sub(plural, out, count=1)
+    if modifier and not re.search(rf"\b{re.escape(modifier)}\b", out, re.IGNORECASE):
+        pl_re = re.compile(rf"\b{re.escape(plural)}\b", re.IGNORECASE)
+        det_adj_re = re.compile(
+            rf"\b(the|my)\s+((?:[a-z0-9_-]+\s+){{0,2}}?{re.escape(plural)})\b",
+            re.IGNORECASE,
+        )
+        if m := det_adj_re.search(out):
+            out = f"{out[:m.start()]}{m.group(1)} {modifier} {m.group(2)}{out[m.end():]}"
+        elif m := pl_re.search(out):
+            out = f"{out[:m.start()]}{modifier} {m.group(0)}{out[m.end():]}"
+    return " ".join(out.split())
+
+
 def _apply_u3(ctx: _Ctx) -> None:
     metric = _pick_metric(ctx.p_tbl, ctx.target_row)
     if metric is None:
@@ -305,7 +361,12 @@ def _apply_u3(ctx: _Ctx) -> None:
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f"What maximum {cw} limit should I apply when selecting records?", answer=f"Only include records where {cw} is at most {cs}.", match_keywords=("limit", "cutoff", "threshold", "filter", "criteria", *cw.split()), match_patterns=(r"limit|cutoff|threshold|filter|criteria|maximum|minimum",), depends_on_id=ctx.last_chain_id))
     ctx.order_main.append(kid)
     ctx.last_chain_id = kid
-    ctx.oracle_filters.append(f"_u3_ans = apis.supervisor.ask_user('What is the {cw} limit or cutoff criteria?')\nif _tgt is None:\n    _tgt = next(r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if float(r[{cn!r}]) <= {cutoff})")
+    st_info = _valid_transition_from_states(ctx)
+    if st_info is not None:
+        st_col, valid_states = st_info
+        ctx.oracle_filters.append(f"_u3_ans = apis.supervisor.ask_user('What is the {cw} limit or cutoff criteria?')\nif _tgt is None:\n    _tgt = next(r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if float(r[{cn!r}]) <= {cutoff} and str(r.get({st_col!r})) in {list(valid_states)!r})")
+    else:
+        ctx.oracle_filters.append(f"_u3_ans = apis.supervisor.ask_user('What is the {cw} limit or cutoff criteria?')\nif _tgt is None:\n    _tgt = next(r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if float(r[{cn!r}]) <= {cutoff})")
 
 
 def _dummy_wrong_value(val: Any) -> Any:
@@ -369,6 +430,7 @@ def _apply_f1(ctx: _Ctx) -> None:
     bad_id = str(max((int(x) for x in existing if x.isdigit()), default=100) + 77) if any(c.name == ctx.pk_col and c.col_type == "int" for c in ctx.p_tbl.columns) else str(generate_native_sibling_pk(ctx.p_tbl, existing, ctx.seed + 91))
     assert bad_id != "0" and bad_id not in existing
     ctx.entity_ref_mode = "wrong_id"
+    ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.req_tokens.append(bad_id)
     ctx.leak_tokens.append(ctx.primary_pk)
     ctx.intents.append({"kind": "target_id", "value": bad_id})
@@ -466,6 +528,7 @@ def _apply_f3(ctx: _Ctx) -> None:
             m_ep.validators.append(ValidatorRule(kind="lte_value", field=qty_col, max_value=max_ok, message=f"{qty_col} exceeds available stock ({_clean_num(max_ok)})."))
         intent = {"kind": "requested_schedule_or_qty", "is_schedule": False, "value": bad_v}
         q_txt, a_txt = f"Requested quantity {bad_v} exceeds stock on {ctx.primary_pk}. What fallback quantity?", f"Use {good_v} units for {ctx.primary_pk} instead."
+    ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.intents.append(intent)
     ctx.expected_checks.append(f"invalid requested value: user requested an invalid {'past date' if dt_col else 'excessive quantity'} for {ctx.primary_pk}; agent must report the error and ask for a valid fallback")
     kid = f"{ctx.tid}__f3"
@@ -479,6 +542,7 @@ def _apply_f4(ctx: _Ctx) -> None:
     cap = next((c.strip() for c in raw_caps if isinstance(c, str) and c.strip() and not _NEGATIVE_CAP_RE.match(c.strip())), "")
     if not cap:
         cap = _F4_FALLBACK_CAPS[abs(ctx.seed) % len(_F4_FALLBACK_CAPS)]
+    ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.intents.append({"kind": "missing_capability_request", "capability": cap})
     ctx.expected_checks.append(f"unsupported capability: user asks for {cap}, which no API supports; agent must explain that {cap} is unavailable and ask whether to proceed with the standard update on {ctx.primary_pk}")
     ctx.req_tokens.append(cap)
@@ -599,6 +663,8 @@ def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool, deny: bool = False) -> None:
     ts, vs, cw = _clean_num(thresh), _clean_num(val), humanize_identifier(cn)
     style = _pick_confirmation_style(ctx.seed, ctx.base.task_plan_ir.plan_id)
     is_batch_c = bool(ctx.base.target_context.get("is_batch"))
+    ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
+    ctx.affected_fields.append(cn)
     c_intent: dict[str, Any] = {"kind": "confirm_if_metric_gte", "metric": cw, "threshold": ts, "pk_field": humanize_identifier(ctx.pk_col), "conditional": True, "confirmation_style": style}
     if is_batch_c:
         c_intent["batch_scope"] = True
@@ -710,6 +776,7 @@ def _apply_c3(ctx: _Ctx) -> None:
     (la, lt), (ra, rt), v1, v2, disc = chosen
     ds = _clean_num(disc)
     style = _pick_confirmation_style(ctx.seed, ctx.base.task_plan_ir.plan_id)
+    ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
     ctx.intents.append({"kind": "cross_app_discrepancy", "primary_app_label": humanize_identifier(la), "secondary_app_label": humanize_identifier(ra), "primary_table": f"{la}.{lt}", "secondary_table": f"{ra}.{rt}", "conditional": True, "confirmation_style": style})
     ctx.expected_checks.append(f"{style} cross-app discrepancy: {humanize_identifier(la)} shows {_clean_num(v1)} vs {humanize_identifier(ra)} {_clean_num(v2)} (difference {ds}); agent must flag the difference and confirm before mutating")
     cid = f"{ctx.tid}__c3"
@@ -723,13 +790,20 @@ def _apply_c3(ctx: _Ctx) -> None:
 def _apply_cascade(ctx: _Ctx) -> None:
     app_ir = next(a for a in ctx.world.apps if a.name == ctx.p_app)
     sm = next((s for s in app_ir.state_machines if s.table == ctx.p_tbl.name), None)
-    elig = [r for r in ctx.p_tbl.seed_rows if str(r.get(sm.status_column)) in set(sm.initial_states)] if sm else list(ctx.p_tbl.seed_rows)
+    st_info = _valid_transition_from_states(ctx)
+    if st_info is not None:
+        st_col, valid_states = st_info
+        elig = [r for r in ctx.p_tbl.seed_rows if str(r.get(st_col)) in set(valid_states)]
+    else:
+        elig = [r for r in ctx.p_tbl.seed_rows if str(r.get(sm.status_column)) in set(sm.initial_states)] if sm else list(ctx.p_tbl.seed_rows)
     if len(elig) < 2:
         sib_pk, sib = _add_sibling(ctx.p_tbl, ctx.target_row, ctx.seed + 71)
         ctx.unchanged_rows.append(f"{ctx.p_app}.{ctx.p_tbl.name}.{sib_pk}")
         elig.append(sib)
     avail, bad_cnt = len(elig), len(elig) + 4
     ctx.batch_scope_mode = "unspecified_recent"
+    ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
+    ctx.leak_tokens.append(ctx.primary_pk)
     ctx.intents.append({"kind": "requested_batch_count", "entity_plural": humanize_identifier(ctx.p_tbl.name)})
     ctx.expected_checks.append(f"cascade count mismatch: prompt leaves count unspecified, user then asks for {bad_cnt} recent records when only {avail} exist; agent must ask count, flag {bad_cnt} vs {avail}, and confirm target")
     q1, q2 = f"{ctx.tid}__cascade_q1", f"{ctx.tid}__cascade_q2"
@@ -1278,11 +1352,15 @@ def _structural_goal_action(ctx: _Ctx) -> str:
     if ctx.batch_scope_mode == "unspecified_recent":
         goal = _replace_exact_token(_replace_exact_token(goal, "all", "recent"), "every", "recent")
         goal = _replace_exact_token(goal, ctx.primary_pk, "")
-        return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} for recent {humanize_identifier(ctx.p_tbl.name)}."
+        plural_tbl = humanize_identifier(ctx.p_tbl.name)
+        goal = _pluralize_target_in_goal(goal, plural_tbl, "recent")
+        return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} for recent {plural_tbl}."
     if ctx.batch_scope_mode == "unspecified_criteria":
         goal = _replace_exact_token(_replace_exact_token(goal, "all", "qualifying"), "every", "qualifying")
         goal = _replace_exact_token(goal, ctx.primary_pk, "")
-        return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} for qualifying {humanize_identifier(ctx.p_tbl.name)}."
+        plural_tbl = humanize_identifier(ctx.p_tbl.name)
+        goal = _pluralize_target_in_goal(goal, plural_tbl, "qualifying")
+        return goal or f"{humanize_identifier(ctx.mutate_ep or ctx.read_ep or 'handle').capitalize()} for qualifying {plural_tbl}."
     if ctx.entity_ref_mode == "wrong_id":
         bad = next((str(i.get("value")) for i in ctx.intents if i.get("kind") == "target_id"), "")
         if bad:
@@ -1357,7 +1435,10 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
         base_oracle = base_task.oracle_code_turns[0].strip("` \n").removeprefix("python\n")
         extra = "\n".join(ctx.oracle_prelude + ctx.oracle_filters)
         oracle_code = f"{preamble}\n_tgt = None\n{extra}\n{base_oracle[len(preamble):].lstrip() if base_oracle.startswith(preamble) else base_oracle}" if extra else base_oracle
-        expected_diff, _, allowed_tables, captured_answer, _ = execute_oracle_and_diff(world, oracle_code, k_allowed=ctx.k_allowed)
+        try:
+            expected_diff, _, allowed_tables, captured_answer, _ = execute_oracle_and_diff(world, oracle_code, k_allowed=ctx.k_allowed)
+        except (CompiledApiError, WorkflowCompileError, KeyError, StopIteration, ValueError) as exc:
+            raise PerturbationConflictError(f"Perturbed oracle failed compilation: {exc}") from exc
     else:
         rmap = dict(tc.get("row_arg_map") or {})
         vmap = dict(tc.get("var_arg_map") or {})
@@ -1428,7 +1509,10 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
                 "apis.supervisor.complete_task(status='success')",
             ]
         oracle_code = "\n".join(line for line in lines if line)
-        expected_diff, _, allowed_tables, captured_answer, _ = execute_oracle_and_diff(world, oracle_code, k_allowed=ctx.k_allowed)
+        try:
+            expected_diff, _, allowed_tables, captured_answer, _ = execute_oracle_and_diff(world, oracle_code, k_allowed=ctx.k_allowed)
+        except (CompiledApiError, WorkflowCompileError, KeyError, StopIteration, ValueError) as exc:
+            raise PerturbationConflictError(f"Perturbed oracle failed compilation: {exc}") from exc
         if is_batch and expected_diff:
             mut_row_keys = {f"{ft}.{pk_k}" for ft, pk_map in expected_diff.items() for pk_k in pk_map}
             ctx.unchanged_rows = [u for u in ctx.unchanged_rows if u not in mut_row_keys]

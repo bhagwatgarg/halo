@@ -38,6 +38,7 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
 )
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.eval.evaluator import evaluate_suite  # noqa: E402
+from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend  # noqa: E402
 from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     OpenAICompatiblePolicyBackend,
@@ -148,6 +149,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--user-sim-model",
         default=None,
         help="Served user simulator model name override.",
+    )
+    parser.add_argument(
+        "--user-sim-enable-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly override user simulator thinking mode (defaults to configs/providers.yaml role_defaults.user_sim).",
+    )
+    parser.add_argument(
+        "--decision-gate-turns",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run Stage-2 DecisionGate across follow-up user simulator turns when configured (default: enabled).",
     )
     parser.add_argument(
         "--provider-config",
@@ -385,6 +398,9 @@ def _build_user_backend(
     args: argparse.Namespace,
     user_cfg: ResolvedEndpointConfig | None,
     budget: CallBudgetTracker | None,
+    *,
+    decision_gate: DecisionGate | None = None,
+    trace_path: Path | None = None,
 ) -> UserSimulatorBackend:
     if user_cfg is not None:
         return OpenAICompatibleUserBackend(
@@ -396,6 +412,9 @@ def _build_user_backend(
             secrets_dir=args.secrets_dir,
             budget=budget,
             require_api_key=not user_cfg.keyless,
+            decision_gate=decision_gate,
+            trace_path=trace_path,
+            enable_thinking=getattr(args, "user_sim_enable_thinking", None),
         )
     return DeterministicMockUserBackend()
 
@@ -531,7 +550,18 @@ def main(argv: list[str] | None = None) -> None:
     if user_cfg is not None and user_cfg.keyless:
         _preflight_openai_endpoint(args.user_sim_base_url or user_cfg.base_url, "User simulator")
 
-    user_backend = _build_user_backend(args, user_cfg, budget)
+    decision_gate: DecisionGate | None = None
+    if user_cfg is not None and args.decision_gate_turns:
+        dg = DecisionGate(
+            config_path=args.provider_config,
+            secrets_dir=args.secrets_dir,
+            budget=budget,
+            trace_path=args.output_dir / "decision_traces.jsonl",
+        )
+        if dg.available:
+            decision_gate = dg
+    user_trace_path = (args.output_dir / "usersim_traces.jsonl") if user_cfg is not None else None
+    user_backend = _build_user_backend(args, user_cfg, budget, decision_gate=decision_gate, trace_path=user_trace_path)
     items: list[tuple[PerturbedTaskSpec, Callable[[], CodeWorldBackend]]] = []
     policy_factory: Callable[[PerturbedTaskSpec], PolicyBackend]
 
@@ -581,8 +611,15 @@ def main(argv: list[str] | None = None) -> None:
         max_turns=args.max_turns,
         output_dir=args.output_dir,
     )
-    if budget is not None:
-        report["budget"] = budget.summary()
+    if budget is not None or hasattr(user_backend, "stage2_checked"):
+        if budget is not None:
+            report["budget"] = budget.summary()
+        if hasattr(user_backend, "stage2_checked"):
+            report["usersim_stage2_gate"] = {
+                "enabled": decision_gate is not None and decision_gate.available,
+                "checked": int(getattr(user_backend, "stage2_checked", 0)),
+                "retries": int(getattr(user_backend, "stage2_retries", 0)),
+            }
         report_path = args.output_dir / "eval_report.json"
         if report_path.is_file():
             report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")

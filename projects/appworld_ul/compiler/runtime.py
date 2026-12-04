@@ -857,6 +857,7 @@ class WorldRuntime(CodeWorldBackend):
 
         resolved_k: dict[str, int] = {}
         seen_k, block_k = [], []
+        gated_ep_tokens: list[str] = []
         has_following_mut, prev_cp = False, None
         for tok in req_order:
             win = _window(tok)
@@ -877,11 +878,31 @@ class WorldRuntime(CodeWorldBackend):
                     return False
                 if "." in tok and tok != "supervisor.complete_task" and seen_k:
                     has_following_mut = True
+                    gated_ep_tokens.append(tok)
                 prev_cp = earliest
                 block_k.clear()
 
         if has_following_mut and seen_k:
-            protected = set(self._spec.verifier.expected_db_diff) | set(self._spec.verifier.allowed_mutated_tables) | set(self._spec.perturbation.affected_tables)
+            gated_tables: set[str] = set(self._spec.perturbation.affected_tables)
+            app_by_name = {a.name: a for a in self._spec.world_ir.apps}
+            for tok in gated_ep_tokens:
+                an, en = tok.split(".", 1)
+                app_ir = app_by_name.get(an)
+                ep_ir = next((e for e in app_ir.endpoints if e.name == en), None) if app_ir else None
+                if ep_ir is None:
+                    continue
+                if ep_ir.table:
+                    gated_tables.add(f"{an}.{ep_ir.table}")
+                if ep_ir.membership_spec and ep_ir.membership_spec.table:
+                    gated_tables.add(f"{an}.{ep_ir.membership_spec.table}")
+                if ep_ir.blob_spec and ep_ir.blob_spec.table:
+                    gated_tables.add(f"{an}.{ep_ir.blob_spec.table}")
+                if ep_ir.batch_spec:
+                    if ep_ir.batch_spec.collection_table:
+                        gated_tables.add(f"{an}.{ep_ir.batch_spec.collection_table}")
+                    if ep_ir.batch_spec.parent_table:
+                        gated_tables.add(f"{an}.{ep_ir.batch_spec.parent_table}")
+            protected = gated_tables or (set(self._spec.verifier.expected_db_diff) | set(self._spec.verifier.allowed_mutated_tables))
             max_k = max(seen_k)
             if any(ev.ok and ev.mutated_tables and ev.seq <= max_k and any(t in protected for t in ev.mutated_tables) for ev in self.call_events):
                 return False

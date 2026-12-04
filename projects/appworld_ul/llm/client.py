@@ -84,6 +84,30 @@ class ChatResult:
         return self.prompt_tokens + self.completion_tokens
 
 
+def _apply_thinking_extra(
+    req_extra: dict[str, Any],
+    *,
+    explicit_thinking: bool | None,
+    role_thinking: bool | None,
+    explicit_local: bool,
+) -> dict[str, Any]:
+    out = dict(req_extra)
+    if explicit_thinking is not None:
+        ctk = dict(out.get("chat_template_kwargs") or {}) if isinstance(out.get("chat_template_kwargs"), dict) else {}
+        ctk["enable_thinking"] = bool(explicit_thinking)
+        out["chat_template_kwargs"] = ctk
+        if explicit_thinking is True and isinstance(out.get("reasoning"), dict) and out["reasoning"].get("effort") == "none":
+            out.pop("reasoning", None)
+    elif role_thinking is not None and not explicit_local:
+        if isinstance(out.get("chat_template_kwargs"), dict):
+            ctk = dict(out["chat_template_kwargs"])
+            ctk["enable_thinking"] = bool(role_thinking)
+            out["chat_template_kwargs"] = ctk
+        if role_thinking is True and isinstance(out.get("reasoning"), dict) and out["reasoning"].get("effort") == "none":
+            out.pop("reasoning", None)
+    return out
+
+
 class ChatClient:
     """Thread-safe OpenAI-compatible client resolving provider settings from ``configs/providers.yaml``."""
 
@@ -123,12 +147,15 @@ class ChatClient:
         self.max_tokens = r.max_tokens if max_tokens is None else int(max_tokens)
         self.timeout_s = r.timeout_s if timeout_s is None else float(timeout_s)
         self.max_retries = r.max_retries if max_retries is None else int(max_retries)
-        req_extra = {} if explicit_local else dict(r.request_extra)
-        self.enable_thinking = enable_thinking
-        if enable_thinking is not None:
-            ctk = dict(req_extra.get("chat_template_kwargs") or {}) if isinstance(req_extra.get("chat_template_kwargs"), dict) else {}
-            ctk["enable_thinking"] = bool(enable_thinking)
-            req_extra["chat_template_kwargs"] = ctk
+        self.thinking_budget_tokens = r.thinking_budget_tokens
+        self._explicit_enable_thinking = enable_thinking
+        self.enable_thinking = enable_thinking if enable_thinking is not None else r.enable_thinking
+        req_extra = _apply_thinking_extra(
+            {} if explicit_local else r.request_extra,
+            explicit_thinking=enable_thinking,
+            role_thinking=r.enable_thinking,
+            explicit_local=explicit_local,
+        )
         self.pricing, self.request_extra = r.pricing, req_extra
         self.budget, self.stage_name = budget, stage_name or role
         self._keyless = r.keyless or (base_url is not None and api_key is None)
@@ -149,11 +176,12 @@ class ChatClient:
             old_p, old_k = self.provider, self.api_key
             self.provider, self.base_url, self.model, self.api_key_env = fb.provider, fb.base_url.rstrip("/"), fb.model, fb.api_key_env
             self.api_key = fb.api_key or ("EMPTY" if fb.keyless else "")
-            fb_req_extra = dict(fb.request_extra)
-            if self.enable_thinking is not None:
-                ctk = dict(fb_req_extra.get("chat_template_kwargs") or {}) if isinstance(fb_req_extra.get("chat_template_kwargs"), dict) else {}
-                ctk["enable_thinking"] = bool(self.enable_thinking)
-                fb_req_extra["chat_template_kwargs"] = ctk
+            fb_req_extra = _apply_thinking_extra(
+                fb.request_extra,
+                explicit_thinking=self._explicit_enable_thinking,
+                role_thinking=fb.enable_thinking,
+                explicit_local=False,
+            )
             self.pricing, self.request_extra, self._keyless, self._fallback_used = fb.pricing, fb_req_extra, fb.keyless, True
             self.failover_events.append({"from_provider": old_p, "to_provider": self.provider, "to_model": self.model, "reason": redact_secrets(reason[:300], [old_k, self.api_key])})
             return True

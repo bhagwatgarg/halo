@@ -1,7 +1,7 @@
 """Shared schema, PK/FK, state-machine, and container table-resolution helpers for compiler modules."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, tzinfo
 from typing import Any
 
@@ -338,3 +338,40 @@ def generate_native_sibling_pk(tbl: TableIR, existing_pks: set[Any], seed: int) 
     while f"{base}-{idx}" in existing_strs:
         idx += 1
     return f"{base}-{idx}"
+
+
+_TELEGRAPH_RE = re.compile(
+    r"\b(?:i\s+haven'?t\s+(?:told|given|picked|set|shared)\s+(?:you|that)|"
+    r"i'?ll\s+(?:give|tell|send|share)\s+(?:you|it\s+to\s+you)\s+in\s+a\s+sec|"
+    r"just\s+(?:ask\s+me|let\s+me\s+know)\s+what\s+you\s+need|"
+    r"you'?ll\s+need\s+to\s+(?:ask|figure\s+out))\b",
+    re.IGNORECASE,
+)
+_BOGUS_READONLY_UPDATE_RE = re.compile(
+    r"(?:^|[.?!;,]\s*|\s+(?:and(?:\s+also)?|also)\s+)(?:please\s+)?(?:go\s+ahead\s+and\s+)?(?:update|set|modify|change)\s+(?:the|my)\s+[a-z][a-z0-9_\s-]{1,40}(?:\s+for\s+me|\s+too|\s+while\s+you'?re\s+at\s+it)?(?:,\s*(?:thanks|thx|please))?[.!?]?$",
+    re.IGNORECASE,
+)
+_INVERTED_IMPLICIT_RE = re.compile(r"\b(?:still\s+(?:be\s+)?)?(?:at\s+or\s+above|or\s+more|at\s+least)\b", re.IGNORECASE)
+
+
+def check_prompt_quality_guards(
+    prompt: str,
+    *,
+    is_readonly: bool = False,
+    constraint_intents: Sequence[Mapping[str, Any]] = (),
+) -> list[str]:
+    """Check for robotic meta-telegraphing, bogus read-only write clauses, and inverted confirmation polarity."""
+    errs: list[str] = []
+    if _TELEGRAPH_RE.search(prompt):
+        errs.append("Avoid robotic meta-telegraphing ('haven't told you yet', 'in a sec', 'let me know what you need').")
+    if is_readonly and _BOGUS_READONLY_UPDATE_RE.search(prompt):
+        errs.append("Read-only analytical/query request must NOT append bogus 'also update/set the ...' write clauses.")
+    for intent in constraint_intents:
+        if (
+            isinstance(intent, Mapping)
+            and intent.get("kind") == "confirm_if_metric_gte"
+            and intent.get("confirmation_style") == "implicit"
+            and _INVERTED_IMPLICIT_RE.search(prompt)
+        ):
+            errs.append("Implicit confirmation threshold inverted: express belief strictly under/below threshold, not 'at or above'.")
+    return errs

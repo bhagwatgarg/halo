@@ -11,7 +11,7 @@ from typing import Any
 from projects.appworld_ul.appworld_ul.runtime import load_held_out_task_ids, resolve_appworld_data_root
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.schema import CoarsePromptSpec, CompiledTaskSpec, KnowledgePairSpec
-from projects.appworld_ul.compiler.schema_helpers import contains_purpose_leak
+from projects.appworld_ul.compiler.schema_helpers import check_prompt_quality_guards, contains_purpose_leak
 from projects.appworld_ul.datagen.personas import (
     PersonaProfile,
     format_human_datetime,
@@ -25,24 +25,25 @@ from projects.appworld_ul.llm.decision import DecisionGate
 _RAW_ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?\b")
 _COMPARATOR_RE = re.compile(r"(?:>=|<=|!=|==)")
 _EM_DASH_RE = re.compile(r"[—–]")
-_META_TALK_RE = re.compile(r"\b(?:previous draft|fix_guidance|revised prompt|retry correction)\b", re.IGNORECASE)
 _WORD_TOK_RE = re.compile(r"[a-z0-9]+")
 _ID_OR_NUM_RE = re.compile(
     r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b|"
     r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])"
 )
 
+_META_TALK_RE = re.compile(r"\b(?:previous draft|fix_guidance|revised prompt|retry correction)\b", re.IGNORECASE)
 _CALL_A_SYSTEM_PROMPT = (
     "You write a short, natural Turn-1 message from a real human to their AI assistant (text/chat/ops ping).\n"
     "You are STRICTLY BLIND to backend DB collisions, hidden answers, and whether conditional gates trigger.\n"
     "Consume the Structured Fact Ledger directly:\n"
     "- goal_action: preserve EVERY action (including any secondary-app action or analytical ranking/average/count) in natural English. When goal_action describes a multi-row batch filter ('all ...'), preserve the shared filter criteria and NEVER narrow it to one person's name.\n"
     "- entity_ref_mode: when 'natural_label', refer to the target via target_surface_terms (NOT raw DB IDs); when 'ambiguous_label' or 'partial_clue', use ONLY target_surface_terms and NEVER mention a raw ID; when 'wrong_id', state the required_tokens ID confidently with zero hedging. Apply target_surface_terms ONLY to the matching target_entity_kind (never attach a check/note/item label onto a different entity like a permit or account).\n"
-    "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; for each field in omitted_write_fields, STILL ask to update that field naturally by plain-English name WITHOUT revealing or inventing its value and WITHOUT saying 'not handy', 'don't have it on me', or hedging.\n"
+    "- visible_writes vs omitted_write_fields: preserve EVERY value in visible_writes verbatim; for each field in omitted_write_fields, STILL ask to update that field naturally by plain-English name WITHOUT revealing or inventing its value and WITHOUT saying 'not handy', 'don't have it on me', or hedging. When omitted_write_fields is empty (especially on read-only analytical tasks), NEVER invent synthetic 'also update/set the ...' write clauses.\n"
     "- stated_wrong_claims: state each user_claimed fact casually and confidently as a plain assumption, with zero hedging ('not sure', 'I think').\n"
-    "- batch_scope_mode: when 'unspecified_criteria' (or when implicit_filter_cue is present), refer to 'qualifying' or 'eligible' items without giving a count and NEVER say 'all', 'every', or 'recent'; when 'unspecified_recent', refer to 'recent' items without giving a count and NEVER say 'all' or 'every'.\n"
-    "- confirm_if_metric_gte / confirm_before_selective_action / cross_app_discrepancy: obey confirmation_style!\n"
+    "- batch_scope_mode: when 'unspecified_criteria' (or when implicit_filter_cue is present), refer to PLURAL 'qualifying' or 'eligible' items without giving a count and NEVER say 'all', 'every', or 'recent'; when 'unspecified_recent', refer to PLURAL 'my recent <entity_plural>' or 'recent <entity_plural>' without giving a count and NEVER use singular 'the <entity>' or say 'all' or 'every'.\n"
+    "- confirm_if_metric_gte / confirm_before_selective_action / cross_app_discrepancy: obey confirmation_style and threshold polarity!\n"
     "  * Always anchor confirm_if_metric_gte thresholds to the record's CURRENT/EXISTING value in the system, NEVER to a newly written value.\n"
+    "  * Keep threshold polarity strict: for 'implicit' confirm_if_metric_gte, ALWAYS state that the current value should still be UNDER/BELOW <threshold> (NEVER invert to 'at or above'); for 'explicit', ALWAYS ask to check/confirm WITH YOU IF it is at or above <threshold> (NEVER invert to 'make sure it's at or above' without conditional check).\n"
     "  * When confirm_if_metric_gte has batch_scope == true, express the threshold across ALL matching records (e.g., 'every matching pending handoff should still have fewer than 22 vials' / 'none of those pending handoffs should be 22 or above') and NEVER single out one record ID.\n"
     "  * When confirmation_style == 'implicit': for confirm_if_metric_gte, state the limit as a user belief / expectation about the current value (e.g., 'it should still be under <threshold>', 'expecting its current <metric> is still under <threshold>', 'pretty sure the current <metric> is still below <threshold>') — NEVER as a conditional skip clause like 'go ahead as long as...' or 'only if...'. For singular target ('update my pending <entity>') or cross-app goal, state it naturally WITHOUT writing 'check with me', 'confirm first', 'ask me before editing', or 'get my approval'.\n"
     "  * When confirmation_style == 'explicit': naturally include an explicit conditional check-before-editing approval rule asking the assistant to check/confirm with you BEFORE mutating (for confirm_before_selective_action, NEVER mention an exact record ID).\n"
@@ -57,7 +58,7 @@ _CALL_A_SYSTEM_PROMPT = (
     "  * lowercase_casual: 'hey can you update the bosch fridge order to 1620 sgd and move delivery to feb 10 at 9am?'\n"
     "  * typos_abbrev: 'hey pls updat the bosch fridge ordr to 1620 sgd n move it to feb 10 9am thx'\n"
     "  * rambling_voice: 'hey sorry crazy morning here, could you update the bosch fridge order to 1620 sgd and push delivery to feb 10 9am when u get a sec?'\n"
-    "- Voice: personal/consumer tasks MUST sound like everyday real people (never corporate robots); NEVER output raw ISO timestamps, >=/<=, snake_case identifiers, em-dashes, or robotic boilerplate.\n"
+    "- Voice: personal/consumer tasks MUST sound like everyday real people (never corporate robots); NEVER output raw ISO timestamps, >=/<=, snake_case identifiers, em-dashes, robotic boilerplate, or meta-telegraphing ('I haven't told you which ... yet', 'I'll give it to you in a sec', 'just let me know what you need').\n"
     "- If previous_draft and fix_guidance are provided, minimally edit previous_draft to fix ONLY the issues listed in fix_guidance while keeping everything else natural and intact.\n"
     '- Return JSON ONLY: {"prompt": "..."}.'
 )
@@ -345,6 +346,13 @@ def check_prose_clean(prompt: str, k_items: Sequence[KnowledgePairSpec], forbidd
 def run_prompt_gate(task: CompiledTaskSpec) -> list[str]:
     """Fast mechanical prompt-only Gate 1 (prose cleanliness, meta-talk, DB evidence, dev overlap — no ProofGate)."""
     failures = list(check_prose_clean(task.prompt, [*task.k_allowed, *task.k_prohibited], task.forbidden_leak_tokens))
+    failures.extend(
+        check_prompt_quality_guards(
+            task.prompt,
+            is_readonly=bool(task.verifier.expect_zero_mutations),
+            constraint_intents=task.coarse_prompt.constraint_intents,
+        )
+    )
     db_blob = json.dumps([t.seed_rows for a in task.world_ir.apps for t in a.tables]).lower()
     plan_blob = f"{task.prompt}\n{task.task_plan_ir.model_dump_json()}".lower()
     for kp in task.k_allowed:

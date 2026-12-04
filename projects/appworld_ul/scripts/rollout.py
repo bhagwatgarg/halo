@@ -65,6 +65,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-turns", type=int, default=20)
     parser.add_argument("--policy-max-tokens", type=int, default=1280)
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--user-sim-enable-thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--steering-retries", type=int, default=1)
     parser.add_argument("--max-turn-rewinds", type=int, default=2)
     parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
@@ -543,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
             trace_path=out_dir / "usersim_traces.jsonl",
             require_api_key=True,
             decision_gate=(decision_gate if args.decision_gate_turns else None),
+            enable_thinking=args.user_sim_enable_thinking,
         )
 
     primary_policy = OpenAICompatiblePolicyBackend(

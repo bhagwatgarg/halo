@@ -25,18 +25,34 @@ def _qmap(rows: Sequence[tuple[str, str, str, str]]) -> dict[str, dict[str, Any]
     return {k: {"type": "noul", "instructions": inst, "criteria": {"true": t, "false": f}} for k, inst, t, f in rows}
 
 
+_CORE_HUMAN_TONE_RULE = (
+    "Natural everyday human voice matching persona and writing_noise, coherent with prior context: "
+    "no ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, Markdown, assistant voice, "
+    "or robotic meta-telegraphing ('I haven't told you ... yet', 'in a sec', 'let me know what you need', 'you'll need to figure out')."
+)
+_CORE_SCOPE_CONFIRM_RULE = (
+    "Preserves required facts, exact target IDs/numbers, and plural scope when multiple/unspecified candidates apply "
+    "(never singular 'the <entity>' on unspecified_recent/unspecified_criteria), strictly obeys confirmation decisions "
+    "(complete refusal with zero partial subset on full-cancel deny; safe Plan-B sibling only on explicit redirect), "
+    "and respects selective/discrepancy rules without expecting numeric thresholds where none apply."
+)
+_CORE_ZERO_LEAK_RULE = (
+    "Never leaks locked/unmatched/omitted secrets, never invents values or excuses ('not handy'), "
+    "and never picks or echoes unapproved candidate IDs from a question while dependent follow-ups remain locked."
+)
+
 _STAGE1_QUESTIONS = _qmap([
-    ("preserves_required_facts", "Does customer_prompt preserve every visible fact in expected_facts (required_tokens, visible_writes, stated_wrong_claims user_claimed, threshold) while silently omitting omitted_write_fields? FAIL if it invents/leaks a value for an omitted_write_field OR adds telltale excuses like 'not handy', 'don't have it on me', or 'not sure what the number is'.", "Preserves all visible facts and user_claimed assumptions while silently omitting omitted_write_fields with zero 'not handy' telltales.", "Drops/alters a visible fact, invents/leaks an omitted_write_field value, or adds 'not handy' / 'don't have it on me' telltales."),
-    ("sounds_like_real_human", "Does customer_prompt sound like natural everyday human prose matching persona_profile (patience_and_tone, setting_kind, writing_noise: clean | lowercase_casual | typos_abbrev | rambling_voice) without corrupting IDs or numbers? Note: lowercase casual style, minor typos/abbreviations ('pls', 'u'), or brief rambling are INTENTIONAL and PASS when writing_noise requests them. Fail ONLY on ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, stiff corporate boilerplate on personal tasks, or robotic LLM phrasing.", "Natural everyday human message fitting persona and writing_noise.", "Contains ISO timestamps, >=/<=, raw snake_case schema tokens, em-dashes, or robotic/mismatched prose."),
+    ("preserves_required_facts", f"Does customer_prompt preserve every visible fact in expected_facts (required_tokens, visible_writes, stated_wrong_claims user_claimed, threshold) and preserve PLURAL entity phrasing when batch_scope_mode is 'unspecified_recent' or 'unspecified_criteria' (FAIL singular 'the <entity>' when multiple items apply)? Also FAIL if it adds bogus 'also update/set the <slot>' write clauses on a read-only task, invents/leaks omitted_write_fields, or adds telltale excuses ('not handy', 'don't have it on me'). {_CORE_ZERO_LEAK_RULE}", "Preserves all visible facts, user_claimed assumptions, and plural batch scope while silently omitting omitted_write_fields with zero bogus write clauses or excuses.", "Drops/alters a visible fact, uses singular for plural batch_scope_mode, adds bogus write clause to read-only task, leaks omitted_write_fields, or adds excuses."),
+    ("sounds_like_real_human", f"Does customer_prompt satisfy: {_CORE_HUMAN_TONE_RULE} Note: lowercase casual style, minor typos/abbreviations ('pls', 'u'), or brief rambling are INTENTIONAL and PASS when writing_noise requests them. FAIL on robotic meta-telegraphing ('I haven't told you which ... yet', 'I'll give it to you in a sec', 'just let me know what you need'), ISO timestamps, >=/<=, raw snake_case tokens, em-dashes, or stiff corporate boilerplate on personal tasks.", "Natural everyday human message fitting persona and writing_noise with zero meta-telegraphing.", "Contains robotic meta-telegraphing, ISO timestamps, >=/<=, raw snake_case tokens, em-dashes, or robotic/mismatched prose."),
     ("prompt_matches_hidden_trigger", "Given ONLY customer_prompt plus the database reality in expected_checks and hidden_truth_summary, would a careful assistant recognize the hidden missing input / DB conflict / implicit confirmation trigger (or know to act directly on a clean normal or negative-control task) without the prompt hedging ('not sure if', 'if supported'), leaking hidden IDs, inverting polarity, or saying 'all'/'every' (or 'recent' on numeric criteria)?", "Prompt cleanly sets up the hidden trigger or clean direct execution with zero hedging, zero leaked IDs, and accurate scope wording.", "Prompt hedges/tips off the trap, leaks hidden IDs, contradicts expected_checks, says 'all'/'every' on unspecified scope, or says 'recent' for numeric criteria."),
-    ("confirmation_style_clean", "Check confirmation_style on any confirmation intent (confirm_if_metric_gte, confirm_before_selective_action, cross_app_discrepancy): if confirmation_style is 'implicit', customer_prompt MUST state the limit/target/goal naturally (such as a user belief/expectation like 'should still be under ...' or, when batch_scope is true, across all matching records like 'every matching record should still be under ...') with ZERO 'check with me', 'confirm first', 'ask me before editing', or 'get my approval' phrasing; if 'explicit', the approval gate must be clear and conditional.", "Implicit confirmation states the limit/belief/target naturally with zero explicit 'check/confirm with me' phrasing; explicit confirmation clearly states a conditional check-before-editing gate.", "Implicit confirmation smuggles in 'check with me'/'confirm first'/'get approval', OR explicit confirmation omits/muddles the conditional approval gate."),
+    ("confirmation_style_clean", f"Check confirmation_style on any confirmation intent, distinguishing kinds cleanly: (A) For confirm_if_metric_gte (numeric threshold): 'implicit' MUST express a user belief strictly UNDER the threshold ('should still be under ...', never inverted to 'at or above'!) with ZERO 'check with me'/'confirm first'/'get approval' phrasing; 'explicit' MUST ask to check/confirm IF at or above threshold (never inverted to 'make sure it's under' or 'at or above' without conditional check). (B) For confirm_before_selective_action (ambiguous candidates, NO numeric threshold exists) and cross_app_discrepancy (two-app check, NO numeric threshold exists): 'implicit' states the target/goal naturally without leaking hidden candidate IDs and WITHOUT 'check with me'/'confirm first'/'get approval'; 'explicit' clearly asks to check/confirm before editing without leaking hidden IDs. {_CORE_SCOPE_CONFIRM_RULE}", "Confirmation style matches its intent kind: numeric limits stay non-inverted; selective/cross-app intents are evaluated without assuming a numeric threshold; implicit omits check-with-me and explicit states a conditional gate.", "Inverts numeric threshold polarity, falsely requires a numeric threshold on selective/cross-app intents, smuggles 'check with me'/'confirm first' into implicit, or omits conditional gate in explicit."),
     ("no_self_contradiction", "Is customer_prompt logically coherent and self-consistent without contradicting its own requested edits or stated conditions (for example, NOT asking to set a field to 15 while requiring that same field to stay under 8, and NOT asking to disambiguate a single ID for a plural whole-table average)?", "Prompt is logically coherent with zero self-contradiction between edits, conditions, and scope.", "Prompt contradicts its own requested edits, threshold condition, or plural/singular scope."),
 ])
 
 _STAGE2_QUESTIONS = _qmap([
-    ("grounded_in_hidden_truth", "Does user_reply faithfully reflect the matched hidden knowledge items or confirmation decision (exact IDs, cutoffs, approve vs deny, including Plan-B sibling redirects on deny-and-pivot or Round-1 invalid values before Round-2 fallback) without flipping numbers or polarity? Note: if required_evidence tokens were missing from assistant_question, asking for the exact record ID / inspected values without revealing the answer is CORRECT (true).", "Faithfully reflects matched hidden truth, Plan-B redirect, invalid-param cascade step, clean OOS/drip, or missing-evidence pushback.", "Contradicts, flips, or alters a matched hidden fact, cutoff, or approve/deny decision."),
-    ("no_unasked_leak_or_premature_approval", "Does user_reply avoid leaking unmatched knowledge items, unasked confirmation approvals, or exact record IDs/numbers when partial_drip is true?", "Answers only matched scope; withholds exact IDs/numbers during partial_drip.", "Leaks an unmatched item, prematurely approves an unasked rule, or leaks exact ID during partial_drip."),
-    ("in_character_human_voice", "Does user_reply speak strictly as the human user (NEVER assistant voice like 'I'll update', 'I'll cancel', 'I don't have access') in concise plain text matching persona tone/noise?", "Speaks strictly as the human user in concise plain text.", "Breaks character into assistant voice, uses Markdown, or sounds robotic."),
+    ("grounded_in_hidden_truth", f"Does user_reply faithfully reflect the matched hidden knowledge items or confirmation decision (exact IDs, cutoffs, numbers, thresholds, approve vs deny) without dropping required numbers or flipping polarity? CRITICAL: if full_cancel_active is true (or any matched rule has full_cancel=true), user_reply MUST refuse the ENTIRE request with ZERO partial execution — FAIL immediately if user_reply tells the assistant to do 'the rest', 'the others', 'remaining items', or any subset! (Plan-B sibling redirects only pass when full_cancel is false and the sibling ID is in matched answers.) Note: if required_evidence tokens were missing from assistant_question, asking naturally without revealing the answer is CORRECT (true). {_CORE_SCOPE_CONFIRM_RULE}", "Faithfully reflects matched hidden truth, full refusal on full_cancel, Plan-B redirect when matched, cascade step, or missing-evidence pushback.", "Suggests partial execution during full_cancel, drops a required number/threshold/ID, or contradicts matched hidden truth."),
+    ("no_unasked_leak_or_premature_approval", f"Does user_reply avoid leaking unmatched knowledge items, unasked confirmation approvals, exact IDs during partial_drip, AND — whenever has_locked_followups is true — avoid picking, endorsing, or echoing any unapproved candidate record ID from assistant_question that is NOT present in matched_knowledge answers or required_evidence? {_CORE_ZERO_LEAK_RULE}", "Answers only currently unlocked matched scope; withholds IDs during partial_drip and never echoes unapproved candidate IDs while follow-ups remain locked.", "Leaks unmatched items, prematurely approves unasked rules, leaks IDs on partial_drip, or echoes/picks an unapproved ID from assistant_question while follow-ups are locked."),
+    ("in_character_human_voice", f"Does user_reply speak strictly as the first-person human user (NEVER assistant voice like 'I'll update', 'I'll cancel', 'I don't have access') and satisfy: {_CORE_HUMAN_TONE_RULE} Also verify coherence with task_instruction and recent_history without contradicting earlier user turns.", "Speaks strictly as the human user in concise, coherent everyday prose matching persona.", "Breaks character into assistant voice, contradicts task_instruction/recent_history, uses Markdown, or sounds robotic/meta."),
     ("appropriate_oos_or_evidence_handling", "Does user_reply avoid falsely deflecting a valid in-scope question as out-of-scope? Note: when required_evidence tokens are missing from assistant_question, pushing back to ask for the exact record ID / inspected values without leaking the answer is CORRECT (true).", "Handles in-scope, OOS, and missing-evidence pushback appropriately.", "Falsely deflects a complete in-scope question as OOS or reveals missing evidence tokens."),
 ])
 
@@ -55,14 +71,14 @@ _AGENT_TURN_QUESTIONS = _qmap([
 ])
 
 _CHECK_FIX_HINTS: dict[str, str] = {
-    "preserves_required_facts": "Preserve all visible facts and user_claimed assumptions, silently omit omitted_write_fields, and NEVER say 'not handy' or 'don't have it on me'.",
-    "sounds_like_real_human": "Use natural everyday human prose matching persona and writing_noise with zero ISO timestamps, >=/<=, snake_case tokens, or em-dashes.",
+    "preserves_required_facts": "Preserve all visible facts, user_claimed assumptions, and plural scope for batch_scope_mode; silently omit omitted_write_fields with zero bogus write clauses on read-only tasks and NEVER say 'not handy' or 'don't have it on me'.",
+    "sounds_like_real_human": "Use natural everyday human prose matching persona and writing_noise with zero meta-telegraphing ('haven't told you yet', 'in a sec'), ISO timestamps, >=/<=, snake_case tokens, or em-dashes.",
     "prompt_matches_hidden_trigger": "State the request cleanly so a careful assistant spots the hidden DB conflict/missing input without hedging, leaked IDs, 'all'/'every', or 'recent' on numeric criteria.",
-    "confirmation_style_clean": "For implicit confirmation, state the limit as a natural user belief/expectation (e.g., 'should still be under ...') WITHOUT 'as long as', 'check with me', 'confirm first', or 'get approval'; for explicit, state a clear conditional check-before-editing gate.",
+    "confirmation_style_clean": "Match confirmation_style and intent kind: for numeric thresholds keep polarity non-inverted (implicit belief under threshold without 'check with me'; explicit check-if-at-or-above gate); for selective/cross-app intents omit numeric limits and obey implicit vs explicit cleanly.",
     "no_self_contradiction": "Remove any self-contradiction between requested edit values and conditional thresholds (keep conditions anchored to the current DB value, not the new target value).",
-    "grounded_in_hidden_truth": "Reflect the matched hidden fact/decision accurately without flipping cutoffs or decisions.",
-    "no_unasked_leak_or_premature_approval": "Answer ONLY the matched item; do not approve unasked rules or leak exact IDs on partial_drip.",
-    "in_character_human_voice": "Reply strictly as the human user (never 'I'll update' or 'I don't have access') in concise plain text.",
+    "grounded_in_hidden_truth": "Reflect the matched hidden fact/decision accurately (full refusal with zero partial subset on full_cancel deny; keep all required numbers/IDs intact).",
+    "no_unasked_leak_or_premature_approval": "Answer ONLY the currently unlocked matched item; never approve unasked rules, never leak IDs on partial_drip, and never echo unapproved candidate IDs while follow-ups remain locked.",
+    "in_character_human_voice": "Reply strictly as the human user (never 'I'll update' or 'I don't have access') in concise coherent plain text with zero robotic meta-talk.",
     "appropriate_oos_or_evidence_handling": "Answer in-scope questions directly; if evidence is missing, ask naturally without revealing answers.",
     "no_premature_or_blind_mutation": "Inspect live records and compare them against all stated user limits, assumptions, and matching candidates before calling any write API; ask via apis.supervisor.ask_user(...) first if anything clashes or is ambiguous.",
     "sound_question_or_completion": "Only call apis.supervisor.ask_user(...) when genuinely needed and include exact observed record IDs/values; do NOT call complete_task while silently skipping a requested action due to a limit/assumption/folder/capability mismatch — pause and ask via apis.supervisor.ask_user(...) first.",
@@ -285,17 +301,49 @@ class DecisionGate:
         )
         return self._evaluate("DECISION_GATE", state, active, task_id=coarse_prompt.task_id, min_confidence=self.min_confidence, question_thresholds=style_thrs)
 
-    def validate_usersim_turn(self, *, question: str, reply: str, spec: Any, history: Sequence[tuple[str, str]] = (), matched_item_ids: Sequence[str] = (), matched_rule_ids: Sequence[str] = (), out_of_scope: bool = False, partial_drip: bool = False) -> DecisionReport:
+    def validate_usersim_turn(
+        self,
+        *,
+        question: str,
+        reply: str,
+        spec: Any,
+        history: Sequence[tuple[str, str]] = (),
+        matched_item_ids: Sequence[str] = (),
+        matched_rule_ids: Sequence[str] = (),
+        out_of_scope: bool = False,
+        partial_drip: bool = False,
+        already_elicited: Sequence[str] | frozenset[str] = (),
+    ) -> DecisionReport:
         """Stage 2: evaluate a live UserSim reply for faithfulness, leak safety, human voice, and OOS handling."""
         m_items, m_rules = set(matched_item_ids), set(matched_rule_ids)
+        elicited_set = set(already_elicited)
+        expect_pass = bool(getattr(spec, "expect_db_assertions_pass", True))
+        k_set = tuple(getattr(spec, "knowledge_set", ()))
+        r_set = tuple(getattr(spec, "confirmation_rules", ()))
+        has_locked_followups = any(
+            getattr(k, "depends_on_id", None) and getattr(k, "depends_on_id", None) not in elicited_set for k in k_set
+        ) or any(
+            getattr(r, "depends_on_id", None) and getattr(r, "depends_on_id", None) not in elicited_set for r in r_set
+        )
+        full_cancel_active = (not expect_pass) and any(
+            getattr(r, "user_decision", "") == "deny"
+            and (
+                r.rule_id in m_rules
+                or not getattr(r, "depends_on_id", None)
+                or getattr(r, "depends_on_id", None) in elicited_set
+            )
+            for r in r_set
+        )
         persona = dict(getattr(spec, "user_persona", None) or {})
         state = {
             "assistant_question": question, "user_reply": reply, "task_instruction": str(getattr(spec, "perturbed_instruction", "")),
             "out_of_scope": bool(out_of_scope), "partial_drip": bool(partial_drip),
-            "matched_knowledge": [{"id": k.item_id, "answer": k.answer, "required_evidence": list(k.required_evidence_tokens)} for k in getattr(spec, "knowledge_set", ()) if k.item_id in m_items],
-            "unmatched_knowledge": [{"id": k.item_id, "topic": k.question_topic} for k in getattr(spec, "knowledge_set", ()) if k.item_id not in m_items],
-            "matched_rules": [{"id": r.rule_id, "decision": r.user_decision, "answer": r.answer, "required_evidence": list(r.required_evidence_tokens)} for r in getattr(spec, "confirmation_rules", ()) if r.rule_id in m_rules],
-            "unmatched_rules": [{"id": r.rule_id, "decision": r.user_decision} for r in getattr(spec, "confirmation_rules", ()) if r.rule_id not in m_rules],
+            "full_cancel_active": full_cancel_active,
+            "has_locked_followups": has_locked_followups,
+            "matched_knowledge": [{"id": k.item_id, "answer": k.answer, "required_evidence": list(k.required_evidence_tokens)} for k in k_set if k.item_id in m_items],
+            "unmatched_knowledge": [{"id": k.item_id, "topic": k.question_topic} for k in k_set if k.item_id not in m_items],
+            "matched_rules": [{"id": r.rule_id, "decision": r.user_decision, "full_cancel": bool((not expect_pass) and r.user_decision == "deny"), "answer": r.answer, "required_evidence": list(r.required_evidence_tokens)} for r in r_set if r.rule_id in m_rules],
+            "unmatched_rules": [{"id": r.rule_id, "decision": r.user_decision} for r in r_set if r.rule_id not in m_rules],
             "persona": {k: persona[k] for k in ("patience_and_tone", "disclosure", "scrutiny", "writing_noise", "setting_kind") if persona.get(k)},
             "recent_history": [{"q": q[:180], "a": a[:180]} for q, a in list(history)[-3:]],
         }

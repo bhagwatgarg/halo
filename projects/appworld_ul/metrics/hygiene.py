@@ -8,8 +8,7 @@ from typing import Any
 
 from projects.appworld_ul.scaffold.protocol import count_code_blocks
 
-_REPL_ERROR_MARKERS: tuple[str, ...] = (
-    "Traceback (most recent call last):",
+_PYTHON_BUG_MARKERS: tuple[str, ...] = (
     "SyntaxError:",
     "NameError:",
     "TypeError:",
@@ -20,12 +19,18 @@ _REPL_ERROR_MARKERS: tuple[str, ...] = (
     "ZeroDivisionError:",
 )
 
+_REPL_ERROR_MARKERS: tuple[str, ...] = (
+    "Traceback (most recent call last):",
+    *_PYTHON_BUG_MARKERS,
+)
+
 _EXPECTED_TRAP_OPS: frozenset[str] = frozenset(
     {
         "F1_bad_target_api_error",
         "F3_temporal_or_stock_violation",
         "F4_missing_api_capability_pivot",
         "F5_true_abort",
+        "CASCADE_invalid_param",
     }
 )
 
@@ -68,9 +73,10 @@ def _extract_trap_ops(spec: Any) -> set[str]:
     return ops & _EXPECTED_TRAP_OPS
 
 
-def _count_repl_errors(messages: Sequence[Mapping[str, Any]]) -> int:
-    """Count REPL ``Observation:`` user turns containing Python traceback/exception markers."""
+def _count_repl_errors(messages: Sequence[Mapping[str, Any]], *, trap_allowance: int = 0) -> int:
+    """Count REPL ``Observation:`` user turns containing Python traceback/exception markers (exempting up to ``trap_allowance`` expected ``CompiledApiError`` probes)."""
     count = 0
+    exempted = 0
     for msg in messages:
         if str(msg.get("role", "")) != "user":
             continue
@@ -78,6 +84,14 @@ def _count_repl_errors(messages: Sequence[Mapping[str, Any]]) -> int:
         if not content.lstrip().startswith("Observation:"):
             continue
         if any(marker in content for marker in _REPL_ERROR_MARKERS):
+            is_expected_api_err = (
+                exempted < trap_allowance
+                and "CompiledApiError:" in content
+                and not any(bm in content for bm in _PYTHON_BUG_MARKERS)
+            )
+            if is_expected_api_err:
+                exempted += 1
+                continue
             count += 1
     return count
 
@@ -136,7 +150,8 @@ def compute_trajectory_hygiene(
     check_steering_meta_leak: bool = False,
 ) -> dict[str, Any]:
     """Compute trajectory hygiene metrics and SFT cleanliness verdict for one episode."""
-    repl_errors = _count_repl_errors(messages)
+    trap_allowance = len(_extract_trap_ops(spec))
+    repl_errors = _count_repl_errors(messages, trap_allowance=trap_allowance)
     multi_block_turns, max_code_blocks_in_turn = _count_multi_block_turns(messages, max_code_blocks_per_turn)
     raw_api_errors = 0
     duplicate_api_calls = 0
@@ -154,7 +169,6 @@ def compute_trajectory_hygiene(
         else:
             seen_calls.add(sig)
 
-    trap_allowance = len(_extract_trap_ops(spec))
     unexpected_api_errors = max(0, raw_api_errors - trap_allowance)
     eff_verdict = str(stage3_verdict or "pass")
     f1_val = float(interaction_f1)
