@@ -6,7 +6,7 @@
 #   projections via regex — leaves Pixtral vision tower, projector, and tied embed_tokens/lm_head untouched.
 # - Packing is document-isolated on ministral3 (agent-docs/models/ministral3.md).
 # - eval_packing: false prevents empty-pack failures on small held-out eval splits while packing: true.
-# - gradient_checkpointing: false fits comfortably on 1x B200 (180 GB) with LoRA r=64 at 16k packed tokens.
+# - gradient_checkpointing: false fits comfortably on 1x B200 (180 GB) with LoRA r=32 at 16k packed tokens.
 #   For an 80 GB H100 fallback, switch to:
 #     gradient_checkpointing: true
 #     gradient_checkpointing_kwargs:
@@ -30,13 +30,15 @@ test_size: 0.05
 # --- Assistant-Only Completion Loss ---
 # [/INST] immediately precedes assistant content (preserving <think>...</think> inside assistant turns).
 train_on_completions_only: true
+train_on_last_assistant_only: false
 assistant_message_template: "[/INST]"
 
 # --- rsLoRA Adapter (Language Model Projections Only — No Vision Tower / Tied Head) ---
+# r=32, alpha=32 -> rsLoRA scaling alpha/sqrt(r) = 5.66.
 use_peft: true
 use_rslora: true
-lora_r: 64
-lora_alpha: 128
+lora_r: 32
+lora_alpha: 32
 lora_dropout: 0.05
 lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 
@@ -47,6 +49,7 @@ lr_scheduler_kwargs:
   min_lr_rate: 0.1
 warmup_steps: 0.05
 weight_decay: 0.01
+adam_beta2: 0.95
 max_grad_norm: 1.0
 
 # --- Sequence Length, Packing & Utilization (1x B200 180 GB) ---

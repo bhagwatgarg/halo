@@ -13,6 +13,8 @@ from typing import Any
 import pytest
 import yaml
 
+from projects.appworld_ul.llm.client import ChatResult
+from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend
 from projects.appworld_ul.scripts import modal_train_and_eval as mte
 from projects.appworld_ul.scripts import run_eval
 from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
@@ -33,6 +35,7 @@ _HF_TRAINING_ARGS_FIELDS: frozenset[str] = frozenset(
         "gradient_accumulation_steps",
         "learning_rate",
         "weight_decay",
+        "adam_beta2",
         "max_grad_norm",
         "num_train_epochs",
         "max_steps",
@@ -197,11 +200,12 @@ def test_sft_ministral3_14b_rslora_config_schema_and_invariants() -> None:
     assert cfg["use_liger_kernel"] is False
     assert cfg["conversation_field"] == "messages"
     assert cfg["train_on_completions_only"] is True
+    assert cfg["train_on_last_assistant_only"] is False
     assert cfg["assistant_message_template"] == "[/INST]"
     assert cfg["use_peft"] is True
     assert cfg["use_rslora"] is True
-    assert cfg["lora_r"] == 64
-    assert cfg["lora_alpha"] == 128
+    assert cfg["lora_r"] == 32
+    assert cfg["lora_alpha"] == 32
     assert cfg["lora_dropout"] == pytest.approx(0.05)
 
     # Regex MUST be a bare string (never a list) and match ONLY language_model layers.
@@ -219,6 +223,7 @@ def test_sft_ministral3_14b_rslora_config_schema_and_invariants() -> None:
     assert cfg["lr_scheduler_kwargs"] == {"min_lr_rate": 0.1}
     assert cfg["warmup_steps"] == pytest.approx(0.05)
     assert cfg["weight_decay"] == pytest.approx(0.01)
+    assert cfg["adam_beta2"] == pytest.approx(0.95)
     assert cfg["max_grad_norm"] == pytest.approx(1.0)
     assert cfg["max_length"] == 16384
     assert cfg["packing"] is True
@@ -265,6 +270,9 @@ def test_grpo_ministral3_14b_env_config_schema_and_invariants() -> None:
     assert cfg["balance_token_mass"] is True
     assert cfg["use_chunked_grpo_logprobs"] is True
     assert cfg["learning_rate"] == pytest.approx(1.5e-6)
+    assert cfg["adam_beta2"] == pytest.approx(0.95)
+    assert cfg["lora_r"] == 32
+    assert cfg["lora_alpha"] == 32
     assert isinstance(cfg["lora_target_modules"], str)
     assert "max_model_len" not in cfg  # vLLM server CLI flag, never a Halo YAML key
 
@@ -292,6 +300,9 @@ def test_grpo_ministral3_14b_offline_config_schema_and_invariants() -> None:
     assert cfg["loss_type"] == "dapo"
     assert cfg["kl_beta"] == pytest.approx(0.04)
     assert cfg["use_chunked_grpo_logprobs"] is True
+    assert cfg["adam_beta2"] == pytest.approx(0.95)
+    assert cfg["lora_r"] == 32
+    assert cfg["lora_alpha"] == 32
     assert cfg["max_prompt_length"] > 0
     assert cfg["max_completion_length"] > 0
     assert "max_length" not in cfg  # OfflineGRPOConfig.max_length is init=False
@@ -419,13 +430,23 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
         output_dir="/mnt/halo/checkpoints/run1",
         model_path="/mnt/halo/hf/ministral3-14b-bf16",
         max_length=24576,
+        learning_rate=3.0e-5,
     )
     loaded = yaml.safe_load(written.read_text(encoding="utf-8"))
     assert loaded["dataset"] == ["/mnt/halo/datasets/appworld_ul/v83.jsonl"]
     assert loaded["output_dir"] == "/mnt/halo/checkpoints/run1"
     assert loaded["model_name_or_path"] == "/mnt/halo/hf/ministral3-14b-bf16"
     assert loaded["max_length"] == 24576
+    assert loaded["learning_rate"] == pytest.approx(3.0e-5)
     assert loaded["use_rslora"] is True
+
+    with pytest.raises(ValueError, match="learning_rate"):
+        mte.build_runtime_sft_yaml(
+            base_yaml,
+            dataset_paths=["/mnt/halo/datasets/appworld_ul/v83.jsonl"],
+            output_dir="/mnt/halo/checkpoints/run1",
+            learning_rate=0.0,
+        )
 
     # params.json + Mistral tokenizer preservation check.
     base_dir = tmp_path / "base_model"
@@ -478,4 +499,89 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
     assert "--policy-provider local_vllm" in eval_cmd
     assert "--policy-base-url https://demo.modal.run/v1" in eval_cmd
     assert "--policy-model ckpt48" in eval_cmd
+    assert "--policy-keep-think-history" in eval_cmd
     assert "--max-workers 30" in eval_cmd
+
+    eval_cmd_no_think = mte.format_eval_cli_command(
+        base_url="https://demo.modal.run",
+        policy_model="base",
+        keep_think_history=False,
+    )
+    assert "--policy-keep-think-history" not in eval_cmd_no_think
+
+
+def test_policy_keep_think_history_runner_and_eval_propagation(tmp_path: Path) -> None:
+    captured: list[list[dict[str, str]]] = []
+
+    class _StubClient:
+        enable_thinking = None
+
+        def complete(self, messages: list[dict[str, str]], **_: Any) -> ChatResult:
+            captured.append(messages)
+            return ChatResult(content="```python\nprint(1)\n```")
+
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "<think>\nplan step 1\n</think>\n```python\nprint(0)\n```"},
+        {"role": "user", "content": "0"},
+    ]
+
+    # Default keep_think_history=False strips prior <think>...</think> blocks.
+    policy_strip = OpenAICompatiblePolicyBackend(provider="local_vllm", model="m", keep_think_history=False)
+    policy_strip._client = _StubClient()  # type: ignore[assignment]
+    policy_strip.generate(messages)
+    assert "<think>" not in captured[-1][2]["content"]
+    assert "print(0)" in captured[-1][2]["content"]
+
+    # keep_think_history=True preserves prior <think>...</think> blocks verbatim.
+    policy_keep = OpenAICompatiblePolicyBackend(provider="local_vllm", model="m", keep_think_history=True)
+    policy_keep._client = _StubClient()  # type: ignore[assignment]
+    policy_keep.generate(messages)
+    assert captured[-1][2]["content"] == messages[2]["content"]
+    assert "<think>\nplan step 1\n</think>" in captured[-1][2]["content"]
+
+    # run_eval.py CLI flag threads into sequential client and parallel worker payloads.
+    args = run_eval.parse_args(
+        [
+            "--policy-provider",
+            "local_vllm",
+            "--policy-base-url",
+            "https://demo.modal.run/v1",
+            "--policy-model",
+            "ckpt48",
+            "--policy-keep-think-history",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    assert args.policy_keep_think_history is True
+    policy_cfg, user_cfg, budget = run_eval._resolve_live_endpoints(args)
+    assert policy_cfg is not None
+    client = run_eval._build_policy_client(args, policy_cfg, budget)
+    assert client.keep_think_history is True
+
+    spec = PerturbedTaskSpec(
+        task_id="t2",
+        base_task_id="t2",
+        split="dev",
+        category="underspecified_clear",
+        sub_categories=(),
+        scenario_id="s2",
+        original_instruction="orig",
+        perturbed_instruction="pert",
+        knowledge_set=(),
+        confirmation_rules=(),
+    )
+    payloads = run_eval._build_worker_payloads(
+        args,
+        [spec],
+        compiled_tasks=[],
+        data_root=tmp_path,
+        policy_cfg=policy_cfg,
+        user_cfg=user_cfg,
+        budget=budget,
+        run_tag="thinktag",
+    )
+    assert payloads[0].policy_keep_think_history is True
+    assert pickle.loads(pickle.dumps(payloads[0])).policy_keep_think_history is True

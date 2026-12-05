@@ -142,6 +142,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional OpenAI reasoning_effort ('low', 'medium', 'high') for the policy ChatClient.",
     )
     parser.add_argument(
+        "--policy-keep-think-history",
+        action="store_true",
+        default=False,
+        help="Forward prior assistant <think>...</think> blocks intact (exact train/eval parity & append-only KV prefix caching).",
+    )
+    parser.add_argument(
         "--user-sim-backend",
         choices=("local_vllm", "openai", "mock"),
         default="mock",
@@ -461,6 +467,7 @@ def _build_policy_client(
         require_api_key=not policy_cfg.keyless,
         enable_thinking=getattr(args, "policy_enable_thinking", None),
         reasoning_effort=getattr(args, "policy_reasoning_effort", None),
+        keep_think_history=bool(getattr(args, "policy_keep_think_history", False)),
     )
 
 
@@ -537,6 +544,7 @@ class _EvalWorkerPayload:
     secrets_dir: str | None
     budget_cap_usd: float | None
     policy_reasoning_effort: str | None = None
+    policy_keep_think_history: bool = False
 
 
 def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
@@ -602,6 +610,7 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
             require_api_key=not payload.policy_keyless,
             enable_thinking=payload.policy_enable_thinking,
             reasoning_effort=payload.policy_reasoning_effort,
+            keep_think_history=bool(payload.policy_keep_think_history),
         )
     elif task_obj is not None and task_obj.oracle_code_turns:
         policy = ScriptedPolicyBackend(task_obj.oracle_code_turns)
@@ -690,6 +699,7 @@ def _build_worker_payloads(
                 policy_keyless=bool(policy_cfg.keyless) if policy_cfg is not None else True,
                 policy_enable_thinking=getattr(args, "policy_enable_thinking", None),
                 policy_reasoning_effort=getattr(args, "policy_reasoning_effort", None),
+                policy_keep_think_history=bool(getattr(args, "policy_keep_think_history", False)),
                 user_provider=user_cfg.provider if user_cfg is not None else None,
                 user_base_url=(args.user_sim_base_url or user_cfg.base_url) if user_cfg is not None else None,
                 user_model=(args.user_sim_model or user_cfg.model) if user_cfg is not None else None,

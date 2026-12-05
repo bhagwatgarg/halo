@@ -90,7 +90,9 @@ class OpenAICompatiblePolicyBackend:
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         session_affinity: str | None = None,
+        keep_think_history: bool = False,
     ) -> None:
+        self.keep_think_history = bool(keep_think_history)
         eff_max_tokens = max(int(max_tokens or 0), 4096) if enable_thinking is True else max_tokens
         self._client = ChatClient(
             role=role,
@@ -144,12 +146,15 @@ class OpenAICompatiblePolicyBackend:
 
     def generate(self, messages: list[dict[str, str]]) -> str:
         """Generate one assistant turn given OpenAI chat messages."""
-        outgoing = [
-            {"role": m["role"], "content": strip_think_blocks(m.get("content", ""))}
-            if m.get("role") == "assistant" and "<think>" in str(m.get("content", ""))
-            else dict(m)
-            for m in messages
-        ]
+        if self.keep_think_history:
+            outgoing = [dict(m) for m in messages]
+        else:
+            outgoing = [
+                {"role": m["role"], "content": strip_think_blocks(m.get("content", ""))}
+                if m.get("role") == "assistant" and "<think>" in str(m.get("content", ""))
+                else dict(m)
+                for m in messages
+            ]
         eff_affinity = getattr(self._affinity_local, "value", None)
         eff_temp = getattr(self._temp_local, "value", None)
         res = self._client.complete(outgoing, json_mode=False, temperature=eff_temp, session_affinity=eff_affinity)

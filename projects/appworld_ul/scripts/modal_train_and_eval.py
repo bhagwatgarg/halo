@@ -198,6 +198,7 @@ def build_runtime_sft_yaml(
     output_dir: str,
     model_path: str | None = None,
     max_length: int | None = None,
+    learning_rate: float | None = None,
     overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load base SFT YAML and produce a concrete runtime dict with explicit ``dataset`` list and overrides."""
@@ -216,6 +217,11 @@ def build_runtime_sft_yaml(
         resolved["model_name_or_path"] = str(model_path)
     if max_length is not None:
         resolved["max_length"] = int(max_length)
+    if learning_rate is not None:
+        lr_val = float(learning_rate)
+        if not math.isfinite(lr_val) or lr_val <= 0:
+            raise ValueError(f"learning_rate must be finite and > 0, got {learning_rate!r}")
+        resolved["learning_rate"] = lr_val
     if overrides:
         for k, v in overrides.items():
             resolved[str(k)] = v
@@ -230,6 +236,7 @@ def write_runtime_sft_yaml(
     output_dir: str,
     model_path: str | None = None,
     max_length: int | None = None,
+    learning_rate: float | None = None,
     overrides: Mapping[str, Any] | None = None,
 ) -> Path:
     """Materialize a concrete Halo SFT runtime YAML on the shared volume (since ``dataset`` is YAML-only)."""
@@ -239,6 +246,7 @@ def write_runtime_sft_yaml(
         output_dir=output_dir,
         model_path=model_path,
         max_length=max_length,
+        learning_rate=learning_rate,
         overrides=overrides,
     )
     out = Path(target_path)
@@ -352,17 +360,20 @@ def format_eval_cli_command(
     max_workers: int = 30,
     user_sim_provider: str = "nebius",
     output_dir: str = "/tmp/appworld_ul_eval_modal",
+    keep_think_history: bool = True,
 ) -> str:
     """Render the ready-to-run ``run_eval.py`` CLI command targeting a live Modal vLLM URL."""
     clean_url = base_url.rstrip("/")
     if not clean_url.endswith("/v1"):
         clean_url = f"{clean_url}/v1"
+    think_flag = "--policy-keep-think-history " if keep_think_history else ""
     return (
         "python projects/appworld_ul/scripts/run_eval.py "
         f"--manifest {manifest} "
         "--policy-provider local_vllm "
         f"--policy-base-url {clean_url} "
         f"--policy-model {policy_model} "
+        f"{think_flag}"
         f"--user-sim-provider {user_sim_provider} "
         f"--max-workers {int(max_workers)} "
         f"--output-dir {output_dir}"
@@ -505,6 +516,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         config_remote: str = DEFAULT_REMOTE_CONFIG,
         output_dir: str = DEFAULT_OUTPUT_DIR,
         model_path: str = DEFAULT_CACHED_MODEL_DIR,
+        learning_rate: float | None = None,
         bump_max_length: int = DEFAULT_BUMP_MAX_LENGTH,
         hard_max_length_cap: int = DEFAULT_BUMP_MAX_LENGTH,
         merge_checkpoint_name: str = "",
@@ -562,6 +574,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             output_dir=output_dir,
             model_path=resolved_model,
             max_length=eff_max_len,
+            learning_rate=learning_rate,
         )
 
         os.chdir("/workspace")
@@ -664,6 +677,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         dataset_remote: str = DEFAULT_REMOTE_DATASET,
         config_remote: str = DEFAULT_REMOTE_CONFIG,
         output_dir: str = DEFAULT_OUTPUT_DIR,
+        learning_rate: float | None = None,
         adapter_dir: str = "",
         merged_output_dir: str = "",
         merge_checkpoint_name: str = "",
@@ -685,6 +699,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                         dataset_remote=dataset_remote,
                         config_remote=config_remote,
                         output_dir=output_dir,
+                        learning_rate=learning_rate,
                         merge_checkpoint_name=merge_checkpoint_name,
                         merged_output_dir=merged_output_dir,
                     ),

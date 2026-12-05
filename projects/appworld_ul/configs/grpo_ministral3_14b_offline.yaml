@@ -49,6 +49,7 @@ lr_scheduler_kwargs:
   min_lr_rate: 0.1
 warmup_steps: 0.05
 weight_decay: 0.01
+adam_beta2: 0.95
 max_grad_norm: 1.0
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
@@ -57,8 +58,8 @@ gradient_checkpointing_kwargs:
 # --- PEFT (rsLoRA on language-model projections only; disabled adapter serves as KL ref) ---
 use_peft: true
 use_rslora: true
-lora_r: 64
-lora_alpha: 128
+lora_r: 32
+lora_alpha: 32
 lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 lora_task_type: CAUSAL_LM
