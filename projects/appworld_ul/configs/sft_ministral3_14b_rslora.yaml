@@ -1,0 +1,78 @@
+# Halo 1.3.0 SFT rsLoRA — Ministral-3-14B-Instruct-2512-BF16 on AppWorld-UL (1x B200, 180 GB)
+#
+# Notes:
+# - Pure BF16 with use_liger_kernel: false (Liger has no applier for mistral3).
+# - rsLoRA (alpha/sqrt(r)) targets ONLY the 40 language-model decoder layers' attention & MLP
+#   projections via regex — leaves Pixtral vision tower, projector, and tied embed_tokens/lm_head untouched.
+# - Packing is document-isolated on ministral3 (agent-docs/models/ministral3.md).
+# - eval_packing: false prevents empty-pack failures on small held-out eval splits while packing: true.
+# - gradient_checkpointing: false fits comfortably on 1x B200 (180 GB) with LoRA r=64 at 16k packed tokens.
+#   For an 80 GB H100 fallback, switch to:
+#     gradient_checkpointing: true
+#     gradient_checkpointing_kwargs:
+#       use_reentrant: false
+#
+# Launch on Modal 1x B200 via:
+#   modal run projects/appworld_ul/scripts/modal_train_and_eval.py::train_sft \
+#       --dataset-remote /mnt/halo/datasets/appworld_ul/sft_train.jsonl
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-14B-Instruct-2512-BF16
+bf16: true
+use_liger_kernel: false
+
+# --- Dataset ---
+dataset:
+  - /mnt/halo/datasets/appworld_ul/sft_train.jsonl
+conversation_field: messages
+test_size: 0.05
+
+# --- Assistant-Only Completion Loss ---
+# [/INST] immediately precedes assistant content (preserving <think>...</think> inside assistant turns).
+train_on_completions_only: true
+assistant_message_template: "[/INST]"
+
+# --- rsLoRA Adapter (Language Model Projections Only — No Vision Tower / Tied Head) ---
+use_peft: true
+use_rslora: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.05
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Optimization & Decay ---
+learning_rate: 5.0e-05
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+warmup_steps: 0.05
+weight_decay: 0.01
+max_grad_norm: 1.0
+
+# --- Sequence Length, Packing & Utilization (1x B200 180 GB) ---
+max_length: 16384
+packing: true
+eval_packing: false
+# Set gradient_checkpointing: true (+ gradient_checkpointing_kwargs: {use_reentrant: false}) for 80 GB H100 fallback.
+gradient_checkpointing: false
+dataloader_num_workers: 4
+
+# --- Epoch Discipline & Multi-Checkpoint Sweep ---
+# 1 x 2 x 16,384 = 32,768 packed tokens per optimizer step.
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 2
+num_train_epochs: 2.0
+eval_strategy: steps
+eval_steps: 24
+save_strategy: steps
+save_steps: 24
+save_total_limit: 5
+save_only_model: true
+
+# --- Output & Logging ---
+output_dir: /mnt/halo/checkpoints/sft-ministral3-14b-rslora
+logging_steps: 1
+logging_first_step: true
+report_to: none
+seed: 42

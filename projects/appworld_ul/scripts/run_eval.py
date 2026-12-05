@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
@@ -379,8 +380,16 @@ def _resolve_local_endpoints(args: argparse.Namespace) -> tuple[str, str, str, s
 def _resolve_live_endpoints(
     args: argparse.Namespace,
 ) -> tuple[ResolvedEndpointConfig | None, ResolvedEndpointConfig | None, CallBudgetTracker | None]:
-    use_live_policy = args.policy_provider is not None or args.policy_backend in ("openai", "local_vllm")
-    use_live_user = args.user_sim_provider is not None or args.user_sim_backend in ("openai", "local_vllm")
+    use_live_policy = (
+        args.policy_provider is not None
+        or args.policy_base_url is not None
+        or args.policy_backend in ("openai", "local_vllm")
+    )
+    use_live_user = (
+        args.user_sim_provider is not None
+        or args.user_sim_base_url is not None
+        or args.user_sim_backend in ("openai", "local_vllm")
+    )
 
     policy_cfg: ResolvedEndpointConfig | None = None
     user_cfg: ResolvedEndpointConfig | None = None
@@ -487,10 +496,14 @@ def _make_mock_appworld_policy(spec: PerturbedTaskSpec) -> PolicyBackend:
 
 
 def _preflight_openai_endpoint(base_url: str, label: str) -> None:
-    models_url = f"{base_url.rstrip('/')}/models"
-    req = urllib.request.Request(models_url, method="GET")
+    clean = base_url.rstrip("/")
+    if clean.endswith("/chat/completions"):
+        clean = clean[: -len("/chat/completions")].rstrip("/")
+    models_url = f"{clean}/models"
+    req = urllib.request.Request(models_url, method="GET", headers={"Authorization": "Bearer EMPTY"})
+    timeout_s = 30.0 if urllib.parse.urlparse(clean).scheme.lower() == "https" else 5.0
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             if resp.status >= 400:
                 raise RuntimeError(f"{label} server at {models_url} returned HTTP {resp.status}")
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as exc:
@@ -644,6 +657,53 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
         world.close()
 
 
+def _build_worker_payloads(
+    args: argparse.Namespace,
+    specs: Sequence[PerturbedTaskSpec],
+    *,
+    compiled_tasks: Sequence[CompiledTaskSpec],
+    data_root: Path | None,
+    policy_cfg: ResolvedEndpointConfig | None,
+    user_cfg: ResolvedEndpointConfig | None,
+    budget: CallBudgetTracker | None,
+    run_tag: str | None = None,
+) -> list[_EvalWorkerPayload]:
+    """Construct picklable worker payloads for ``ProcessPoolExecutor`` evaluation."""
+    compiled_by_id = {t.task_id: t for t in compiled_tasks} if args.suite == "compiled" else {}
+    payloads: list[_EvalWorkerPayload] = []
+    tag = run_tag or uuid.uuid4().hex[:8]
+    for idx, spec in enumerate(specs):
+        task_json = compiled_by_id[spec.task_id].model_dump_json() if args.suite == "compiled" else None
+        payloads.append(
+            _EvalWorkerPayload(
+                index=idx,
+                suite=args.suite,
+                spec=spec,
+                compiled_task_json=task_json,
+                data_root=str(data_root) if data_root is not None else None,
+                experiment_name=f"appworld_ul_{tag}_w{idx:04d}",
+                max_turns=args.max_turns,
+                output_dir=str(args.output_dir),
+                policy_provider=policy_cfg.provider if policy_cfg is not None else None,
+                policy_base_url=(args.policy_base_url or policy_cfg.base_url) if policy_cfg is not None else None,
+                policy_model=(args.policy_model or policy_cfg.model) if policy_cfg is not None else None,
+                policy_keyless=bool(policy_cfg.keyless) if policy_cfg is not None else True,
+                policy_enable_thinking=getattr(args, "policy_enable_thinking", None),
+                policy_reasoning_effort=getattr(args, "policy_reasoning_effort", None),
+                user_provider=user_cfg.provider if user_cfg is not None else None,
+                user_base_url=(args.user_sim_base_url or user_cfg.base_url) if user_cfg is not None else None,
+                user_model=(args.user_sim_model or user_cfg.model) if user_cfg is not None else None,
+                user_keyless=bool(user_cfg.keyless) if user_cfg is not None else True,
+                user_enable_thinking=getattr(args, "user_sim_enable_thinking", None),
+                decision_gate_turns=bool(args.decision_gate_turns),
+                provider_config=str(args.provider_config) if args.provider_config is not None else None,
+                secrets_dir=args.secrets_dir,
+                budget_cap_usd=float(args.budget_cap_usd) if budget is not None else None,
+            )
+        )
+    return payloads
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
@@ -716,38 +776,15 @@ def main(argv: list[str] | None = None) -> None:
         _preflight_openai_endpoint(args.user_sim_base_url or user_cfg.base_url, "User simulator")
 
     if args.max_workers > 1:
-        compiled_by_id = {t.task_id: t for t in compiled_tasks} if args.suite == "compiled" else {}
-        payloads: list[_EvalWorkerPayload] = []
-        run_tag = uuid.uuid4().hex[:8]
-        for idx, spec in enumerate(specs):
-            task_json = compiled_by_id[spec.task_id].model_dump_json() if args.suite == "compiled" else None
-            payloads.append(
-                _EvalWorkerPayload(
-                    index=idx,
-                    suite=args.suite,
-                    spec=spec,
-                    compiled_task_json=task_json,
-                    data_root=str(data_root) if data_root is not None else None,
-                    experiment_name=f"appworld_ul_{run_tag}_w{idx:04d}",
-                    max_turns=args.max_turns,
-                    output_dir=str(args.output_dir),
-                    policy_provider=policy_cfg.provider if policy_cfg is not None else None,
-                    policy_base_url=(args.policy_base_url or policy_cfg.base_url) if policy_cfg is not None else None,
-                    policy_model=(args.policy_model or policy_cfg.model) if policy_cfg is not None else None,
-                    policy_keyless=bool(policy_cfg.keyless) if policy_cfg is not None else True,
-                    policy_enable_thinking=getattr(args, "policy_enable_thinking", None),
-                    policy_reasoning_effort=getattr(args, "policy_reasoning_effort", None),
-                    user_provider=user_cfg.provider if user_cfg is not None else None,
-                    user_base_url=(args.user_sim_base_url or user_cfg.base_url) if user_cfg is not None else None,
-                    user_model=(args.user_sim_model or user_cfg.model) if user_cfg is not None else None,
-                    user_keyless=bool(user_cfg.keyless) if user_cfg is not None else True,
-                    user_enable_thinking=getattr(args, "user_sim_enable_thinking", None),
-                    decision_gate_turns=bool(args.decision_gate_turns),
-                    provider_config=str(args.provider_config) if args.provider_config is not None else None,
-                    secrets_dir=args.secrets_dir,
-                    budget_cap_usd=float(args.budget_cap_usd) if budget is not None else None,
-                )
-            )
+        payloads = _build_worker_payloads(
+            args,
+            specs,
+            compiled_tasks=compiled_tasks,
+            data_root=data_root,
+            policy_cfg=policy_cfg,
+            user_cfg=user_cfg,
+            budget=budget,
+        )
         report = evaluate_suite(
             (),
             _make_mock_appworld_policy,

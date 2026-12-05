@@ -1,0 +1,713 @@
+#!/usr/bin/env python
+"""Modal 1x B200 Halo 1.3.0 SFT training, PEFT merge, and 64k Multi-LoRA vLLM eval pipeline for Ministral-3-14B.
+
+Usage (requires ``MODAL_IMAGE_BUILDER_VERSION=2025.06`` and valid Modal auth):
+  # 1. Upload local SFT JSONL and YAML config to Modal Volume `halo-runs` (/mnt/halo)
+  MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/appworld_ul/scripts/modal_train_and_eval.py \
+      --action upload_data --local-dataset /path/to/sft_train.jsonl \
+      --local-config projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml
+
+  # 2. Pre-cache mistralai/Ministral-3-14B-Instruct-2512-BF16 on CPU ($0 GPU)
+  MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/appworld_ul/scripts/modal_train_and_eval.py::precache_model
+
+  # 3. Launch 1x B200 Halo SFT rsLoRA training
+  MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/appworld_ul/scripts/modal_train_and_eval.py::train_sft \
+      --dataset-remote /mnt/halo/datasets/appworld_ul/sft_train.jsonl
+
+  # 4. Merge a specific checkpoint into a standalone BF16 model (+ preserve params.json & Mistral tokenizer)
+  MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/appworld_ul/scripts/modal_train_and_eval.py::merge_checkpoint \
+      --adapter-dir /mnt/halo/checkpoints/sft-ministral3-14b-rslora/checkpoint-48 \
+      --output-dir /mnt/halo/checkpoints/sft-ministral3-14b-merged-step48
+
+  # 5. Serve 64k BF16 vLLM with optional multi-LoRA checkpoint switching
+  MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve projects/appworld_ul/scripts/modal_train_and_eval.py
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+try:
+    import modal
+except ImportError:  # pragma: no cover - host unit-test venv without modal installed
+    modal = None  # type: ignore[assignment]
+
+APP_NAME = "halo-appworld-ul-ministral3-14b"
+VOLUME_NAME = "halo-runs"
+VOLUME_MOUNT = "/mnt/halo"
+
+HALO_BLACKWELL_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
+HALO_VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
+WHITEHALO_SPEC = "whitehalo==1.3.0"
+
+DEFAULT_MODEL_ID = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
+DEFAULT_CACHED_MODEL_DIR = f"{VOLUME_MOUNT}/hf/ministral3-14b-bf16"
+DEFAULT_REMOTE_CONFIG = f"{VOLUME_MOUNT}/configs/sft_ministral3_14b_rslora.yaml"
+DEFAULT_REMOTE_DATASET = f"{VOLUME_MOUNT}/datasets/appworld_ul/sft_train.jsonl"
+DEFAULT_OUTPUT_DIR = f"{VOLUME_MOUNT}/checkpoints/sft-ministral3-14b-rslora"
+
+DEFAULT_MAX_LENGTH = 16384
+DEFAULT_BUMP_MAX_LENGTH = 24576
+DEFAULT_VLLM_MAX_MODEL_LEN = 65536
+DEFAULT_VLLM_MAX_LORA_RANK = 64
+
+HALO_TRAIN_ENV: dict[str, str] = {
+    "PYTHONPATH": "/workspace",
+    "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    "HF_HOME": f"{VOLUME_MOUNT}/hf",
+    "HF_DATASETS_CACHE": f"{VOLUME_MOUNT}/hf/datasets",
+    "TMPDIR": f"{VOLUME_MOUNT}/tmp",
+    "HALO_DATA_ROOT": VOLUME_MOUNT,
+    "HALO_IN_CONTAINER": "1",
+}
+
+MISTRAL_SERVING_PATTERNS: tuple[str, ...] = (
+    "params.json",
+    "tekken.json",
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "chat_template.json",
+)
+
+
+def compute_length_percentiles(lengths: Sequence[int]) -> dict[str, int]:
+    """Compute exact count, p50, p90, p99, and max over a sequence of integer lengths."""
+    if not lengths:
+        return {"count": 0, "p50": 0, "p90": 0, "p99": 0, "max": 0}
+    ordered = sorted(int(x) for x in lengths)
+    n = len(ordered)
+
+    def _pct(p: float) -> int:
+        idx = max(0, min(n - 1, math.ceil(p * n) - 1))
+        return ordered[idx]
+
+    return {
+        "count": n,
+        "p50": _pct(0.50),
+        "p90": _pct(0.90),
+        "p99": _pct(0.99),
+        "max": ordered[-1],
+    }
+
+
+def decide_max_length(
+    base_max_length: int,
+    p99_tokens: int,
+    *,
+    bump_target: int = DEFAULT_BUMP_MAX_LENGTH,
+    hard_cap: int = DEFAULT_BUMP_MAX_LENGTH,
+) -> int:
+    """Bump ``max_length`` to ``min(hard_cap, bump_target)`` when ``p99_tokens > base_max_length``."""
+    base = int(base_max_length)
+    cap = max(base, int(hard_cap))
+    target = min(cap, max(base, int(bump_target)))
+    if int(p99_tokens) > base:
+        return target
+    return base
+
+
+def _row_char_length(messages: Sequence[Mapping[str, Any]]) -> int:
+    total = 0
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, Mapping):
+                    total += len(str(part.get("text", "")))
+                else:
+                    total += len(str(part))
+    return total
+
+
+def _tokenize_conversation(messages: list[dict[str, Any]], tokenizer: Any | None) -> int:
+    if tokenizer is None:
+        return max(1, math.ceil(_row_char_length(messages) / 4.0))
+    if hasattr(tokenizer, "apply_chat_template"):
+        try:
+            rendered = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False)
+            if isinstance(rendered, Mapping) and "input_ids" in rendered:
+                return len(rendered["input_ids"])
+            return len(rendered)
+        except Exception:
+            pass
+    joined = "\n".join(f"{m.get('role', '')}: {m.get('content', '')}" for m in messages)
+    if hasattr(tokenizer, "encode"):
+        return len(tokenizer.encode(joined, add_special_tokens=True))
+    return max(1, math.ceil(len(joined) / 4.0))
+
+
+def inspect_jsonl_lengths(
+    jsonl_path: Path | str,
+    *,
+    conversation_field: str = "messages",
+    tokenizer: Any | None = None,
+) -> dict[str, Any]:
+    """Scan a conversation JSONL file and report char and token length percentiles (p50/p90/p99/max)."""
+    path = Path(jsonl_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"SFT dataset JSONL not found: {path}")
+
+    char_lengths: list[int] = []
+    token_lengths: list[int] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for lineno, raw in enumerate(handle, start=1):
+            line = raw.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if conversation_field not in row:
+                raise KeyError(
+                    f"{path}:{lineno} missing conversation_field {conversation_field!r} (keys: {sorted(row)})"
+                )
+            messages = row[conversation_field]
+            if not isinstance(messages, list):
+                raise ValueError(f"{path}:{lineno} {conversation_field!r} must be a list of messages")
+            char_lengths.append(_row_char_length(messages))
+            token_lengths.append(_tokenize_conversation(messages, tokenizer))
+
+    return {
+        "path": str(path),
+        "rows": len(token_lengths),
+        "tokenized": tokenizer is not None,
+        "char_lengths": compute_length_percentiles(char_lengths),
+        "token_lengths": compute_length_percentiles(token_lengths),
+    }
+
+
+def build_runtime_sft_yaml(
+    base_config_path: Path | str,
+    *,
+    dataset_paths: Sequence[str],
+    output_dir: str,
+    model_path: str | None = None,
+    max_length: int | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load base SFT YAML and produce a concrete runtime dict with explicit ``dataset`` list and overrides."""
+    base_path = Path(base_config_path)
+    if not base_path.is_file():
+        raise FileNotFoundError(f"Base SFT config YAML not found: {base_path}")
+    cfg = yaml.safe_load(base_path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Expected YAML mapping in {base_path}, got {type(cfg).__name__}")
+    resolved = dict(cfg)
+    if not dataset_paths:
+        raise ValueError("dataset_paths must contain at least one dataset path")
+    resolved["dataset"] = [str(p) for p in dataset_paths]
+    resolved["output_dir"] = str(output_dir)
+    if model_path:
+        resolved["model_name_or_path"] = str(model_path)
+    if max_length is not None:
+        resolved["max_length"] = int(max_length)
+    if overrides:
+        for k, v in overrides.items():
+            resolved[str(k)] = v
+    return resolved
+
+
+def write_runtime_sft_yaml(
+    base_config_path: Path | str,
+    target_path: Path | str,
+    *,
+    dataset_paths: Sequence[str],
+    output_dir: str,
+    model_path: str | None = None,
+    max_length: int | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> Path:
+    """Materialize a concrete Halo SFT runtime YAML on the shared volume (since ``dataset`` is YAML-only)."""
+    payload = build_runtime_sft_yaml(
+        base_config_path,
+        dataset_paths=dataset_paths,
+        output_dir=output_dir,
+        model_path=model_path,
+        max_length=max_length,
+        overrides=overrides,
+    )
+    out = Path(target_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return out
+
+
+def copy_mistral_serving_files(
+    base_model_dir: Path | str,
+    merged_dir: Path | str,
+    *,
+    overwrite: bool = True,
+) -> list[str]:
+    """Copy ``params.json`` and Mistral tokenizer files from the cached base model dir into ``merged_dir``.
+
+    Preserves ``llama_4_scaling`` (logarithmic query scaling past 16,384 positions) and Tekken tokenizer
+    files required when serving merged checkpoints with ``vllm serve --config-format mistral``.
+    """
+    src_root = Path(base_model_dir)
+    dst_root = Path(merged_dir)
+    if not src_root.is_dir():
+        raise FileNotFoundError(f"Base model directory not found: {src_root}")
+    dst_root.mkdir(parents=True, exist_ok=True)
+
+    copied: list[str] = []
+    for name in MISTRAL_SERVING_PATTERNS:
+        src = src_root / name
+        if not src.is_file():
+            continue
+        dst = dst_root / name
+        if dst.exists() and not overwrite:
+            continue
+        shutil.copy2(src, dst)
+        copied.append(name)
+    return copied
+
+
+def parse_lora_modules_spec(spec: str) -> list[tuple[str, str]]:
+    """Parse ``name=path`` pairs separated by commas or whitespace for vLLM ``--lora-modules``."""
+    raw = (spec or "").strip()
+    if not raw:
+        return []
+    tokens: list[str] = []
+    for chunk in raw.replace(",", " ").split():
+        cleaned = chunk.strip()
+        if cleaned:
+            tokens.append(cleaned)
+    parsed: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    for token in tokens:
+        if "=" not in token:
+            raise ValueError(f"Invalid --lora-modules entry {token!r}; expected 'name=/path/to/adapter'")
+        name, _, path = token.partition("=")
+        name = name.strip()
+        path = path.strip()
+        if not name or not path:
+            raise ValueError(f"Invalid --lora-modules entry {token!r}; name and path must be non-empty")
+        if name in seen_names:
+            raise ValueError(f"Duplicate LoRA module name {name!r} in --lora-modules")
+        seen_names.add(name)
+        parsed.append((name, path))
+    return parsed
+
+
+def build_vllm_serve_command(
+    *,
+    model_path: str,
+    host: str = "0.0.0.0",
+    port: int = 8000,
+    max_model_len: int = DEFAULT_VLLM_MAX_MODEL_LEN,
+    gpu_memory_utilization: float = 0.90,
+    enable_prefix_caching: bool = True,
+    config_format: str = "mistral",
+    lora_modules: Sequence[tuple[str, str]] = (),
+    max_lora_rank: int = DEFAULT_VLLM_MAX_LORA_RANK,
+    served_model_name: str | None = None,
+) -> list[str]:
+    """Assemble the exact ``vllm serve`` command line for 64k BF16 Ministral-3 (+ optional Multi-LoRA)."""
+    cmd = [
+        "vllm",
+        "serve",
+        str(model_path),
+        "--host",
+        str(host),
+        "--port",
+        str(int(port)),
+        "--config-format",
+        str(config_format),
+        "--max-model-len",
+        str(int(max_model_len)),
+        "--gpu-memory-utilization",
+        f"{float(gpu_memory_utilization):.2f}",
+    ]
+    if enable_prefix_caching:
+        cmd.append("--enable-prefix-caching")
+    if served_model_name:
+        cmd.extend(["--served-model-name", str(served_model_name)])
+    if lora_modules:
+        cmd.extend(["--enable-lora", "--max-lora-rank", str(int(max_lora_rank)), "--lora-modules"])
+        for name, path in lora_modules:
+            cmd.append(f"{name}={path}")
+    return cmd
+
+
+def format_eval_cli_command(
+    *,
+    base_url: str,
+    policy_model: str,
+    manifest: str = "dev_ul_57",
+    max_workers: int = 30,
+    user_sim_provider: str = "nebius",
+    output_dir: str = "/tmp/appworld_ul_eval_modal",
+) -> str:
+    """Render the ready-to-run ``run_eval.py`` CLI command targeting a live Modal vLLM URL."""
+    clean_url = base_url.rstrip("/")
+    if not clean_url.endswith("/v1"):
+        clean_url = f"{clean_url}/v1"
+    return (
+        "python projects/appworld_ul/scripts/run_eval.py "
+        f"--manifest {manifest} "
+        "--policy-provider local_vllm "
+        f"--policy-base-url {clean_url} "
+        f"--policy-model {policy_model} "
+        f"--user-sim-provider {user_sim_provider} "
+        f"--max-workers {int(max_workers)} "
+        f"--output-dir {output_dir}"
+    )
+
+
+def _merge_adapter_and_preserve_mistral_files(
+    *,
+    adapter_dir: str,
+    output_dir: str,
+    base_model_dir: str = DEFAULT_CACHED_MODEL_DIR,
+    dtype: str = "bfloat16",
+) -> dict[str, Any]:
+    """Run Halo's ``merge_peft_adapters.py`` and copy Mistral serving metadata into ``output_dir``."""
+    os.chdir("/workspace")
+    merge_cmd = [
+        "python",
+        "scripts/after_training/merge_peft_adapters.py",
+        "--adapter_dir",
+        str(adapter_dir),
+        "--output_dir",
+        str(output_dir),
+        "--dtype",
+        str(dtype),
+    ]
+    subprocess.run(merge_cmd, check=True)
+    copied: list[str] = []
+    if Path(base_model_dir).is_dir():
+        copied = copy_mistral_serving_files(base_model_dir, output_dir, overwrite=True)
+    return {
+        "adapter_dir": str(adapter_dir),
+        "output_dir": str(output_dir),
+        "copied_mistral_files": copied,
+    }
+
+
+if modal is not None:  # pragma: no cover - requires Modal runtime
+    app = modal.App(APP_NAME)
+    volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
+
+    train_image = (
+        modal.Image.from_registry(HALO_BLACKWELL_IMAGE)
+        .entrypoint([])
+        # Pins matter on legacy Image Builder; safe no-ops on MODAL_IMAGE_BUILDER_VERSION=2025.06.
+        .run_commands(
+            f"pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' '{WHITEHALO_SPEC}'"
+        )
+        .env(HALO_TRAIN_ENV)
+    )
+
+    vllm_image = (
+        modal.Image.from_registry(HALO_VLLM_IMAGE)
+        .entrypoint([])
+        # Required on Image Builder 2025.06 so Modal imports cleanly alongside Halo's sitecustomize.
+        .run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")
+        .env(
+            {
+                "VLLM_SERVER_DEV_MODE": "0",
+                "HF_HOME": f"{VOLUME_MOUNT}/hf",
+                "TMPDIR": f"{VOLUME_MOUNT}/tmp",
+            }
+        )
+    )
+
+    def upload_data(
+        local_datasets: Sequence[str],
+        local_config: str = "projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml",
+        remote_dataset_dir: str = "/datasets/appworld_ul",
+        remote_config_dir: str = "/configs",
+    ) -> dict[str, Any]:
+        """Upload local SFT JSONL file(s) and SFT YAML config onto the ``halo-runs`` Modal Volume."""
+        uploaded_datasets: list[str] = []
+        cfg_path = Path(local_config).expanduser().resolve()
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Local SFT config not found: {cfg_path}")
+
+        with volume.batch_upload(force=True) as batch:
+            for ds in local_datasets:
+                ds_path = Path(ds).expanduser().resolve()
+                if not ds_path.is_file():
+                    raise FileNotFoundError(f"Local dataset JSONL not found: {ds_path}")
+                remote_rel = f"{remote_dataset_dir.rstrip('/')}/{ds_path.name}"
+                batch.put_file(str(ds_path), remote_rel)
+                uploaded_datasets.append(f"{VOLUME_MOUNT}{remote_rel}")
+
+            remote_cfg_rel = f"{remote_config_dir.rstrip('/')}/{cfg_path.name}"
+            batch.put_file(str(cfg_path), remote_cfg_rel)
+
+        return {
+            "volume": VOLUME_NAME,
+            "uploaded_datasets": uploaded_datasets,
+            "uploaded_config": f"{VOLUME_MOUNT}{remote_cfg_rel}",
+        }
+
+    @app.function(
+        image=train_image,
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[modal.Secret.from_name("huggingface-secret")],
+        timeout=3600,
+    )
+    def precache_model(
+        model_id: str = DEFAULT_MODEL_ID,
+        local_dir: str = DEFAULT_CACHED_MODEL_DIR,
+    ) -> dict[str, Any]:
+        """Download Ministral-3-14B-Instruct-2512-BF16 on CPU and verify Mistral serving files."""
+        from huggingface_hub import snapshot_download  # noqa: PLC0415
+
+        target = Path(local_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        snapshot_download(
+            repo_id=model_id,
+            local_dir=str(target),
+            local_dir_use_symlinks=False,
+        )
+        has_params = (target / "params.json").is_file()
+        tokenizer_files = [
+            name for name in MISTRAL_SERVING_PATTERNS if name != "params.json" and (target / name).is_file()
+        ]
+        if not has_params:
+            raise FileNotFoundError(f"Missing params.json in downloaded snapshot {target}")
+        if not tokenizer_files:
+            raise FileNotFoundError(f"Missing Mistral tokenizer files (tekken.json / tokenizer*) in {target}")
+        volume.commit()
+        return {
+            "model_id": model_id,
+            "local_dir": str(target),
+            "params_json": has_params,
+            "tokenizer_files": tokenizer_files,
+        }
+
+    @app.function(
+        image=train_image,
+        gpu="B200",
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[modal.Secret.from_name("huggingface-secret")],
+        timeout=3 * 3600,
+    )
+    def train_sft(
+        dataset_remote: str = DEFAULT_REMOTE_DATASET,
+        config_remote: str = DEFAULT_REMOTE_CONFIG,
+        output_dir: str = DEFAULT_OUTPUT_DIR,
+        model_path: str = DEFAULT_CACHED_MODEL_DIR,
+        bump_max_length: int = DEFAULT_BUMP_MAX_LENGTH,
+        hard_max_length_cap: int = DEFAULT_BUMP_MAX_LENGTH,
+        merge_checkpoint_name: str = "",
+        merged_output_dir: str = "",
+    ) -> dict[str, Any]:
+        """Run 1x B200 Halo 1.3.0 SFT rsLoRA training with automatic length inspection and optional merge."""
+        volume.reload()
+        for subdir in ("hf", "hf/datasets", "tmp", "configs", "checkpoints"):
+            (Path(VOLUME_MOUNT) / subdir).mkdir(parents=True, exist_ok=True)
+
+        dataset_list = [p.strip() for p in dataset_remote.split(",") if p.strip()]
+        resolved_model = model_path if Path(model_path).is_dir() else DEFAULT_MODEL_ID
+
+        base_cfg = yaml.safe_load(Path(config_remote).read_text(encoding="utf-8"))
+        conv_field = str(base_cfg.get("conversation_field", "messages"))
+        base_max_len = int(base_cfg.get("max_length", DEFAULT_MAX_LENGTH))
+
+        tokenizer = None
+        try:
+            from transformers import AutoTokenizer  # noqa: PLC0415
+
+            tokenizer = AutoTokenizer.from_pretrained(resolved_model)
+        except Exception as exc:
+            sys.stdout.write(f"[preflight] Falling back to char/4 length estimate (tokenizer load failed: {exc})\n")
+
+        length_reports = [
+            inspect_jsonl_lengths(ds_path, conversation_field=conv_field, tokenizer=tokenizer)
+            for ds_path in dataset_list
+        ]
+        max_p99 = max((int(r["token_lengths"]["p99"]) for r in length_reports), default=0)
+        eff_max_len = decide_max_length(
+            base_max_len,
+            max_p99,
+            bump_target=bump_max_length,
+            hard_cap=hard_max_length_cap,
+        )
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "preflight_lengths": length_reports,
+                    "base_max_length": base_max_len,
+                    "effective_max_length": eff_max_len,
+                    "model_path": resolved_model,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+
+        run_tag = time.strftime("%Y%m%d_%H%M%S")
+        runtime_yaml = write_runtime_sft_yaml(
+            config_remote,
+            f"{VOLUME_MOUNT}/configs/run_{run_tag}.yaml",
+            dataset_paths=dataset_list,
+            output_dir=output_dir,
+            model_path=resolved_model,
+            max_length=eff_max_len,
+        )
+
+        os.chdir("/workspace")
+        subprocess.run(["python", "scripts/training/sft.py", str(runtime_yaml)], check=True)
+        volume.commit()
+
+        merge_info: dict[str, Any] | None = None
+        if merge_checkpoint_name.strip():
+            ckpt_dir = Path(output_dir) / merge_checkpoint_name.strip()
+            out_merged = merged_output_dir.strip() or f"{output_dir}-merged-{merge_checkpoint_name.strip()}"
+            merge_info = _merge_adapter_and_preserve_mistral_files(
+                adapter_dir=str(ckpt_dir),
+                output_dir=out_merged,
+                base_model_dir=resolved_model,
+            )
+            volume.commit()
+
+        return {
+            "runtime_yaml": str(runtime_yaml),
+            "output_dir": output_dir,
+            "effective_max_length": eff_max_len,
+            "length_reports": length_reports,
+            "merge_info": merge_info,
+        }
+
+    @app.function(
+        image=train_image,
+        gpu="B200",
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[modal.Secret.from_name("huggingface-secret")],
+        timeout=3600,
+    )
+    def merge_checkpoint(
+        adapter_dir: str,
+        output_dir: str,
+        base_model_dir: str = DEFAULT_CACHED_MODEL_DIR,
+        dtype: str = "bfloat16",
+    ) -> dict[str, Any]:
+        """Standalone PEFT merge for any step checkpoint + Mistral ``params.json`` / tokenizer preservation."""
+        volume.reload()
+        result = _merge_adapter_and_preserve_mistral_files(
+            adapter_dir=adapter_dir,
+            output_dir=output_dir,
+            base_model_dir=base_model_dir,
+            dtype=dtype,
+        )
+        volume.commit()
+        return result
+
+    @app.function(
+        image=vllm_image,
+        gpu="B200",
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[modal.Secret.from_name("huggingface-secret")],
+        timeout=4 * 3600,
+        scaledown_window=900,
+    )
+    @modal.web_server(8000, startup_timeout=900)
+    def serve_vllm_eval() -> None:
+        """Serve pure BF16 Ministral-3-14B at 64k context with optional multi-LoRA checkpoint switching."""
+        volume.reload()
+        model_path = os.environ.get("APPWORLD_VLLM_MODEL", DEFAULT_CACHED_MODEL_DIR).strip() or DEFAULT_CACHED_MODEL_DIR
+        if not Path(model_path).is_dir() and model_path == DEFAULT_CACHED_MODEL_DIR:
+            model_path = DEFAULT_MODEL_ID
+        max_model_len = int(os.environ.get("APPWORLD_VLLM_MAX_MODEL_LEN", str(DEFAULT_VLLM_MAX_MODEL_LEN)))
+        max_lora_rank = int(os.environ.get("APPWORLD_VLLM_MAX_LORA_RANK", str(DEFAULT_VLLM_MAX_LORA_RANK)))
+        gpu_mem = float(os.environ.get("APPWORLD_VLLM_GPU_MEM_UTIL", "0.90"))
+        served_name = os.environ.get("APPWORLD_VLLM_SERVED_NAME", "").strip() or None
+        lora_spec = os.environ.get("APPWORLD_VLLM_LORA_MODULES", "")
+        lora_modules = parse_lora_modules_spec(lora_spec)
+
+        cmd = build_vllm_serve_command(
+            model_path=model_path,
+            host="0.0.0.0",
+            port=8000,
+            max_model_len=max_model_len,
+            gpu_memory_utilization=gpu_mem,
+            enable_prefix_caching=True,
+            config_format="mistral",
+            lora_modules=lora_modules,
+            max_lora_rank=max_lora_rank,
+            served_model_name=served_name,
+        )
+        sys.stdout.write("[serve_vllm_eval] Launching: " + " ".join(cmd) + "\n")
+        sys.stdout.write(
+            "[serve_vllm_eval] Run eval against this endpoint:\n  "
+            + format_eval_cli_command(
+                base_url="<MODAL_VLLM_ENDPOINT_URL>/v1",
+                policy_model=lora_modules[0][0] if lora_modules else (served_name or model_path),
+            )
+            + "\n"
+        )
+        subprocess.Popen(cmd)
+
+    @app.local_entrypoint()
+    def main(
+        action: str = "help",
+        local_dataset: str = "",
+        local_config: str = "projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml",
+        dataset_remote: str = DEFAULT_REMOTE_DATASET,
+        config_remote: str = DEFAULT_REMOTE_CONFIG,
+        output_dir: str = DEFAULT_OUTPUT_DIR,
+        adapter_dir: str = "",
+        merged_output_dir: str = "",
+        merge_checkpoint_name: str = "",
+        base_url: str = "",
+        policy_model: str = "ckpt48",
+    ) -> None:
+        """Local CLI entrypoint dispatching upload, precache, train, merge, or eval command printout."""
+        if action == "upload_data":
+            ds_files = [p.strip() for p in local_dataset.split(",") if p.strip()]
+            if not ds_files:
+                raise ValueError("--local-dataset is required for --action upload_data")
+            sys.stdout.write(json.dumps(upload_data(ds_files, local_config=local_config), indent=2) + "\n")
+        elif action == "precache_model":
+            sys.stdout.write(json.dumps(precache_model.remote(), indent=2) + "\n")
+        elif action == "train_sft":
+            sys.stdout.write(
+                json.dumps(
+                    train_sft.remote(
+                        dataset_remote=dataset_remote,
+                        config_remote=config_remote,
+                        output_dir=output_dir,
+                        merge_checkpoint_name=merge_checkpoint_name,
+                        merged_output_dir=merged_output_dir,
+                    ),
+                    indent=2,
+                )
+                + "\n"
+            )
+        elif action == "merge_checkpoint":
+            if not adapter_dir or not merged_output_dir:
+                raise ValueError("--adapter-dir and --merged-output-dir are required for --action merge_checkpoint")
+            sys.stdout.write(
+                json.dumps(
+                    merge_checkpoint.remote(adapter_dir=adapter_dir, output_dir=merged_output_dir),
+                    indent=2,
+                )
+                + "\n"
+            )
+        elif action == "print_eval_cmd":
+            url = base_url or "<MODAL_VLLM_ENDPOINT_URL>/v1"
+            sys.stdout.write(format_eval_cli_command(base_url=url, policy_model=policy_model) + "\n")
+        else:
+            sys.stdout.write(
+                "Actions: upload_data | precache_model | train_sft | merge_checkpoint | print_eval_cmd\n"
+                "For 64k vLLM serving: MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve "
+                "projects/appworld_ul/scripts/modal_train_and_eval.py\n"
+            )
