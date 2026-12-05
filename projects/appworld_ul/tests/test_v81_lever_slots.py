@@ -176,6 +176,10 @@ def test_part2_and_3_slot_target_card_checks_and_evidence_normalization() -> Non
             "match_keywords": ["confirm", "cancel"],
             "depends_on_fact_index": None,
         },
+        "confirmation_trigger": {
+            "kind": "explicit_check_before_action",
+            "cue_in": "turn1",
+        },
         "oracle_python": (
             "apis.personal_notes.list_notes()\n"
             "apis.wardrobe_orders.update_order(order_id='ORD-107', status='cancelled')\n"
@@ -292,13 +296,30 @@ def test_part4_showcase_computes_full_lever_distribution_without_audit_json(tmp_
 
     class _SimpleClient:
         def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], Any]:
-            del messages, kwargs
+            del kwargs
+            req = json.loads(messages[1]["content"])
+            if "analytical_qa" in req.get("slot_target_card", ""):
+                return (
+                    {
+                        "turn1_prompt": "How many pending items are in my notes?",
+                        "is_readonly": True,
+                        "user_facts": [],
+                        "confirmation_rule": None,
+                        "confirmation_trigger": None,
+                        "oracle_python": (
+                            "apis.personal_notes.list_notes()\n"
+                            "apis.supervisor.complete_task(status='success', answer='2')\n"
+                        ),
+                    },
+                    None,
+                )
             return (
                 {
                     "turn1_prompt": "Mark the pending item from my notes as cancelled.",
                     "is_readonly": False,
                     "user_facts": [],
                     "confirmation_rule": None,
+                    "confirmation_trigger": None,
                     "oracle_python": (
                         "apis.personal_notes.list_notes()\n"
                         "apis.wardrobe_orders.update_order(order_id='ORD-101', status='cancelled')\n"
@@ -521,6 +542,10 @@ def test_root_fix3_compatible_1_2_lever_cards_and_usersim_fidelity_prompt() -> N
                         "required_evidence_tokens": ["ORD-101"],
                         "match_keywords": ["confirm", "cancel"],
                         "depends_on_fact_index": None,
+                    },
+                    "confirmation_trigger": {
+                        "kind": "explicit_check_before_action",
+                        "cue_in": "turn1",
                     },
                     "oracle_python": (
                         "apis.personal_notes.list_notes()\n"

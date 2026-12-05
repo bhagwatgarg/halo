@@ -385,7 +385,7 @@ def test_fix2_validate_coherent_scenario_payload_and_extract_rows() -> None:
         return {
             "answers": {
                 "scope_matches_oracle_diff": {"noul": 0.95},
-                "confirmation_earned_and_math_valid": {"noul": 0.92},
+                "no_predecided_auto_skip_or_unearned_confirm": {"noul": 0.92},
                 "actionable_interactive_flow": {"noul": 0.91},
                 "natural_and_non_leaking": {"noul": 0.94},
             },
@@ -413,7 +413,7 @@ def test_fix2_validate_coherent_scenario_payload_and_extract_rows() -> None:
     qs = set(captured[0]["questions"].keys())
     assert qs == {
         "scope_matches_oracle_diff",
-        "confirmation_earned_and_math_valid",
+        "no_predecided_auto_skip_or_unearned_confirm",
         "actionable_interactive_flow",
         "natural_and_non_leaking",
     }

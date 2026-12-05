@@ -130,6 +130,31 @@ def _count_multi_block_turns(
     return multi_block_turns, max_blocks
 
 
+def _infer_required_rounds(spec: Any) -> int:
+    """Infer required interactive user Q&A rounds from ``spec`` (0..3+)."""
+    if spec is None:
+        return 0
+    k_allowed = spec.get("k_allowed") if isinstance(spec, Mapping) else getattr(spec, "k_allowed", None)
+    if isinstance(k_allowed, (list, tuple, set, frozenset)):
+        return len(k_allowed)
+    req_ids = (
+        spec.get("required_elicitation_ids")
+        if isinstance(spec, Mapping)
+        else getattr(spec, "required_elicitation_ids", None)
+    )
+    if isinstance(req_ids, (list, tuple, set, frozenset)):
+        return len(req_ids)
+    k_set = spec.get("knowledge_set") if isinstance(spec, Mapping) else getattr(spec, "knowledge_set", None)
+    c_rules = (
+        spec.get("confirmation_rules")
+        if isinstance(spec, Mapping)
+        else getattr(spec, "confirmation_rules", None)
+    )
+    n_k = len(k_set) if isinstance(k_set, (list, tuple, set, frozenset)) else 0
+    n_c = len(c_rules) if isinstance(c_rules, (list, tuple, set, frozenset)) else 0
+    return n_k + n_c
+
+
 def compute_trajectory_hygiene(
     spec: Any,
     messages: Sequence[Mapping[str, Any]],
@@ -139,7 +164,7 @@ def compute_trajectory_hygiene(
     turns_used: int,
     silent_turns: int,
     stage3_verdict: str = "pass",
-    max_sft_turns: int = 14,
+    max_sft_turns: int | None = None,
     max_repl_errors: int = 0,
     max_unexpected_api_errors: int = 1,
     max_duplicate_api_calls: int = 1,
@@ -150,6 +175,12 @@ def compute_trajectory_hygiene(
     check_steering_meta_leak: bool = False,
 ) -> dict[str, Any]:
     """Compute trajectory hygiene metrics and SFT cleanliness verdict for one episode."""
+    num_required_rounds = _infer_required_rounds(spec)
+    eff_max_sft_turns = (
+        14 + 4 * min(3, max(0, num_required_rounds))
+        if max_sft_turns is None
+        else int(max_sft_turns)
+    )
     trap_allowance = len(_extract_trap_ops(spec))
     repl_errors = _count_repl_errors(messages, trap_allowance=trap_allowance)
     multi_block_turns, max_code_blocks_in_turn = _count_multi_block_turns(messages, max_code_blocks_per_turn)
@@ -184,8 +215,8 @@ def compute_trajectory_hygiene(
         reasons.append(f"unexpected_api_errors={unexpected_api_errors}>{max_unexpected_api_errors}")
     if duplicate_api_calls > max_duplicate_api_calls:
         reasons.append(f"duplicate_api_calls={duplicate_api_calls}>{max_duplicate_api_calls}")
-    if turns_used > max_sft_turns:
-        reasons.append(f"turns_used={turns_used}>{max_sft_turns}")
+    if turns_used > eff_max_sft_turns:
+        reasons.append(f"turns_used={turns_used}>{eff_max_sft_turns}")
     if silent_turns > max_silent_turns:
         reasons.append(f"silent_turns={silent_turns}>{max_silent_turns}")
     if f1_val < min_interaction_f1:
@@ -209,6 +240,7 @@ def compute_trajectory_hygiene(
         "duplicate_api_calls": duplicate_api_calls,
         "silent_turns": int(silent_turns),
         "turns_used": int(turns_used),
+        "max_sft_turns": eff_max_sft_turns,
         "interaction_f1": round(f1_val, 4),
         "stage3_verdict": eff_verdict,
     }

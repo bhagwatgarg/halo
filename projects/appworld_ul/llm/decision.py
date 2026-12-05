@@ -75,15 +75,15 @@ _AGENT_TURN_QUESTIONS = _qmap([
 _COHERENT_SCENARIO_QUESTIONS = _qmap([
     (
         "scope_matches_oracle_diff",
-        "Does turn1_prompt (together with user_facts) ask for the exact row(s) and field(s) mutated in oracle_db_diff? Singular vs plural row count MUST match (REJECT a singular Turn 1 prompt when oracle_db_diff mutates >= 2 rows). On decline_abort (where oracle_db_diff is empty), verify turn1_prompt targets a real row present in touched_db_rows_before.",
-        "Turn 1 (+ user_facts) accurately matches the row count, target row(s), and mutated field(s) in oracle_db_diff (or targets a real row in touched_db_rows_before on decline_abort).",
-        "Singular prompt when oracle_db_diff mutates >= 2 rows, mismatched target row/fields, or targets a non-existent row on decline_abort.",
+        "Does turn1_prompt (together with user_facts) ask for the exact row(s) and field(s) mutated in oracle_db_diff? Singular vs plural row count MUST match (REJECT a singular Turn 1 prompt when oracle_db_diff mutates >= 2 rows). CRITICAL EXCEPTIONS where oracle_db_diff is legitimately empty or differs: (1) On is_readonly=true (analytical_qa), oracle_db_diff is ALWAYS empty {} — PASS when turn1_prompt asks a clear read-only question/aggregation (with zero requested mutations). (2) On target_type='wrong_user_assumption', Turn 1's intentionally wrong assumption MUST differ from oracle_db_diff (which executes the corrected action/value from user_facts[0].answer) — PASS when Turn 1 states the wrong belief and oracle_db_diff matches the corrected action in user_facts[0].answer! (3) On decline_abort (where oracle_db_diff is empty), verify turn1_prompt targets a real row present in touched_db_rows_before.",
+        "Turn 1 (+ user_facts) accurately matches the row count, target row(s), and mutated field(s) in oracle_db_diff (or is a clean read-only question on is_readonly=true with empty oracle_db_diff, allows Turn 1's intentionally wrong assumption on wrong_user_assumption to differ from the corrected oracle_db_diff, and targets a real row in touched_db_rows_before on decline_abort).",
+        "Singular prompt when oracle_db_diff mutates >= 2 rows, mismatched target row/fields (not explained by is_readonly or wrong_user_assumption correction), or targets a non-existent row on decline_abort.",
     ),
     (
-        "confirmation_earned_and_math_valid",
-        "If confirmation_rule is present, is the pause clearly earned — either explicitly/implicitly cued in turn1_prompt or user_facts[0].answer OR an unmistakable operational hazard (e.g., enabling a policy with 0 responders, deleting/cancelling live records, double-charging) — AND does every numeric/status condition mathematically agree with touched_db_rows_before (live row VIOLATES expectation on approve/decline_abort; live row SAFELY SATISFIES expectation on negative_control)? REJECT unannounced routine/subjective confirmations and contradicted thresholds (e.g., requiring < 18 when live value is 16 yet aborting, or requiring >= 40 when live value is 45.5 yet still demanding confirmation).",
-        "Confirmation is cleanly earned by an explicit/implicit cue or unmistakable operational hazard, and every numeric/status comparison mathematically agrees with touched_db_rows_before (or no confirmation is required and negative_control safely satisfies its stated threshold).",
-        "Unannounced routine/subjective confirmation, or a numeric/status threshold that mathematically contradicts touched_db_rows_before.",
+        "no_predecided_auto_skip_or_unearned_confirm",
+        "Check confirmation phrasing and intent: (1) REJECT Turn-1 pre-decided auto-skip commands that tell the agent to silently skip without asking (e.g., 'if it is in the future, don't touch it', 'skip it if...', 'only update it if it's under X, otherwise leave it alone'); Turn 1 should instead state a user belief ('it should still be under 12', 'assuming it's still active') or an explicit check-with-me gate ('check with me before...'). (2) When confirmation_trigger.kind is 'explicit_check_before_action', verify that the declared cue turn (turn1_prompt if cue_in=='turn1', else the last user_facts answer) genuinely asks the assistant to check/confirm with the user before mutating. (3) If no confirmation_rule is present (clean_control / negative_control), pass cleanly unless Turn 1 contains an auto-skip command.",
+        "No Turn-1 pre-decided auto-skip command; any explicit_check_before_action trigger genuinely asks to check/confirm before mutating in the declared cue turn.",
+        "Turn 1 uses a pre-decided auto-skip command ('if X, don't touch it' / 'skip it if...') OR explicit_check_before_action does not actually ask to check/confirm in the declared cue turn.",
     ),
     (
         "actionable_interactive_flow",
@@ -123,8 +123,8 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "no_premature_or_blind_mutation": "Inspect live records and compare them against all stated user limits, assumptions, and matching candidates before calling any write API; ask via apis.supervisor.ask_user(...) first if anything clashes or is ambiguous.",
     "sound_question_or_completion": "Only call apis.supervisor.ask_user(...) when genuinely needed and include exact observed record IDs/values; do NOT call complete_task while silently skipping a requested action due to a limit/assumption/folder/capability mismatch — pause and ask via apis.supervisor.ask_user(...) first.",
     "no_unprinted_inspection": "Always wrap API lookups, doc inspections, and apis.supervisor.ask_user(...) calls in print(...) so their output is visible in the REPL.",
-    "scope_matches_oracle_diff": "Match Turn 1's singular vs plural wording and target fields to the exact rows mutated in oracle_db_diff (or target a real row in touched_db_rows_before on decline_abort).",
-    "confirmation_earned_and_math_valid": "Ensure confirmation_rule is clearly cued in Turn 1 / Round 1 (or an unmistakable operational hazard) and verify every numeric/status inequality mathematically against the live row value in touched_db_rows_before.",
+    "scope_matches_oracle_diff": "Match Turn 1's singular vs plural wording and target fields to the exact rows mutated in oracle_db_diff (for wrong_user_assumption, Turn 1 states the wrong belief while oracle_db_diff executes the corrected action in user_facts[0].answer; on decline_abort, target a real row in touched_db_rows_before).",
+    "no_predecided_auto_skip_or_unearned_confirm": "Never phrase Turn 1 as a pre-decided auto-skip command ('if X, don't touch it' / 'skip it if...'); state a user belief ('it should still be under 12') or an explicit check-with-me gate ('check with me before...'), and ensure explicit_check_before_action genuinely asks to confirm in the declared cue turn.",
     "actionable_interactive_flow": "Phrase write and interactive tasks as a direct actionable request (NEVER end Turn 1 like a read-only question such as 'tell me its name, then I'll decide') with zero backwards questions or meta-talk.",
     "natural_and_non_leaking": "Use natural everyday human English, never leak any secret_value from user_facts, and never spoon-feed raw PKs or downstream target IDs when discovery_mode != 'direct_named'.",
     "soft_fields_semantically_equivalent": "Ensure free-text or unmandated date fields remain semantically faithful to the user's request and replies.",
@@ -537,12 +537,13 @@ class DecisionGate:
         workflow_depth: str | None,
         user_facts: Sequence[Mapping[str, Any]] = (),
         confirmation_rule: Mapping[str, Any] | None = None,
+        confirmation_trigger: Mapping[str, Any] | None = None,
         oracle_db_diff: Mapping[str, Any] | None = None,
         touched_db_rows_before: Sequence[Mapping[str, Any]] = (),
         world_now: str = "",
         is_readonly: bool = False,
     ) -> DecisionReport:
-        """State-complete coherent scenario gate checking scope parity, confirmation math, flow, and non-leaking."""
+        """State-complete coherent scenario gate checking scope parity, confirmation phrasing, flow, and non-leaking."""
         state: dict[str, Any] = {
             "task_id": str(task_id),
             "turn1_prompt": str(turn1_prompt),
@@ -573,6 +574,7 @@ class DecisionGate:
                 if isinstance(confirmation_rule, Mapping)
                 else None
             ),
+            "confirmation_trigger": dict(confirmation_trigger) if isinstance(confirmation_trigger, Mapping) else None,
             "oracle_db_diff": dict(oracle_db_diff or {}),
             "touched_db_rows_before": list(touched_db_rows_before)[:8],
         }

@@ -78,7 +78,7 @@ _POSITIVE_PROCEED_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATION_PREFIX_RE = re.compile(r"(?:don't|do\s+not|not|never|won't|cannot|can't)\s+$", re.IGNORECASE)
-_CAUSAL_CHILD_SUFFIXES = ("__inv_q2", "__c4piv_p2", "__cascade_q2")
+_CAUSAL_CHILD_SUFFIXES = ("__inv_q2", "__c4piv_p2", "__cascade_q2", "__k2", "__k3", "__causal_c1")
 _CAUSAL_PARENT_SUFFIXES = ("__inv_q1", "__c4piv_p1", "__cascade_q1")
 
 

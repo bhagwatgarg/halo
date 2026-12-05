@@ -12,50 +12,60 @@ _NUMERIC_TOKEN_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _STANDALONE_NUM_RE = re.compile(r"(?<![0-9A-Za-z_])-?\d+(?:\.\d+)?(?![0-9A-Za-z_])")
 
 
+def _single_evidence_token_present(
+    tok: str,
+    q_raw: str,
+    q_norm: str,
+    q_numbers_box: list[list[float] | None],
+) -> bool:
+    tok_norm = tok.lstrip("$").replace(",", "").lower()
+    if _NUMERIC_TOKEN_RE.match(tok_norm):
+        candidates = {tok_norm}
+        val = float(tok_norm)
+        if val.is_integer():
+            int_str = str(int(val))
+            candidates.update({int_str, f"{int_str}.0", f"{int_str}.00"})
+        else:
+            candidates.add(str(val))
+        for cand in candidates:
+            if re.search(rf"(?<![0-9.]){re.escape(cand)}(?![0-9])", q_norm):
+                return True
+        q_numbers = q_numbers_box[0]
+        if q_numbers is None:
+            q_numbers = []
+            for m in _STANDALONE_NUM_RE.finditer(q_norm):
+                try:
+                    q_numbers.append(float(m.group(0)))
+                except ValueError:
+                    continue
+            q_numbers_box[0] = q_numbers
+        return any(abs(q_val - val) <= 1e-6 for q_val in q_numbers)
+    return bool(
+        re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm)}(?![A-Za-z0-9])", q_norm)
+        or (tok.lower() in q_raw.lower())
+        or (
+            "_" in tok_norm
+            and re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm.replace('_', ' '))}(?![A-Za-z0-9])", q_norm)
+        )
+    )
+
+
 def find_missing_evidence_tokens(question: str, required_tokens: Sequence[str]) -> tuple[str, ...]:
-    """Return required evidence tokens absent from ``question`` using normalized matching."""
+    """Return required evidence tokens absent from ``question`` using normalized matching (supports ``a|b`` OR-aliases)."""
     if not required_tokens:
         return ()
     q_raw = question or ""
     q_norm = re.sub(r"(?<=\d),(?=\d)", "", q_raw).lower()
-    q_numbers: list[float] | None = None
+    q_numbers_box: list[list[float] | None] = [None]
     missing: list[str] = []
     for raw_tok in required_tokens:
         tok = str(raw_tok).strip()
         if not tok:
             continue
-        tok_norm = tok.lstrip("$").replace(",", "").lower()
-        found = False
-        if _NUMERIC_TOKEN_RE.match(tok_norm):
-            candidates = {tok_norm}
-            val = float(tok_norm)
-            if val.is_integer():
-                int_str = str(int(val))
-                candidates.update({int_str, f"{int_str}.0", f"{int_str}.00"})
-            else:
-                candidates.add(str(val))
-            for cand in candidates:
-                if re.search(rf"(?<![0-9.]){re.escape(cand)}(?![0-9])", q_norm):
-                    found = True
-                    break
-            if not found:
-                if q_numbers is None:
-                    q_numbers = []
-                    for m in _STANDALONE_NUM_RE.finditer(q_norm):
-                        try:
-                            q_numbers.append(float(m.group(0)))
-                        except ValueError:
-                            continue
-                found = any(abs(q_val - val) <= 1e-6 for q_val in q_numbers)
-        elif (
-            re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm)}(?![A-Za-z0-9])", q_norm)
-            or (tok.lower() in q_raw.lower())
-            or (
-                "_" in tok_norm
-                and re.search(rf"(?<![A-Za-z0-9]){re.escape(tok_norm.replace('_', ' '))}(?![A-Za-z0-9])", q_norm)
-            )
-        ):
-            found = True
+        aliases = [a.strip() for a in tok.split("|") if a.strip()] if "|" in tok else [tok]
+        if not aliases:
+            continue
+        found = any(_single_evidence_token_present(alias, q_raw, q_norm, q_numbers_box) for alias in aliases)
         if not found:
             missing.append(tok)
     return tuple(missing)

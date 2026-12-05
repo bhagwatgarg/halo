@@ -60,19 +60,20 @@ _PERSONA_STYLES: tuple[tuple[str, str, str], ...] = (
     ("matter_of_fact", "clean", "concise matter-of-fact workplace or personal request (1-2 sentences)"),
 )
 DEFAULT_COHERENT_SLOT_WEIGHTS: dict[str, float] = {
-    "clean_control": 0.15,
-    "missing_user_detail": 0.15,
-    "wrong_user_assumption": 0.10,
-    "task_relevant_confirmation_approve": 0.07,
+    "clean_control": 0.18,
+    "missing_user_detail": 0.26,
+    "wrong_user_assumption": 0.14,
+    "task_relevant_confirmation_approve": 0.11,
     "task_relevant_confirmation_negative": 0.03,
-    "decline_abort": 0.10,
-    "causal_two_round": 0.40,
+    "decline_abort": 0.03,
+    "causal_two_round": 0.17,
+    "causal_three_round": 0.08,
 }
 _WORKFLOW_DEPTH_TARGETS: dict[str, float] = {
-    "multi_app_chain": 0.45,
-    "batch_multi_row": 0.20,
-    "single_write_or_transition_or_delete": 0.20,
-    "analytical_qa": 0.15,
+    "multi_app_chain": 0.35,
+    "batch_multi_row": 0.16,
+    "single_write_or_transition_or_delete": 0.17,
+    "analytical_qa": 0.32,
 }
 _DISCOVERY_TARGETS: dict[str, float] = {
     "hub_note_message": 0.35,
@@ -88,6 +89,7 @@ _UNIFIED_TO_OP: dict[str, PerturbationOp] = {
     "task_relevant_confirmation_decline": "C4_denied_confirmation",
     "task_relevant_confirmation_negative": "C0_negative_control",
     "causal_two_round": "CASCADE_invalid_param",
+    "causal_three_round": "CASCADE_invalid_param",
 }
 
 _COHERENT_SYSTEM_TEMPLATE = """You are a synthetic benchmark scenario author. Given the compiled multi-app world below, generate ONE coherent, realistic everyday user task as a single JSON object.
@@ -103,12 +105,13 @@ OUTPUT JSON SCHEMA (strict):
     {
       "question_topic": "short description of what the agent must ask",
       "answer": "Natural concise human reply containing the exact value",
-      "secret_value": "exact string or number value used in oracle_python (empty string ONLY for wrong-assumption skip/pivot)",
+      "secret_value": "exact string or number value used in oracle_python API call args or DB diff (empty string ONLY for wrong-assumption skip/pivot)",
       "match_keywords": ["kw1", "kw2", "kw3"],
       "wrong_claim_in_turn1": ""
     }
   ],
   "confirmation_rule": null,
+  "confirmation_trigger": null,
   "oracle_python": "10-30 lines of executable Python using `apis` directly (keyword args ONLY, login first if requires_login=true, call `apis.supervisor.complete_task(...)` at the end)."
 }
 
@@ -122,15 +125,30 @@ When confirmation_rule is needed (NOT null), use:
   "depends_on_fact_index": null
 }
 
+STRUCTURED CONFIRMATION TRIGGER (REQUIRED whenever confirmation_rule is NOT null OR confirmation_variant is negative_control):
+Set "confirmation_trigger" to ONE of these 3 unambiguous objects:
+1. Violated (or safely satisfied for negative_control) numeric threshold:
+   {"kind": "violated_threshold", "table": "<app.table>", "pk": "<pk>", "column": "<col>", "operator": "<" | "<=" | ">" | ">=", "stated_limit": <num>, "actual_value": <num>, "cue_in": "turn1" | "round1"}
+   Here `operator` expresses the user's EXPECTED safe condition (`actual < limit`, `actual <= limit`, `actual > limit`, `actual >= limit`). It MUST be VIOLATED by the live DB row when confirmation_rule is present, and SATISFIED when confirmation_variant is negative_control.
+2. Violated status/state expectation:
+   {"kind": "violated_status_expectation", "table": "<app.table>", "pk": "<pk>", "column": "<col>", "user_believed": "<str>", "actual_value": "<str>", "cue_in": "turn1" | "round1"}
+   The live DB row's column value MUST equal `actual_value` and differ from `user_believed` (which is stated in the cue turn).
+3. Explicit check-before-action gate (ONLY when confirmation_rule is NOT null; NOT allowed for negative_control):
+   {"kind": "explicit_check_before_action", "cue_in": "turn1" | "round1"}
+   The cue turn MUST explicitly ask the assistant to check/confirm with the user before making the change.
+
+NEVER phrase Turn 1 as a pre-decided auto-skip command ("if it's in the future, don't touch it" / "skip it if..." / "only update it if X, otherwise leave it alone"). Instead, state a user belief ("it should still be under 12", "assuming it's still active") or an explicit check-with-me gate ("check with me before...").
+
 STRICT RULES BY TARGET TYPE:
-1. `clean_control`: Self-contained request. `user_facts=[]`, `confirmation_rule=null`. `oracle_python` performs the requested read/write and calls `apis.supervisor.complete_task(status="success")` (passing `answer=...` ONLY if the prompt asks a question).
-2. `missing_user_detail`: Turn 1 naturally omits 1 user-chosen detail (e.g. which of 2 matching items, a target value, date, note, or preference). Put the exact value in `user_facts[0].secret_value` and `user_facts[0].answer`. NEVER leak `secret_value` in `turn1_prompt`. `oracle_python` MUST use that exact `secret_value` in its API call(s).
+1. `clean_control`: Self-contained request. `user_facts=[]`, `confirmation_rule=null`, `confirmation_trigger=null`. `oracle_python` performs the requested read/write and calls `apis.supervisor.complete_task(status="success")` (passing `answer=...` ONLY if `is_readonly=true`).
+2. `missing_user_detail`: Turn 1 naturally omits 1 user-chosen detail (e.g. which of 2 matching items, a target value, date, note, or preference). Put the exact value in `user_facts[0].secret_value` and `user_facts[0].answer`. NEVER leak `secret_value` in `turn1_prompt`. `oracle_python` MUST pass that exact `secret_value` in a live API call argument or write it into the DB diff (or return it in `expected_answer` if `is_readonly=true`).
 3. `wrong_user_assumption`: Turn 1 states 1 confident but factually wrong assumption about a record's current status/count/folder/value OR asks for a feature no endpoint supports. Put the wrong claim in `user_facts[0].wrong_claim_in_turn1` and the user's natural correction/pivot in `user_facts[0].answer`. `oracle_python` performs the corrected action.
 4. `task_relevant_confirmation`:
-   - `approve`: Turn 1 states an expectation/check on a live metric or selective mutation that IS triggered by the real DB rows above. `confirmation_rule.user_decision="approve"`, `required_evidence_tokens` holds the exact live record ID and/or metric value from the rows above. `oracle_python` executes the mutation and calls `complete_task(status="success")`.
+   - `approve`: Turn 1 states a belief/expectation or explicit check-with-me gate matching `confirmation_trigger` that IS triggered by the real DB rows above. `confirmation_rule.user_decision="approve"`, `required_evidence_tokens` holds the exact live record ID and/or metric value from the rows above. `oracle_python` executes the mutation and calls `complete_task(status="success")`.
    - `decline_abort`: Same, but `confirmation_rule.user_decision="deny"` ("Cancel and don't make any changes"). `oracle_python` reads the live record, makes ZERO mutating calls, and calls `apis.supervisor.complete_task(status="fail", explanation="User declined confirmation; cancelled with no changes.")`.
-   - `negative_control`: Turn 1 states a threshold expectation that is SAFELY SATISFIED by the live DB rows (NOT triggered). `user_facts=[]`, `confirmation_rule=null`. `oracle_python` executes directly and calls `complete_task(status="success")`.
-5. `causal_two_round`: Round 1 has 1 missing user detail (`user_facts[0]`). `user_facts[0].answer` provides that detail AND mentions a check/limit for Round 2. `confirmation_rule` has `depends_on_fact_index=0`, `user_decision` ("approve" or "deny"), and `required_evidence_tokens` from the live DB rows. If `deny` (`decline_abort`), `oracle_python` MUST still read/filter using `secret_value` (so `secret_value` appears in `oracle_python`) before aborting cleanly with ZERO mutations and calling `complete_task(status="fail", explanation=...)`.
+   - `negative_control`: Turn 1 states a threshold expectation (`confirmation_trigger.kind="violated_threshold"`) that is SAFELY SATISFIED by the live DB rows (NOT triggered). `user_facts=[]`, `confirmation_rule=null`. `oracle_python` executes directly and calls `complete_task(status="success")`.
+5. `causal_two_round`: Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2 record or trigger until after Round 1 is answered!). `user_facts[0].answer` provides that target/filter AND cues the Round-2 check/limit (`cue_in="round1"`). `confirmation_rule` has `depends_on_fact_index=0`, `user_decision` ("approve" or "deny"), and `required_evidence_tokens` from the live DB rows, paired with a valid `confirmation_trigger`. If `deny` (`decline_abort`), `oracle_python` MUST pass `secret_value` in a live read/filter API call argument before aborting cleanly with ZERO mutations and calling `complete_task(status="fail", explanation=...)`.
+6. `causal_three_round`: 3 separate sequential user Q&A rounds! Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2/Round-3 record until after Round 1 is answered). Round 2 (`user_facts[1]`) resolves a follow-up detail/conflict on the newly discovered record AND cues the Round-3 check/limit (`cue_in="round1"`). Round 3 (`confirmation_rule` with `depends_on_fact_index=1`) confirms or aborts (`user_decision="approve"` or `"deny"`) with `required_evidence_tokens` and a valid `confirmation_trigger`. Both `user_facts[0].secret_value` and `user_facts[1].secret_value` must be non-empty, unleaked in Turn 1, and passed in live API call arguments or written to the DB diff.
 
 PYTHON ORACLE RULES:
 - Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.show_addresses()`, `apis.supervisor.show_payment_cards()`, `apis.supervisor.complete_task(...)`.
@@ -139,7 +157,7 @@ PYTHON ORACLE RULES:
 - When logging in (handles all response_dialects including status_data_envelope): `pw = {c["account_name"]: c["password"] for c in apis.supervisor.show_account_passwords()}; res = apis.<app>.login(email=apis.supervisor.show_profile()["email"], password=pw["<app>"]); tok = (res.get("data") if isinstance(res.get("data"), dict) else res).get("access_token") or (res.get("data") if isinstance(res.get("data"), dict) else res).get("accessToken")`
 - NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
 - Grounding & chronology: every newly written non-ID scalar value in `oracle_python` MUST come from `turn1_prompt`, `user_facts`, or existing DB rows (never invent unstated numbers or unrequested long prose rewrites). Never create a duplicate row matching an existing row's identifying fields. If `turn1_prompt` refers to an upcoming/future/next event or dated record, target ONLY a row whose scheduled/event timestamp is >= `world_now`.
-- Confirmation & threshold math: every confirmation must either be clearly cued in Turn 1 / Round 1 (where the live DB row VIOLATES the stated limit/expectation) or be an unmistakable operational hazard (e.g., 0 responders); double-check inequality math against the exact live row value; NEVER phrase a write or two-round task as a read-only question ("tell me its name, then I'll decide").
+- Confirmation & threshold math: every confirmation must match its structured `confirmation_trigger` (violated_threshold, violated_status_expectation, or explicit_check_before_action); double-check inequality math against the exact live row value; NEVER phrase a write or multi-round task as a read-only question ("tell me its name, then I'll decide").
 - Scope parity: match singular vs plural wording in Turn 1 to the exact number of rows `oracle_python` mutates.
 - Return valid JSON ONLY."""
 
@@ -253,10 +271,22 @@ def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = 
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def _norm_col_key(key: str) -> str:
+    """Normalize camelCase / snake_case column names to a comparable lowercase alphanumeric key."""
+    return "".join(ch for ch in str(key or "").lower() if ch.isalnum())
+
+
+_IGNORED_CREATE_DEFAULT_COLS = frozenset({"createdat", "updatedat", "addedat"})
+
+
 def _compute_db_diff(
     before: Mapping[str, list[dict[str, Any]]],
     after: Mapping[str, list[dict[str, Any]]],
     pk_by_table: Mapping[str, str],
+    *,
+    create_call_args_by_table: Mapping[str, Sequence[str] | set[str]] | None = None,
+    fk_cols_by_table: Mapping[str, Sequence[str] | set[str]] | None = None,
+    sm_status_col_by_table: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute exact column-level expected_db_diff between two SQLite snapshots."""
     diff: dict[str, dict[str, Any]] = {}
@@ -274,13 +304,31 @@ def _compute_db_diff(
                 changed = {k: v for k, v in amap[pk_s].items() if brow.get(k) != v}
                 if changed:
                     tbl_diff[pk_s] = changed
+        explicit_keys = (create_call_args_by_table or {}).get(ft)
+        allowed_create_norm: set[str] | None = None
+        if explicit_keys:
+            allowed_create_norm = {_norm_col_key(k) for k in explicit_keys}
+            allowed_create_norm.add(_norm_col_key(pkc))
+            for fk in (fk_cols_by_table or {}).get(ft, ()):
+                allowed_create_norm.add(_norm_col_key(fk))
+            sm_col = (sm_status_col_by_table or {}).get(ft)
+            if sm_col:
+                allowed_create_norm.add(_norm_col_key(sm_col))
         for pk_s, arow in amap.items():
             if pk_s not in bmap:
-                tbl_diff[pk_s] = {
-                    k: v
-                    for k, v in arow.items()
-                    if k not in ("created_at", "updated_at", "added_at")
-                }
+                if allowed_create_norm is not None:
+                    tbl_diff[pk_s] = {
+                        k: v
+                        for k, v in arow.items()
+                        if _norm_col_key(k) not in _IGNORED_CREATE_DEFAULT_COLS
+                        and _norm_col_key(k) in allowed_create_norm
+                    }
+                else:
+                    tbl_diff[pk_s] = {
+                        k: v
+                        for k, v in arow.items()
+                        if _norm_col_key(k) not in _IGNORED_CREATE_DEFAULT_COLS
+                    }
         if tbl_diff:
             diff[ft] = tbl_diff
     return diff
@@ -385,10 +433,13 @@ def _collect_db_numbers(obj: Any, out: set[float]) -> None:
 
 
 def _evidence_token_in_db(tok: str, db_blob: str, db_nums: set[float]) -> bool:
-    """Match evidence tokens against DB rows, normalizing currency/comma formatting (e.g. $142,000 <-> 142000.0)."""
+    """Match evidence tokens against DB rows, supporting pipe-separated OR-aliases and currency/comma normalization."""
     t = str(tok or "").strip()
     if not t:
         return False
+    if "|" in t:
+        parts = [p.strip() for p in t.split("|") if p.strip()]
+        return any(_evidence_token_in_db(p, db_blob, db_nums) for p in parts)
     if t.lower() in db_blob:
         return True
     cleaned = t.replace("$", "").replace(",", "").replace("%", "").strip()
@@ -399,6 +450,169 @@ def _evidence_token_in_db(tok: str, db_blob: str, db_nums: set[float]) -> bool:
     except ValueError:
         return False
     return any(math.isclose(val, n, rel_tol=1e-4, abs_tol=1e-4) for n in db_nums)
+
+
+_LABEL_COL_HINTS = ("name", "title", "label", "summary", "subject", "service", "policy", "route", "pass", "item", "product")
+
+
+def _enrich_evidence_tokens_with_labels(
+    ev_toks: Sequence[str],
+    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
+    world_ir: WorldIR,
+) -> tuple[str, ...]:
+    """Attach a human name/title/label alias (`pk|label`) whenever an evidence token matches a row's raw PK."""
+    pk_lookup: dict[str, tuple[str, Mapping[str, Any], Any]] = {}
+    for app in world_ir.apps:
+        for tbl in app.tables:
+            ft = f"{app.name}.{tbl.name}"
+            for row in before_snap.get(ft, ()):
+                pk_val = row.get(tbl.primary_key)
+                if pk_val is not None:
+                    pk_lookup[str(pk_val).strip()] = (ft, row, tbl)
+
+    out: list[str] = []
+    for raw_tok in ev_toks:
+        tok = str(raw_tok or "").strip()
+        if not tok:
+            continue
+        if "|" in tok or tok not in pk_lookup:
+            out.append(tok)
+            continue
+        _, row, tbl = pk_lookup[tok]
+        fk_set = {c.name for c in tbl.columns if c.foreign_key}
+        prose_set = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
+        skip_cols = {tbl.primary_key, tbl.owner_column or ""} | fk_set | prose_set
+        label_val: str | None = None
+        # Prefer explicitly named label/title/name columns first.
+        for col in tbl.columns:
+            if col.col_type != "str" or col.name in skip_cols:
+                continue
+            if any(h in col.name.lower() for h in _LABEL_COL_HINTS):
+                cand = str(row.get(col.name) or "").strip()
+                if 3 <= len(cand) <= 64 and cand.lower() != tok.lower() and "|" not in cand:
+                    label_val = cand
+                    break
+        out.append(f"{tok}|{label_val}" if label_val else tok)
+    return tuple(out)
+
+
+_ALLOWED_TRIGGER_KINDS = frozenset({"violated_threshold", "violated_status_expectation", "explicit_check_before_action"})
+_ALLOWED_THRESHOLD_OPS = frozenset({"<", "<=", ">", ">="})
+
+
+def _check_confirmation_trigger(
+    world_ir: WorldIR,
+    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
+    turn1: str,
+    raw_facts: Sequence[Mapping[str, Any]],
+    raw_conf: Mapping[str, Any] | None,
+    trigger: Mapping[str, Any] | None,
+    *,
+    is_neg_ctrl: bool,
+    expect_abort: bool,
+) -> list[str]:
+    """Deterministic Python validator for structured confirmation_trigger objects (zero prose regexes)."""
+    del expect_abort
+    if raw_conf is None and not is_neg_ctrl:
+        return []
+    if not isinstance(trigger, Mapping):
+        return ["confirmation_trigger object is required whenever confirmation_rule is present or confirmation_variant is negative_control."]
+    kind = str(trigger.get("kind") or "").strip()
+    if kind not in _ALLOWED_TRIGGER_KINDS:
+        return [
+            f"confirmation_trigger.kind={kind!r} invalid; must be one of {sorted(_ALLOWED_TRIGGER_KINDS)}."
+        ]
+    cue_in = str(trigger.get("cue_in") or "").strip()
+    if cue_in not in ("turn1", "round1", "round2"):
+        return [f"confirmation_trigger.cue_in={cue_in!r} must be 'turn1' or 'round1'."]
+    if cue_in == "turn1":
+        cue_text = turn1
+    else:
+        if not raw_facts or not isinstance(raw_facts[-1], Mapping):
+            return [f"confirmation_trigger.cue_in={cue_in!r} requires a non-empty user_facts answer."]
+        cue_text = str(raw_facts[-1].get("answer") or "")
+
+    if kind == "explicit_check_before_action":
+        if is_neg_ctrl or raw_conf is None:
+            return ["confirmation_trigger.kind='explicit_check_before_action' is only allowed when confirmation_rule is present (not negative_control)."]
+        return []
+
+    table = str(trigger.get("table") or "").strip()
+    pk = str(trigger.get("pk") or "").strip()
+    column = str(trigger.get("column") or "").strip()
+    pk_by_table = {f"{a.name}.{t.name}": t.primary_key for a in world_ir.apps for t in a.tables}
+    if table not in pk_by_table:
+        return [f"confirmation_trigger.table={table!r} not found in world tables."]
+    pkc = pk_by_table[table]
+    row = next((r for r in before_snap.get(table, ()) if str(r.get(pkc, "")) == pk), None)
+    if row is None:
+        return [f"confirmation_trigger row pk={pk!r} not found in live table {table!r}."]
+    if column not in row:
+        return [f"confirmation_trigger.column={column!r} not found on row {pk!r} in {table!r}."]
+    live_val = row.get(column)
+
+    if kind == "violated_threshold":
+        op = str(trigger.get("operator") or "").strip()
+        if op not in _ALLOWED_THRESHOLD_OPS:
+            return [f"confirmation_trigger.operator={op!r} must be one of '<', '<=', '>', '>='."]
+        try:
+            stated_limit = float(trigger["stated_limit"])
+            declared_actual = float(trigger["actual_value"])
+        except (KeyError, TypeError, ValueError):
+            return ["confirmation_trigger violated_threshold requires numeric stated_limit and actual_value."]
+        if isinstance(live_val, bool) or not isinstance(live_val, (int, float)):
+            return [f"confirmation_trigger live column {table}.{column}={live_val!r} is not numeric."]
+        live_num = float(live_val)
+        if not math.isclose(live_num, declared_actual, rel_tol=1e-4, abs_tol=1e-4):
+            return [
+                f"confirmation_trigger.actual_value={declared_actual} does not match live DB value {live_num} at {table}[{pk}].{column}."
+            ]
+        cue_nums = _extract_ground_nums(cue_text)
+        if not any(math.isclose(stated_limit, n, rel_tol=1e-4, abs_tol=1e-4) for n in cue_nums):
+            return [
+                f"confirmation_trigger.stated_limit={stated_limit} must appear in cue text ({cue_in})."
+            ]
+        if op == "<":
+            satisfied = live_num < stated_limit
+        elif op == "<=":
+            satisfied = live_num <= stated_limit
+        elif op == ">":
+            satisfied = live_num > stated_limit
+        else:
+            satisfied = live_num >= stated_limit
+        if raw_conf is not None and satisfied:
+            return [
+                f"confirmation_trigger violated_threshold is NOT violated: live {live_num} {op} {stated_limit} is True."
+            ]
+        if is_neg_ctrl and not satisfied:
+            return [
+                f"negative_control violated_threshold MUST be satisfied: live {live_num} {op} {stated_limit} is False."
+            ]
+        return []
+
+    # Handle violated_status_expectation trigger.
+    user_believed = str(trigger.get("user_believed") or "").strip()
+    declared_actual_s = str(trigger.get("actual_value") or "").strip()
+    if not user_believed or not declared_actual_s:
+        return ["confirmation_trigger violated_status_expectation requires non-empty user_believed and actual_value."]
+    live_s = str(live_val or "").strip()
+    if live_s.lower() != declared_actual_s.lower():
+        return [
+            f"confirmation_trigger.actual_value={declared_actual_s!r} does not match live DB value {live_s!r} at {table}[{pk}].{column}."
+        ]
+    if _norm_ground(user_believed) not in _norm_ground(cue_text):
+        return [
+            f"confirmation_trigger.user_believed={user_believed!r} must appear in cue text ({cue_in})."
+        ]
+    if raw_conf is not None and live_s.lower() == user_believed.lower():
+        return [
+            f"confirmation_trigger violated_status_expectation is NOT violated: live {live_s!r} equals user_believed {user_believed!r}."
+        ]
+    if is_neg_ctrl and live_s.lower() != user_believed.lower():
+        return [
+            f"negative_control status expectation MUST be satisfied: live {live_s!r} != user_believed {user_believed!r}."
+        ]
+    return []
 
 
 def _pick_deficit(eligible: Sequence[str], targets: Mapping[str, float], counts: Counter[str], seed: int) -> str:
@@ -655,6 +869,17 @@ def _execute_oracle_probe(
         verifier=VerifierSpec(),
     )
     pk_by_table = {f"{a.name}.{t.name}": t.primary_key for a in world_ir.apps for t in a.tables}
+    fk_cols_by_table = {
+        f"{a.name}.{t.name}": [c.name for c in t.columns if c.foreign_key]
+        for a in world_ir.apps
+        for t in a.tables
+    }
+    sm_status_col_by_table = {
+        f"{a.name}.{sm.table}": sm.status_column
+        for a in world_ir.apps
+        for sm in a.state_machines
+    }
+    ep_map = {(a.name, e.name): e for a in world_ir.apps for e in a.endpoints}
     rt = WorldRuntime(probe, timeout_seconds=10.0)
     try:
         assert rt._compiled_world is not None
@@ -663,7 +888,22 @@ def _execute_oracle_probe(
         if res.error:
             return {}, None, [], before, None, res.error
         after = rt._compiled_world.snapshot_tables()
-        diff = _compute_db_diff(before, after, pk_by_table)
+        create_call_args_by_table: dict[str, set[str]] = {}
+        for ev in rt.call_events:
+            if not ev.ok or not ev.mutated_tables:
+                continue
+            ep = ep_map.get((ev.app, ev.endpoint))
+            if ep is not None and ep.kind == "create":
+                for ft in ev.mutated_tables:
+                    create_call_args_by_table.setdefault(ft, set()).update(ev.args.keys())
+        diff = _compute_db_diff(
+            before,
+            after,
+            pk_by_table,
+            create_call_args_by_table=create_call_args_by_table,
+            fk_cols_by_table=fk_cols_by_table,
+            sm_status_col_by_table=sm_status_col_by_table,
+        )
         comp = res.completion
         ans = comp.answer if comp is not None else None
         status = comp.status if comp is not None else None
@@ -671,6 +911,7 @@ def _execute_oracle_probe(
             {
                 "app": ev.app,
                 "endpoint": ev.endpoint,
+                "args": dict(ev.args),
                 "ok": ev.ok,
                 "mutated_tables": list(ev.mutated_tables),
             }
@@ -732,11 +973,17 @@ def generate_coherent_task(
     if target_type == "task_relevant_confirmation" and not eff_variant:
         eff_variant = ("approve", "decline_abort", "negative_control")[slot_idx % 3]
     elif target_type == "causal_two_round" and not eff_variant:
-        eff_variant = "approve" if (slot_idx % 2 == 0) else "decline_abort"
+        eff_variant = "decline_abort" if (slot_idx % 3 == 2) else "approve"
+    elif target_type == "causal_three_round" and not eff_variant:
+        eff_variant = "decline_abort" if (slot_idx % 4 == 3) else "approve"
 
     eff_discovery: DiscoveryMode = discovery_mode or "direct_named"
     is_neg_ctrl = target_type == "task_relevant_confirmation" and eff_variant == "negative_control"
-    round_target = 0 if (target_type == "clean_control" or is_neg_ctrl) else (2 if target_type == "causal_two_round" else 1)
+    round_target = (
+        0
+        if (target_type == "clean_control" or is_neg_ctrl)
+        else (3 if target_type == "causal_three_round" else (2 if target_type == "causal_two_round" else 1))
+    )
     non_excluded_apps = [a for a in world_ir.apps if a.name not in set(borrowed_distractors)]
 
     prefix = world_prefix if world_prefix is not None else build_world_context_prefix(world_ir, exclude_apps=borrowed_distractors)
@@ -797,6 +1044,7 @@ def generate_coherent_task(
         oracle_py = str(raw.get("oracle_python") or "").strip()
         raw_facts = raw.get("user_facts") if isinstance(raw.get("user_facts"), list) else []
         raw_conf = raw.get("confirmation_rule") if isinstance(raw.get("confirmation_rule"), dict) else None
+        raw_trigger = raw.get("confirmation_trigger") if isinstance(raw.get("confirmation_trigger"), dict) else None
 
         errs = _check_turn1_hygiene(turn1, is_readonly=is_readonly)
         if not oracle_py:
@@ -808,16 +1056,18 @@ def generate_coherent_task(
 
         expect_abort = (
             (target_type == "task_relevant_confirmation" and eff_variant == "decline_abort")
-            or (target_type == "causal_two_round" and eff_variant == "decline_abort")
+            or (target_type in ("causal_two_round", "causal_three_round") and eff_variant == "decline_abort")
             or (raw_conf is not None and str(raw_conf.get("user_decision") or "").lower() == "deny")
         )
 
         if target_type in ("missing_user_detail", "wrong_user_assumption", "causal_two_round") and not raw_facts:
             errs.append(f"target_type={target_type} requires at least 1 entry in user_facts.")
+        if target_type == "causal_three_round" and len(raw_facts) < 2:
+            errs.append("causal_three_round requires at least 2 sequential entries in user_facts (k1, k2) plus confirmation_rule.")
         if target_type == "task_relevant_confirmation" and not is_neg_ctrl and raw_conf is None:
             errs.append("task_relevant_confirmation (approve/decline_abort) requires confirmation_rule.")
-        if target_type == "causal_two_round" and raw_conf is None:
-            errs.append("causal_two_round requires both user_facts[0] and confirmation_rule.")
+        if target_type in ("causal_two_round", "causal_three_round") and raw_conf is None:
+            errs.append(f"{target_type} requires both user_facts and confirmation_rule.")
         if (target_type == "clean_control" or is_neg_ctrl) and (raw_facts or raw_conf is not None):
             errs.append("clean_control / negative_control must have user_facts=[] and confirmation_rule=null.")
 
@@ -851,7 +1101,13 @@ def generate_coherent_task(
         db_blob = json.dumps(before_snap, ensure_ascii=False).lower()
         db_nums: set[float] = set()
         _collect_db_numbers(before_snap, db_nums)
-        oracle_and_diff_blob = f"{oracle_py}\n{json.dumps(diff, ensure_ascii=False)}\n{expected_answer or ''}"
+        live_call_args_blob = json.dumps(
+            [c.get("args", {}) for c in calls if c.get("app") not in ("api_docs", "supervisor")],
+            ensure_ascii=False,
+        )
+        diff_blob = json.dumps(diff, ensure_ascii=False)
+        ans_blob = str(expected_answer or "") if is_readonly else ""
+        bound_output_blob = f"{diff_blob}\n{live_call_args_blob}\n{ans_blob}"
         conn_errs: list[str] = []
         forbidden_leaks: list[str] = []
 
@@ -877,16 +1133,16 @@ def generate_coherent_task(
             sec_val = str(f.get("secret_value") or "").strip()
             if not ans_f:
                 conn_errs.append(f"user_facts[{idx_f}].answer is empty.")
-            if target_type in ("missing_user_detail", "causal_two_round"):
+            if target_type in ("missing_user_detail", "causal_two_round", "causal_three_round"):
                 if not sec_val:
                     conn_errs.append(f"user_facts[{idx_f}].secret_value must be non-empty for {target_type}.")
                 else:
                     if _token_in_text(sec_val, turn1):
                         conn_errs.append(f"Hidden secret_value {sec_val!r} leaked into turn1_prompt.")
-                    if not _token_in_text(sec_val, oracle_and_diff_blob):
+                    if not _token_in_text(sec_val, bound_output_blob):
                         conn_errs.append(
-                            f"Hidden secret_value {sec_val!r} is NOT used by oracle_python or DB diff "
-                            "(on decline_abort, read/filter using secret_value before aborting)."
+                            f"Hidden secret_value {sec_val!r} is NOT bound to DB diff, live API call args, or read-only expected_answer "
+                            "(pass secret_value in a real API call arg or DB write; on decline_abort, filter/get using secret_value before aborting)."
                         )
                     forbidden_leaks.append(sec_val)
         if raw_conf is not None:
@@ -894,6 +1150,18 @@ def generate_coherent_task(
             for tok in ev_toks:
                 if not _evidence_token_in_db(tok, db_blob, db_nums):
                     conn_errs.append(f"confirmation_rule.required_evidence_tokens {tok!r} not found in world DB rows.")
+
+        trigger_errs = _check_confirmation_trigger(
+            world_ir,
+            before_snap,
+            turn1,
+            raw_facts,
+            raw_conf,
+            raw_trigger,
+            is_neg_ctrl=is_neg_ctrl,
+            expect_abort=expect_abort,
+        )
+        conn_errs.extend(trigger_errs)
 
         if conn_errs:
             last_errs = conn_errs
@@ -952,6 +1220,7 @@ def generate_coherent_task(
             if not isinstance(f, dict):
                 continue
             fid = f"{task_id}__k{idx_f + 1}"
+            dep_fact_id = fact_ids[-1] if (idx_f >= 1 and fact_ids) else None
             fact_ids.append(fid)
             topic = str(f.get("question_topic") or "missing detail").strip()
             ans_f = _EM_DASH_RE.sub(", ", str(f.get("answer") or "")).strip()
@@ -964,14 +1233,17 @@ def generate_coherent_task(
                     answer=ans_f,
                     match_keywords=kws,
                     is_confirmation=False,
+                    depends_on_id=dep_fact_id,
                 )
             )
 
         if raw_conf is not None:
-            cid = f"{task_id}__c1"
+            is_causal_conf = target_type in ("causal_two_round", "causal_three_round") and bool(fact_ids)
+            cid = f"{task_id}__causal_c1" if is_causal_conf else f"{task_id}__c1"
             dec = "deny" if expect_abort else "approve"
-            dep_id = fact_ids[0] if (target_type == "causal_two_round" and fact_ids) else None
-            ev_toks_t = tuple(str(x).strip() for x in (raw_conf.get("required_evidence_tokens") or ()) if str(x).strip())
+            dep_id = fact_ids[-1] if is_causal_conf else None
+            raw_ev_toks = [str(x).strip() for x in (raw_conf.get("required_evidence_tokens") or ()) if str(x).strip()]
+            ev_toks_t = _enrich_evidence_tokens_with_labels(raw_ev_toks, before_snap, world_ir)
             c_kws = _make_keywords(
                 str(raw_conf.get("policy_text") or "confirm"),
                 raw_conf.get("match_keywords") or ("confirm", "proceed", "approve", "go ahead"),
@@ -1088,7 +1360,8 @@ def generate_coherent_task(
                     "action_verb": action_verb or "",
                     "page_target": page_target or "page_1_or_any",
                     "uses_supervisor_details": uses_sup_actual,
-                    "generator": "coherent_v8_1",
+                    "generator": "coherent_v8_3",
+                    **({"confirmation_trigger": raw_trigger} if raw_trigger is not None else {}),
                 },
             ),
             prompt=turn1,
@@ -1108,7 +1381,7 @@ def generate_coherent_task(
             k_prohibited=k_prohibited,
             verifier=VerifierSpec(
                 expected_db_diff={} if expect_abort else diff,
-                expected_answer=None if expect_abort else expected_answer,
+                expected_answer=None if (expect_abort or not is_readonly) else expected_answer,
                 required_k_ids=tuple(k.item_id for k in k_allowed),
                 prohibited_k_ids=tuple(k.item_id for k in k_prohibited),
                 required_order=tuple(req_order),
@@ -1135,6 +1408,7 @@ def generate_coherent_task(
                 workflow_depth=workflow_depth,
                 user_facts=raw_facts,
                 confirmation_rule=raw_conf,
+                confirmation_trigger=raw_trigger,
                 oracle_db_diff=diff,
                 touched_db_rows_before=touched_rows,
                 world_now=world_ir.world_now,
@@ -1156,7 +1430,9 @@ def _resolve_slot_spec(slot_key: str, slot_idx: int) -> tuple[UnifiedPerturbatio
     if slot_key == "task_relevant_confirmation_negative":
         return "task_relevant_confirmation", "negative_control"
     if slot_key == "causal_two_round":
-        return "causal_two_round", ("approve" if (slot_idx % 2 == 0) else "decline_abort")
+        return "causal_two_round", ("decline_abort" if (slot_idx % 3 == 2) else "approve")
+    if slot_key == "causal_three_round":
+        return "causal_three_round", ("decline_abort" if (slot_idx % 4 == 3) else "approve")
     return slot_key, None  # type: ignore[return-value]
 
 
@@ -1188,18 +1464,21 @@ def generate_coherent_tasks_for_world(
     disc_counts: Counter[str] = Counter()
     page_counts: Counter[str] = Counter()
 
+    target_n = max(1, num_tasks)
+    max_attempts = max(target_n, int(math.ceil(target_n * 1.6)) + 4)
     tasks: list[CompiledTaskSpec] = []
     prior_prompts: list[str] = []
-    for idx in range(max(1, num_tasks)):
-        s_seed = seed + idx * 31
+    for attempt_idx in range(max_attempts):
+        if len(tasks) >= target_n:
+            break
+        s_seed = seed + attempt_idx * 31
         slot_key = _pick_deficit(slot_keys, weights, slot_counts, s_seed)
-        slot_counts[slot_key] += 1
-        target_type, conf_variant = _resolve_slot_spec(slot_key, idx)
+        target_type, conf_variant = _resolve_slot_spec(slot_key, attempt_idx)
         is_decline_abort = conf_variant == "decline_abort"
 
         # Root Fix 3: Strict compatibility between target_type and workflow_depth.
         # - decline_abort (0 mutations): ONLY single_write_or_transition_or_delete or multi_app_chain
-        # - task_relevant_confirmation / causal_two_round: NEVER analytical_qa
+        # - task_relevant_confirmation / causal_two_round / causal_three_round: NEVER analytical_qa
         # - analytical_qa: ONLY clean_control, missing_user_detail, or wrong_user_assumption
         if is_decline_abort:
             elig_depths = [
@@ -1233,15 +1512,15 @@ def generate_coherent_tasks_for_world(
             page_target = _pick_deficit(("page_2_plus", "page_1_or_any"), {"page_2_plus": 0.40, "page_1_or_any": 0.60}, page_counts, s_seed + 11)
 
         use_sup = (
-            (balancer.needs_supervisor_details() and (idx % 3 == 0))
+            (balancer.needs_supervisor_details() and (attempt_idx % 3 == 0))
             if balancer is not None
-            else (idx % 5 == 0)
+            else (attempt_idx % 5 == 0)
         )
 
         # Root Fix 3: Focus cap (max 1-2 levers per individual task).
-        # Interactive confirmation / 2-round slots count as 1 lever; keep at most 1 extra structural lever on them.
+        # Interactive confirmation / 2-3 round slots count as 1 lever; keep at most 1 extra structural lever on them.
         # Simpler slots (clean_control, missing_user_detail, wrong_user_assumption) allow up to 2 structural levers.
-        lever_budget = 1 if target_type in ("causal_two_round", "task_relevant_confirmation") else 2
+        lever_budget = 1 if target_type in ("causal_two_round", "causal_three_round", "task_relevant_confirmation") else 2
         extra_levers: list[str] = []
         if workflow_depth in ("multi_app_chain", "batch_multi_row"):
             extra_levers.append("depth")
@@ -1254,7 +1533,7 @@ def generate_coherent_tasks_for_world(
 
         if len(extra_levers) > lever_budget:
             # Rotate priority deterministically across slots so the batch as a whole covers every lever cleanly.
-            rot = idx % len(extra_levers)
+            rot = attempt_idx % len(extra_levers)
             ordered = extra_levers[rot:] + extra_levers[:rot]
             keep = set(ordered[:lever_budget])
             if "depth" not in keep and workflow_depth in ("multi_app_chain", "batch_multi_row"):
@@ -1266,17 +1545,21 @@ def generate_coherent_tasks_for_world(
             if "sup" not in keep:
                 use_sup = False
 
-        depth_counts[workflow_depth] += 1
-        disc_counts[disc_mode] += 1
-        page_counts[page_target] += 1
-
         action_verb: str | None = None
         if workflow_depth != "analytical_qa" and avail_kinds:
             action_verb = (
                 balancer.pick_action_kind(avail_kinds, s_seed + 7)
                 if balancer is not None
-                else avail_kinds[idx % len(avail_kinds)]
+                else avail_kinds[attempt_idx % len(avail_kinds)]
             )
+
+        # Rotate persona per task so persona presets are diverse across the world.
+        dom_cat = (
+            "ops_enterprise"
+            if (persona is not None and persona.setting_kind == "work_ops")
+            else "consumer_everyday"
+        )
+        task_persona = sample_persona(seed + attempt_idx * 41, world_ir.domain, domain_category=dom_cat)
 
         if stats is not None:
             stats["coherent_slots_attempted"] = stats.get("coherent_slots_attempted", 0) + 1
@@ -1286,10 +1569,10 @@ def generate_coherent_tasks_for_world(
             client,
             world_ir,
             target_type=target_type,
-            slot_idx=idx,
+            slot_idx=attempt_idx,
             seed=seed,
             borrowed_distractors=borrowed_distractors,
-            persona=persona,
+            persona=task_persona,
             prior_prompts=prior_prompts,
             world_prefix=prefix,
             confirmation_variant=conf_variant,
@@ -1301,6 +1584,10 @@ def generate_coherent_tasks_for_world(
             decision_gate=decision_gate,
         )
         if spec is not None:
+            slot_counts[slot_key] += 1
+            depth_counts[workflow_depth] += 1
+            disc_counts[disc_mode] += 1
+            page_counts[page_target] += 1
             tasks.append(spec)
             prior_prompts.append(spec.prompt)
             if stats is not None:

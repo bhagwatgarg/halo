@@ -72,7 +72,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--decision-gate-episodes", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--decision-gate-agent-turns", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--max-sft-turns", type=int, default=14)
+    parser.add_argument("--max-sft-turns", type=int, default=None)
     parser.add_argument("--max-sft-repl-errors", type=int, default=0)
     parser.add_argument("--max-sft-unexpected-api-errors", type=int, default=1)
     parser.add_argument("--max-sft-dup-calls", type=int, default=1)

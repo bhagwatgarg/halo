@@ -194,6 +194,16 @@ def test_part2_coherent_gen_static_prefix_and_runtime_verification() -> None:
                 "match_keywords": ["confirm", "proceed", "cancel"],
                 "depends_on_fact_index": None,
             },
+            "confirmation_trigger": {
+                "kind": "violated_threshold",
+                "table": "wardrobe_orders.orders",
+                "pk": "ORD-102",
+                "column": "amount",
+                "operator": "<",
+                "stated_limit": 100,
+                "actual_value": 140,
+                "cue_in": "turn1",
+            },
             "oracle_python": (
                 "apis.wardrobe_orders.list_orders()\n"
                 "apis.supervisor.complete_task(status='fail', explanation='User declined confirmation; cancelled with no changes.')\n"
