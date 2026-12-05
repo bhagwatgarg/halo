@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -111,13 +112,27 @@ class _FunnelStats:
             "call_a_recovered_on_retry": 0,
         }
 
+        self._timings: dict[str, float] = {
+            "world_compile_s": 0.0,
+            "task_planning_s": 0.0,
+            "authoring_s": 0.0,
+        }
+
     def inc(self, key: str, delta: int = 1) -> None:
         with self._lock:
             self._counts[key] = self._counts.get(key, 0) + delta
 
+    def add_time(self, key: str, seconds: float) -> None:
+        with self._lock:
+            self._timings[key] = round(self._timings.get(key, 0.0) + max(0.0, seconds), 3)
+
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return dict(self._counts)
+
+    def timings_snapshot(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self._timings)
 
 
 def _generate_one_world(
@@ -157,6 +172,7 @@ def _generate_one_world(
         "require_container_endpoint": world_idx % 2 == 1 or args.num_worlds == 1,
         "require_search_and_date": True,
     }
+    t_w0 = time.monotonic()
     world_ir, borrowed = generate_world(
         world_client,
         seed=w_seed,
@@ -167,6 +183,8 @@ def _generate_one_world(
         app_pool=app_pool,
         target_num_apps=target_n_apps,
     )
+    if funnel is not None:
+        funnel.add_time("world_compile_s", time.monotonic() - t_w0)
     _inc("worlds_compiled")
     native_apps = [a for a in world_ir.apps if a.name not in set(borrowed)] or list(world_ir.apps)
     has_cross_links = bool(discover_cross_app_links(world_ir, exclude_apps=borrowed, max_links=4))
@@ -245,6 +263,7 @@ def _generate_one_world(
         if picked_topo:
             _inc(f"topology_attempted_{picked_topo}")
         _inc(f"discovery_attempted_{picked_discovery}")
+        t_p0 = time.monotonic()
         base_task = generate_task_plan(
             plan_client,
             world_ir,
@@ -257,6 +276,8 @@ def _generate_one_world(
             app_topology=picked_topo,
             discovery_mode=picked_discovery,
         )
+        if funnel is not None:
+            funnel.add_time("task_planning_s", time.monotonic() - t_p0)
         sig = _plan_signature(base_task)
         with plan_sig_lock:
             if sig in seen_plan_sigs:
@@ -304,6 +325,7 @@ def _generate_one_world(
                 raw_task = raw_task.model_copy(update={"borrowed_distractors": borrowed})
             _inc("tasks_authored_attempted")
             auth_stats: dict[str, int] = {}
+            t_a0 = time.monotonic()
             authored, _ = author_and_gate_task(
                 raw_task,
                 llm_client=prose_client,
@@ -311,6 +333,8 @@ def _generate_one_world(
                 decision_gate=decision_gate,
                 stats=auth_stats,
             )
+            if funnel is not None:
+                funnel.add_time("authoring_s", time.monotonic() - t_a0)
             if auth_stats.get("call_a_recovered_on_retry"):
                 _inc("call_a_recovered_on_retry", auth_stats["call_a_recovered_on_retry"])
             if authored is not None:
@@ -430,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
 
     errors: list[str] = []
     funnel = _FunnelStats()
+    t_gen_start = time.monotonic()
     balancer = DiversityBalancer()
     if all_tasks:
         balancer.seed_from_tasks(all_tasks)
@@ -472,12 +497,15 @@ def main(argv: list[str] | None = None) -> int:
         audit = audit_dataset_diversity(all_tasks)
         audit["distribution_coverage"] = balancer.coverage_report(all_tasks)
         audit["halo_env_dry_run"] = halo_dry
+        stage_timings = {**funnel.timings_snapshot(), "total_wall_s": round(time.monotonic() - t_gen_start, 3)}
         audit["acceptance_funnel"] = funnel.snapshot()
+        audit["stage_timings"] = stage_timings
+        audit["budget"] = tracker.summary()
         audit["errors"] = errors
         _write_json_atomic(out_dir / "diversity_audit.json", audit)
         (out_dir / "diversity_summary.md").write_text(format_diversity_markdown(audit), encoding="utf-8")
         (out_dir / "sample_inspection.md").write_text(format_sample_inspection_markdown(all_tasks), encoding="utf-8")
-        _write_json_atomic(ledger_path, {"cumulative": tracker.summary(), "acceptance_funnel": funnel.snapshot(), "errors": errors})
+        _write_json_atomic(ledger_path, {"cumulative": tracker.summary(), "acceptance_funnel": funnel.snapshot(), "stage_timings": stage_timings, "errors": errors})
 
     sys.stdout.write(
         json.dumps(
@@ -487,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
                 "jsonl": str(jsonl_path),
                 "halo_env_dry_run": audit.get("halo_env_dry_run", {}),
                 "acceptance_funnel": funnel.snapshot(),
+                "stage_timings": stage_timings,
                 "budget": tracker.summary(),
                 "errors": errors,
             },

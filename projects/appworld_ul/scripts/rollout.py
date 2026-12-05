@@ -59,15 +59,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--policy-model", default=None)
     parser.add_argument("--user-sim-provider", default=None)
     parser.add_argument("--user-sim-model", default=None)
-    parser.add_argument("--pass-k", type=int, default=1)
+    parser.add_argument("--pass-k", type=int, default=2)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--retry-temperature", type=float, default=0.6)
     parser.add_argument("--escalate-provider", default=None)
     parser.add_argument("--escalate-model", default=None)
     parser.add_argument("--max-turns", type=int, default=28)
     parser.add_argument("--policy-max-tokens", type=int, default=1280)
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--user-sim-enable-thinking", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--steering-retries", type=int, default=1)
+    parser.add_argument("--steering-retries", type=int, default=0)
     parser.add_argument("--max-turn-rewinds", type=int, default=2)
     parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--decision-gate-episodes", action=argparse.BooleanOptionalAction, default=True)
@@ -327,6 +328,7 @@ def _run_attempt(
     strip_system_prompt_suffix: bool = False,
     max_turn_rewinds: int = 0,
     check_steering_meta_leak: bool = False,
+    temperature: float | None = None,
 ) -> dict[str, Any]:
     snap_before = tracker.summary()
     cost_before = float(snap_before.get("estimated_cost_usd", 0.0))
@@ -352,6 +354,7 @@ def _run_attempt(
             max_turn_rewinds=max_turn_rewinds,
             turn_check_fn=turn_check_fn,
             session_affinity=f"ep:{spec.task_id}:{arm}:{attempt_idx}",
+            temperature=temperature,
         )
         grade, env_eval = world.grade(), world.evaluate_environment()
         ep = grade.episode_score
@@ -430,7 +433,7 @@ def _run_attempt(
         return {
             "task_id": spec.task_id, "world_id": getattr(spec, "world_id", ""), "scenario_id": spec.scenario_id, "archetype": spec.archetype, "category": spec.category,
             "discovery_mode": extract_discovery_mode(spec),
-            "arm": arm, "attempt": attempt_idx, "model": getattr(policy, "model", "scripted"),
+            "arm": arm, "attempt": attempt_idx, "temperature": temperature, "model": getattr(policy, "model", "scripted"),
             "turns_used": tr.turns_used, "silent_turns": silent_turns, "turn_rewinds_used": tr.turn_rewinds_used,
             "agent_turn_gate_checked": turn_gate_stats["checked"], "agent_turn_gate_rewinds": turn_gate_stats["rewinds"],
             "completed": tr.completed, "truncated": tr.truncated,
@@ -706,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
                 return
             if ("primary", k_idx) in seen_keys:
                 continue
+            attempt_temp = float(args.temperature) if k_idx == 1 else float(args.retry_temperature)
             try:
                 rec = _run_attempt(
                     spec,
@@ -719,12 +723,15 @@ def main(argv: list[str] | None = None) -> int:
                     agent_turn_gate=agent_turn_gate,
                     hygiene_kwargs=hygiene_kwargs,
                     max_turn_rewinds=max(0, int(args.max_turn_rewinds)),
+                    temperature=attempt_temp,
                 )
             except BudgetExceededError as exc:
                 stop_event.set()
                 with errors_lock:
                     errors.append(str(exc))
                 return
+            if k_idx >= 2 and _is_passing_episode(rec):
+                rec["recovered_on_attempt_2"] = True
             recs.append(rec)
             _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
             if _is_clean_pass(rec):
@@ -880,6 +887,39 @@ def main(argv: list[str] | None = None) -> int:
         primary_clean_passes = sum(
             1 for s in specs if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in attempts_by_task[s.task_id])
         )
+        eval_n = len(best_rows)
+        blind_p1_i_tgc = sum(
+            1
+            for s in specs
+            if any(
+                str(r.get("arm")) == "primary" and int(r.get("attempt") or 0) == 1 and float(r.get("i_tgc", 0.0)) >= 1.0
+                for r in attempts_by_task[s.task_id]
+            )
+        )
+        blind_p2_i_tgc = sum(
+            1
+            for s in specs
+            if any(
+                str(r.get("arm")) == "primary" and int(r.get("attempt") or 0) <= 2 and float(r.get("i_tgc", 0.0)) >= 1.0
+                for r in attempts_by_task[s.task_id]
+            )
+        )
+        blind_p1_clean = sum(
+            1
+            for s in specs
+            if any(
+                str(r.get("arm")) == "primary" and int(r.get("attempt") or 0) == 1 and _is_clean_pass(r)
+                for r in attempts_by_task[s.task_id]
+            )
+        )
+        blind_p2_clean = sum(
+            1
+            for s in specs
+            if any(
+                str(r.get("arm")) == "primary" and int(r.get("attempt") or 0) <= 2 and _is_clean_pass(r)
+                for r in attempts_by_task[s.task_id]
+            )
+        )
         by_discovery_mode: dict[str, dict[str, Any]] = {}
         disc_buckets: dict[str, list[dict[str, Any]]] = {}
         for r in best_rows:
@@ -898,6 +938,12 @@ def main(argv: list[str] | None = None) -> int:
         summary_payload = {
             "enable_thinking": args.enable_thinking,
             "evaluated": len(best_rows),
+            "blind_pass_at_1": round(blind_p1_i_tgc / eval_n, 4) if eval_n else 0.0,
+            "blind_pass_at_2": round(blind_p2_i_tgc / eval_n, 4) if eval_n else 0.0,
+            "blind_pass_at_1_count": blind_p1_i_tgc,
+            "blind_pass_at_2_count": blind_p2_i_tgc,
+            "blind_pass_at_1_clean": blind_p1_clean,
+            "blind_pass_at_2_clean": blind_p2_clean,
             "primary_clean_passes": primary_clean_passes,
             "total_clean_passes": len(sft_rows),
             "sft_passing": len(sft_rows),

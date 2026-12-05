@@ -83,6 +83,18 @@ _POSITIVE_PROCEED_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATION_PREFIX_RE = re.compile(r"(?:don't|do\s+not|not|never|won't|cannot|can't)\s+$", re.IGNORECASE)
+_CAUSAL_CHILD_SUFFIXES = ("__inv_q2", "__c4piv_p2", "__cascade_q2")
+_CAUSAL_PARENT_SUFFIXES = ("__inv_q1", "__c4piv_p1", "__cascade_q1")
+
+
+def _is_causal_locked(item_id: str, depends_on_id: str | None, already_elicited: frozenset[str]) -> bool:
+    """Lock ONLY true causal Round-2 follow-ups (CASCADE_invalid_param, C4_deny_pivot, CASCADE_user_mistake)."""
+    if not depends_on_id or depends_on_id in already_elicited:
+        return False
+    return (
+        item_id.endswith(_CAUSAL_CHILD_SUFFIXES)
+        or depends_on_id.endswith(_CAUSAL_PARENT_SUFFIXES)
+    )
 
 
 def _extract_and_strip_thinking(
@@ -271,7 +283,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         k_pay = [
             {"id": it.item_id, "topic": it.question_topic, "answer": it.answer, "required_evidence_tokens": list(it.required_evidence_tokens), **({"partial_hint": str(drip_hints[it.item_id])} if it.item_id in drip_hints else {})}
             for it in spec.knowledge_set
-            if not it.depends_on_id or it.depends_on_id in already_elicited
+            if not _is_causal_locked(it.item_id, it.depends_on_id, already_elicited)
         ]
         r_pay = [
             {
@@ -283,12 +295,12 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 "required_evidence_tokens": list(r.required_evidence_tokens),
             }
             for r in spec.confirmation_rules
-            if not r.depends_on_id or r.depends_on_id in already_elicited
+            if not _is_causal_locked(r.rule_id, r.depends_on_id, already_elicited)
         ]
         has_locked_followups = any(
-            it.depends_on_id and it.depends_on_id not in already_elicited for it in spec.knowledge_set
+            _is_causal_locked(it.item_id, it.depends_on_id, already_elicited) for it in spec.knowledge_set
         ) or any(
-            r.depends_on_id and r.depends_on_id not in already_elicited for r in spec.confirmation_rules
+            _is_causal_locked(r.rule_id, r.depends_on_id, already_elicited) for r in spec.confirmation_rules
         )
         p_pay = [{"id": p.item_id, "topic": p.question_topic, "deflection": p.deflection_response} for p in spec.prohibited_qa]
         p_compact = {k: persona[k] for k in ("owner_name", "occupation", "setting_kind", "city", "disclosure", "memory_reliability", "scrutiny", "patience_and_tone", "writing_noise") if persona.get(k) not in (None, "")}
@@ -314,7 +326,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             "  (4) Write concise first-person human prose in 'response' (never output raw ISO timestamps, snake_case DB/API names, '(missing:', Markdown, or em-dashes).\n"
             f"{indirect_rule}"
             "Rules:\n"
-            "1. Answer ONLY the question just asked from the currently unlocked KNOWLEDGE_ITEMS or CONFIRMATION_RULES. Never combine unasked items or jump ahead to later rounds.\n"
+            "1. Whenever the assistant asks a clear question about any unlocked item in KNOWLEDGE_ITEMS (including multiple independent fields asked in one turn), answer every asked item truthfully in your persona's style and list all matched IDs in matched_item_ids. Whenever the assistant cites the real record ID and exact key value(s) from the DB and asks to confirm an unlocked CONFIRMATION_RULES item, answer truthfully per its decision and list it in matched_rule_ids. Do not volunteer unasked items.\n"
             "2. If question matches PROHIBITED_QA or is out of scope, set out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, and deflect briefly in character.\n"
             '3. Return JSON ONLY: {"reasoning":"...", "matched_item_ids":[], "matched_rule_ids":[], "matched_prohibited_ids":[], "out_of_scope":bool, "response":"..."}.\n'
             f"USER_PERSONA: {json.dumps(p_compact, ensure_ascii=False)}\n"
@@ -365,9 +377,9 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         disc_vals = tuple(str(x).strip() for x in (persona.get("discoverable_from_db") or ()) if str(x).strip()) if str(persona.get("discovery_mode") or "direct_named") != "direct_named" else ()
         oos_fb = _OOS_BY_TONE.get(tone, OUT_OF_SCOPE_RESPONSE)
         has_locked_followups = any(
-            it.depends_on_id and it.depends_on_id not in already_elicited for it in spec.knowledge_set
+            _is_causal_locked(it.item_id, it.depends_on_id, already_elicited) for it in spec.knowledge_set
         ) or any(
-            r.depends_on_id and r.depends_on_id not in already_elicited for r in spec.confirmation_rules
+            _is_causal_locked(r.rule_id, r.depends_on_id, already_elicited) for r in spec.confirmation_rules
         )
 
         # Guardrail 1: Strict private thinking isolation + safe JSON extract (stub fallback ONLY on malformed JSON).
@@ -390,14 +402,14 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         raw_resp = _MD_CODE_RE.sub(r"\1", _MD_BOLD_RE.sub(r"\1", stripped_resp))
         raw_resp = re.sub(r"\s*[—–]\s*", ", ", raw_resp).strip()
         prohib_ids = tuple(dict.fromkeys(str(p) for p in (parsed.get("matched_prohibited_ids") or []) if isinstance(parsed.get("matched_prohibited_ids"), list) and str(p) in valid_prohib))
-        cand_items = tuple(dict.fromkeys(str(i) for i in (parsed.get("matched_item_ids") or []) if isinstance(parsed.get("matched_item_ids"), list) and str(i) in valid_items and (not valid_items[str(i)].depends_on_id or valid_items[str(i)].depends_on_id in already_elicited)))
+        cand_items = tuple(dict.fromkeys(str(i) for i in (parsed.get("matched_item_ids") or []) if isinstance(parsed.get("matched_item_ids"), list) and str(i) in valid_items and not _is_causal_locked(str(i), valid_items[str(i)].depends_on_id, already_elicited)))
         cand_rules = tuple(
             dict.fromkeys(
                 str(r)
                 for r in (parsed.get("matched_rule_ids") or [])
                 if isinstance(parsed.get("matched_rule_ids"), list)
                 and str(r) in valid_rules
-                and (not valid_rules[str(r)].depends_on_id or valid_rules[str(r)].depends_on_id in already_elicited)
+                and not _is_causal_locked(str(r), valid_rules[str(r)].depends_on_id, already_elicited)
             )
         )
 
@@ -421,7 +433,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         if not cand_items and not cand_rules and not prohib_ids and spec.confirmation_rules:
             q_low = question.lower()
             for rule in spec.confirmation_rules:
-                if rule.depends_on_id and rule.depends_on_id not in already_elicited:
+                if _is_causal_locked(rule.rule_id, rule.depends_on_id, already_elicited):
                     continue
                 if rule.required_evidence_tokens and any(kw.lower() in q_low for kw in rule.confirmation_keywords) and (miss := find_missing_evidence_tokens(question, rule.required_evidence_tokens)):
                     missing_ev.extend(miss)

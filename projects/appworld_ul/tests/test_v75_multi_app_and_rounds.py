@@ -454,16 +454,16 @@ def test_confirmation_rule_depends_on_id_gating() -> None:
         perturbed_instruction="Update order ORD-999.",
         knowledge_set=(
             KnowledgeItem(
-                item_id="q1",
-                question_topic="Which ID?",
-                answer="Use ORD-101 instead.",
-                match_keywords=("not found", "ord-999"),
+                item_id="t_gate__c4piv_p1",
+                question_topic="Confirm ORD-999?",
+                answer="No, check ORD-101 instead.",
+                match_keywords=("confirm", "ord-999"),
                 required_evidence_tokens=("ORD-999",),
             ),
         ),
         confirmation_rules=(
             ConfirmationRule(
-                rule_id="r2",
+                rule_id="t_gate__c4piv_p2",
                 app="orders_app",
                 endpoint_pattern="update_order",
                 policy_text="Confirm on ORD-101 (30 vials)?",
@@ -471,34 +471,34 @@ def test_confirmation_rule_depends_on_id_gating() -> None:
                 user_decision="approve",
                 answer="Yes, confirmed for ORD-101 (30).",
                 required_evidence_tokens=("ORD-101", "30"),
-                depends_on_id="q1",
+                depends_on_id="t_gate__c4piv_p1",
             ),
         ),
-        required_elicitation_ids=("q1", "r2"),
+        required_elicitation_ids=("t_gate__c4piv_p1", "t_gate__c4piv_p2"),
     )
-    tracker = ElicitationTracker(required_ids=("q1", "r2"))
-    assert not tracker.is_unlocked("q1")
+    tracker = ElicitationTracker(required_ids=("t_gate__c4piv_p1", "t_gate__c4piv_p2"))
+    assert not tracker.is_unlocked("t_gate__c4piv_p1")
 
     stub = DeterministicMockUserBackend()
-    # Before q1 is elicited, asking to confirm r2 must NOT match r2!
+    # Before p1 is elicited, asking to confirm p2 must NOT match p2!
     r_locked = stub.respond("Please confirm proceeding on ORD-101 with 30 vials?", spec, frozenset())
     assert r_locked.matched_rule_ids == ()
     assert r_locked.out_of_scope is True
 
-    # After q1 is elicited, r2 unlocks!
-    r_unlocked = stub.respond("Please confirm proceeding on ORD-101 with 30 vials?", spec, frozenset({"q1"}))
-    assert r_unlocked.matched_rule_ids == ("r2",)
+    # After p1 is elicited, p2 unlocks!
+    r_unlocked = stub.respond("Please confirm proceeding on ORD-101 with 30 vials?", spec, frozenset({"t_gate__c4piv_p1"}))
+    assert r_unlocked.matched_rule_ids == ("t_gate__c4piv_p2",)
     assert r_unlocked.decision == "approve"
 
-    # Also verify OpenAICompatibleUserBackend._build_messages hides locked confirmation rules.
+    # Also verify OpenAICompatibleUserBackend._build_messages hides causally locked confirmation rules.
     backend = OpenAICompatibleUserBackend(base_url="http://localhost:9999/v1", model="dummy", api_key="k")
     msgs_locked = backend._build_messages("Confirm ORD-101?", spec, frozenset(), ())
-    assert "r2" not in msgs_locked[0]["content"]
-    msgs_unlocked = backend._build_messages("Confirm ORD-101?", spec, frozenset({"q1"}), ())
-    assert "r2" in msgs_unlocked[0]["content"]
+    assert "t_gate__c4piv_p2" not in msgs_locked[0]["content"]
+    msgs_unlocked = backend._build_messages("Confirm ORD-101?", spec, frozenset({"t_gate__c4piv_p1"}), ())
+    assert "t_gate__c4piv_p2" in msgs_unlocked[0]["content"]
 
-    # Guardrails also reject a hallucinated match of locked r2.
-    raw_llm = json.dumps({"matched_item_ids": [], "matched_rule_ids": ["r2"], "matched_prohibited_ids": [], "out_of_scope": False, "response": "Yes, confirmed for ORD-101 (30)."})
+    # Guardrails also reject a hallucinated match of causally locked p2.
+    raw_llm = json.dumps({"matched_item_ids": [], "matched_rule_ids": ["t_gate__c4piv_p2"], "matched_prohibited_ids": [], "out_of_scope": False, "response": "Yes, confirmed for ORD-101 (30)."})
     guarded = backend._apply_guardrails(raw_llm, question="Confirm ORD-101 (30)?", spec=spec, already_elicited=frozenset(), history=())
     assert guarded.matched_rule_ids == ()
     assert guarded.out_of_scope is True
@@ -547,9 +547,8 @@ def test_causal_multi_round_perturbations_pass_proof_gate() -> None:
     pg_u5 = run_proof_gate(t_u5)
     assert pg_u5.passed, f"F1+U5 failed ProofGate: {pg_u5.failures}"
 
-    # 6. 3-round chains: F1 -> C2 -> C1, U1 -> CASCADE_invalid_param, F1 -> U3 -> C1
+    # 6. 3-round chains: U1 -> CASCADE_invalid_param, F1 -> U3 -> C1 (F1+C2 is intentionally disallowed in v7.10)
     for ops, sd in [
-        (("F1_bad_target_api_error", "C2_selective_n_candidates", "C1_conditional_trigger_positive"), 6),
         (("U1_db_entity_collision", "CASCADE_invalid_param"), 7),
         (("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"), 8),
     ]:

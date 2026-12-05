@@ -1172,6 +1172,43 @@ def _validate_indirect_plan(
                         f"hub_note_message must NOT filter downstream {src[0]}.{src[1]} by primary key {t_obj.primary_key!r}."
                     )
 
+        # Unambiguous single-target hub_note_message check: reject if a hub note body mentions
+        # multiple distinct target-table PKs without an explicit disambiguating filter/cue.
+        max_mut_pks = max((len(pks) for pks in expected_diff.values()), default=0)
+        is_single_target = plan.complexity_tier != "batch_multi_row" and max_mut_pks <= 1
+        if is_single_target:
+            target_pk_vals = list(
+                dict.fromkeys(
+                    str(r[tbl_ir.primary_key]).strip()
+                    for r in tbl_ir.seed_rows
+                    if r.get(tbl_ir.primary_key) is not None and len(str(r[tbl_ir.primary_key]).strip()) >= 2
+                )
+            )
+            has_downstream_disambig = any(
+                s.op == "filter"
+                and var_source.get(str((s.params or {}).get("in_var") or "")) == (p_app, p_tbl_name)
+                and (
+                    any(k != tbl_ir.primary_key for k in ((s.params or {}).get("where") or {}))
+                    or any((s.params or {}).get(k) for k in ("gt", "lt", "gte", "lte", "sort_by", "after_now_col", "before_now_col", "contains"))
+                )
+                for s in plan.steps
+            )
+            for ps_step in prose_steps:
+                pp = ps_step.params or {}
+                prose_col = str(pp.get("prose_column") or "body")
+                in_rows = var_rows.get(str(pp.get("in_var") or "")) or var_rows.get(str(pp.get("out_var") or ps_step.step_id)) or ()
+                for row in in_rows:
+                    body_txt = str(row.get(prose_col) or "")
+                    if not body_txt:
+                        continue
+                    mentioned_pks = [pk for pk in target_pk_vals if _boundary_contains(body_txt, pk)]
+                    if len(mentioned_pks) >= 2 and not has_downstream_disambig:
+                        raise WorkflowCompileError(
+                            f"Ambiguous single-target hub_note_message: hub note body mentions multiple distinct "
+                            f"{p_app}.{p_tbl_name} primary keys ({mentioned_pks}) without an explicit disambiguating "
+                            "filter/cue in the prompt and plan."
+                        )
+
     elif plan.discovery_mode == "relational_ranked":
         has_rel_prim = any(
             s.op == "set_diff"

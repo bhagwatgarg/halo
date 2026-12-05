@@ -436,23 +436,23 @@ def test_bug2_plural_turn1_and_locked_followup_id_guard() -> None:
     """Turn 1 pluralizes unspecified_recent targets and UserSim refuses echoing unapproved candidate IDs while follow-ups are locked."""
     assert _pluralize_target_in_goal("Update the invoice.", "invoices", "recent") == "Update the recent invoices."
 
-    k1 = KnowledgeItem(item_id="k1", question_topic="how many items", answer="Handle 4 recent items.", match_keywords=("how many", "items", "count"))
+    k1 = KnowledgeItem(item_id="t1__cascade_q1", question_topic="how many items", answer="Handle 4 recent items.", match_keywords=("how many", "items", "count"))
     k2 = KnowledgeItem(
-        item_id="k2",
+        item_id="t1__cascade_q2",
         question_topic="which subset",
         answer="Use INV-2 and INV-3.",
         match_keywords=("which", "subset", "items"),
-        depends_on_id="k1",
+        depends_on_id="t1__cascade_q1",
     )
     spec = _make_sample_spec(knowledge_set=(k1, k2), confirmation_rules=())
     backend = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:1/v1", model="dummy", api_key="EMPTY")
 
-    # During Round 1 (k1 not yet elicited, so k2 is locked), if agent asks counting options including IDs
+    # During Round 1 (cascade_q1 not yet elicited, so cascade_q2 is causally locked), if agent asks counting options including IDs
     # and LLM tries to echo/pick one of those candidate IDs ('INV-2'), Guardrail 3 MUST reject & revert to canonical!
     q1 = "How many items should I process? Found INV-1, INV-2, INV-3."
     bad_pick = json.dumps(
         {
-            "matched_item_ids": ["k1"],
+            "matched_item_ids": ["t1__cascade_q1"],
             "matched_rule_ids": [],
             "matched_prohibited_ids": [],
             "out_of_scope": False,

@@ -112,6 +112,7 @@ class OpenAICompatiblePolicyBackend:
             session_affinity=session_affinity,
         )
         self._affinity_local = threading.local()
+        self._temp_local = threading.local()
 
     @contextlib.contextmanager
     def session_affinity_scope(self, affinity: str | None) -> Iterator[None]:
@@ -122,6 +123,16 @@ class OpenAICompatiblePolicyBackend:
             yield
         finally:
             self._affinity_local.value = prev
+
+    @contextlib.contextmanager
+    def temperature_scope(self, temperature: float | None) -> Iterator[None]:
+        """Thread-safely scope sampling ``temperature`` for one blind Pass@k attempt."""
+        prev = getattr(self._temp_local, "value", None)
+        self._temp_local.value = float(temperature) if temperature is not None else None
+        try:
+            yield
+        finally:
+            self._temp_local.value = prev
 
     def __getattr__(self, name: str) -> Any:
         if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage", "enable_thinking", "session_affinity"}:
@@ -137,7 +148,8 @@ class OpenAICompatiblePolicyBackend:
             for m in messages
         ]
         eff_affinity = getattr(self._affinity_local, "value", None)
-        res = self._client.complete(outgoing, json_mode=False, session_affinity=eff_affinity)
+        eff_temp = getattr(self._temp_local, "value", None)
+        res = self._client.complete(outgoing, json_mode=False, temperature=eff_temp, session_affinity=eff_affinity)
         if self._client.enable_thinking is True and res.reasoning_content and "<think>" not in res.content:
             if res.content and res.content != res.reasoning_content:
                 return f"<think>\n{res.reasoning_content}\n</think>\n{res.content}"
@@ -173,6 +185,7 @@ def run_episode(
     max_turn_rewinds: int = 0,
     turn_check_fn: Callable[[Sequence[dict[str, str]], str, str], str | None] | None = None,
     session_affinity: str | None = None,
+    temperature: float | None = None,
 ) -> EpisodeTranscript:
     """Run a complete multi-turn Code Agent episode on any ``CodeWorldBackend``."""
     if max_turns < 1:
@@ -197,7 +210,12 @@ def run_episode(
         if session_affinity and hasattr(policy, "session_affinity_scope")
         else contextlib.nullcontext()
     )
-    with scope_cm:
+    temp_cm = (
+        policy.temperature_scope(temperature)
+        if temperature is not None and hasattr(policy, "temperature_scope")
+        else contextlib.nullcontext()
+    )
+    with scope_cm, temp_cm:
         for turn_idx in range(1, max_turns + 1):
             turns_used = turn_idx
             world.trace.current_turn = turn_idx

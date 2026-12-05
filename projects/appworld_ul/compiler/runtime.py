@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import calendar
+import contextlib
 import hashlib
 import itertools
 import json
@@ -16,7 +17,7 @@ import time
 import traceback
 import weakref
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import reduce
@@ -62,8 +63,14 @@ from projects.appworld_ul.user_sim.simulator import (
 
 _V2_PROXY_STATE: weakref.WeakKeyDictionary[object, dict[str, Any]] = weakref.WeakKeyDictionary()
 _ANS_ISO_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+.-]+)?\b")
+_ANS_ALNUM_ID_RE = re.compile(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b")
 _ISO_MIDNIGHT_OR_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:T00:00(?::00(?:\.0+)?)?(?:[+-]\d{2}:\d{2}|Z)?)?$")
-_ANS_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_.])")
+_ANS_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)")
+_ANS_CURRENCY_NUM_RE = re.compile(
+    r"(?:[$€£¥₹]|(?:\b(?:USD|SGD|EUR|GBP|INR|AUD|CAD|JPY|CHF|HKD|NZD|MYR|CNY)\b))\s*(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)",
+    re.IGNORECASE,
+)
+_ANS_CONFLICT_CONJ_RE = re.compile(r"\b(?:or|vs\.?|versus)\s*(?:[$€£¥₹]|(?:USD|SGD|EUR|GBP|INR|AUD|CAD|JPY)\s*)?-?\d", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -354,6 +361,7 @@ class _V2SupervisorProxy:
         turn_calls: list[ApiCallRecord],
         turn_asks: list[AskUserEvent],
         on_complete: Any,
+        pause_timeout: Any = None,
         max_api_calls_per_interaction: int = 1000,
     ) -> None:
         _V2_PROXY_STATE[self] = {
@@ -367,6 +375,7 @@ class _V2SupervisorProxy:
             "turn_calls": turn_calls,
             "turn_asks": turn_asks,
             "on_complete": on_complete,
+            "pause_timeout": pause_timeout,
             "max_api_calls": int(max_api_calls_per_interaction),
         }
 
@@ -410,7 +419,9 @@ class _V2SupervisorProxy:
 
     def ask_user(self, question: str) -> str:
         st = _V2_PROXY_STATE[self]
-        sr = st["user_sim"].ask(str(question))
+        pause_cm = st["pause_timeout"]() if st["pause_timeout"] is not None else contextlib.nullcontext()
+        with pause_cm:
+            sr = st["user_sim"].ask(str(question))
         ev = st["trace"].record_ask_user(
             question=str(question), response=sr.text, matched_item_ids=sr.matched_item_ids, matched_rule_ids=sr.matched_rule_ids,
             out_of_scope=sr.out_of_scope, decision=sr.decision, matched_prohibited_ids=sr.matched_prohibited_ids,
@@ -566,11 +577,18 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
         if act_num is not None:
             return _num_matches(act_num)
         if isinstance(actual, str):
-            cleaned = _ANS_ISO_DT_RE.sub(" ", actual)
-            for m in _ANS_NUM_TOKEN_RE.finditer(cleaned):
-                tok_num = _try_parse_number(m.group(1))
-                if tok_num is not None and _num_matches(tok_num):
+            cleaned = _ANS_ALNUM_ID_RE.sub(" ", _ANS_ISO_DT_RE.sub(" ", actual))
+            curr_nums = [n for m in _ANS_CURRENCY_NUM_RE.finditer(cleaned) if (n := _try_parse_number(m.group(1))) is not None]
+            if curr_nums:
+                has_curr_match = any(_num_matches(n) for n in curr_nums)
+                has_curr_conflict = any(not _num_matches(n) for n in curr_nums)
+                if has_curr_match and not has_curr_conflict and not _ANS_CONFLICT_CONJ_RE.search(cleaned):
                     return True
+                if has_curr_conflict:
+                    return False
+            all_nums = [n for m in _ANS_NUM_TOKEN_RE.finditer(cleaned) if (n := _try_parse_number(m.group(1))) is not None]
+            if any(_num_matches(n) for n in all_nums):
+                return not (_ANS_CONFLICT_CONJ_RE.search(cleaned) and any(not _num_matches(n) for n in all_nums))
         return False
     exp_items = [p.strip().lower() for p in str(expected).split(",") if p.strip()]
     if len(exp_items) >= 2:
@@ -615,6 +633,7 @@ class WorldRuntime(CodeWorldBackend):
         self.max_api_calls_per_interaction = int(max_api_calls_per_interaction)
         self._default_backend = user_sim_backend or create_user_simulator_backend(user_sim_mode, **(user_sim_kwargs or {}))
         self._compiled_world: CompiledWorld | None = None
+        self._exec_timeout_state: dict[str, Any] | None = None
         self.call_events: list[CallEvent] = []
         self._init_episode(task_spec, self._default_backend)
 
@@ -645,6 +664,7 @@ class WorldRuntime(CodeWorldBackend):
             turn_calls=self._turn_calls,
             turn_asks=self._turn_asks,
             on_complete=self._mark_completed,
+            pause_timeout=self._pause_timeout,
             max_api_calls_per_interaction=self.max_api_calls_per_interaction,
         )
         self._apis = _V2ApisRoot(self._compiled_world, self._spec.doc_shuffle_seed, self._supervisor, self._trace, self._turn_calls, self.call_events, max_api_calls_per_interaction=self.max_api_calls_per_interaction)
@@ -679,6 +699,24 @@ class WorldRuntime(CodeWorldBackend):
 
     def _mark_completed(self) -> None:
         self._completed = True
+
+    @contextlib.contextmanager
+    def _pause_timeout(self) -> Iterator[None]:
+        state = self._exec_timeout_state
+        if state is None:
+            yield
+            return
+        prev_trace = sys.gettrace()
+        sys.settrace(None)
+        state["conn"].set_progress_handler(None, 0)
+        t0 = time.monotonic()
+        try:
+            yield
+        finally:
+            elapsed = max(0.0, time.monotonic() - t0)
+            state["deadline_box"][0] += elapsed
+            state["conn"].set_progress_handler(state["progress_fn"], 1000)
+            sys.settrace(prev_trace if prev_trace is not None else state["trace_fn"])
 
     @property
     def task_spec(self) -> CompiledTaskSpec:
@@ -728,27 +766,38 @@ class WorldRuntime(CodeWorldBackend):
             buf = _BoundedOutputBuffer(max_chars=self.max_output_chars)
             error: str | None = None
             self._output_slot[0] = buf
-            deadline, ticks = time.monotonic() + self.timeout_seconds, 0
+            deadline_box = [time.monotonic() + self.timeout_seconds]
+            ticks = 0
 
             def _trace_deadline(frame: Any, event: str, arg: Any) -> Any:
                 del frame, event, arg
                 nonlocal ticks
                 ticks += 1
-                if (ticks & 63) == 0 and time.monotonic() > deadline:
+                if (ticks & 63) == 0 and time.monotonic() > deadline_box[0]:
                     raise _ExecutionTimeoutError(f"Execution timed out after {self.timeout_seconds:.2f}s")
                 return _trace_deadline
+
+            def _sqlite_progress() -> int:
+                return 1 if time.monotonic() > deadline_box[0] else 0
 
             prev_trace = sys.gettrace()
             try:
                 tree = ast.parse(cleaned, mode="exec")
                 _validate_synthetic_ast(tree)
                 compiled = compile(tree, "<python-input>", "exec")
-                self._compiled_world.conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 1000)
+                self._exec_timeout_state = {
+                    "deadline_box": deadline_box,
+                    "trace_fn": _trace_deadline,
+                    "progress_fn": _sqlite_progress,
+                    "conn": self._compiled_world.conn,
+                }
+                self._compiled_world.conn.set_progress_handler(_sqlite_progress, 1000)
                 sys.settrace(_trace_deadline)
                 _ISOLATED_EXEC(compiled, self._ns)
             except (_ExecutionTimeoutError, Exception):
                 error = traceback.format_exc().strip()
             finally:
+                self._exec_timeout_state = None
                 sys.settrace(prev_trace)
                 self._compiled_world.conn.set_progress_handler(None, 0)
                 self._output_slot[0] = None

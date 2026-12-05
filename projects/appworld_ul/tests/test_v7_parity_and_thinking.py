@@ -561,9 +561,12 @@ def test_v71_turn_rewind_prompt_stripping_and_steering_reminders() -> None:
     assert hyg["steering_meta_leak"] is True
     assert "steering_meta_leak" in hyg["hygiene_reasons"]
 
-    # Default rollout CLI flags have steering enabled by default
+    # Default rollout CLI flags use Strategy 1 blind Pass@2 (0.0 -> 0.6) with steering off by default
     r_args = parse_rollout_args(["--dataset-jsonl", "x.jsonl"])
-    assert r_args.steering_retries == 1
+    assert r_args.pass_k == 2
+    assert r_args.temperature == 0.0
+    assert r_args.retry_temperature == 0.6
+    assert r_args.steering_retries == 0
     assert r_args.max_turn_rewinds == 2
     assert r_args.decision_gate_agent_turns is True
 

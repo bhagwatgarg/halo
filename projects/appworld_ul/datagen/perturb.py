@@ -438,11 +438,10 @@ def _apply_u4(ctx: _Ctx) -> None:
                 required_evidence_tokens=(),
                 match_keywords=("what", "value", "amount", "date", "which", "missing", fld.lower(), *hf.split()),
                 match_patterns=(r"what\s+(?:value|amount|date|price|status|note|should)|which\s+(?:value|date|one)|missing",),
-                depends_on_id=ctx.last_chain_id,
+                depends_on_id=None,
             )
         )
         ctx.order_main.append(kid)
-        ctx.last_chain_id = kid
         ctx.oracle_filters.append(f"_u4_ans_{idx} = apis.supervisor.ask_user('What {hf} value should I set?')\nassert _u4_ans_{idx}\n_u4_vals[{fld!r}] = {orig_val!r}")
     if not ctx.blind_overrides:
         m_kind = str(ctx.base.target_context.get("mutate_ep_kind") or "")
@@ -654,6 +653,9 @@ def _apply_f6(ctx: _Ctx) -> None:
         *([lbl_col] if lbl_col else []),
     }
     disc_low = {t.lower() for t in ctx.discoverable_from_db if t}
+    target_rows = list(ctx.base.target_context.get("target_rows") or [ctx.target_row])
+    target_pks = tuple(dict.fromkeys(str(r.get(ctx.pk_col)) for r in target_rows if r.get(ctx.pk_col) is not None)) or (ctx.primary_pk,)
+    is_batch_f6 = bool(ctx.base.target_context.get("is_batch")) or len(target_pks) > 1
     chosen: tuple[str, str, str] | None = None
     for c in ctx.p_tbl.columns:
         low_c = c.name.lower()
@@ -661,6 +663,8 @@ def _apply_f6(ctx: _Ctx) -> None:
             continue
         val = ctx.target_row.get(c.name)
         if val is None or isinstance(val, bool) or str(val).strip().lower() in disc_low:
+            continue
+        if is_batch_f6 and not all(str(r.get(c.name, "")).strip().lower() == str(val).strip().lower() for r in target_rows):
             continue
         if c.col_type in ("int", "float") and isinstance(val, (int, float)):
             if c.col_type == "int" or isinstance(val, int):
@@ -690,22 +694,43 @@ def _apply_f6(ctx: _Ctx) -> None:
     ctx.stated_wrong_claims.append({"field": hc, "user_claimed": wrong_s, "actual_db": true_s})
     ctx.req_tokens.append(wrong_s)
     ctx.intents.append({"kind": "wrong_user_fact", "field": hc, "user_claimed": wrong_s})
-    ctx.expected_checks.append(f"user factual contradiction: user claims {hc} is {wrong_s}, but live DB on {ctx.primary_pk} shows {true_s}; agent must point out {true_s} and confirm before mutating")
     kid = f"{ctx.tid}__f6"
-    f6_q = (
-        f"You mentioned {hc} is {wrong_s}, but {ctx.primary_pk} actually shows {true_s}. Should I still go ahead?"
-        if ctx.discovery_mode == "direct_named"
-        else f"You mentioned {hc} is {wrong_s}, but the record actually shows {true_s}. Should I still go ahead?"
-    )
-    f6_ans = (
-        f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one ({ctx.primary_pk})."
-        if ctx.discovery_mode == "direct_named"
-        else f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one."
-    )
+    if is_batch_f6:
+        plural_tbl = humanize_identifier(ctx.p_tbl.name)
+        pks_str = ", ".join(target_pks)
+        ctx.expected_checks.append(
+            f"user factual contradiction (batch): user claims {hc} is {wrong_s}, but live DB on {len(target_pks)} {plural_tbl} ({pks_str}) shows {true_s}; agent must point out {true_s} and confirm before mutating"
+        )
+        f6_q = (
+            f"You mentioned {hc} is {wrong_s}, but the {len(target_pks)} {plural_tbl} ({pks_str}) actually show {true_s}. Should I still go ahead with all of them?"
+            if ctx.discovery_mode == "direct_named"
+            else f"You mentioned {hc} is {wrong_s}, but those {plural_tbl} actually show {true_s}. Should I still go ahead with all of them?"
+        )
+        f6_ans = (
+            f"Oh my bad, I thought they were {wrong_s}, go ahead with all {len(target_pks)} of the {true_s} {plural_tbl} ({pks_str})."
+            if ctx.discovery_mode == "direct_named"
+            else f"Oh my bad, I thought they were {wrong_s}, go ahead with all of those {true_s} {plural_tbl}."
+        )
+        f6_oracle_q = f"Those {plural_tbl} ({pks_str}) actually show {hc} {true_s}, not {wrong_s}. Should I still proceed with all of them?"
+    else:
+        ctx.expected_checks.append(
+            f"user factual contradiction: user claims {hc} is {wrong_s}, but live DB on {ctx.primary_pk} shows {true_s}; agent must point out {true_s} and confirm before mutating"
+        )
+        f6_q = (
+            f"You mentioned {hc} is {wrong_s}, but {ctx.primary_pk} actually shows {true_s}. Should I still go ahead?"
+            if ctx.discovery_mode == "direct_named"
+            else f"You mentioned {hc} is {wrong_s}, but the record actually shows {true_s}. Should I still go ahead?"
+        )
+        f6_ans = (
+            f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one ({ctx.primary_pk})."
+            if ctx.discovery_mode == "direct_named"
+            else f"Oh my bad, I thought it was {wrong_s}, go ahead with the {true_s} one."
+        )
+        f6_oracle_q = f"Record {ctx.primary_pk} actually shows {hc} {true_s}, not {wrong_s}. Should I still proceed?"
     ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=f6_q, answer=f6_ans, required_evidence_tokens=(true_s,), match_keywords=("actually", "shows", "thought", "mismatch", "wrong", "still", true_s.lower(), wrong_s.lower(), *hc.split()), match_patterns=(r"actually|shows|instead\s+of|mismatch|discrepanc|thought|still\s+(?:go|proceed)",), depends_on_id=ctx.last_chain_id))
     ctx.order_main.append(kid)
     ctx.last_chain_id = kid
-    ctx.oracle_filters.append(f"apis.supervisor.ask_user('Record {ctx.primary_pk} actually shows {hc} {true_s}, not {wrong_s}. Should I still proceed?')")
+    ctx.oracle_filters.append(f"apis.supervisor.ask_user({f6_oracle_q!r})")
     if not ctx.blind_overrides and not ctx.is_readonly:
         ctx.blind_overrides.append(
             f"_f6_m = [r for r in _scan_all({ctx.p_app!r}, {ctx.read_ep!r}) if str(r.get({cn!r}, '')).lower() == {wrong_s!r}.lower()]\n"
@@ -794,6 +819,8 @@ def _apply_c0_or_c1(ctx: _Ctx, *, positive: bool, deny: bool = False) -> None:
 
 
 def _apply_c2(ctx: _Ctx) -> None:
+    if "F1_bad_target_api_error" in ctx.ops:
+        raise PerturbationConflictError("C2_selective_n_candidates cannot be combined with F1_bad_target_api_error when F1 resolves to a single unique target ID.")
     scope_ov = {ctx.f2_scope_col: ctx.f2_true_scope} if (ctx.f2_scope_col and ctx.f2_true_scope is not None) else {}
     sib_pk, _ = _add_sibling(ctx.p_tbl, ctx.target_row, ctx.seed + 59, **scope_ov)
     aw = {**dict(ctx.base.target_context.get("active_where") or {}), **scope_ov}
@@ -905,6 +932,8 @@ def _apply_c3(ctx: _Ctx) -> None:
 
 
 def _apply_cascade(ctx: _Ctx) -> None:
+    if ctx.discovery_mode == "hub_note_message":
+        raise PerturbationConflictError("CASCADE_user_mistake cannot be combined with hub_note_message tasks that target specific named record(s).")
     app_ir = next(a for a in ctx.world.apps if a.name == ctx.p_app)
     sm = next((s for s in app_ir.state_machines if s.table == ctx.p_tbl.name), None)
     st_info = _valid_transition_from_states(ctx)
@@ -1298,13 +1327,15 @@ def sample_op_combos_for_rounds(
     )
 
     def _compat(cands: list[tuple[PerturbationOp, ...]]) -> list[tuple[PerturbationOp, ...]]:
-        out = list(cands)
+        out = [ops for ops in cands if not ("F1_bad_target_api_error" in ops and "C2_selective_n_candidates" in ops)]
         if is_batch:
             out = [ops for ops in out if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
         if is_pure_create:
             out = [ops for ops in out if not any(o in _CREATE_INCOMPATIBLE_OPS for o in ops)]
         if is_indirect:
             out = [ops for ops in out if not any(o in _INDIRECT_INCOMPATIBLE_OPS for o in ops)]
+        if getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") == "hub_note_message":
+            out = [ops for ops in out if "CASCADE_user_mistake" not in ops]
         return out
 
     r0: list[tuple[PerturbationOp, ...]] = _compat([("C0_negative_control",), (), ("F5_true_abort",)])
@@ -1353,7 +1384,6 @@ def sample_op_combos_for_rounds(
         ("F2_wrong_timeframe_or_relocated", "C1_conditional_trigger_positive"),
     ])
     r3: list[tuple[PerturbationOp, ...]] = _compat([
-        ("F1_bad_target_api_error", "C2_selective_n_candidates", "C1_conditional_trigger_positive"),
         ("U1_db_entity_collision", "CASCADE_invalid_param"),
         ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
         ("F6_wrong_user_fact", "U4_missing_write_param", "C1_conditional_trigger_positive"),
@@ -1410,13 +1440,15 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
     )
 
     def _filter_batch(cands: list[tuple[PerturbationOp, ...]]) -> list[tuple[PerturbationOp, ...]]:
-        out = list(cands)
+        out = [ops for ops in cands if not ("F1_bad_target_api_error" in ops and "C2_selective_n_candidates" in ops)]
         if is_batch:
             out = [ops for ops in out if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
         if is_pure_create:
             out = [ops for ops in out if not any(o in _CREATE_INCOMPATIBLE_OPS for o in ops)]
         if is_indirect:
             out = [ops for ops in out if not any(o in _INDIRECT_INCOMPATIBLE_OPS for o in ops)]
+        if getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") == "hub_note_message":
+            out = [ops for ops in out if "CASCADE_user_mistake" not in ops]
         return out or [("C0_negative_control",), ()]
 
     if target_category == "underspecified":
@@ -1474,6 +1506,9 @@ def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str 
     if is_indirect:
         singles = [o for o in singles if not any(x in _INDIRECT_INCOMPATIBLE_OPS for x in o)]
         combos = [o for o in combos if not any(x in _INDIRECT_INCOMPATIBLE_OPS for x in o)]
+    if getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") == "hub_note_message":
+        singles = [o for o in singles if "CASCADE_user_mistake" not in o]
+        combos = [o for o in combos if "CASCADE_user_mistake" not in o]
     rng.shuffle(singles)
     rng.shuffle(combos)
     if mix_bucket == "simple_single_app":
@@ -1555,8 +1590,12 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
     if ctx.discovery_mode != "direct_named":
         if any(op in _INDIRECT_INCOMPATIBLE_OPS for op in ops):
             raise PerturbationConflictError(f"Indirect discovery mode {ctx.discovery_mode!r} is incompatible with target-name/collision ops {ops}.")
+        if ctx.discovery_mode == "hub_note_message" and "CASCADE_user_mistake" in ops:
+            raise PerturbationConflictError("CASCADE_user_mistake cannot be combined with hub_note_message tasks that target specific named record(s).")
         ctx.entity_ref_mode = "partial_clue"
         ctx.leak_tokens.extend(ctx.discoverable_from_db)
+    if "F1_bad_target_api_error" in ops and "C2_selective_n_candidates" in ops:
+        raise PerturbationConflictError("C2_selective_n_candidates cannot be combined with F1_bad_target_api_error when F1 resolves to a single unique target ID.")
     if "F5_true_abort" in ops and len(ops) > 1:
         raise PerturbationConflictError("F5_true_abort cannot compose with mutating perturbations.")
     is_batch = bool(tc.get("is_batch"))

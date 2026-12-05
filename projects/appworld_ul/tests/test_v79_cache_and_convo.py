@@ -351,12 +351,13 @@ def test_part2_rounds_weights_indirect_multiround_u4_multi_and_persona_rotation(
     assert any(len(ops) >= 2 or ops in (("CASCADE_invalid_param",), ("C4_deny_pivot",), ("CASCADE_user_mistake",)) for ops in cands_r2[:6])
     assert any(len(ops) >= 2 for ops in cands_r3[:6])
 
-    # Apply multi-field U4 on indirect task -> withholds 2 separate fields as sequential rounds, zero discoverable leaks!
+    # Apply multi-field U4 on indirect task -> withholds 2 independent fields (NEVER chained/locked), zero discoverable leaks!
     spec_u4 = apply_perturbations(base_ind, ("U4_missing_write_param",), seed=1)
     assert len(spec_u4.coarse_prompt.omitted_write_fields) == 2
     assert len(spec_u4.k_allowed) == 2
-    assert spec_u4.k_allowed[1].depends_on_id == spec_u4.k_allowed[0].item_id
-    assert extract_interaction_rounds(spec_u4) == "rounds_2"
+    assert spec_u4.k_allowed[0].depends_on_id is None
+    assert spec_u4.k_allowed[1].depends_on_id is None
+    assert extract_interaction_rounds(spec_u4) == "rounds_1"
     assert check_discoverable_withholding(spec_u4) == []
 
     # Generate CLI default tasks_per_world is 8; world_persona_variants produces 4 distinct styles preserving owner_profile
