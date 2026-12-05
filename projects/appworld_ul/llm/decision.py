@@ -87,9 +87,15 @@ _COHERENT_SCENARIO_QUESTIONS = _qmap([
     ),
     (
         "actionable_interactive_flow",
-        "For write and interactive tasks (is_readonly=false or non-empty user_facts/confirmation_rule), does turn1_prompt ask for a real action (NEVER ending Turn 1 like a read-only question such as 'tell me its name, then I'll decide' that makes finishing via complete_task reasonable) with zero backwards questions or robotic meta-talk?",
-        "Requests a clear actionable goal matching is_readonly and interactive flow, with zero backwards questions or robotic meta-talk.",
+        "When is_readonly=false, does turn1_prompt ask for a real action (NEVER ending Turn 1 like a read-only question such as 'tell me its name, then I'll decide' that makes finishing via complete_task reasonable)? When is_readonly=true, a plain question is the intended form and passes, including one whose missing detail sits in user_facts. In both cases, Turn 1 has zero backwards questions or robotic meta-talk.",
+        "Write tasks request a clear action and read-only tasks ask a clear question, with zero backwards questions or robotic meta-talk.",
         "Phrases a write or interactive task as a read-only question ('tell me its name, then I'll decide'), asks backwards questions, or contains robotic meta-talk.",
+    ),
+    (
+        "withheld_detail_is_ambiguous",
+        "For each entry in withheld_candidates: reading ONLY turn1_prompt next to candidate_rows, does Turn 1 fit the secret_value and at least one of the alternative_values equally well, so a careful assistant who has read every row still cannot tell which one the user means without asking? FAIL when Turn 1's wording (a name, date, category, amount, ranking or other attribute) already singles out the secret_value's record or rules out every alternative.",
+        "Every withheld detail stays genuinely open: Turn 1 fits the secret and at least one alternative equally.",
+        "Turn 1 already singles out the withheld secret (or excludes every alternative), so a blind assistant could answer without asking.",
     ),
     (
         "natural_and_non_leaking",
@@ -126,6 +132,7 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "scope_matches_oracle_diff": "Match Turn 1's singular vs plural wording and target fields to the exact rows mutated in oracle_db_diff (for wrong_user_assumption, Turn 1 states the wrong belief while oracle_db_diff executes the corrected action in user_facts[0].answer; on decline_abort, target a real row in touched_db_rows_before).",
     "no_predecided_auto_skip_or_unearned_confirm": "Never phrase Turn 1 as a pre-decided auto-skip command ('if X, don't touch it' / 'skip it if...'); state a user belief ('it should still be under 12') or an explicit check-with-me gate ('check with me before...'), and ensure explicit_check_before_action genuinely asks to confirm in the declared cue turn.",
     "actionable_interactive_flow": "Phrase write and interactive tasks as a direct actionable request (NEVER end Turn 1 like a read-only question such as 'tell me its name, then I'll decide') with zero backwards questions or meta-talk.",
+    "withheld_detail_is_ambiguous": "Make Turn 1 fit 2+ live candidates equally (drop the attribute that singles one out), list the others in alternative_values, or withhold a different detail the data cannot settle.",
     "natural_and_non_leaking": "Use natural everyday human English, never leak any secret_value from user_facts, and never spoon-feed raw PKs or downstream target IDs when discovery_mode != 'direct_named'.",
     "soft_fields_semantically_equivalent": "Ensure free-text or unmandated date fields remain semantically faithful to the user's request and replies.",
 }
@@ -542,6 +549,7 @@ class DecisionGate:
         touched_db_rows_before: Sequence[Mapping[str, Any]] = (),
         world_now: str = "",
         is_readonly: bool = False,
+        withheld_candidates: Sequence[Mapping[str, Any]] = (),
     ) -> DecisionReport:
         """State-complete coherent scenario gate checking scope parity, confirmation phrasing, flow, and non-leaking."""
         state: dict[str, Any] = {
@@ -578,10 +586,15 @@ class DecisionGate:
             "oracle_db_diff": dict(oracle_db_diff or {}),
             "touched_db_rows_before": list(touched_db_rows_before)[:8],
         }
+        questions = dict(_COHERENT_SCENARIO_QUESTIONS)
+        if withheld_candidates:
+            state["withheld_candidates"] = [dict(c) for c in withheld_candidates][:3]
+        else:
+            questions.pop("withheld_detail_is_ambiguous")
         return self._evaluate(
             "DECISION_GATE_COHERENT",
             state,
-            _COHERENT_SCENARIO_QUESTIONS,
+            questions,
             task_id=str(task_id),
             min_confidence=0.78,
         )

@@ -1,0 +1,9 @@
+# Public sources of the general-abilities canary sample (scripts/general_canary.py build).
+rows_api: "https://datasets-server.huggingface.co/rows"
+datasets:
+  ifeval: {dataset: "google/IFEval", config: "default", split: "train", rows: 541}
+  mmlu: {dataset: "cais/mmlu", config: "all", split: "test", rows: 14042}
+  gsm8k: {dataset: "openai/gsm8k", config: "main", split: "test", rows: 1319}
+bfcl:
+  questions: "https://raw.githubusercontent.com/ShishirPatil/gorilla/main/berkeley-function-call-leaderboard/bfcl_eval/data/BFCL_v4_simple_python.json"
+  answers: "https://raw.githubusercontent.com/ShishirPatil/gorilla/main/berkeley-function-call-leaderboard/bfcl_eval/data/possible_answer/BFCL_v4_simple_python.json"

@@ -387,6 +387,7 @@ def test_fix2_validate_coherent_scenario_payload_and_extract_rows() -> None:
                 "scope_matches_oracle_diff": {"noul": 0.95},
                 "no_predecided_auto_skip_or_unearned_confirm": {"noul": 0.92},
                 "actionable_interactive_flow": {"noul": 0.91},
+                "withheld_detail_is_ambiguous": {"noul": 0.93},
                 "natural_and_non_leaking": {"noul": 0.94},
             },
             "usage": {"input_tokens": 120, "cost": 0.00001},

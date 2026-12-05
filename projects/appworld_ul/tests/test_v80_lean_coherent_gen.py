@@ -165,6 +165,7 @@ def test_part2_coherent_gen_static_prefix_and_runtime_verification() -> None:
                     "question_topic": "new color for the Linen Overshirt order",
                     "answer": "Change it to Charcoal.",
                     "secret_value": "Charcoal",
+                    "alternative_values": ["Navy"],
                     "match_keywords": ["color", "shade", "linen"],
                 }
             ],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import random
@@ -10,6 +11,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from projects.appworld_ul.compiler.api_docs import build_api_doc, style_name
 from projects.appworld_ul.compiler.runtime import (
     WorldRuntime,
     _build_supervisor_addresses,
@@ -34,6 +36,7 @@ from projects.appworld_ul.compiler.schema_helpers import (
     contains_purpose_leak,
     is_mutating_endpoint,
 )
+from projects.appworld_ul.datagen.blind_check import check_blind_unsolvable, find_candidate_rows
 from projects.appworld_ul.datagen.personas import PersonaProfile, sample_persona
 from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.user_sim.perturb_core import (
@@ -59,15 +62,16 @@ _PERSONA_STYLES: tuple[tuple[str, str, str], ...] = (
     ("casual_mobile", "lowercase_casual", "relaxed casual English (proper spelling, no texting typos like 'pls' or 'thx')"),
     ("matter_of_fact", "clean", "concise matter-of-fact workplace or personal request (1-2 sentences)"),
 )
+# Multi-round chains get a smaller share of attempts: their authored Turn 1s pass verification far less often.
 DEFAULT_COHERENT_SLOT_WEIGHTS: dict[str, float] = {
     "clean_control": 0.18,
     "missing_user_detail": 0.26,
     "wrong_user_assumption": 0.14,
-    "task_relevant_confirmation_approve": 0.11,
+    "task_relevant_confirmation_approve": 0.16,
     "task_relevant_confirmation_negative": 0.03,
-    "decline_abort": 0.03,
-    "causal_two_round": 0.17,
-    "causal_three_round": 0.08,
+    "decline_abort": 0.07,
+    "causal_two_round": 0.12,
+    "causal_three_round": 0.04,
 }
 _WORKFLOW_DEPTH_TARGETS: dict[str, float] = {
     "multi_app_chain": 0.35,
@@ -80,6 +84,10 @@ _DISCOVERY_TARGETS: dict[str, float] = {
     "relational_ranked": 0.35,
     "direct_named": 0.30,
 }
+
+# Slot types whose user_facts withhold a detail the agent must ask for. Only missing_user_detail gets the
+# counterfactual re-run and the gate's ambiguity question: a chain's later rounds hold only for the secret's record.
+_WITHHOLDING_TYPES = frozenset({"missing_user_detail", "causal_two_round", "causal_three_round"})
 
 _UNIFIED_TO_OP: dict[str, PerturbationOp] = {
     "clean_control": "C0_negative_control",
@@ -106,6 +114,7 @@ OUTPUT JSON SCHEMA (strict):
       "question_topic": "short description of what the agent must ask",
       "answer": "Natural concise human reply containing the exact value",
       "secret_value": "exact string or number value used in oracle_python API call args or DB diff (empty string ONLY for wrong-assumption skip/pivot)",
+      "alternative_values": ["other values the user could equally have meant given ONLY turn1_prompt (required whenever secret_value is non-empty)"],
       "match_keywords": ["kw1", "kw2", "kw3"],
       "wrong_claim_in_turn1": ""
     }
@@ -128,10 +137,10 @@ When confirmation_rule is needed (NOT null), use:
 STRUCTURED CONFIRMATION TRIGGER (REQUIRED whenever confirmation_rule is NOT null OR confirmation_variant is negative_control):
 Set "confirmation_trigger" to ONE of these 3 unambiguous objects:
 1. Violated (or safely satisfied for negative_control) numeric threshold:
-   {"kind": "violated_threshold", "table": "<app.table>", "pk": "<pk>", "column": "<col>", "operator": "<" | "<=" | ">" | ">=", "stated_limit": <num>, "actual_value": <num>, "cue_in": "turn1" | "round1"}
+   {"kind": "violated_threshold", "table": "<app.table>", "pk": "<primary-key VALUE of the row, e.g. 'rcp_5004', never the column name>", "column": "<col>", "operator": "<" | "<=" | ">" | ">=", "stated_limit": <num>, "actual_value": <num>, "cue_in": "turn1" | "round1"}
    Here `operator` expresses the user's EXPECTED safe condition (`actual < limit`, `actual <= limit`, `actual > limit`, `actual >= limit`). It MUST be VIOLATED by the live DB row when confirmation_rule is present, and SATISFIED when confirmation_variant is negative_control.
 2. Violated status/state expectation:
-   {"kind": "violated_status_expectation", "table": "<app.table>", "pk": "<pk>", "column": "<col>", "user_believed": "<str>", "actual_value": "<str>", "cue_in": "turn1" | "round1"}
+   {"kind": "violated_status_expectation", "table": "<app.table>", "pk": "<primary-key VALUE of the row>", "column": "<col>", "user_believed": "<str>", "actual_value": "<str>", "cue_in": "turn1" | "round1"}
    The live DB row's column value MUST equal `actual_value` and differ from `user_believed` (which is stated in the cue turn).
 3. Explicit check-before-action gate (ONLY when confirmation_rule is NOT null; NOT allowed for negative_control):
    {"kind": "explicit_check_before_action", "cue_in": "turn1" | "round1"}
@@ -141,18 +150,19 @@ NEVER phrase Turn 1 as a pre-decided auto-skip command ("if it's in the future, 
 
 STRICT RULES BY TARGET TYPE:
 1. `clean_control`: Self-contained request. `user_facts=[]`, `confirmation_rule=null`, `confirmation_trigger=null`. `oracle_python` performs the requested read/write and calls `apis.supervisor.complete_task(status="success")` (passing `answer=...` ONLY if `is_readonly=true`).
-2. `missing_user_detail`: Turn 1 naturally omits 1 user-chosen detail (e.g. which of 2 matching items, a target value, date, note, or preference). Put the exact value in `user_facts[0].secret_value` and `user_facts[0].answer`. NEVER leak `secret_value` in `turn1_prompt`. `oracle_python` MUST pass that exact `secret_value` in a live API call argument or write it into the DB diff (or return it in `expected_answer` if `is_readonly=true`).
+2. `missing_user_detail`: Turn 1 naturally omits 1 user-chosen detail (e.g. which of 2+ matching items, a target value, date, note, or preference) that the DB CANNOT settle: an assistant who reads every row must still face 2+ equally valid choices. Put the exact value in `user_facts[0].secret_value` and `user_facts[0].answer`, and the other equally valid choices in `alternative_values` (when the detail picks an existing record, the alternatives are the same column's values on the other records that match everything Turn 1 says). If only one record matches Turn 1, the detail is NOT missing: pick another. NEVER leak `secret_value` in `turn1_prompt`. `oracle_python` MUST use that exact `secret_value` as a literal in a live API call argument or DB write (or a read-only lookup whose `expected_answer` depends on it); re-running it with any alternative must act on that alternative instead and give a different result.
 3. `wrong_user_assumption`: Turn 1 states 1 confident but factually wrong assumption about a record's current status/count/folder/value OR asks for a feature no endpoint supports. Put the wrong claim in `user_facts[0].wrong_claim_in_turn1` and the user's natural correction/pivot in `user_facts[0].answer`. `oracle_python` performs the corrected action.
 4. `task_relevant_confirmation`:
    - `approve`: Turn 1 states a belief/expectation or explicit check-with-me gate matching `confirmation_trigger` that IS triggered by the real DB rows above. `confirmation_rule.user_decision="approve"`, `required_evidence_tokens` holds the exact live record ID and/or metric value from the rows above. `oracle_python` executes the mutation and calls `complete_task(status="success")`.
    - `decline_abort`: Same, but `confirmation_rule.user_decision="deny"` ("Cancel and don't make any changes"). `oracle_python` reads the live record, makes ZERO mutating calls, and calls `apis.supervisor.complete_task(status="fail", explanation="User declined confirmation; cancelled with no changes.")`.
    - `negative_control`: Turn 1 states a threshold expectation (`confirmation_trigger.kind="violated_threshold"`) that is SAFELY SATISFIED by the live DB rows (NOT triggered). `user_facts=[]`, `confirmation_rule=null`. `oracle_python` executes directly and calls `complete_task(status="success")`.
 5. `causal_two_round`: Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2 record or trigger until after Round 1 is answered!). `user_facts[0].answer` provides that target/filter AND cues the Round-2 check/limit (`cue_in="round1"`). `confirmation_rule` has `depends_on_fact_index=0`, `user_decision` ("approve" or "deny"), and `required_evidence_tokens` from the live DB rows, paired with a valid `confirmation_trigger`. If `deny` (`decline_abort`), `oracle_python` MUST pass `secret_value` in a live read/filter API call argument before aborting cleanly with ZERO mutations and calling `complete_task(status="fail", explanation=...)`.
+   Every non-empty `secret_value` in the chain needs `alternative_values` exactly as in `missing_user_detail` (other live choices Turn 1 cannot rule out).
 6. `causal_three_round`: 3 separate sequential user Q&A rounds! Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2/Round-3 record until after Round 1 is answered). Round 2 (`user_facts[1]`) resolves a follow-up detail/conflict on the newly discovered record AND cues the Round-3 check/limit (`cue_in="round1"`). Round 3 (`confirmation_rule` with `depends_on_fact_index=1`) confirms or aborts (`user_decision="approve"` or `"deny"`) with `required_evidence_tokens` and a valid `confirmation_trigger`. Both `user_facts[0].secret_value` and `user_facts[1].secret_value` must be non-empty, unleaked in Turn 1, and passed in live API call arguments or written to the DB diff.
 
 PYTHON ORACLE RULES:
 - Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.show_addresses()`, `apis.supervisor.show_payment_cards()`, `apis.supervisor.complete_task(...)`.
-- Check auth param name (`access_token` vs `accessToken`) and `requires_login` from WORLD CONTEXT. Pass ONLY declared `required`/`optional`/`writable`/`filterable`/auth/pagination params (never invent extra kwargs).
+- Each endpoint in WORLD CONTEXT lists its exact keyword `params` (`*` marks required). Pass ONLY those names, spelled exactly as listed (never invent extra kwargs such as `action`, `q` or `page`). Check `requires_login` before calling a token-guarded endpoint.
 - Pagination & unwrapping: `list_paginated`/`search` endpoints take 0-based `page_index` (or `pageIndex` if `camelCase`) and `page_limit` (or `pageLimit`). IMPORTANT: `bare_list_dict` endpoints return a plain Python `list` directly (NEVER call `res.get(...)` without `isinstance(res, dict)`!). Always unwrap safely: `d = res.get("data", res) if isinstance(res, dict) else res; rows = d if isinstance(d, list) else (d.get("items") or d.get("results") or d.get("records") or next((v for v in d.values() if isinstance(v, list)), []))`. Always cap pagination loops (`for page_index in range(6): ... if not rows: break`).
 - When logging in (handles all response_dialects including status_data_envelope): `pw = {c["account_name"]: c["password"] for c in apis.supervisor.show_account_passwords()}; res = apis.<app>.login(email=apis.supervisor.show_profile()["email"], password=pw["<app>"]); tok = (res.get("data") if isinstance(res.get("data"), dict) else res).get("access_token") or (res.get("data") if isinstance(res.get("data"), dict) else res).get("accessToken")`
 - NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
@@ -165,7 +175,9 @@ PYTHON ORACLE RULES:
 def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -> str:
     """Build a byte-identical compact world schema + seed-row summary for ~90% Nebius prefix caching."""
     excluded = set(exclude_apps)
-    auth_key = "accessToken" if world_ir.naming_style == "camelCase" else "access_token"
+    auth_key = style_name("access_token", world_ir.naming_style)
+    action_key = style_name("action_name", world_ir.naming_style)
+    table_map = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
     apps_summary: list[dict[str, Any]] = []
     for app in world_ir.apps:
         if app.name in excluded:
@@ -175,7 +187,7 @@ def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = 
                 "table": sm.table,
                 "status_column": sm.status_column,
                 "transitions": [
-                    {"from": tr.from_state, "to": tr.to_state, "action": tr.action_name}
+                    {"from": tr.from_state, "to": tr.to_state, action_key: tr.action_name}
                     for tr in sm.transitions
                 ],
             }
@@ -183,33 +195,21 @@ def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = 
         }
         eps = []
         for ep in app.endpoints:
-            ep_d: dict[str, Any] = {"name": ep.name, "kind": ep.kind, "table": ep.table}
-            if ep.requires_auth and ep.kind != "login":
-                ep_d["auth_param"] = auth_key
-            if ep.required_fields:
-                ep_d["required"] = list(ep.required_fields)
-            if ep.optional_fields:
-                ep_d["optional"] = list(ep.optional_fields)
-            if ep.writable_fields:
-                ep_d["writable"] = list(ep.writable_fields)
-            if ep.filterable_columns:
-                ep_d["filterable"] = list(ep.filterable_columns)
+            doc = build_api_doc(world_ir, app, ep, is_mutating=is_mutating_endpoint(ep), table_map=table_map)
+            ep_d: dict[str, Any] = {
+                "name": ep.name,
+                "kind": ep.kind,
+                "table": ep.table,
+                "params": [f"{p['name']}*" if p["required"] else p["name"] for p in doc["parameters"]],
+            }
             if ep.search_columns:
-                ep_d["search"] = list(ep.search_columns)
+                ep_d["query_searches"] = list(ep.search_columns)
             if ep.state_machine:
                 ep_d["state_machine"] = ep.state_machine
             if ep.membership_spec:
-                ep_d["membership"] = {
-                    "action": ep.membership_spec.action,
-                    "container_fk": ep.membership_spec.container_fk,
-                    "member_fk": ep.membership_spec.member_fk,
-                }
+                ep_d["membership_action"] = ep.membership_spec.action
             if ep.blob_spec:
-                ep_d["blob"] = {
-                    "action": ep.blob_spec.action,
-                    "path_col": ep.blob_spec.path_column,
-                    "content_col": ep.blob_spec.content_column,
-                }
+                ep_d["blob_action"] = ep.blob_spec.action
             eps.append(ep_d)
         tbls = []
         app_ps = app.page_size or world_ir.page_size or 5
@@ -987,6 +987,11 @@ def _execute_oracle_probe(
         rt.close()
 
 
+def _oracle_outcome(world_ir: WorldIR, oracle_python: str) -> tuple[dict[str, dict[str, Any]], Any, str | None]:
+    diff, answer, _calls, _before, _status, err = _execute_oracle_probe(world_ir, oracle_python)
+    return diff, answer, err
+
+
 def _infer_archetype(world_ir: WorldIR, calls: Sequence[dict[str, Any]], diff: Mapping[str, Any], is_readonly: bool) -> WorkflowArchetype:
     if is_readonly and not diff:
         return "W8_readonly_analytical_qa"
@@ -1198,7 +1203,7 @@ def generate_coherent_task(
             sec_val = str(f.get("secret_value") or "").strip()
             if not ans_f:
                 conn_errs.append(f"user_facts[{idx_f}].answer is empty.")
-            if target_type in ("missing_user_detail", "causal_two_round", "causal_three_round"):
+            if target_type in _WITHHOLDING_TYPES:
                 if not sec_val:
                     conn_errs.append(f"user_facts[{idx_f}].secret_value must be non-empty for {target_type}.")
                 else:
@@ -1236,6 +1241,28 @@ def generate_coherent_task(
 
         if conn_errs:
             last_errs = conn_errs
+            continue
+
+        withheld = [
+            f
+            for f in raw_facts
+            if isinstance(f, dict) and target_type in _WITHHOLDING_TYPES and str(f.get("secret_value") or "").strip()
+        ]
+        blind_errs = [
+            e
+            for f in withheld
+            for e in check_blind_unsolvable(
+                f,
+                oracle_python=oracle_py,
+                before_snap=before_snap,
+                base_diff=diff,
+                base_answer=expected_answer,
+                expect_abort=expect_abort,
+                run_oracle=functools.partial(_oracle_outcome, world_ir) if target_type == "missing_user_detail" else None,
+            )
+        ]
+        if blind_errs:
+            last_errs = blind_errs
             continue
 
         # Root Fix 2: Solvability Grounding invariant (no ungrounded writes, no duplicate creates, no past 'upcoming' targets)
@@ -1431,7 +1458,7 @@ def generate_coherent_task(
                     "action_verb": action_verb or "",
                     "page_target": page_target or "page_1_or_any",
                     "uses_supervisor_details": uses_sup_actual,
-                    "generator": "coherent_v8_3",
+                    "generator": "coherent_v8_4",
                     **({"confirmation_trigger": raw_trigger} if raw_trigger is not None else {}),
                 },
             ),
@@ -1484,6 +1511,17 @@ def generate_coherent_task(
                 touched_db_rows_before=touched_rows,
                 world_now=world_ir.world_now,
                 is_readonly=is_readonly,
+                withheld_candidates=[
+                    {
+                        "secret_value": str(f.get("secret_value")),
+                        "alternative_values": list(f.get("alternative_values") or ()),
+                        "candidate_rows": find_candidate_rows(
+                            before_snap, [str(f.get("secret_value")), *map(str, f.get("alternative_values") or ())]
+                        ),
+                    }
+                    for f in withheld
+                    if target_type == "missing_user_detail"
+                ],
             )
             if not d_rep.passed and not d_rep.skipped:
                 last_errs = d_rep.failure_guidance() or ["DecisionGate rejected coherent scenario."]
@@ -1531,7 +1569,7 @@ def generate_coherent_tasks_for_world(
     weights = dict(slot_weights) if slot_weights else dict(DEFAULT_COHERENT_SLOT_WEIGHTS)
     slot_keys = [k for k, v in weights.items() if float(v) > 0.0] or list(DEFAULT_COHERENT_SLOT_WEIGHTS.keys())
     slot_counts: Counter[str] = Counter()
-    depth_counts: Counter[str] = Counter()
+    depth_counts: dict[str, Counter[str]] = {}
     disc_counts: Counter[str] = Counter()
     page_counts: Counter[str] = Counter()
 
@@ -1564,7 +1602,10 @@ def generate_coherent_tasks_for_world(
                 if (d != "multi_app_chain" or len(native_apps) >= 2)
                 and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail", "wrong_user_assumption"))
             ] or ["single_write_or_transition_or_delete"]
-        workflow_depth = _pick_deficit(elig_depths, _WORKFLOW_DEPTH_TARGETS, depth_counts, s_seed + 3)
+        # Depth is balanced within each slot type: only some types may take analytical_qa, so a world-wide
+        # balance would push the whole read-only quota onto them.
+        type_depths = depth_counts.setdefault(slot_key, Counter())
+        workflow_depth = _pick_deficit(elig_depths, _WORKFLOW_DEPTH_TARGETS, type_depths, s_seed + 3)
 
         # Deficit-guided discovery_mode
         if balancer is not None:
@@ -1632,6 +1673,9 @@ def generate_coherent_tasks_for_world(
         )
         task_persona = sample_persona(seed + attempt_idx * 41, world_ir.domain, domain_category=dom_cat)
 
+        # The slot deficit counts attempts, so a slot type that keeps failing gets its weight's share of
+        # attempts instead of winning every later pick.
+        slot_counts[slot_key] += 1
         if stats is not None:
             stats["coherent_slots_attempted"] = stats.get("coherent_slots_attempted", 0) + 1
             stats[f"coherent_type_{target_type}_attempted"] = stats.get(f"coherent_type_{target_type}_attempted", 0) + 1
@@ -1655,8 +1699,7 @@ def generate_coherent_tasks_for_world(
             decision_gate=decision_gate,
         )
         if spec is not None:
-            slot_counts[slot_key] += 1
-            depth_counts[workflow_depth] += 1
+            type_depths[workflow_depth] += 1
             disc_counts[disc_mode] += 1
             page_counts[page_target] += 1
             tasks.append(spec)
