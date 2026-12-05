@@ -191,6 +191,44 @@ def inspect_jsonl_lengths(
     }
 
 
+def resolve_sft_overrides(
+    *,
+    packing: bool | None = None,
+    per_device_train_batch_size: int | None = None,
+    gradient_accumulation_steps: int | None = None,
+    num_train_epochs: float | None = None,
+    save_steps: int | None = None,
+    eval_steps: int | None = None,
+    gradient_checkpointing: bool | None = None,
+    test_size: float | None = None,
+) -> dict[str, Any]:
+    """Assemble explicit Halo SFT YAML overrides from optional CLI flags."""
+    overrides: dict[str, Any] = {}
+    if packing is not None:
+        overrides["packing"] = bool(packing)
+    if per_device_train_batch_size is not None:
+        overrides["per_device_train_batch_size"] = int(per_device_train_batch_size)
+    if gradient_accumulation_steps is not None:
+        overrides["gradient_accumulation_steps"] = int(gradient_accumulation_steps)
+    if num_train_epochs is not None:
+        overrides["num_train_epochs"] = float(num_train_epochs)
+    if save_steps is not None:
+        overrides["save_steps"] = int(save_steps)
+        if eval_steps is None:
+            overrides["eval_steps"] = int(save_steps)
+    if eval_steps is not None:
+        overrides["eval_steps"] = int(eval_steps)
+    if gradient_checkpointing is not None:
+        overrides["gradient_checkpointing"] = bool(gradient_checkpointing)
+        if gradient_checkpointing:
+            overrides["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+    if test_size is not None:
+        overrides["test_size"] = float(test_size)
+        if float(test_size) <= 0.0:
+            overrides["eval_strategy"] = "no"
+    return overrides
+
+
 def build_runtime_sft_yaml(
     base_config_path: Path | str,
     *,
@@ -424,6 +462,12 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         .env(HALO_TRAIN_ENV)
     )
 
+    cpu_data_image = train_image.add_local_dir(
+        "projects/appworld_ul",
+        remote_path="/workspace/projects/appworld_ul",
+        ignore=[".venv", ".cache", ".appworld_data", "__pycache__", "*.pyc"],
+    )
+
     vllm_image = (
         modal.Image.from_registry(HALO_VLLM_IMAGE)
         .entrypoint([])
@@ -508,6 +552,117 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         }
 
     @app.function(
+        image=cpu_data_image,
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[modal.Secret.from_name("huggingface-secret")],
+        timeout=1800,
+    )
+    def format_sft_data(
+        input_jsonls: str,
+        output_jsonl: str,
+        exclude_worlds_from_jsonl: str = "",
+        general_replay_dataset: str = "HuggingFaceH4/ultrachat_200k",
+        general_replay_split: str = "train_sft",
+        general_replay_pool_size: int = 250,
+        replay_ratio: float = 0.25,
+        max_normal_ratio: float = 0.30,
+        conversation_field: str = "messages",
+        seed: int = 42,
+        summary_out: str = "",
+        metadata_out: str = "",
+        model_path: str = DEFAULT_CACHED_MODEL_DIR,
+    ) -> dict[str, Any]:
+        """Run ``projects/appworld_ul/scripts/format_sft.py`` on CPU ($0 GPU) with optional HF replay."""
+        volume.reload()
+        inputs = [p.strip() for p in input_jsonls.split(",") if p.strip()]
+        if not inputs:
+            raise ValueError("input_jsonls must contain at least one remote JSONL path")
+        excludes = [p.strip() for p in exclude_worlds_from_jsonl.split(",") if p.strip()]
+
+        out_path = Path(output_jsonl)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        resolved_summary = Path(summary_out) if summary_out.strip() else out_path.with_suffix(".summary.json")
+        resolved_metadata = Path(metadata_out) if metadata_out.strip() else out_path.with_suffix(".metadata.jsonl")
+
+        replay_pool_path: Path | None = None
+        if general_replay_dataset.strip() and float(replay_ratio) > 0.0:
+            from datasets import load_dataset  # noqa: PLC0415
+
+            replay_pool_path = out_path.parent / "general_replay_pool.jsonl"
+            ds_iter = load_dataset(
+                general_replay_dataset.strip(),
+                split=general_replay_split.strip(),
+                streaming=True,
+            )
+            pool_lines: list[str] = []
+            for idx, row in enumerate(ds_iter):
+                if idx >= int(general_replay_pool_size):
+                    break
+                msgs = row.get("messages") or row.get("conversations")
+                if isinstance(msgs, list) and msgs:
+                    pool_lines.append(
+                        json.dumps(
+                            {"id": str(row.get("prompt_id") or f"replay_{idx}"), "messages": msgs},
+                            ensure_ascii=False,
+                        )
+                    )
+            replay_pool_path.write_text("\n".join(pool_lines) + ("\n" if pool_lines else ""), encoding="utf-8")
+
+        cmd = [
+            "python",
+            "/workspace/projects/appworld_ul/scripts/format_sft.py",
+            "--input-jsonl",
+            *inputs,
+            "--output-jsonl",
+            str(out_path),
+            "--conversation-field",
+            str(conversation_field),
+            "--max-normal-ratio",
+            str(float(max_normal_ratio)),
+            "--seed",
+            str(int(seed)),
+            "--summary-out",
+            str(resolved_summary),
+            "--metadata-out",
+            str(resolved_metadata),
+        ]
+        if excludes:
+            cmd.extend(["--exclude-worlds-from-jsonl", *excludes])
+        if replay_pool_path is not None:
+            cmd.extend(
+                [
+                    "--general-replay-jsonl",
+                    str(replay_pool_path),
+                    "--replay-ratio",
+                    str(float(replay_ratio)),
+                    "--replay-conversation-field",
+                    "messages",
+                ]
+            )
+
+        os.chdir("/workspace")
+        subprocess.run(cmd, check=True)
+
+        summary = json.loads(resolved_summary.read_text(encoding="utf-8"))
+        tokenizer = None
+        resolved_model = model_path if Path(model_path).is_dir() else DEFAULT_MODEL_ID
+        try:
+            from transformers import AutoTokenizer  # noqa: PLC0415
+
+            tokenizer = AutoTokenizer.from_pretrained(resolved_model)
+        except Exception as exc:
+            sys.stdout.write(f"[format_sft_data] Tokenizer load fallback ({exc})\n")
+
+        length_report = inspect_jsonl_lengths(out_path, conversation_field=conversation_field, tokenizer=tokenizer)
+        summary["exact_length_report"] = length_report
+        summary["general_replay_dataset"] = general_replay_dataset if replay_pool_path is not None else None
+        summary["general_replay_split"] = general_replay_split if replay_pool_path is not None else None
+        summary["replay_ratio_target"] = float(replay_ratio)
+        resolved_summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        volume.commit()
+        return summary
+
+    @app.function(
         image=train_image,
         gpu="B200",
         volumes={VOLUME_MOUNT: volume},
@@ -520,6 +675,15 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         output_dir: str = DEFAULT_OUTPUT_DIR,
         model_path: str = DEFAULT_CACHED_MODEL_DIR,
         learning_rate: float | None = None,
+        max_length: int | None = None,
+        packing: bool | None = None,
+        per_device_train_batch_size: int | None = None,
+        gradient_accumulation_steps: int | None = None,
+        num_train_epochs: float | None = None,
+        save_steps: int | None = None,
+        eval_steps: int | None = None,
+        gradient_checkpointing: bool | None = None,
+        test_size: float | None = None,
         bump_max_length: int = DEFAULT_BUMP_MAX_LENGTH,
         hard_max_length_cap: int = DEFAULT_BUMP_MAX_LENGTH,
         merge_checkpoint_name: str = "",
@@ -550,11 +714,24 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             for ds_path in dataset_list
         ]
         max_p99 = max((int(r["token_lengths"]["p99"]) for r in length_reports), default=0)
-        eff_max_len = decide_max_length(
-            base_max_len,
-            max_p99,
-            bump_target=bump_max_length,
-            hard_cap=hard_max_length_cap,
+        if max_length is not None:
+            eff_max_len = int(max_length)
+        else:
+            eff_max_len = decide_max_length(
+                base_max_len,
+                max_p99,
+                bump_target=bump_max_length,
+                hard_cap=hard_max_length_cap,
+            )
+        extra_overrides = resolve_sft_overrides(
+            packing=packing,
+            per_device_train_batch_size=per_device_train_batch_size,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            num_train_epochs=num_train_epochs,
+            save_steps=save_steps,
+            eval_steps=eval_steps,
+            gradient_checkpointing=gradient_checkpointing,
+            test_size=test_size,
         )
         sys.stdout.write(
             json.dumps(
@@ -562,6 +739,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                     "preflight_lengths": length_reports,
                     "base_max_length": base_max_len,
                     "effective_max_length": eff_max_len,
+                    "explicit_max_length": max_length is not None,
+                    "overrides": extra_overrides,
                     "model_path": resolved_model,
                 },
                 indent=2,
@@ -578,6 +757,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             model_path=resolved_model,
             max_length=eff_max_len,
             learning_rate=learning_rate,
+            overrides=extra_overrides,
         )
 
         os.chdir("/workspace")
@@ -627,11 +807,16 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         volume.commit()
         return result
 
+    _vllm_runtime_env = {k: v for k, v in os.environ.items() if k.startswith("APPWORLD_VLLM_")}
+
     @app.function(
         image=vllm_image,
         gpu="B200",
         volumes={VOLUME_MOUNT: volume},
-        secrets=[modal.Secret.from_name("huggingface-secret")],
+        secrets=[
+            modal.Secret.from_name("huggingface-secret"),
+            *([modal.Secret.from_dict(_vllm_runtime_env)] if _vllm_runtime_env else []),
+        ],
         timeout=4 * 3600,
         scaledown_window=900,
     )
@@ -677,22 +862,72 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         action: str = "help",
         local_dataset: str = "",
         local_config: str = "projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml",
+        remote_dataset_dir: str = "/datasets/appworld_ul",
         dataset_remote: str = DEFAULT_REMOTE_DATASET,
         config_remote: str = DEFAULT_REMOTE_CONFIG,
         output_dir: str = DEFAULT_OUTPUT_DIR,
+        output_jsonl: str = "",
+        exclude_worlds_from_jsonl: str = "",
+        general_replay_dataset: str = "HuggingFaceH4/ultrachat_200k",
+        general_replay_split: str = "train_sft",
+        general_replay_pool_size: int = 250,
+        replay_ratio: float = 0.25,
+        max_normal_ratio: float = 0.30,
+        conversation_field: str = "messages",
+        seed: int = 42,
+        summary_out: str = "",
+        metadata_out: str = "",
         learning_rate: float | None = None,
+        max_length: int | None = None,
+        packing: bool | None = None,
+        per_device_train_batch_size: int | None = None,
+        gradient_accumulation_steps: int | None = None,
+        num_train_epochs: float | None = None,
+        save_steps: int | None = None,
+        eval_steps: int | None = None,
+        gradient_checkpointing: bool | None = None,
+        test_size: float | None = None,
         adapter_dir: str = "",
         merged_output_dir: str = "",
         merge_checkpoint_name: str = "",
         base_url: str = "",
         policy_model: str = "ckpt48",
     ) -> None:
-        """Local CLI entrypoint dispatching upload, precache, train, merge, or eval command printout."""
+        """Local CLI entrypoint dispatching upload, format_sft_data, precache, train, merge, or eval command printout."""
         if action == "upload_data":
             ds_files = [p.strip() for p in local_dataset.split(",") if p.strip()]
             if not ds_files:
                 raise ValueError("--local-dataset is required for --action upload_data")
-            sys.stdout.write(json.dumps(upload_data(ds_files, local_config=local_config), indent=2) + "\n")
+            sys.stdout.write(
+                json.dumps(
+                    upload_data(ds_files, local_config=local_config, remote_dataset_dir=remote_dataset_dir),
+                    indent=2,
+                )
+                + "\n"
+            )
+        elif action == "format_sft_data":
+            if not dataset_remote or not output_jsonl:
+                raise ValueError("--dataset-remote and --output-jsonl are required for --action format_sft_data")
+            sys.stdout.write(
+                json.dumps(
+                    format_sft_data.remote(
+                        input_jsonls=dataset_remote,
+                        output_jsonl=output_jsonl,
+                        exclude_worlds_from_jsonl=exclude_worlds_from_jsonl,
+                        general_replay_dataset=general_replay_dataset,
+                        general_replay_split=general_replay_split,
+                        general_replay_pool_size=general_replay_pool_size,
+                        replay_ratio=replay_ratio,
+                        max_normal_ratio=max_normal_ratio,
+                        conversation_field=conversation_field,
+                        seed=seed,
+                        summary_out=summary_out,
+                        metadata_out=metadata_out,
+                    ),
+                    indent=2,
+                )
+                + "\n"
+            )
         elif action == "precache_model":
             sys.stdout.write(json.dumps(precache_model.remote(), indent=2) + "\n")
         elif action == "train_sft":
@@ -703,6 +938,15 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                         config_remote=config_remote,
                         output_dir=output_dir,
                         learning_rate=learning_rate,
+                        max_length=max_length,
+                        packing=packing,
+                        per_device_train_batch_size=per_device_train_batch_size,
+                        gradient_accumulation_steps=gradient_accumulation_steps,
+                        num_train_epochs=num_train_epochs,
+                        save_steps=save_steps,
+                        eval_steps=eval_steps,
+                        gradient_checkpointing=gradient_checkpointing,
+                        test_size=test_size,
                         merge_checkpoint_name=merge_checkpoint_name,
                         merged_output_dir=merged_output_dir,
                     ),
@@ -725,7 +969,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             sys.stdout.write(format_eval_cli_command(base_url=url, policy_model=policy_model) + "\n")
         else:
             sys.stdout.write(
-                "Actions: upload_data | precache_model | train_sft | merge_checkpoint | print_eval_cmd\n"
+                "Actions: upload_data | format_sft_data | precache_model | train_sft | merge_checkpoint | print_eval_cmd\n"
                 "For 64k vLLM serving: MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve "
                 "projects/appworld_ul/scripts/modal_train_and_eval.py\n"
             )

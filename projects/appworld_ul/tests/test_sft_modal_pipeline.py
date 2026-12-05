@@ -448,6 +448,39 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
             learning_rate=0.0,
         )
 
+    # Explicit pilot CLI overrides (packing=False, max_length=20480, save_steps=26, gradient_checkpointing=True).
+    overrides = mte.resolve_sft_overrides(
+        packing=False,
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=2,
+        num_train_epochs=2.0,
+        save_steps=26,
+        gradient_checkpointing=True,
+    )
+    assert overrides == {
+        "packing": False,
+        "per_device_train_batch_size": 1,
+        "gradient_accumulation_steps": 2,
+        "num_train_epochs": 2.0,
+        "save_steps": 26,
+        "eval_steps": 26,
+        "gradient_checkpointing": True,
+        "gradient_checkpointing_kwargs": {"use_reentrant": False},
+    }
+    pilot_cfg = mte.build_runtime_sft_yaml(
+        base_yaml,
+        dataset_paths=["/mnt/halo/data/pilot_sft_v83/sft_pilot.jsonl"],
+        output_dir="/mnt/halo/runs/pilot_a",
+        max_length=20480,
+        learning_rate=5.0e-5,
+        overrides=overrides,
+    )
+    assert pilot_cfg["max_length"] == 20480
+    assert pilot_cfg["packing"] is False
+    assert pilot_cfg["save_steps"] == 26
+    assert pilot_cfg["eval_steps"] == 26
+    assert pilot_cfg["gradient_checkpointing"] is True
+
     # params.json + Mistral tokenizer preservation check.
     base_dir = tmp_path / "base_model"
     merged_dir = tmp_path / "merged_model"
