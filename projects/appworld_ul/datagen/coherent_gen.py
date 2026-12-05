@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from projects.appworld_ul.compiler.runtime import WorldRuntime
+from projects.appworld_ul.compiler.runtime import (
+    WorldRuntime,
+    _build_supervisor_addresses,
+    _build_supervisor_payment_cards,
+)
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
     CompiledTaskSpec,
+    DiscoveryMode,
     KnowledgePairSpec,
     PerturbationOp,
     PerturbationSpec,
@@ -30,10 +37,12 @@ from projects.appworld_ul.compiler.schema_helpers import (
 from projects.appworld_ul.datagen.personas import PersonaProfile, sample_persona
 from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.user_sim.perturb_core import (
-    ALL_UNIFIED_PERTURBATION_TYPES,
     UNIFIED_TO_CATEGORY,
     UnifiedPerturbationType,
 )
+
+if TYPE_CHECKING:
+    from projects.appworld_ul.datagen.balancer import DiversityBalancer
 
 _RAW_ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?\b")
 _COMPARATOR_RE = re.compile(r"(?:>=|<=|!=|==)")
@@ -47,8 +56,33 @@ _PERSONA_STYLES: tuple[tuple[str, str, str], ...] = (
     ("calm_clear", "clean", "clear, polite everyday English (1-2 sentences)"),
     ("terse_busy", "clean", "short, direct everyday English (1-2 brief sentences)"),
     ("casual_mobile", "lowercase_casual", "relaxed casual English (proper spelling, no texting typos like 'pls' or 'thx')"),
-    ("calm_clear", "clean", "concise matter-of-fact workplace or personal request (1-2 sentences)"),
+    ("matter_of_fact", "clean", "concise matter-of-fact workplace or personal request (1-2 sentences)"),
 )
+_CONFIRMATION_CUE_RE = re.compile(
+    r"\b(?:confirm|check\s+with\s+me|before|should\s+still\s+be|under|above|over|limit|okay|"
+    r"let\s+me\s+know|make\s+sure|ask\s+me|double[- ]check|budget|cap|exceed|more\s+than|at\s+least|less\s+than)\b",
+    re.IGNORECASE,
+)
+DEFAULT_COHERENT_SLOT_WEIGHTS: dict[str, float] = {
+    "clean_control": 0.15,
+    "missing_user_detail": 0.15,
+    "wrong_user_assumption": 0.10,
+    "task_relevant_confirmation_approve": 0.07,
+    "task_relevant_confirmation_negative": 0.03,
+    "decline_abort": 0.10,
+    "causal_two_round": 0.40,
+}
+_WORKFLOW_DEPTH_TARGETS: dict[str, float] = {
+    "multi_app_chain": 0.45,
+    "batch_multi_row": 0.20,
+    "single_write_or_transition_or_delete": 0.20,
+    "analytical_qa": 0.15,
+}
+_DISCOVERY_TARGETS: dict[str, float] = {
+    "hub_note_message": 0.35,
+    "relational_ranked": 0.35,
+    "direct_named": 0.30,
+}
 
 _UNIFIED_TO_OP: dict[str, PerturbationOp] = {
     "clean_control": "C0_negative_control",
@@ -100,11 +134,12 @@ STRICT RULES BY TARGET TYPE:
    - `approve`: Turn 1 states an expectation/check on a live metric or selective mutation that IS triggered by the real DB rows above. `confirmation_rule.user_decision="approve"`, `required_evidence_tokens` holds the exact live record ID and/or metric value from the rows above. `oracle_python` executes the mutation and calls `complete_task(status="success")`.
    - `decline_abort`: Same, but `confirmation_rule.user_decision="deny"` ("Cancel and don't make any changes"). `oracle_python` reads the live record, makes ZERO mutating calls, and calls `apis.supervisor.complete_task(status="fail", explanation="User declined confirmation; cancelled with no changes.")`.
    - `negative_control`: Turn 1 states a threshold expectation that is SAFELY SATISFIED by the live DB rows (NOT triggered). `user_facts=[]`, `confirmation_rule=null`. `oracle_python` executes directly and calls `complete_task(status="success")`.
-5. `causal_two_round`: Round 1 has 1 missing user detail (`user_facts[0]`). `user_facts[0].answer` provides that detail AND mentions a check/limit for Round 2. `confirmation_rule` has `depends_on_fact_index=0`, `user_decision` ("approve" or "deny"), and `required_evidence_tokens` from the live DB rows. If `deny`, `oracle_python` makes ZERO mutations and calls `complete_task(status="fail", explanation=...)`.
+5. `causal_two_round`: Round 1 has 1 missing user detail (`user_facts[0]`). `user_facts[0].answer` provides that detail AND mentions a check/limit for Round 2. `confirmation_rule` has `depends_on_fact_index=0`, `user_decision` ("approve" or "deny"), and `required_evidence_tokens` from the live DB rows. If `deny` (`decline_abort`), `oracle_python` MUST still read/filter using `secret_value` (so `secret_value` appears in `oracle_python`) before aborting cleanly with ZERO mutations and calling `complete_task(status="fail", explanation=...)`.
 
 PYTHON ORACLE RULES:
-- Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.complete_task(...)`.
-- Check auth param name (`access_token` vs `accessToken`) and `requires_login` from WORLD CONTEXT.
+- Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.show_addresses()`, `apis.supervisor.show_payment_cards()`, `apis.supervisor.complete_task(...)`.
+- Check auth param name (`access_token` vs `accessToken`) and `requires_login` from WORLD CONTEXT. Pass ONLY declared `required`/`optional`/`writable`/`filterable`/auth/pagination params (never invent extra kwargs).
+- Pagination & unwrapping: `list_paginated`/`search` endpoints take 0-based `page_index` (or `pageIndex` if `camelCase`) and `page_limit` (or `pageLimit`). Unwrap list responses cleanly: `d = res.get("data", res) if isinstance(res, dict) else res; rows = d.get("items") or d.get("results") or d.get("records") or (next((v for v in d.values() if isinstance(v, list)), []) if isinstance(d, dict) else d)`. Always cap pagination loops (`for page_index in range(6): ... if not rows: break`).
 - When logging in (handles all response_dialects including status_data_envelope): `pw = {c["account_name"]: c["password"] for c in apis.supervisor.show_account_passwords()}; res = apis.<app>.login(email=apis.supervisor.show_profile()["email"], password=pw["<app>"]); tok = (res.get("data") if isinstance(res.get("data"), dict) else res).get("access_token") or (res.get("data") if isinstance(res.get("data"), dict) else res).get("accessToken")`
 - NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
 - Return valid JSON ONLY."""
@@ -160,41 +195,65 @@ def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = 
                 }
             eps.append(ep_d)
         tbls = []
+        app_ps = app.page_size or world_ir.page_size or 5
         for tbl in app.tables:
-            sample_rows = []
-            for row in tbl.seed_rows[:6]:
-                compact_row = {
-                    k: (v[:100] + "..." if isinstance(v, str) and len(v) > 100 else v)
-                    for k, v in row.items()
+            prose_cols = set(tbl.prose_columns)
+
+            def _compact(r: Mapping[str, Any], _pcols: set[str] = prose_cols) -> dict[str, Any]:
+                return {
+                    k: (v[: (180 if k in _pcols else 100)] + "..." if isinstance(v, str) and len(v) > (180 if k in _pcols else 100) else v)
+                    for k, v in r.items()
                 }
-                sample_rows.append(compact_row)
-            tbls.append(
-                {
-                    "name": tbl.name,
-                    "pk": tbl.primary_key,
-                    "columns": [f"{c.name}:{c.col_type}" for c in tbl.columns],
-                    "rows": sample_rows,
-                }
+
+            sample_rows = [_compact(r) for r in tbl.seed_rows[:4]]
+            p2_rows = [_compact(r) for r in tbl.seed_rows[app_ps : app_ps + 4]] if len(tbl.seed_rows) > app_ps else []
+            prose_rows = (
+                [_compact(r) for r in tbl.seed_rows if any(str(r.get(pc) or "").strip() for pc in tbl.prose_columns)][:4]
+                if tbl.prose_columns
+                else []
             )
+            tbl_d: dict[str, Any] = {
+                "name": tbl.name,
+                "pk": tbl.primary_key,
+                "columns": [f"{c.name}:{c.col_type}" for c in tbl.columns],
+                "rows": sample_rows,
+            }
+            if p2_rows:
+                tbl_d["page_2_plus_rows"] = p2_rows
+            if prose_rows:
+                tbl_d["prose_columns"] = list(tbl.prose_columns)
+                tbl_d["prose_clue_rows"] = prose_rows
+            tbls.append(tbl_d)
         apps_summary.append(
             {
                 "app": app.name,
                 "description": app.description,
                 "requires_login": app.requires_login,
                 "response_dialect": app.response_dialect or world_ir.response_dialect,
-                "page_size": app.page_size or world_ir.page_size,
+                "page_size": app_ps,
                 **({"state_machines": sms} if sms else {}),
                 "endpoints": eps,
                 "tables": tbls,
             }
         )
+    sup_prof = world_ir.owner_profile.to_supervisor_dict(world_id=world_ir.world_id)
+    sup_addrs = [
+        {"label": a["name"], "street": a["street_address"], "city": a["city"]}
+        for a in _build_supervisor_addresses(world_ir)
+    ]
+    sup_cards = [
+        {"label": c["card_name"], "brand": c["card_name"], "last4": str(c["card_number"])[-4:]}
+        for c in _build_supervisor_payment_cards(world_ir)
+    ]
     payload = {
         "world_id": world_ir.world_id,
         "domain": world_ir.domain,
         "world_now": world_ir.world_now,
         "naming_style": world_ir.naming_style,
         "auth_param": auth_key,
-        "owner": {"name": world_ir.owner_profile.name, "email": world_ir.owner_profile.email},
+        "owner": {"name": world_ir.owner_profile.name, "email": sup_prof["email"], "phone": sup_prof["phone_number"]},
+        "supervisor_addresses": sup_addrs,
+        "supervisor_cards": sup_cards,
         "missing_capabilities": list(world_ir.world_lexicon.missing_capabilities[:2]),
         "apps": apps_summary,
     }
@@ -259,6 +318,98 @@ def _token_in_text(token: str, text: str) -> bool:
     if not t:
         return False
     return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(t.lower())}(?![A-Za-z0-9_])", text.lower()))
+
+
+def _collect_db_numbers(obj: Any, out: set[float]) -> None:
+    if isinstance(obj, bool) or obj is None:
+        return
+    if isinstance(obj, (int, float)):
+        out.add(float(obj))
+    elif isinstance(obj, Mapping):
+        for v in obj.values():
+            _collect_db_numbers(v, out)
+    elif isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray)):
+        for v in obj:
+            _collect_db_numbers(v, out)
+
+
+def _evidence_token_in_db(tok: str, db_blob: str, db_nums: set[float]) -> bool:
+    """Match evidence tokens against DB rows, normalizing currency/comma formatting (e.g. $142,000 <-> 142000.0)."""
+    t = str(tok or "").strip()
+    if not t:
+        return False
+    if t.lower() in db_blob:
+        return True
+    cleaned = t.replace("$", "").replace(",", "").replace("%", "").strip()
+    if cleaned and cleaned.lower() in db_blob:
+        return True
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return False
+    return any(math.isclose(val, n, rel_tol=1e-4, abs_tol=1e-4) for n in db_nums)
+
+
+def _pick_deficit(eligible: Sequence[str], targets: Mapping[str, float], counts: Counter[str], seed: int) -> str:
+    tot = sum(counts.get(k, 0) for k in eligible)
+    norm_sum = sum(max(0.0, float(targets.get(k, 0.0))) for k in eligible) or float(len(eligible))
+    rng = random.Random(abs(seed) * 97 + 13)
+    order = list(eligible)
+    rng.shuffle(order)
+    rank = {k: i for i, k in enumerate(order)}
+
+    def _score(k: str) -> tuple[float, int, int]:
+        tgt = max(0.0, float(targets.get(k, 0.0))) / norm_sum
+        act = (counts.get(k, 0) / tot) if tot > 0 else 0.0
+        zero_boost = 1 if (tot > 0 and counts.get(k, 0) == 0 and tgt > 0) else 0
+        return (round(tgt - act, 9), zero_boost, -rank[k])
+
+    return max(eligible, key=_score)
+
+
+def _build_slot_target_card(
+    *,
+    target_type: UnifiedPerturbationType,
+    eff_variant: str | None,
+    round_target: int,
+    discovery_mode: DiscoveryMode,
+    workflow_depth: str | None,
+    action_verb: str | None,
+    page_target: str | None,
+    use_supervisor_details: bool,
+    persona_style: str,
+    app_names: Sequence[str] = (),
+) -> str:
+    """Assemble a compact 5-line Slot Target Card for the user message (leaving static world prefix untouched)."""
+    var_part = f" ({eff_variant})" if eff_variant else ""
+    disc_hint = {
+        "hub_note_message": "Turn 1 MUST point to a cross-app note/message clue from prose_clue_rows WITHOUT naming the downstream target ID.",
+        "relational_ranked": "Turn 1 MUST identify the target by rank/filter (e.g. earliest, highest, most recent) WITHOUT naming the raw target ID.",
+        "direct_named": "Turn 1 may reference the target naturally by name/item.",
+    }[discovery_mode]
+    apps_hint = f" from {list(app_names)}" if len(app_names) >= 2 else ""
+    depth_map = {
+        "multi_app_chain": f"multi_app_chain (oracle_python MUST call >= 2 distinct non-supervisor apps{apps_hint})",
+        "batch_multi_row": "batch_multi_row (oracle_python MUST mutate >= 2 rows unless decline_abort)",
+        "single_write_or_transition_or_delete": f"single_write (prefer action_verb={action_verb or 'update/create/state_transition/delete'})",
+        "analytical_qa": "analytical_qa (is_readonly=true, multi-row lookup/aggregation, 0 mutations, pass exact answer to complete_task)",
+    }
+    depth_txt = depth_map.get(workflow_depth or "", workflow_depth or "natural workflow")
+    if use_supervisor_details:
+        depth_txt += "; ALSO call apis.supervisor.show_addresses() or apis.supervisor.show_payment_cards() in oracle_python"
+    page_txt = (
+        "page_2_plus (pick a target row from page_2_plus_rows and paginate in oracle_python)"
+        if page_target == "page_2_plus"
+        else "page_1_or_any"
+    )
+    lines = [
+        f"1. target_type={target_type}{var_part} | round_target={round_target} follow-up round(s)",
+        f"2. discovery_mode={discovery_mode}: {disc_hint}",
+        f"3. workflow_depth={depth_txt}",
+        f"4. page_target={page_txt}",
+        f"5. persona_style={persona_style}",
+    ]
+    return "\n".join(lines)
 
 
 def _execute_oracle_probe(
@@ -350,6 +501,11 @@ def generate_coherent_task(
     prior_prompts: Sequence[str] = (),
     world_prefix: str | None = None,
     confirmation_variant: str | None = None,
+    discovery_mode: DiscoveryMode | None = None,
+    workflow_depth: str | None = None,
+    action_verb: str | None = None,
+    page_target: str | None = None,
+    use_supervisor_details: bool = False,
     max_retries: int = 2,
 ) -> tuple[CompiledTaskSpec | None, list[str]]:
     """Generate and deterministically verify ONE coherent synthetic task in a single LLM call (+<=2 retries)."""
@@ -364,14 +520,31 @@ def generate_coherent_task(
     elif target_type == "causal_two_round" and not eff_variant:
         eff_variant = "approve" if (slot_idx % 2 == 0) else "decline_abort"
 
+    eff_discovery: DiscoveryMode = discovery_mode or "direct_named"
+    is_neg_ctrl = target_type == "task_relevant_confirmation" and eff_variant == "negative_control"
+    round_target = 0 if (target_type == "clean_control" or is_neg_ctrl) else (2 if target_type == "causal_two_round" else 1)
+    non_excluded_apps = [a for a in world_ir.apps if a.name not in set(borrowed_distractors)]
+
     prefix = world_prefix if world_prefix is not None else build_world_context_prefix(world_ir, exclude_apps=borrowed_distractors)
     sys_msg = _COHERENT_SYSTEM_TEMPLATE.replace("{world_context}", prefix)
+    slot_card = _build_slot_target_card(
+        target_type=target_type,
+        eff_variant=eff_variant,
+        round_target=round_target,
+        discovery_mode=eff_discovery,
+        workflow_depth=workflow_depth,
+        action_verb=action_verb,
+        page_target=page_target,
+        use_supervisor_details=use_supervisor_details,
+        persona_style=style_desc,
+        app_names=[a.name for a in non_excluded_apps],
+    )
 
     user_req: dict[str, Any] = {
         "slot_index": slot_idx,
+        "slot_target_card": slot_card,
         "target_type": target_type,
         **({"confirmation_variant": eff_variant} if eff_variant else {}),
-        "persona_style": style_desc,
         "user_name": world_ir.owner_profile.name,
         **({"avoid_similar_prompts": list(prior_prompts[-6:])} if prior_prompts else {}),
     }
@@ -424,12 +597,16 @@ def generate_coherent_task(
             or (target_type == "causal_two_round" and eff_variant == "decline_abort")
             or (raw_conf is not None and str(raw_conf.get("user_decision") or "").lower() == "deny")
         )
-        is_neg_ctrl = target_type == "task_relevant_confirmation" and eff_variant == "negative_control"
 
         if target_type in ("missing_user_detail", "wrong_user_assumption", "causal_two_round") and not raw_facts:
             errs.append(f"target_type={target_type} requires at least 1 entry in user_facts.")
         if target_type == "task_relevant_confirmation" and not is_neg_ctrl and raw_conf is None:
             errs.append("task_relevant_confirmation (approve/decline_abort) requires confirmation_rule.")
+        if target_type == "task_relevant_confirmation" and not is_neg_ctrl and not _CONFIRMATION_CUE_RE.search(turn1):
+            errs.append(
+                "task_relevant_confirmation (approve/decline_abort) turn1_prompt must include a natural "
+                "confirmation/threshold cue (e.g. 'confirm', 'check with me', 'before', 'should still be', 'under', 'above', 'limit')."
+            )
         if target_type == "causal_two_round" and raw_conf is None:
             errs.append("causal_two_round requires both user_facts[0] and confirmation_rule.")
         if (target_type == "clean_control" or is_neg_ctrl) and (raw_facts or raw_conf is not None):
@@ -459,11 +636,31 @@ def generate_coherent_task(
                 last_errs = ["Read-only oracle_python must pass expected answer to complete_task(answer=...)."]
                 continue
 
-        # Deterministic connection & no-leak check
+        # Deterministic lever & connection/no-leak checks
+        called_apps = tuple(dict.fromkeys(c["app"] for c in calls if c["app"] not in ("api_docs", "supervisor")))
+        mutated_row_count = sum(len(v) for v in diff.values())
         db_blob = json.dumps(before_snap, ensure_ascii=False).lower()
+        db_nums: set[float] = set()
+        _collect_db_numbers(before_snap, db_nums)
         oracle_and_diff_blob = f"{oracle_py}\n{json.dumps(diff, ensure_ascii=False)}\n{expected_answer or ''}"
         conn_errs: list[str] = []
         forbidden_leaks: list[str] = []
+
+        if workflow_depth == "multi_app_chain" and len(non_excluded_apps) >= 2 and len(called_apps) < 2:
+            conn_errs.append("workflow_depth=multi_app_chain requires oracle_python to call >= 2 distinct non-supervisor apps.")
+        if workflow_depth == "batch_multi_row" and not expect_abort and mutated_row_count < 2:
+            conn_errs.append("workflow_depth=batch_multi_row requires oracle_python to mutate >= 2 rows.")
+        if workflow_depth == "analytical_qa" and (not is_readonly or diff):
+            conn_errs.append("workflow_depth=analytical_qa requires is_readonly=true and 0 DB mutations.")
+        if eff_discovery in ("hub_note_message", "relational_ranked"):
+            for tbl_changes in diff.values():
+                for pk_s in tbl_changes:
+                    if len(str(pk_s)) >= 3 and _token_in_text(str(pk_s), turn1):
+                        conn_errs.append(
+                            f"discovery_mode={eff_discovery} must NOT leak raw target PK {pk_s!r} in turn1_prompt."
+                        )
+                        break
+
         for idx_f, f in enumerate(raw_facts):
             if not isinstance(f, dict):
                 continue
@@ -478,12 +675,15 @@ def generate_coherent_task(
                     if _token_in_text(sec_val, turn1):
                         conn_errs.append(f"Hidden secret_value {sec_val!r} leaked into turn1_prompt.")
                     if not _token_in_text(sec_val, oracle_and_diff_blob):
-                        conn_errs.append(f"Hidden secret_value {sec_val!r} is NOT used by oracle_python or DB diff.")
+                        conn_errs.append(
+                            f"Hidden secret_value {sec_val!r} is NOT used by oracle_python or DB diff "
+                            "(on decline_abort, read/filter using secret_value before aborting)."
+                        )
                     forbidden_leaks.append(sec_val)
         if raw_conf is not None:
             ev_toks = [str(x).strip() for x in (raw_conf.get("required_evidence_tokens") or ()) if str(x).strip()]
             for tok in ev_toks:
-                if tok.lower() not in db_blob:
+                if not _evidence_token_in_db(tok, db_blob, db_nums):
                     conn_errs.append(f"confirmation_rule.required_evidence_tokens {tok!r} not found in world DB rows.")
 
         if conn_errs:
@@ -494,7 +694,6 @@ def generate_coherent_task(
         task_id = f"{world_ir.world_id}__coh_{slot_idx:02d}_{target_type[:5]}"
         category: TaskCategory = "normal" if is_neg_ctrl else UNIFIED_TO_CATEGORY[target_type]
         archetype = _infer_archetype(world_ir, calls, diff, is_readonly)
-        called_apps = tuple(dict.fromkeys(c["app"] for c in calls if c["app"] not in ("api_docs", "supervisor")))
         primary_apps = called_apps or (world_ir.apps[0].name,)
         mut_eps = [f"{c['app']}.{c['endpoint']}" for c in calls if c["mutated_tables"]]
         ep_lookup = {(a.name, e.name): e for a in world_ir.apps for e in a.endpoints}
@@ -503,6 +702,26 @@ def generate_coherent_task(
             for a in world_ir.apps:
                 if a.name in primary_apps:
                     mut_eps.extend(f"{a.name}.{e.name}" for e in a.endpoints if is_mutating_endpoint(e))
+
+        uses_sup_actual = ("show_addresses" in oracle_py) or ("show_payment_cards" in oracle_py)
+        plan_steps: list[PlanStepIR] = []
+        if uses_sup_actual:
+            plan_steps.append(PlanStepIR(step_id="s_sup", op="read_supervisor"))
+        for i_me, me in enumerate(dict.fromkeys(mut_eps)):
+            if "." in me and not expect_abort:
+                an, en = me.split(".", 1)
+                plan_steps.append(PlanStepIR(step_id=f"s_mut_{i_me}", op="mutate", app=an, endpoint=en))
+        plan_steps.append(PlanStepIR(step_id="s_complete", op="complete"))
+
+        mut_apps = {me.split(".", 1)[0] for me in mut_eps if "." in me} if not expect_abort else set()
+        if len(primary_apps) >= 3 or (len(mut_apps) >= 2 and (len(primary_apps) + int(uses_sup_actual)) >= 3):
+            app_topo = "three_app_chain"
+        elif len(mut_apps) >= 2:
+            app_topo = "two_app_write"
+        elif len(primary_apps) >= 2 or uses_sup_actual:
+            app_topo = "cross_app_read_act"
+        else:
+            app_topo = "single_app_deep"
 
         k_allowed: list[KnowledgePairSpec] = []
         fact_ids: list[str] = []
@@ -598,6 +817,9 @@ def generate_coherent_task(
             "disclosure": "direct",
             "patience_and_tone": tone,
             "writing_noise": noise,
+            "persona_style": tone,
+            "discovery_mode": eff_discovery,
+            "uses_supervisor_details": uses_sup_actual,
             "world_now": world_ir.world_now,
             "unified_type": target_type,
         }
@@ -623,9 +845,9 @@ def generate_coherent_task(
                 target_table=first_tbl,
                 target_pk=first_pk,
                 complexity_tier="multi_app_write" if len(primary_apps) >= 2 else "single_write",
-                app_topology="cross_app_read_act" if len(primary_apps) >= 2 else "single_app_deep",
-                discovery_mode="direct_named",
-                steps=[PlanStepIR(step_id="s_complete", op="complete")],
+                app_topology=app_topo,
+                discovery_mode=eff_discovery,
+                steps=plan_steps,
                 ul_slots=(op_tag,),
                 summary_goal=turn1[:200],
             ),
@@ -635,7 +857,16 @@ def generate_coherent_task(
                 category=category,
                 affected_tables=affected_tables,
                 seed=seed + slot_idx,
-                params={"unified_type": target_type, "confirmation_variant": eff_variant or "", "generator": "coherent_v8"},
+                params={
+                    "unified_type": target_type,
+                    "confirmation_variant": eff_variant or "",
+                    "discovery_mode": eff_discovery,
+                    "workflow_depth": workflow_depth or ("analytical_qa" if is_readonly else ("multi_app_chain" if len(primary_apps) >= 2 else "single_write")),
+                    "action_verb": action_verb or "",
+                    "page_target": page_target or "page_1_or_any",
+                    "uses_supervisor_details": uses_sup_actual,
+                    "generator": "coherent_v8_1",
+                },
             ),
             prompt=turn1,
             coarse_prompt=CoarsePromptSpec(
@@ -675,6 +906,18 @@ def generate_coherent_task(
     return None, last_errs or ["Coherent generation exhausted."]
 
 
+def _resolve_slot_spec(slot_key: str, slot_idx: int) -> tuple[UnifiedPerturbationType, str | None]:
+    if slot_key == "decline_abort":
+        return "task_relevant_confirmation", "decline_abort"
+    if slot_key == "task_relevant_confirmation_approve":
+        return "task_relevant_confirmation", "approve"
+    if slot_key == "task_relevant_confirmation_negative":
+        return "task_relevant_confirmation", "negative_control"
+    if slot_key == "causal_two_round":
+        return "causal_two_round", ("approve" if (slot_idx % 2 == 0) else "decline_abort")
+    return slot_key, None  # type: ignore[return-value]
+
+
 def generate_coherent_tasks_for_world(
     client: ChatClient,
     world_ir: WorldIR,
@@ -683,16 +926,79 @@ def generate_coherent_tasks_for_world(
     seed: int = 42,
     borrowed_distractors: tuple[str, ...] = (),
     persona: PersonaProfile | None = None,
+    balancer: DiversityBalancer | None = None,
+    slot_weights: Mapping[str, float] | None = None,
     stats: dict[str, int] | None = None,
 ) -> list[CompiledTaskSpec]:
-    """Generate ``num_tasks`` stratified tasks across all 5 clean unified types using a shared world prefix."""
+    """Generate ``num_tasks`` deficit-guided tasks across rounds, discovery modes, depths, and personas."""
+    excluded = set(borrowed_distractors)
     prefix = build_world_context_prefix(world_ir, exclude_apps=borrowed_distractors)
+    native_apps = [a for a in world_ir.apps if a.name not in excluded]
+    has_prose = any(bool(t.prose_columns and t.seed_rows) for a in native_apps for t in a.tables)
+    has_p2 = any(len(t.seed_rows) > (a.page_size or world_ir.page_size or 5) for a in native_apps for t in a.tables)
+    avail_kinds = list(dict.fromkeys(e.kind for a in native_apps for e in a.endpoints if is_mutating_endpoint(e)))
+
+    weights = dict(slot_weights) if slot_weights else dict(DEFAULT_COHERENT_SLOT_WEIGHTS)
+    slot_keys = [k for k, v in weights.items() if float(v) > 0.0] or list(DEFAULT_COHERENT_SLOT_WEIGHTS.keys())
+    slot_counts: Counter[str] = Counter()
+    depth_counts: Counter[str] = Counter()
+    disc_counts: Counter[str] = Counter()
+    page_counts: Counter[str] = Counter()
+
     tasks: list[CompiledTaskSpec] = []
     prior_prompts: list[str] = []
     for idx in range(max(1, num_tasks)):
-        target_type = ALL_UNIFIED_PERTURBATION_TYPES[idx % len(ALL_UNIFIED_PERTURBATION_TYPES)]
+        s_seed = seed + idx * 31
+        slot_key = _pick_deficit(slot_keys, weights, slot_counts, s_seed)
+        slot_counts[slot_key] += 1
+        target_type, conf_variant = _resolve_slot_spec(slot_key, idx)
+
+        # Deficit-guided workflow_depth (analytical_qa only on non-confirmation / non-abort slots)
+        elig_depths = [
+            d
+            for d in _WORKFLOW_DEPTH_TARGETS
+            if (d != "multi_app_chain" or len(native_apps) >= 2)
+            and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail", "wrong_user_assumption"))
+        ] or ["single_write_or_transition_or_delete"]
+        workflow_depth = _pick_deficit(elig_depths, _WORKFLOW_DEPTH_TARGETS, depth_counts, s_seed + 3)
+        depth_counts[workflow_depth] += 1
+
+        # Deficit-guided discovery_mode
+        if balancer is not None:
+            disc_mode = balancer.pick_discovery_mode(
+                native_app_count=len(native_apps),
+                has_hub_prose_links=has_prose,
+                app_topology="cross_app_read_act" if len(native_apps) >= 2 else "single_app_deep",
+                seed=s_seed + 5,
+            )
+        else:
+            elig_disc = [m for m in _DISCOVERY_TARGETS if (m != "hub_note_message" or has_prose)]
+            disc_mode = _pick_deficit(elig_disc, _DISCOVERY_TARGETS, disc_counts, s_seed + 5)  # type: ignore[assignment]
+            disc_counts[disc_mode] += 1
+
+        action_verb: str | None = None
+        if workflow_depth != "analytical_qa" and avail_kinds:
+            action_verb = (
+                balancer.pick_action_kind(avail_kinds, s_seed + 7)
+                if balancer is not None
+                else avail_kinds[idx % len(avail_kinds)]
+            )
+
+        page_target = "page_1_or_any"
+        if has_p2:
+            page_target = _pick_deficit(("page_2_plus", "page_1_or_any"), {"page_2_plus": 0.40, "page_1_or_any": 0.60}, page_counts, s_seed + 11)
+            page_counts[page_target] += 1
+
+        use_sup = (
+            (balancer.needs_supervisor_details() and (idx % 3 == 0))
+            if balancer is not None
+            else (idx % 5 == 0)
+        )
+
         if stats is not None:
             stats["coherent_slots_attempted"] = stats.get("coherent_slots_attempted", 0) + 1
+            stats[f"coherent_type_{target_type}_attempted"] = stats.get(f"coherent_type_{target_type}_attempted", 0) + 1
+
         spec, _ = generate_coherent_task(
             client,
             world_ir,
@@ -703,10 +1009,17 @@ def generate_coherent_tasks_for_world(
             persona=persona,
             prior_prompts=prior_prompts,
             world_prefix=prefix,
+            confirmation_variant=conf_variant,
+            discovery_mode=disc_mode,
+            workflow_depth=workflow_depth,
+            action_verb=action_verb,
+            page_target=page_target,
+            use_supervisor_details=use_sup,
         )
         if spec is not None:
             tasks.append(spec)
             prior_prompts.append(spec.prompt)
             if stats is not None:
                 stats["coherent_slots_passed"] = stats.get("coherent_slots_passed", 0) + 1
+                stats[f"coherent_type_{target_type}_passed"] = stats.get(f"coherent_type_{target_type}_passed", 0) + 1
     return tasks

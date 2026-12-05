@@ -101,7 +101,7 @@ _STRICT_METRIC_KEYWORDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("file_system", "file_count"): ("file", "files", "folder", "directory", "~/"),
 }
 _VENMO_NON_PAYMENT_RE = re.compile(r"\b(?:like|unlike|comment|remind|reminder|reminders)\b", re.IGNORECASE)
-_VENMO_PAYMENT_RE = re.compile(r"(?:\$\d|\b(?:pay|paid|transfer|send\s+(?:\$|money|\d)|payment|balance|reimburse)\b)", re.IGNORECASE)
+_VENMO_PAYMENT_RE = re.compile(r"(?:\$\d|\b(?:pay|paid|transfer|send\s+(?:\$|money|\d)|payment(?!\s+requests?)|balance|reimburse)\b)", re.IGNORECASE)
 _SLANG_AND_SPLIT_RE = re.compile(
     r"\b(?:hey\s+pls|pls\s+updat|thx|ordr|crazy\s+(?:day|morning)\s+at\s+the)\b|"
     r"use\s+these\s+exact\s+criteria:|using\s+my\s+preferred\s+criteria",

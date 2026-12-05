@@ -558,6 +558,29 @@ def _try_parse_number(val: Any) -> float | None:
         return None
 
 
+def _scalar_component_in_prose(actual: str, comp: str) -> bool:
+    """Match a single expected scalar (number or snake/plain string) inside a human prose answer."""
+    c_num = _try_parse_number(comp.lstrip("$"))
+    if c_num is not None:
+        cleaned = _ANS_ALNUM_ID_RE.sub(" ", _ANS_ISO_DT_RE.sub(" ", actual))
+        for m in _ANS_NUM_TOKEN_RE.finditer(cleaned):
+            n = _try_parse_number(m.group(1))
+            if n is not None and (
+                math.isclose(n, c_num, rel_tol=1e-4, abs_tol=1e-4)
+                or (c_num != int(c_num) and math.isclose(n, round(c_num, 2), rel_tol=1e-4, abs_tol=1e-4))
+            ):
+                return True
+        return False
+    act_low = actual.strip().lower()
+    variants = {comp}
+    if "_" in comp:
+        variants.add(comp.replace("_", " "))
+    return any(
+        bool(v and re.search(rf"(?<![a-z0-9_]){re.escape(v)}(?![a-z0-9_])", act_low))
+        for v in variants
+    )
+
+
 def _answers_equal(actual: Any, expected: Any) -> bool:
     """Compare ``completion.answer`` against ``expected_answer`` with prose-safe numeric/string boundary matching."""
     if expected is None:
@@ -590,7 +613,7 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
             if any(_num_matches(n) for n in all_nums):
                 return not (_ANS_CONFLICT_CONJ_RE.search(cleaned) and any(not _num_matches(n) for n in all_nums))
         return False
-    exp_items = [p.strip().lower() for p in str(expected).split(",") if p.strip()]
+    exp_items = [p.strip().lower() for p in re.split(r"[,|]", str(expected)) if p.strip()]
     if len(exp_items) >= 2:
         act_items: list[str] | None = [str(x).strip().lower() for x in actual if str(x).strip()] if isinstance(actual, list) else None
         if isinstance(actual, str):
@@ -602,12 +625,20 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
                 except ValueError:
                     pass
             if act_items is None:
-                raw = re.split(r"[\n;]+", s) if ("\n" in s or ";" in s) else s.split(",")
+                raw = re.split(r"[\n;|]+", s) if ("\n" in s or ";" in s or "|" in s) else s.split(",")
                 raw = raw[1:] if (len(raw) == len(exp_items) + 1 and raw[0].strip().endswith(":")) else raw
                 act_items = [re.sub(r"^\s*(?:\d+[.):-]|[-*•])\s*", "", p).strip().lower() for p in raw if p.strip()]
-        return act_items == exp_items
+        if act_items == exp_items:
+            return True
+        if isinstance(actual, str):
+            is_wrong_order_or_superset_list = bool(act_items and set(exp_items).issubset(set(act_items)))
+            if not is_wrong_order_or_superset_list and all(_scalar_component_in_prose(actual, comp) for comp in exp_items):
+                return True
+        return False
     act_s, exp_s = str(actual).strip().lower(), str(expected).strip().lower()
-    return act_s == exp_s or bool(exp_s and re.search(rf"(?<![a-z0-9_]){re.escape(exp_s)}(?![a-z0-9_])", act_s))
+    if act_s == exp_s:
+        return True
+    return _scalar_component_in_prose(str(actual), exp_s)
 
 
 class WorldRuntime(CodeWorldBackend):

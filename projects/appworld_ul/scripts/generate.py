@@ -63,6 +63,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--export-jsonl", type=Path, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--verify-halo-env", action="store_true")
+    parser.add_argument(
+        "--slot-weights",
+        default=None,
+        help="Optional JSON object overriding coherent slot mix weights (e.g. '{\"causal_two_round\":0.40,\"clean_control\":0.15}').",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
 
@@ -173,6 +178,7 @@ def _generate_one_world(
         balancer.record_world(dom_cat, persona.setting_kind, len(native_apps))
 
     coh_stats: dict[str, int] = {}
+    slot_weights = json.loads(args.slot_weights) if getattr(args, "slot_weights", None) else None
     t_c0 = time.monotonic()
     tasks = generate_coherent_tasks_for_world(
         task_client,
@@ -181,12 +187,14 @@ def _generate_one_world(
         seed=w_seed,
         borrowed_distractors=borrowed,
         persona=persona,
+        balancer=balancer,
+        slot_weights=slot_weights,
         stats=coh_stats,
     )
     if funnel is not None:
         funnel.add_time("coherent_gen_s", time.monotonic() - t_c0)
-    _inc("coherent_slots_attempted", coh_stats.get("coherent_slots_attempted", 0))
-    _inc("coherent_slots_passed", coh_stats.get("coherent_slots_passed", 0))
+    for k_stat, v_stat in coh_stats.items():
+        _inc(k_stat, v_stat)
     _inc("tasks_survived", len(tasks))
     if balancer is not None:
         for t in tasks:

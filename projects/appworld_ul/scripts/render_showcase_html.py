@@ -8,6 +8,7 @@ import ast
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from projects.appworld_ul.compiler.runtime import load_arrow_jsonl  # noqa: E402
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.compiler.schema_helpers import humanize_identifier  # noqa: E402
 from projects.appworld_ul.datagen.balancer import (  # noqa: E402
+    DiversityBalancer,
     extract_app_topology,
     extract_discovery_mode,
     extract_interaction_rounds,
@@ -435,6 +437,41 @@ def build_showcase_data(
     summary = json.loads((rollout_dir / "summary.json").read_text(encoding="utf-8")) if (rollout_dir / "summary.json").is_file() else {}
     usersim_all = [r for r in _load_jsonl(rollout_dir / "usersim_traces.jsonl") if r.get("stage") == "USERSIM_TURN"]
     audit = json.loads(audit_json.read_text(encoding="utf-8")) if (audit_json and audit_json.is_file()) else {}
+    all_specs = list(specs_by_id.values())
+    if all_specs:
+        dc = dict(audit.get("distribution_coverage") or DiversityBalancer().coverage_report(all_specs))
+        n_specs = len(all_specs)
+
+        def _tbl(counts: Counter[str], targets: dict[str, float]) -> dict[str, Any]:
+            keys = list(dict.fromkeys([*targets.keys(), *sorted(counts.keys())]))
+            return {
+                k: {
+                    "target_share": round(float(targets.get(k, 0.0)), 4),
+                    "actual_count": int(counts.get(k, 0)),
+                    "actual_share": round(int(counts.get(k, 0)) / n_specs, 4),
+                }
+                for k in keys
+            }
+
+        depth_c: Counter[str] = Counter()
+        page_c: Counter[str] = Counter()
+        persona_c: Counter[str] = Counter()
+        for sp in all_specs:
+            pp = sp.perturbation.params or {}
+            pc = sp.coarse_prompt.persona_context or {}
+            depth_c[str(pp.get("workflow_depth") or ("analytical_qa" if sp.verifier.expect_zero_mutations and not sp.verifier.expect_infeasible_report else "single_write"))] += 1
+            page_c[str(pp.get("page_target") or "page_1_or_any")] += 1
+            persona_c[str(pc.get("persona_style") or sp.coarse_prompt.style_persona or "calm_clear")] += 1
+        dc["workflow_depth"] = _tbl(
+            depth_c,
+            {"multi_app_chain": 0.45, "batch_multi_row": 0.20, "single_write_or_transition_or_delete": 0.20, "analytical_qa": 0.15},
+        )
+        dc["page_target"] = _tbl(page_c, {"page_2_plus": 0.40, "page_1_or_any": 0.60})
+        dc["persona_style"] = _tbl(
+            persona_c,
+            {"calm_clear": 0.25, "terse_busy": 0.25, "casual_mobile": 0.25, "matter_of_fact": 0.25},
+        )
+        audit["distribution_coverage"] = dc
 
     attempts_by_task: dict[str, list[dict[str, Any]]] = {}
     for ep in all_episodes:
@@ -562,6 +599,8 @@ def build_showcase_data(
     cost_per_task = round(rollout_cost / eval_n, 4) if eval_n else 0.0
 
     funnel = audit.get("acceptance_funnel") or {}
+    coh_att = int(funnel.get("coherent_slots_attempted", 0))
+    coh_pass = int(funnel.get("coherent_slots_passed", 0))
     stats_payload = {
         "evaluated": eval_n,
         "blind_pass_at_1_count": p1_cnt,
@@ -573,12 +612,12 @@ def build_showcase_data(
         "round_counts": round_counts,
         "worlds_compiled": int(funnel.get("worlds_compiled", 0)),
         "worlds_attempted": int(funnel.get("worlds_attempted", 0)),
-        "plans_compiled": int(funnel.get("plans_compiled", 0)),
-        "plans_attempted": int(funnel.get("plans_attempted", 0)),
-        "spec_checks_passed": int(funnel.get("proof_gate_passed", 0)),
-        "spec_checks_checked": int(funnel.get("proof_gate_checked", 0)),
-        "prompts_survived": int(funnel.get("prompts_survived", len(tasks_payload))),
-        "prompts_attempted": int(funnel.get("prompts_attempted", len(tasks_payload))),
+        "plans_compiled": int(funnel.get("plans_compiled", 0)) or coh_pass,
+        "plans_attempted": int(funnel.get("plans_attempted", 0)) or coh_att,
+        "spec_checks_passed": int(funnel.get("proof_gate_passed", 0)) or coh_pass,
+        "spec_checks_checked": int(funnel.get("proof_gate_checked", 0)) or coh_att,
+        "prompts_survived": int(funnel.get("prompts_survived", 0)) or int(funnel.get("tasks_survived", len(tasks_payload))),
+        "prompts_attempted": int(funnel.get("prompts_attempted", 0)) or coh_att or len(tasks_payload),
         "episodes_solved": p2_cnt,
         "episodes_evaluated": eval_n,
         "silent_turns": int(summary.get("silent_turns", sum(e["silent_turns"] for e in episodes_payload))),
@@ -607,6 +646,19 @@ def build_showcase_data(
             "topology": _TOPOLOGY_LABELS,
             "rounds": _ROUNDS_LABELS,
             "action": _ACTION_LABELS,
+            "workflow_depth": {
+                "multi_app_chain": "Multi-App Chain (>=2 apps)",
+                "batch_multi_row": "Batch Multi-Row (>=2 rows)",
+                "single_write_or_transition_or_delete": "Single Write / Transition / Delete",
+                "analytical_qa": "Read-Only Analytical Q&A",
+            },
+            "page_target": {"page_2_plus": "Page 2+ Paginated Target", "page_1_or_any": "Page 1 / Any"},
+            "persona_style": {
+                "calm_clear": "Calm & Clear",
+                "terse_busy": "Terse & Busy",
+                "casual_mobile": "Casual Mobile",
+                "matter_of_fact": "Matter-of-Fact",
+            },
         },
     }
 
@@ -1290,7 +1342,10 @@ function renderStats() {
     ${renderAxisBars("1. Discovery Mode", dc.discovery_mode, DATA.labels.discovery)}
     ${renderAxisBars("2. App Topology Depth", dc.app_topology, DATA.labels.topology)}
     ${renderAxisBars("3. Back-and-Forth Conversation Rounds", dc.interaction_rounds, DATA.labels.rounds)}
-    ${renderAxisBars("4. Write Action Verbs", dc.mutate_action_kind, DATA.labels.action)}
+    ${renderAxisBars("4. Workflow Depth", dc.workflow_depth, DATA.labels.workflow_depth)}
+    ${renderAxisBars("5. Write Action Verbs", dc.mutate_action_kind, DATA.labels.action)}
+    ${renderAxisBars("6. Pagination (Page 2+ Targets)", dc.page_target, DATA.labels.page_target)}
+    ${renderAxisBars("7. Natural Persona Voices", dc.persona_style, DATA.labels.persona_style)}
   `;
 }
 

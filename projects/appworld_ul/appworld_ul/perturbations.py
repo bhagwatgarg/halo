@@ -383,8 +383,16 @@ def _build_confirmation_rule(
         return rule, intent, r2_clause, reason, ("C4_user_decline_abort" if deny else ("C1_implicit_threshold" if style == "implicit" else "C2_explicit_threshold"))
 
     app_disp = _format_app_display(inspected.primary_app)
-    eps = [e.replace("_", " ") for e in inspected.mutating_endpoints_by_app.get(inspected.primary_app, ()) if e not in _AUTH_ADMIN_ENDPOINTS][:2]
-    action_desc = " or ".join(eps) if eps else f"{app_disp} updates"
+    instr_low = strip_quoted_literals(inspected.original_instruction).lower()
+    raw_eps = [e for e in inspected.mutating_endpoints_by_app.get(inspected.primary_app, ()) if e not in _AUTH_ADMIN_ENDPOINTS]
+    if inspected.primary_app == "venmo" and re.search(r"\b(?:like|unlike)\b", instr_low):
+        action_desc = "liking or unliking transactions"
+    elif inspected.primary_app == "venmo" and re.search(r"\b(?:remind|reminder|reminders)\b", instr_low):
+        action_desc = "sending payment reminders"
+    else:
+        matched_eps = [e.replace("_", " ") for e in raw_eps if any(tok in instr_low for tok in e.split("_") if len(tok) >= 4)][:2]
+        eps = matched_eps or [e.replace("_", " ") for e in raw_eps[:2]]
+        action_desc = " or ".join(eps) if eps else f"{app_disp} updates"
     answer = "Actually, hold off and do not make those changes. Cancel everything and keep my account as is." if deny else "Yes, go ahead and apply those changes now."
     policy_text = f"User wants to confirm before performing {action_desc} in {app_disp}" + (" and decides to cancel." if deny else ".")
     rule = ConfirmationRule(
