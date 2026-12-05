@@ -125,6 +125,23 @@ def test_slot_deficit_counts_attempts_so_failing_types_do_not_monopolize() -> No
     assert a + b == stats["coherent_slots_attempted"] and abs(a - b) <= 1
 
 
+def test_wrong_assumption_tasks_are_never_read_only() -> None:
+    picks: list[str] = []
+
+    def _record(*_: Any, **kw: Any) -> tuple[Any, list[str]]:
+        picks.append(kw["workflow_depth"])
+        return _fake_spec()
+
+    with patch.object(coherent_gen, "generate_coherent_task", side_effect=_record):
+        coherent_gen.generate_coherent_tasks_for_world(
+            None,  # type: ignore[arg-type]
+            _build_world(),
+            num_tasks=8,
+            slot_weights={"wrong_user_assumption": 1.0},
+        )
+    assert len(picks) == 8 and "analytical_qa" not in picks
+
+
 def test_workflow_depth_is_balanced_within_each_slot_type() -> None:
     picks: list[tuple[str, str]] = []
 

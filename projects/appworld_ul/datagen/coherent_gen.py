@@ -1588,7 +1588,8 @@ def generate_coherent_tasks_for_world(
         # Root Fix 3: Strict compatibility between target_type and workflow_depth.
         # - decline_abort (0 mutations): ONLY single_write_or_transition_or_delete or multi_app_chain
         # - task_relevant_confirmation / causal_two_round / causal_three_round: NEVER analytical_qa
-        # - analytical_qa: ONLY clean_control, missing_user_detail, or wrong_user_assumption
+        # - analytical_qa: ONLY clean_control or missing_user_detail (a lookup answered with the true value
+        #   needs no question, so a read-only wrong_user_assumption task never requires interaction)
         if is_decline_abort:
             elig_depths = [
                 d
@@ -1600,7 +1601,7 @@ def generate_coherent_tasks_for_world(
                 d
                 for d in _WORKFLOW_DEPTH_TARGETS
                 if (d != "multi_app_chain" or len(native_apps) >= 2)
-                and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail", "wrong_user_assumption"))
+                and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail"))
             ] or ["single_write_or_transition_or_delete"]
         # Depth is balanced within each slot type: only some types may take analytical_qa, so a world-wide
         # balance would push the whole read-only quota onto them.
