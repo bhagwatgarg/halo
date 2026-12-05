@@ -427,8 +427,11 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     vllm_image = (
         modal.Image.from_registry(HALO_VLLM_IMAGE)
         .entrypoint([])
-        # Required on Image Builder 2025.06 so Modal imports cleanly alongside Halo's sitecustomize.
-        .run_commands(f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}'")
+        # Required on Image Builder 2025.06 so Modal detects Python and imports cleanly alongside Halo's sitecustomize.
+        .run_commands(
+            "ln -sf $(command -v python3) /usr/local/bin/python && "
+            f"python3 -m pip install --no-cache-dir 'modal=={modal.__version__}' pyyaml"
+        )
         .env(
             {
                 "VLLM_SERVER_DEV_MODE": "0",
