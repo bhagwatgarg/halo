@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -18,6 +19,9 @@ from projects.appworld_ul.compiler.schema import CoarsePromptSpec
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets, resolve_secret
 from projects.appworld_ul.llm.client import append_trace_jsonl
 
+# Rate limits and transient server errors are retried with exponential backoff before the gate call fails.
+_RETRYABLE_HTTP = frozenset({429, 500, 502, 503, 504})
+_DECISION_RETRIES = 4
 _ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?$")
 
 
@@ -271,8 +275,15 @@ class DecisionGate:
         assert self._api_key
         req = urllib.request.Request(self.decisions_url, data=json.dumps(payload, ensure_ascii=False).encode(), method="POST", headers={"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                parsed = json.loads(resp.read().decode())
+            for attempt in range(_DECISION_RETRIES + 1):
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                        parsed = json.loads(resp.read().decode())
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in _RETRYABLE_HTTP or attempt == _DECISION_RETRIES:
+                        raise
+                    time.sleep(2.0 * 2**attempt)
         except urllib.error.HTTPError as exc:
             err = ""
             with contextlib.suppress(Exception):

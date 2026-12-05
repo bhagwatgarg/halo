@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
 from collections import Counter
 from types import SimpleNamespace
 from typing import Any
@@ -213,3 +215,25 @@ def test_chain_alternatives_must_be_live_but_skip_the_counterfactual_rerun() -> 
     errs = check_blind_unsolvable({"secret_value": "PASS-102", "alternative_values": ["PASS-999"]}, run_oracle=None, **kw)
     assert errs and "not a live value" in errs[0]
     assert check_blind_unsolvable({"secret_value": "PASS-102", "alternative_values": []}, run_oracle=None, **kw)
+
+
+def test_decision_gate_retries_rate_limits() -> None:
+    gate = DecisionGate(api_key="test-key")
+    calls: list[int] = []
+
+    class _Resp(io.BytesIO):
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+    def _urlopen(req: Any, timeout: float) -> _Resp:
+        calls.append(1)
+        if len(calls) < 3:
+            raise urllib.error.HTTPError("u", 429, "rate", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+        return _Resp(b'{"answers": {}}')
+
+    with patch("urllib.request.urlopen", side_effect=_urlopen), patch("time.sleep"):
+        assert gate._post_decisions({"x": 1}) == {"answers": {}}
+    assert len(calls) == 3
