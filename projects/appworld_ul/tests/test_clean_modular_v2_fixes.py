@@ -230,30 +230,14 @@ def test_fix3_usersim_decoupled_from_stub_stateful_drip_and_shield5(monkeypatch:
 
     monkeypatch.setattr(DeterministicMockUserBackend, "respond", _forbid_stub)
 
-    # 2. Stateful 2-turn drip_half_info: Turn 1 partial clue -> Turn 2 full ID.
+    # 2. Direct truthful user-sim answer preserves exact target ID immediately (dead drip_half_info removed in v8.0).
     sim = KnowledgeBoundedUserSimulator(spec, backend=backend)
-    turn1_json = json.dumps(
-        {
-            "matched_item_ids": ["k1"],
-            "matched_rule_ids": [],
-            "matched_prohibited_ids": [],
-            "out_of_scope": False,
-            "partial_drip": True,
-            "response": "It is the hardware monitor order from last week.",
-        }
-    )
-    r1 = backend._apply_guardrails(turn1_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=())
-    assert r1.matched_item_ids == () and "hardware monitor" in r1.text and "PO-101" not in r1.text
-    sim.history.append(("Which order?", r1.text))
-
-    # Turn 2: even if LLM tries partial_drip=True again, Guardrail 2 forces full answer on follow-up!
     turn2_json = json.dumps(
         {
             "matched_item_ids": ["k1"],
             "matched_rule_ids": [],
             "matched_prohibited_ids": [],
             "out_of_scope": False,
-            "partial_drip": True,
             "response": "Use PO-101 for the Dell Monitor, not PO-102.",
         }
     )
@@ -301,10 +285,10 @@ def test_fix3_usersim_decoupled_from_stub_stateful_drip_and_shield5(monkeypatch:
     r_ord = backend._apply_guardrails(ord_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history))
     assert "2nd" in r_ord.text and "PO-101" in r_ord.text
 
-    # 5. Empty valid matches with out_of_scope=False safely returns persona-keyed OOS deflection without calling stub.
+    # 5. Empty valid matches with out_of_scope=False preserves natural in-character reply without calling stub.
     empty_json = json.dumps({"matched_item_ids": ["fake"], "matched_rule_ids": [], "out_of_scope": False, "response": "Nope"})
     r_empty = backend._apply_guardrails(empty_json, question="Random?", spec=spec, already_elicited=frozenset(), history=())
-    assert r_empty.out_of_scope is True and r_empty.text and "check" in r_empty.text.lower()
+    assert r_empty.out_of_scope is True and r_empty.text == "Nope"
 
 
 def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
@@ -602,12 +586,12 @@ def test_pass3_rc4_rc5_personas_and_api_docs_no_dup_pk() -> None:
     # Markdown stripped:
     r_md = be._apply_guardrails(json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "Use **PO-101** `now`."}), question="Which?", spec=spec, already_elicited=frozenset(), history=())
     assert "**" not in r_md.text and "`" not in r_md.text and "PO-101" in r_md.text
-    # Empty OOS response falls back to persona-keyed casual_mobile deflection; calm_clear returns OUT_OF_SCOPE_RESPONSE:
+    # Empty OOS response falls back to natural human deflection (no robotic OUT_OF_SCOPE_RESPONSE override):
     r_oos = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}), question="Weather?", spec=spec, already_elicited=frozenset(), history=())
-    assert r_oos.out_of_scope is True and "no idea" in r_oos.text.lower()
+    assert r_oos.out_of_scope is True and r_oos.text != OUT_OF_SCOPE_RESPONSE and "check" in r_oos.text.lower()
     calm_spec = PerturbedTaskSpec(task_id="t_c", base_task_id="t_c", scenario_id="s_c", split="dev", category="normal", sub_categories=(), original_instruction="Hi", perturbed_instruction="Hi", user_persona={"patience_and_tone": "calm_clear"})
     r_calm = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}), question="Weather?", spec=calm_spec, already_elicited=frozenset(), history=())
-    assert r_calm.text == OUT_OF_SCOPE_RESPONSE
+    assert r_calm.out_of_scope is True and r_calm.text != OUT_OF_SCOPE_RESPONSE
 
     # Per-task persona diversity + non-empty backstory:
     base_p = sample_persona(42, "hydrant_checks")

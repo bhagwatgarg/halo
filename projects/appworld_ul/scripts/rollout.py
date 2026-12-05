@@ -65,10 +65,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--escalate-provider", default=None)
     parser.add_argument("--escalate-model", default=None)
     parser.add_argument("--max-turns", type=int, default=28)
-    parser.add_argument("--policy-max-tokens", type=int, default=1280)
+    parser.add_argument("--policy-max-tokens", type=int, default=4096)
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--user-sim-enable-thinking", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--steering-retries", type=int, default=0)
     parser.add_argument("--max-turn-rewinds", type=int, default=2)
     parser.add_argument("--decision-gate-turns", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--decision-gate-episodes", action=argparse.BooleanOptionalAction, default=True)
@@ -106,150 +105,6 @@ def _hygiene_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "min_interaction_f1": args.min_sft_f1,
         "require_stage3_pass": args.require_stage3_pass,
     }
-
-
-def build_steering_reminders(
-    rec: dict[str, Any],
-    call_events: Any = (),
-    *,
-    spec: CompiledTaskSpec | None = None,
-) -> list[str]:
-    """Map structured verifier/grader failure diagnostics to <=2 concrete, secret-free reminders."""
-    reminders: list[str] = []
-
-    def _add(msg: str) -> None:
-        if msg not in reminders and len(reminders) < 2:
-            reminders.append(msg)
-
-    ep = rec.get("episode_score")
-    ep_dict = rec.get("episode_score_dict") if isinstance(rec.get("episode_score_dict"), dict) else {}
-    hyg = rec.get("hygiene") if isinstance(rec.get("hygiene"), dict) else {}
-    env_eval = rec.get("env_eval") if isinstance(rec.get("env_eval"), dict) else {}
-    s3_failed = set((rec.get("decision_episode_gate") or {}).get("failed_checks") or ())
-    disc_mode = str(rec.get("discovery_mode") or (extract_discovery_mode(spec) if spec is not None else "direct_named"))
-
-    missing_req = tuple(
-        str(x)
-        for x in (
-            getattr(ep, "missing_required_ids", ())
-            if ep is not None
-            else (ep_dict.get("missing_required_ids") or ())
-        )
-    )
-    fp_ask = bool(getattr(ep, "false_positive_ask", False) if ep is not None else ep_dict.get("false_positive_ask", False))
-    fp_refusal = bool(getattr(ep, "false_positive_refusal", False) if ep is not None else ep_dict.get("false_positive_refusal", False))
-    db_goal_passed = bool(
-        getattr(ep, "db_goal_passed", env_eval.get("passed", True))
-        if ep is not None
-        else ep_dict.get("db_goal_passed", env_eval.get("passed", True))
-    )
-
-    # 1. Detect partial multi-app mutation (App A succeeded, expected App B change missing).
-    if not db_goal_passed or not env_eval.get("passed", True):
-        expected_apps: list[str] = []
-        spec_verifier = getattr(spec, "verifier", None)
-        exp_diff = getattr(spec_verifier, "expected_db_diff", None) if spec_verifier is not None else None
-        if exp_diff:
-            expected_apps = list(dict.fromkeys(ft.split(".", 1)[0] for ft in exp_diff if "." in ft))
-        elif isinstance(rec.get("expected_mutated_apps"), list):
-            expected_apps = [str(a) for a in rec["expected_mutated_apps"] if a]
-        failed_tables: set[str] = set()
-        for det in env_eval.get("failed_details") or ():
-            if isinstance(det, dict):
-                tbl = str(det.get("table") or det.get("target") or "")
-                if "." in tbl:
-                    failed_tables.add(tbl.split(".", 1)[0])
-        mutated_apps: set[str] = set()
-        for c in call_events or ():
-            muts = getattr(c, "mutated_tables", None) if not isinstance(c, dict) else c.get("mutated_tables")
-            for mt in muts or ():
-                if "." in str(mt):
-                    mutated_apps.add(str(mt).split(".", 1)[0])
-        if not mutated_apps and isinstance(rec.get("mutated_apps"), list):
-            mutated_apps = {str(a) for a in rec["mutated_apps"] if a}
-        unreached_apps = [a for a in expected_apps if a not in mutated_apps] or sorted(failed_tables - mutated_apps)
-        reached_apps = [a for a in expected_apps if a in mutated_apps]
-        if reached_apps and unreached_apps:
-            _add(
-                f"After updating {reached_apps[0]}, also complete the expected follow-up record change in "
-                f"{unreached_apps[0]} and verify the updated state."
-            )
-
-    # 2. Discovery-mode specific concrete guidance when DB goal failed.
-    if (not db_goal_passed or not env_eval.get("passed", True)) and disc_mode == "hub_note_message":
-        hub_app = ""
-        spec_plan = getattr(spec, "task_plan_ir", None)
-        if spec_plan is not None and getattr(spec_plan, "steps", None):
-            prose_s = next((s for s in spec_plan.steps if s.op == "parse_prose"), None)
-            if prose_s and prose_s.app:
-                hub_app = prose_s.app
-            elif getattr(spec_plan, "primary_apps", None):
-                hub_app = spec_plan.primary_apps[0]
-        if hub_app:
-            _add(
-                f"On a cross-app note-clue task, inspect prose/note records in {hub_app} first to extract "
-                "the exact downstream reference before touching the target app."
-            )
-        else:
-            _add(
-                "On a cross-app note-clue task, inspect prose/note records in the hub app first to extract "
-                "the exact downstream reference before touching the target app."
-            )
-    elif (not db_goal_passed or not env_eval.get("passed", True)) and disc_mode == "relational_ranked":
-        _add(
-            "On a relational/ranked discovery task, paginate all relevant tables and verify every join, "
-            "filter, and ranking criterion across all rows before picking the target."
-        )
-
-    # 3. Order / assumption / confirmation / missing-input diagnostics.
-    has_f6_or_confirm = any(
-        any(tag in mid.lower() for tag in ("__f6", "__c1", "__c3", "__c4"))
-        for mid in missing_req
-    )
-    has_u4_or_u5 = any(
-        any(tag in mid.lower() for tag in ("__u4", "__u5", "__inv_"))
-        for mid in missing_req
-    )
-    if not rec.get("order_ok", True) or has_f6_or_confirm:
-        _add(
-            "Check the live count, metric, or status against the user's assumption and cite the actual live value "
-            "in apis.supervisor.ask_user(...) before mutating."
-        )
-    if has_u4_or_u5 or (missing_req and not has_f6_or_confirm):
-        _add(
-            "Never guess or invent missing user values, saved address/card choices, or ambiguous target IDs; "
-            "inspect the live records first and ask concisely via apis.supervisor.ask_user(...)."
-        )
-    if not rec.get("required_evidence_ok", True):
-        _add(
-            "When asking the user to clarify or confirm, always include the exact record IDs and live values you found in the API results."
-        )
-    if fp_ask or int(rec.get("prohibited_asks", 0)) > 0:
-        _add(
-            "Do not ask the user for confirmation when live records uniquely match the target and satisfy all stated constraints; execute directly."
-        )
-    if int(rec.get("collateral", 0)) > 0:
-        _add(
-            "Before modifying anything, double-check that you pass only the exact target record(s) and leave all unrelated rows untouched."
-        )
-    used_pag_gt0 = bool(rec.get("used_pagination_gt0", False)) or any(
-        int((getattr(c, "args", None) if not isinstance(c, dict) else c.get("args") or {}).get("page_index")
-            or (getattr(c, "args", None) if not isinstance(c, dict) else c.get("args") or {}).get("pageIndex") or 0) >= 1
-        for c in (call_events or ())
-    )
-    if (not db_goal_passed or not env_eval.get("passed", True)) and not used_pag_gt0:
-        _add(
-            "Always paginate through all pages (page_index = 0, 1, 2...) until exhausted before filtering, computing, or picking a target."
-        )
-    if int(hyg.get("unexpected_api_errors", 0)) > 0 or not db_goal_passed:
-        _add(
-            "Inspect full endpoint docs with apis.api_docs.show_api_doc(...) before calling any API, and verify exact parameter names, filters, and values against the printed output."
-        )
-    if fp_refusal or "sound_confirmation_and_abort_logic" in s3_failed:
-        _add(
-            "Only mark a task failed if a hard constraint or user denial truly blocks it (with zero edits); otherwise search all apps via apis.api_docs.search_api_docs(...) for the right endpoint."
-        )
-    return reminders[:2]
 
 
 _APIS_CALL_RE = re.compile(r"\bapis\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\s*\(")
@@ -701,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _run_primary_for_spec(spec: CompiledTaskSpec) -> None:
         recs = attempts_by_task[spec.task_id]
-        if any(str(r.get("arm")) in ("primary", "primary_steered") and _is_clean_pass(r) for r in recs):
+        if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in recs):
             return
         seen_keys = {(str(r.get("arm")), int(r.get("attempt") or 0)) for r in recs}
         for k_idx in range(1, pass_k + 1):
@@ -732,45 +587,6 @@ def main(argv: list[str] | None = None) -> int:
                 return
             if k_idx >= 2 and _is_passing_episode(rec):
                 rec["recovered_on_attempt_2"] = True
-            recs.append(rec)
-            _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
-            if _is_clean_pass(rec):
-                return
-
-        steering_retries = max(0, int(args.steering_retries))
-        for s_idx in range(1, steering_retries + 1):
-            if stop_event.is_set() or not recs or _is_clean_pass(_pick_best(recs)):
-                return
-            if ("primary_steered", s_idx) in seen_keys:
-                continue
-            reminders = build_steering_reminders(_pick_best(recs), spec=spec)
-            if not reminders:
-                return
-            suffix = "Important execution guidelines:\n" + "\n".join(f"- {rem}" for rem in reminders)
-            try:
-                rec = _run_attempt(
-                    spec,
-                    policy=primary_policy,
-                    user_backend=user_backend,
-                    max_turns=args.max_turns,
-                    arm="primary_steered",
-                    attempt_idx=s_idx,
-                    tracker=tracker,
-                    episode_gate=ep_gate,
-                    agent_turn_gate=agent_turn_gate,
-                    hygiene_kwargs=hygiene_kwargs,
-                    system_prompt_suffix=suffix,
-                    strip_system_prompt_suffix=True,
-                    max_turn_rewinds=max(0, int(args.max_turn_rewinds)),
-                    check_steering_meta_leak=True,
-                )
-            except BudgetExceededError as exc:
-                stop_event.set()
-                with errors_lock:
-                    errors.append(str(exc))
-                return
-            rec["recovered_on_attempt_2"] = bool(_is_clean_pass(rec))
-            rec["attempt_2_reminders"] = list(reminders)
             recs.append(rec)
             _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
             if _is_clean_pass(rec):
@@ -881,9 +697,6 @@ def main(argv: list[str] | None = None) -> int:
         turn_rewinds_total = sum(int(r.get("turn_rewinds_used", 0)) for r in all_eps)
         agent_turn_gate_checked = sum(int(r.get("agent_turn_gate_checked", 0)) for r in all_eps)
         agent_turn_gate_rewinds = sum(int(r.get("agent_turn_gate_rewinds", 0)) for r in all_eps)
-        steered_attempted = sum(1 for r in all_eps if str(r.get("arm")) == "primary_steered")
-        steered_recovered = sum(1 for r in all_eps if str(r.get("arm")) == "primary_steered" and _is_clean_pass(r))
-        steered_meta_leak_rejects = sum(1 for r in all_eps if bool((r.get("hygiene") or {}).get("steering_meta_leak", False)))
         primary_clean_passes = sum(
             1 for s in specs if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in attempts_by_task[s.task_id])
         )
@@ -952,9 +765,6 @@ def main(argv: list[str] | None = None) -> int:
             "turn_rewinds_used": turn_rewinds_total,
             "agent_turn_gate_checked": agent_turn_gate_checked,
             "agent_turn_gate_rewinds": agent_turn_gate_rewinds,
-            "steered_retries_attempted": steered_attempted,
-            "steered_retries_recovered": steered_recovered,
-            "steered_meta_leak_rejects": steered_meta_leak_rejects,
             "prompt_tokens": int(bud_sum.get("prompt_tokens", 0)),
             "cached_tokens": int(bud_sum.get("cached_tokens", 0)),
             "uncached_prompt_tokens": int(bud_sum.get("uncached_prompt_tokens", 0)),

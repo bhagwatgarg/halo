@@ -23,7 +23,6 @@ from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, 
 from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 from projects.appworld_ul.user_sim.simulator import (
-    OUT_OF_SCOPE_RESPONSE,
     DeterministicMockUserBackend,
     KnowledgeBoundedUserSimulator,
     OpenAICompatibleUserBackend,
@@ -159,7 +158,7 @@ def test_local_openai_http_backends_policy_and_user_sim() -> None:
         oos_resp = user_backend.respond("Totally unrelated question?", spec, frozenset())
         assert oos_resp.out_of_scope is True
         assert oos_resp.matched_item_ids == ()
-        assert oos_resp.text == OUT_OF_SCOPE_RESPONSE
+        assert oos_resp.text and first_item.answer not in oos_resp.text
 
         world = build_compiled_world(u_task, user_sim_backend=user_backend)
         try:

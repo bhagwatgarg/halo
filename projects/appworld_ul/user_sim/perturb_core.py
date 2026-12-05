@@ -87,7 +87,7 @@ SYNTHETIC_OP_TO_UNIFIED: dict[str, UnifiedPerturbationType] = {
 # Strict per-metric action/entity requirements so confirmation rules ONLY bind to metrics
 # directly touched by the task's own mutating app and action.
 _STRICT_METRIC_KEYWORDS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("venmo", "venmo_balance"): ("venmo", "send", "pay", "transfer", "money", "balance", "payment", "request"),
+    ("venmo", "venmo_balance"): ("send money", "pay ", "paid", "transfer", "money", "balance", "payment", "reimburse", "dollar", "$"),
     ("amazon", "cart_total"): ("cart", "checkout", "buy", "purchase", "order"),
     ("amazon", "order_count"): ("order", "orders", "return", "cancel"),
     ("spotify", "playlist_count"): ("playlist", "playlists"),
@@ -100,6 +100,13 @@ _STRICT_METRIC_KEYWORDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("gmail", "email_thread_count"): ("email", "emails", "gmail", "inbox", "thread", "draft"),
     ("file_system", "file_count"): ("file", "files", "folder", "directory", "~/"),
 }
+_VENMO_NON_PAYMENT_RE = re.compile(r"\b(?:like|unlike|comment|remind|reminder|reminders)\b", re.IGNORECASE)
+_VENMO_PAYMENT_RE = re.compile(r"(?:\$\d|\b(?:pay|paid|transfer|send\s+(?:\$|money|\d)|payment|balance|reimburse)\b)", re.IGNORECASE)
+_SLANG_AND_SPLIT_RE = re.compile(
+    r"\b(?:hey\s+pls|pls\s+updat|thx|ordr|crazy\s+(?:day|morning)\s+at\s+the)\b|"
+    r"use\s+these\s+exact\s+criteria:|using\s+my\s+preferred\s+criteria",
+    re.IGNORECASE,
+)
 
 # Explicit boilerplate & hygiene regexes audited across all overlays.
 BOILERPLATE_RE = re.compile(
@@ -140,6 +147,13 @@ def is_metric_task_relevant(
     if metric_app not in mutated_apps:
         return False
     if metric_app == "spotify" and metric_name == "playlist_count" and "playlist" not in instruction_unquoted_lower:
+        return False
+    if (
+        metric_app == "venmo"
+        and metric_name == "venmo_balance"
+        and _VENMO_NON_PAYMENT_RE.search(instruction_unquoted_lower)
+        and not _VENMO_PAYMENT_RE.search(instruction_unquoted_lower)
+    ):
         return False
     req_kws = _STRICT_METRIC_KEYWORDS.get((metric_app, metric_name))
     if not req_kws:
@@ -195,7 +209,7 @@ def audit_overlay_hygiene(
         violations.append("double_possessive")
     if INVERTED_POLARITY_RE.search(prompt):
         violations.append("inverted_threshold_polarity")
-    if check_prompt_quality_guards(prompt) or BOGUS_TAIL_UPDATE_RE.search(prompt):
+    if check_prompt_quality_guards(prompt) or BOGUS_TAIL_UPDATE_RE.search(prompt) or _SLANG_AND_SPLIT_RE.search(blob):
         violations.append("prompt_quality_or_bogus_update")
 
     # 2. Zero unrelated cross-app or read-only confirmation thresholds

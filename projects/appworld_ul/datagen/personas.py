@@ -28,7 +28,7 @@ _PERSONAL_OCCS = (
 _WORK_OCCS = ("operations coordinator", "finance analyst", "facilities manager", "dispatch lead", "procurement specialist", "clinical compliance officer", "inventory supervisor", "customer operations manager")
 _PERSONAL_DOMAIN_CATS = frozenset({"consumer_everyday", "personal_finance_hobbies", "hospitality_travel", "creative_media"})
 _WORK_DOMAIN_CATS = frozenset({"ops_enterprise", "ops_logistics"})
-_DEFAULT_WRITING_NOISE: dict[str, float] = {"clean": 0.45, "lowercase_casual": 0.22, "typos_abbrev": 0.18, "rambling_voice": 0.15}
+_DEFAULT_WRITING_NOISE: dict[str, float] = {"clean": 0.70, "lowercase_casual": 0.30}
 
 
 def to_ascii_text(text: str) -> str:
@@ -179,8 +179,8 @@ class PersonaProfile:
         if disc == "drip_half_info":
             disc = str(_weighted_pick(rng, {"direct": 0.65, "over_explainer": 0.35}))
         noise = str(_weighted_pick(rng, levers.get("writing_noise") or _DEFAULT_WRITING_NOISE))
-        if task_category == "compositional" and noise == "rambling_voice" and pat == "impatient_pushback":
-            noise = "clean" if rng.random() < 0.5 else "lowercase_casual"
+        if noise in ("typos_abbrev", "rambling_voice"):
+            noise = "clean" if rng.random() < 0.6 else "lowercase_casual"
         date_ref = str(_weighted_pick(rng, cfg.get("date_ref_style", {"exact_date": 0.5, "relative_human": 0.5})))
         return PersonaProfile(
             name=self.name, email=self.email, handle=self.handle, occupation=self.occupation,
@@ -204,7 +204,7 @@ class PersonaProfile:
         levers = cfg["levers"]
         preset_names = list(presets.keys())
         rng.shuffle(preset_names)
-        noise_keys = list((levers.get("writing_noise") or _DEFAULT_WRITING_NOISE).keys())
+        noise_keys = [k for k in (levers.get("writing_noise") or _DEFAULT_WRITING_NOISE) if k not in ("typos_abbrev", "rambling_voice")] or ["clean", "lowercase_casual"]
         rng.shuffle(noise_keys)
         tone_keys = list((levers.get("patience_and_tone") or {}).keys()) or ["terse_busy", "casual_mobile", "impatient_pushback", "calm_clear"]
         rng.shuffle(tone_keys)
@@ -323,6 +323,8 @@ def sample_persona(
     elif domain_category in _WORK_DOMAIN_CATS:
         skind = "work"
     noise = str(_weighted_pick(rng, levers.get("writing_noise") or _DEFAULT_WRITING_NOISE))
+    if noise in ("typos_abbrev", "rambling_voice"):
+        noise = "clean" if rng.random() < 0.6 else "lowercase_casual"
     date_ref = str(_weighted_pick(rng, cfg.get("date_ref_style", {"exact_date": 0.5, "relative_human": 0.5})))
     occs = _PERSONAL_OCCS if skind == "personal" else _WORK_OCCS
     occ = occs[rng.randrange(len(occs))]

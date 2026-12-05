@@ -44,7 +44,6 @@ from projects.appworld_ul.user_sim.knowledge import (
     PerturbedTaskSpec,
 )
 from projects.appworld_ul.user_sim.simulator import (
-    _OOS_BY_TONE,
     MISSING_EVIDENCE_RESPONSE,
     OpenAICompatibleUserBackend,
 )
@@ -268,8 +267,8 @@ def test_100_slot_offline_quota_simulation_and_diversity_audit() -> None:
     ):
         assert ops.get(op, 0) >= 1, f"Operator {op} missing from 100-slot simulation: {ops}"
     assert ops.get("CASCADE_user_mistake", 0) == 0
-    assert set(audit["writing_noise_counts"].keys()) >= {"clean", "lowercase_casual", "typos_abbrev"}
-    assert audit["writing_noise_counts"].get("clean", 0) <= 42, f"Too many clean prompts: {audit['writing_noise_counts']}"
+    assert set(audit["writing_noise_counts"].keys()) >= {"clean", "lowercase_casual"}
+    assert "typos_abbrev" not in audit["writing_noise_counts"]
     assert "natural_label" in audit["entity_ref_mode_counts"]
     assert "consumer_everyday" in audit["domain_category_counts"]
 
@@ -465,13 +464,10 @@ def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
     tr_f5.record_completion(status="success", answer="Blocked; no changes made.", explanation=None)
     assert _check_infeasible_reported(f5_spec, tr_f5) is False
 
-    # BUG-4: _OOS_BY_TONE is strictly non-directive & incomplete confirmation routes to MISSING_EVIDENCE_RESPONSE
-    for msg in _OOS_BY_TONE.values():
-        low = msg.lower()
-        assert "go off" not in low and "stick to" not in low and "just work" not in low
+    # BUG-4: incomplete confirmation routes to MISSING_EVIDENCE_RESPONSE (not robotic OOS)
     be = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:9999/v1", model="m", api_key="DUMMY")
     r_inc = be._apply_guardrails(
-        json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": "no idea tbh, can you check first?"}),
+        json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}),
         question="Should I confirm moving TRF-123?",
         spec=c4_spec,
         already_elicited=frozenset(),
@@ -500,22 +496,6 @@ def test_pass4c_bug1_to_bug6_surgical_fixes() -> None:
     assert "501" not in u3.coarse_prompt.required_verbatim_tokens
     assert u3.coarse_prompt.entity_ref_mode != "exact_id"
     assert u3.coarse_prompt.batch_scope_mode == "unspecified_criteria"
-
-    # BUG-5c: partial_drip blocks unique parenthesized labels from answer ('Sea Otter')
-    drip_spec = PerturbedTaskSpec(
-        task_id="t_drip_lbl", base_task_id="t_drip_lbl", scenario_id="s_drip", split="dev", category="underspecified", sub_categories=(),
-        original_instruction="Update Sea charter.", perturbed_instruction="Update the charter for Sea.",
-        user_persona={"disclosure": "drip_half_info", "drip_hints": {"k_u2": "It's the harbor charter one, let me know which IDs you see."}},
-        knowledge_set=(KnowledgeItem(item_id="k_u2", question_topic="which charter", answer="Target c-009 (Sea Otter), not c-010.", match_keywords=("which",)),),
-    )
-    r_drip = be._apply_guardrails(
-        json.dumps({"matched_item_ids": ["k_u2"], "matched_rule_ids": [], "out_of_scope": False, "partial_drip": True, "response": "I mean the Sea Otter boat"}),
-        question="Which Sea charter?",
-        spec=drip_spec,
-        already_elicited=frozenset(),
-        history=(),
-    )
-    assert "sea otter" not in r_drip.text.lower()
 
     # BUG-6 & BUG-2: Stage-1 per-question thresholds (0.72 style vs 0.85 hard) and Stage-2 min_confidence=0.70
     coarse = CoarsePromptSpec(task_id="t_cal", world_id="w1", archetype="W1_multi_hop_join_mutate", owner_name="Alex", goal_action="Update visit.")

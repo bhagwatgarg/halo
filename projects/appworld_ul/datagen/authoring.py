@@ -31,6 +31,10 @@ _ID_OR_NUM_RE = re.compile(
     r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])"
 )
 
+_SLANG_CARICATURE_RE = re.compile(
+    r"\b(?:hey\s+pls|pls\s+updat|thx|ordr|updat\s+the|crazy\s+(?:day|morning)\s+at\s+the)\b",
+    re.IGNORECASE,
+)
 _META_TALK_RE = re.compile(r"\b(?:previous draft|fix_guidance|revised prompt|retry correction)\b", re.IGNORECASE)
 _CALL_A_SYSTEM_PROMPT = (
     "You write a short, natural Turn-1 message from a real human to their AI assistant (text/chat/ops ping).\n"
@@ -58,11 +62,10 @@ _CALL_A_SYSTEM_PROMPT = (
     "  * cross_app_discrepancy: mention both apps naturally when referencing the reconciliation or action.\n"
     "  * missing_capability_request: ask naturally for the requested capability to be run or enabled alongside the main request with zero hedging ('if supported') — NEVER say 'there is no built-in...' or 'so just do the updates'.\n"
     "  * relocated_scope: state the believed status/folder as a plain confident assumption of where the item lives (e.g., 'my archived C-41 press kit bath'), with zero hedging and NEVER as a conditional skip clause ('as long as its current status is still archived').\n"
-    "- writing_noise (render the requested style faithfully WITHOUT corrupting IDs/numbers):\n"
+    "- writing_noise (render the requested style naturally with PROPER spelling and ZERO texting typos or repetitive filler intros):\n"
     "  * clean: 'Please update the Bosch fridge order to 1620 SGD and move delivery to Feb 10 at 9 AM.'\n"
     "  * lowercase_casual: 'hey can you update the bosch fridge order to 1620 sgd and move delivery to feb 10 at 9am?'\n"
-    "  * typos_abbrev: 'hey pls updat the bosch fridge ordr to 1620 sgd n move it to feb 10 9am thx'\n"
-    "  * rambling_voice: 'hey sorry crazy morning here, could you update the bosch fridge order to 1620 sgd and push delivery to feb 10 9am when u get a sec?'\n"
+    "  * NEVER use forced texting caricature ('hey pls', 'ordr', 'updat', 'n ', 'thx') or repetitive filler intros ('hey sorry crazy day at the clinic,').\n"
     "- Voice: personal/consumer tasks MUST sound like everyday real people (never corporate robots); NEVER output raw ISO timestamps, >=/<=, snake_case identifiers, em-dashes, robotic boilerplate, or meta-telegraphing ('I haven't told you which ... yet', 'I'll give it to you in a sec', 'just let me know what you need').\n"
     "- If previous_draft and fix_guidance are provided, minimally edit previous_draft to fix ONLY the issues listed in fix_guidance while keeping everything else natural and intact.\n"
     '- Return JSON ONLY: {"prompt": "..."}.'
@@ -230,37 +233,20 @@ def author_turn1_prompt(
     return prompt or _deterministic_prompt(coarse, intents, writes, pctx)
 
 
-def _fallback_drip_hint(item: KnowledgePairSpec) -> str:
-    """Create a safe partial clue withholding exact target IDs and numbers."""
-    masked = _ID_OR_NUM_RE.sub("the specific entry", item.answer)
-    return f"It's the one matching that request ({masked}); tell me the options you see if you need the exact ID."
-
-
 def author_hidden_knowledge(
     task: CompiledTaskSpec,
     client: ChatClient | None,
     persona: PersonaProfile | None = None,
 ) -> CompiledTaskSpec:
-    """Call B: format K_allowed/K_prohibited in persona voice and attach ``drip_hints`` when ``disclosure=='drip_half_info'``."""
+    """Call B: format K_allowed/K_prohibited in persona voice."""
     backstory = task.world_ir.persona_card.backstory if task.world_ir and task.world_ir.persona_card else ""
     base_pctx = dict(task.coarse_prompt.persona_context or {})
     pctx = {**base_pctx, **persona.persona_context_dict(backstory=backstory)} if persona is not None else base_pctx
     if task.task_plan_ir.app_topology and "app_topology" not in pctx:
         pctx["app_topology"] = task.task_plan_ir.app_topology
-    disclosure = str(pctx.get("disclosure") or "direct")
     all_items = [*task.k_allowed, *task.k_prohibited]
-    drip_hints: dict[str, str] = {}
 
-    if not all_items:
-        updated_coarse = task.coarse_prompt.model_copy(update={"persona_context": pctx})
-        return task.model_copy(update={"coarse_prompt": updated_coarse})
-
-    if client is None:
-        if disclosure == "drip_half_info":
-            for it in task.k_allowed:
-                if not it.is_confirmation:
-                    drip_hints[it.item_id] = _fallback_drip_hint(it)
-        pctx["drip_hints"] = drip_hints
+    if not all_items or client is None:
         updated_coarse = task.coarse_prompt.model_copy(update={"persona_context": pctx})
         return task.model_copy(update={"coarse_prompt": updated_coarse})
 
@@ -288,17 +274,10 @@ def author_hidden_knowledge(
         orig_toks = _ID_OR_NUM_RE.findall(it.answer)
         if not all(tok.lower() in new_a.lower() for tok in orig_toks) or _RAW_ISO_RE.search(new_a):
             new_a = _EM_DASH_RE.sub(", ", it.answer)
-        if disclosure == "drip_half_info" and it.kind == "allowed" and not it.is_confirmation:
-            hint = _EM_DASH_RE.sub(", ", str(upd.get("partial_hint") or "")).strip()
-            paren_lbls = [p.strip().lower() for p in re.findall(r"\(([^()]{3,})\)", it.answer) if p.strip()]
-            if not hint or any(tok.lower() in hint.lower() for tok in orig_toks) or any(lbl in hint.lower() for lbl in paren_lbls):
-                hint = _fallback_drip_hint(it)
-            drip_hints[it.item_id] = hint
         return it.model_copy(update={"question": new_q or it.question, "answer": new_a})
 
     new_allowed = [_safe_update(it) for it in task.k_allowed]
     new_prohib = [_safe_update(it) for it in task.k_prohibited]
-    pctx["drip_hints"] = drip_hints
     updated_coarse = task.coarse_prompt.model_copy(update={"persona_context": pctx})
     return task.model_copy(update={"k_allowed": new_allowed, "k_prohibited": new_prohib, "coarse_prompt": updated_coarse})
 
@@ -341,6 +320,8 @@ def check_prose_clean(prompt: str, k_items: Sequence[KnowledgePairSpec], forbidd
             errs.append(f"Placeholder/leak marker present: {txt[:120]!r}")
     if _META_TALK_RE.search(prompt):
         errs.append(f"Retry meta-talk marker present in Turn-1 prompt: {prompt[:120]!r}")
+    if _SLANG_CARICATURE_RE.search(prompt):
+        errs.append(f"Forced texting slang or repetitive filler intro present in Turn-1 prompt: {prompt[:120]!r}")
     p_low = prompt.lower()
     for tok in forbidden_leaks:
         if tok and re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok.lower())}(?![A-Za-z0-9_])", p_low):

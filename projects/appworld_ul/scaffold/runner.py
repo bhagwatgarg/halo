@@ -90,6 +90,7 @@ class OpenAICompatiblePolicyBackend:
         enable_thinking: bool | None = None,
         session_affinity: str | None = None,
     ) -> None:
+        eff_max_tokens = max(int(max_tokens or 0), 4096) if enable_thinking is True else max_tokens
         self._client = ChatClient(
             role=role,
             provider=provider,
@@ -97,7 +98,7 @@ class OpenAICompatiblePolicyBackend:
             base_url=base_url,
             api_key=api_key,
             temperature=temperature,
-            max_tokens=max_tokens,
+            max_tokens=eff_max_tokens,
             timeout_s=timeout,
             max_retries=max_retries,
             config_path=config_path,

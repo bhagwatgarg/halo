@@ -71,7 +71,6 @@ from projects.appworld_ul.scripts.generate import parse_args as parse_gen_args
 from projects.appworld_ul.scripts.rollout import (
     _is_risky_agent_turn,
     build_agent_turn_check_fn,
-    build_steering_reminders,
 )
 from projects.appworld_ul.scripts.rollout import parse_args as parse_rollout_args
 from projects.appworld_ul.scripts.run_eval import parse_args as parse_eval_args
@@ -527,22 +526,6 @@ def test_v71_turn_rewind_prompt_stripping_and_steering_reminders() -> None:
     finally:
         rt.close()
 
-    # Level B generic reminders: <=2, secret-free, zero 'previous attempt' wording
-    rems = build_steering_reminders(
-        {
-            "order_ok": False,
-            "required_evidence_ok": False,
-            "collateral": 1,
-            "prohibited_asks": 0,
-            "hygiene": {"unexpected_api_errors": 2},
-            "env_eval": {"passed": False},
-        }
-    )
-    assert 1 <= len(rems) <= 2
-    for r in rems:
-        assert "previous attempt" not in r.lower()
-        assert "PO-401" not in r
-
     # Meta-leak filter catches leaks even inside <think> blocks
     leaked_msgs = [{"role": "assistant", "content": "<think>\nIn my previous attempt I forgot to ask.\n</think>\n```python\nprint(1)\n```"}]
     clean_msgs = [{"role": "assistant", "content": "<think>\nLet me check the live records first.\n</think>\n```python\nprint(1)\n```"}]
@@ -561,12 +544,12 @@ def test_v71_turn_rewind_prompt_stripping_and_steering_reminders() -> None:
     assert hyg["steering_meta_leak"] is True
     assert "steering_meta_leak" in hyg["hygiene_reasons"]
 
-    # Default rollout CLI flags use Strategy 1 blind Pass@2 (0.0 -> 0.6) with steering off by default
+    # Default rollout CLI flags use Strategy 1 blind Pass@2 (0.0 -> 0.6) with zero steering bloat
     r_args = parse_rollout_args(["--dataset-jsonl", "x.jsonl"])
     assert r_args.pass_k == 2
     assert r_args.temperature == 0.0
     assert r_args.retry_temperature == 0.6
-    assert r_args.steering_retries == 0
+    assert r_args.policy_max_tokens == 4096
     assert r_args.max_turn_rewinds == 2
     assert r_args.decision_gate_agent_turns is True
 
@@ -1255,10 +1238,9 @@ def test_v74_world_expansion_rotation_lexicon_and_chronology() -> None:
     zones = {r["zone"] for r in rows}
     assert zones == {"north_shelf", "garage_bin", "closet_rack", "patio_crate"}
 
-    # 2. Lexicon record_titles used first, and ZERO corporate suffix spam
+    # 2. Column-local natural title variations with ZERO corporate suffix spam and ZERO cross-column lexicon leakage
     titles = [str(r["title"]) for r in rows]
-    lex_hits = [t for t in titles if t in set(world.world_lexicon.record_titles)]
-    assert len(lex_hits) == len(world.world_lexicon.record_titles)
+    assert len(set(titles)) == len(rows)
     banned_quals = {"Metro", "Prime", "Express", "Core", "Direct", "Select", "Annex", "Lower", "Upper"}
     assert not (banned_quals & set(_NATURAL_QUALIFIERS))
     for t in titles:

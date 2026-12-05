@@ -49,12 +49,7 @@ __all__ = [
 _PREMATURE_APPROVE_RE = re.compile(r"\b(?:yes,?\s+(?:i\s+)?confirm|go\s+ahead|you(?:'re|\s+are)\s+approved)\b", re.IGNORECASE)
 _MD_BOLD_RE = re.compile(r"(?:\*\*|__)(.*?)(?:\*\*|__)")
 _MD_CODE_RE = re.compile(r"`([^`]+)`")
-_OOS_BY_TONE: dict[str, str] = {
-    "terse_busy": "Not something I can check right now.",
-    "casual_mobile": "no idea tbh, can you check first?",
-    "impatient_pushback": "Don't have that info on me.",
-    "calm_clear": OUT_OF_SCOPE_RESPONSE,
-}
+_NATURAL_OOS_FALLBACK = "Not sure about that—could you check the app and let me know what you see?"
 _TONE_STYLE_HINTS: dict[str, str] = {
     "terse_busy": "terse_busy (<=12 words, clipped): 'Use PO-101, not PO-102.'",
     "casual_mobile": "casual_mobile (<=15 words, lowercase/relaxed): 'yeah use PO-101 for the monitor, leave the other one'",
@@ -273,7 +268,6 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         history: Sequence[tuple[str, str]],
     ) -> list[dict[str, str]]:
         persona = dict(spec.user_persona or {})
-        drip_hints = dict(persona.get("drip_hints") or {})
         disc, mem, scrut, tone = (
             str(persona.get("disclosure") or "direct"),
             str(persona.get("memory_reliability") or "accurate"),
@@ -281,7 +275,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             str(persona.get("patience_and_tone") or "calm_clear"),
         )
         k_pay = [
-            {"id": it.item_id, "topic": it.question_topic, "answer": it.answer, "required_evidence_tokens": list(it.required_evidence_tokens), **({"partial_hint": str(drip_hints[it.item_id])} if it.item_id in drip_hints else {})}
+            {"id": it.item_id, "topic": it.question_topic, "answer": it.answer, "required_evidence_tokens": list(it.required_evidence_tokens)}
             for it in spec.knowledge_set
             if not _is_causal_locked(it.item_id, it.depends_on_id, already_elicited)
         ]
@@ -327,7 +321,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             f"{indirect_rule}"
             "Rules:\n"
             "1. Whenever the assistant asks a clear question about any unlocked item in KNOWLEDGE_ITEMS (including multiple independent fields asked in one turn), answer every asked item truthfully in your persona's style and list all matched IDs in matched_item_ids. Whenever the assistant cites the real record ID and exact key value(s) from the DB and asks to confirm an unlocked CONFIRMATION_RULES item, answer truthfully per its decision and list it in matched_rule_ids. Do not volunteer unasked items.\n"
-            "2. If question matches PROHIBITED_QA or is out of scope, set out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, and deflect briefly in character.\n"
+            "2. If question matches PROHIBITED_QA, set out_of_scope=true, list its ID in matched_prohibited_ids, and deflect briefly in character. If the assistant asks a sensible follow-up not covered by KNOWLEDGE_ITEMS (e.g. reporting a missing record or blocked action), respond naturally in character as a real human user (out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, never invent fake IDs/numbers, never leak hidden facts, and never approve a denied confirmation).\n"
             '3. Return JSON ONLY: {"reasoning":"...", "matched_item_ids":[], "matched_rule_ids":[], "matched_prohibited_ids":[], "out_of_scope":bool, "response":"..."}.\n'
             f"USER_PERSONA: {json.dumps(p_compact, ensure_ascii=False)}\n"
             f"HAS_LOCKED_FOLLOWUPS: {json.dumps(has_locked_followups)}\n"
@@ -371,11 +365,8 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
         valid_rules = {r.rule_id: r for r in spec.confirmation_rules}
         valid_prohib = {p.item_id: p for p in spec.prohibited_qa}
         persona = dict(spec.user_persona or {})
-        drip_hints = dict(persona.get("drip_hints") or {})
-        disclosure = str(persona.get("disclosure") or "direct")
-        tone = str(persona.get("patience_and_tone") or "calm_clear")
         disc_vals = tuple(str(x).strip() for x in (persona.get("discoverable_from_db") or ()) if str(x).strip()) if str(persona.get("discovery_mode") or "direct_named") != "direct_named" else ()
-        oos_fb = _OOS_BY_TONE.get(tone, OUT_OF_SCOPE_RESPONSE)
+        oos_fb = _NATURAL_OOS_FALLBACK
         has_locked_followups = any(
             _is_causal_locked(it.item_id, it.depends_on_id, already_elicited) for it in spec.knowledge_set
         ) or any(
@@ -413,7 +404,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             )
         )
 
-        # Guardrail 2: required_evidence_tokens + 2-turn drip_half_info gate.
+        # Guardrail 2: required_evidence_tokens gate.
         kept_items, kept_rules, missing_ev, missing_by_id = [], [], [], {}
         for iid in cand_items:
             if miss := find_missing_evidence_tokens(question, valid_items[iid].required_evidence_tokens):
@@ -442,13 +433,12 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             dedup = tuple(dict.fromkeys(missing_ev))
             allowed_m = [spec.perturbed_instruction, question, *hist_ctx]
             id_allowed_m = [spec.perturbed_instruction, *hist_user_ctx] if has_locked_followups else None
-            oos_vals = {v.lower() for v in _OOS_BY_TONE.values()}
-            safe_m = raw_resp if (raw_resp and "(missing:" not in raw_resp.lower() and not any(ov in raw_resp.lower() for ov in oos_vals)) else MISSING_EVIDENCE_RESPONSE
+            safe_m = raw_resp if (raw_resp and "(missing:" not in raw_resp.lower() and OUT_OF_SCOPE_RESPONSE.lower() not in raw_resp.lower()) else MISSING_EVIDENCE_RESPONSE
             if any(t.lower() in safe_m.lower() for t in dedup) or _contains_unmatched_leak(safe_m, allowed_m, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_m, allowed_m, id_allowed_texts=id_allowed_m) or _contains_discoverable_leak(safe_m, disc_vals, [spec.perturbed_instruction, *hist_user_ctx]):
                 safe_m = MISSING_EVIDENCE_RESPONSE
             return UserSimResponse(text=safe_m, out_of_scope=True, missing_evidence_tokens=dedup, missing_evidence_by_id=missing_by_id, thinking=thinking)
 
-        if parsed.get("out_of_scope") is True or prohib_ids:
+        if parsed.get("out_of_scope") is True or prohib_ids or (not kept_items and not kept_rules):
             fb = valid_prohib[prohib_ids[0]].deflection_response if prohib_ids else oos_fb
             allowed_o = [spec.perturbed_instruction, question, fb, *hist_ctx]
             id_allowed_o = [spec.perturbed_instruction, fb, *hist_user_ctx] if has_locked_followups else None
@@ -457,41 +447,17 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                 safe_o = fb
             return UserSimResponse(text=safe_o, out_of_scope=True, matched_prohibited_ids=prohib_ids, thinking=thinking)
 
-        if not kept_items and not kept_rules:
-            if disclosure == "drip_half_info" and bool(parsed.get("partial_drip")) and not history and raw_resp:
-                allowed_d = [spec.perturbed_instruction, question, *(str(v) for v in drip_hints.values() if v)]
-                id_allowed_d = [spec.perturbed_instruction, *(str(v) for v in drip_hints.values() if v)] if has_locked_followups else None
-                if not _contains_unmatched_leak(raw_resp, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) and not _has_invented_ids_or_numbers(raw_resp, allowed_d, id_allowed_texts=id_allowed_d) and not _contains_discoverable_leak(raw_resp, disc_vals, [spec.perturbed_instruction, *(str(v) for v in drip_hints.values() if v)]):
-                    return UserSimResponse(text=raw_resp, matched_item_ids=(), matched_rule_ids=(), out_of_scope=False, thinking=thinking)
-            return UserSimResponse(text=oos_fb, out_of_scope=True, thinking=thinking)
-
         m_items, m_rules = tuple(kept_items), tuple(kept_rules)
-        prev_a = " ".join(a for _, a in history).lower()
-        already_dripped = any(str(drip_hints.get(i) or "").strip().lower() in prev_a for i in m_items if drip_hints.get(i)) or (bool(history) and not already_elicited)
-        if disclosure == "drip_half_info" and (bool(parsed.get("partial_drip")) or any(i in drip_hints for i in m_items)) and m_items and not m_rules and not already_dripped:
-            hints = [str(drip_hints[i]) for i in m_items if drip_hints.get(i)]
-            allowed_d = [spec.perturbed_instruction, question, *hints]
-            id_allowed_d = [spec.perturbed_instruction, *hints] if has_locked_followups else None
-            generic_d = "Can you confirm which exact entry you are looking at first?"
-            fb_d = " ".join(hints) or generic_d
-            safe_d = raw_resp or fb_d
-            ans_ids = {tok.lower() for i in m_items for tok in _ALNUM_ID_RE.findall(valid_items[i].answer)}
-            q_inst_low = f"{spec.perturbed_instruction} {question}".lower()
-            ans_lbls = {p.strip().lower() for i in m_items for p in re.findall(r"\(([^()]{3,})\)", valid_items[i].answer) if p.strip() and p.strip().lower() not in q_inst_low}
-            if not raw_resp or any(tok in safe_d.lower() for tok in ans_ids) or any(lbl in safe_d.lower() for lbl in ans_lbls) or _contains_unmatched_leak(safe_d, allowed_d, spec.knowledge_set, spec.confirmation_rules, has_any_rules=bool(spec.confirmation_rules), matched_rule_ids=()) or _has_invented_ids_or_numbers(safe_d, allowed_d, id_allowed_texts=id_allowed_d):
-                safe_d = generic_d if any(lbl in fb_d.lower() for lbl in ans_lbls) else fb_d
-            return UserSimResponse(text=safe_d, matched_item_ids=(), matched_rule_ids=(), out_of_scope=False, thinking=thinking)
 
         # Guardrail 3: Shield 5a/5b + chosen-ID preservation + full-cancel/locked-dependency guards.
         canonical = " ".join([valid_items[i].answer for i in m_items] + [valid_rules[r].answer for r in m_rules])
-        allowed = [spec.perturbed_instruction, question, *hist_ctx, *(valid_items[i].answer for i in m_items), *(str(drip_hints.get(i) or "") for i in m_items), *(valid_rules[r].answer for r in m_rules)]
+        allowed = [spec.perturbed_instruction, question, *hist_ctx, *(valid_items[i].answer for i in m_items), *(valid_rules[r].answer for r in m_rules)]
         id_allowed = (
             [
                 spec.perturbed_instruction,
                 *hist_user_ctx,
                 *(valid_items[i].answer for i in m_items),
                 *(tok for i in m_items for tok in valid_items[i].required_evidence_tokens),
-                *(str(drip_hints.get(i) or "") for i in m_items),
                 *(valid_rules[r].answer for r in m_rules),
                 *(tok for r in m_rules for tok in valid_rules[r].required_evidence_tokens),
             ]

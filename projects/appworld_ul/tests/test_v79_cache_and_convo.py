@@ -44,7 +44,6 @@ from projects.appworld_ul.llm.decision import DecisionGate, _build_turn1_state
 from projects.appworld_ul.metrics.hygiene import has_steering_meta_leak
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, ScriptedPolicyBackend, run_episode
 from projects.appworld_ul.scripts.generate import parse_args as parse_gen_args
-from projects.appworld_ul.scripts.rollout import build_steering_reminders
 from projects.appworld_ul.scripts.rollout import parse_args as parse_rollout_args
 from projects.appworld_ul.tests.test_v78_indirect_discovery import _make_world
 
@@ -465,46 +464,8 @@ def test_part3_layer1_f6_filter_skip_and_join_sort_equivalence_and_layer2_snapsh
     assert rep.checks["db_target_reachable"].probability_true == pytest.approx(0.42)
 
 
-def test_part4_attempt2_diagnostics_secret_free_and_clean_strip() -> None:
-    """Verify concrete Attempt-2 diagnostics emit zero secrets/IDs/meta-talk and strip cleanly."""
-    # Partial multi-app failure: App A mutated, App B missing
-    rems_multi = build_steering_reminders(
-        {
-            "discovery_mode": "direct_named",
-            "order_ok": True,
-            "required_evidence_ok": True,
-            "collateral": 0,
-            "prohibited_asks": 0,
-            "used_pagination_gt0": True,
-            "mutated_apps": ["orders_app"],
-            "expected_mutated_apps": ["orders_app", "billing_app"],
-            "env_eval": {"passed": False, "failed_details": [{"table": "billing_app.invoices", "passed": False}]},
-            "episode_score_dict": {"db_goal_passed": False, "missing_required_ids": ()},
-        }
-    )
-    assert 1 <= len(rems_multi) <= 2
-    assert any("orders_app" in r and "billing_app" in r for r in rems_multi)
-    assert all("previous attempt" not in r.lower() for r in rems_multi)
-
-    # Cross-app hub_note_message + missing F6 assumption check
-    rems_hub = build_steering_reminders(
-        {
-            "discovery_mode": "hub_note_message",
-            "order_ok": False,
-            "required_evidence_ok": True,
-            "collateral": 0,
-            "prohibited_asks": 0,
-            "used_pagination_gt0": True,
-            "env_eval": {"passed": False},
-            "episode_score_dict": {"db_goal_passed": False, "missing_required_ids": ("w1__p1__f6",)},
-        }
-    )
-    assert len(rems_hub) == 2
-    assert any("note-clue" in r.lower() or "prose/note" in r.lower() for r in rems_hub)
-    assert any("actual live value" in r.lower() for r in rems_hub)
-    assert all("w1__p1__f6" not in r and "SHP-" not in r for r in rems_hub)
-
-    # Clean strip + meta-leak verification
+def test_part4_steering_meta_leak_clean_strip() -> None:
+    """Verify steering meta-leak detector passes clean thinking traces."""
     clean_msgs = [
         {"role": "system", "content": "Clean prompt."},
         {"role": "assistant", "content": "<think>\nLet me check the hub notes first and verify live values.\n</think>\n```python\nprint(1)\n```"},

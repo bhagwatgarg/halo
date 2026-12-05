@@ -64,10 +64,8 @@ levers:
     impatient_pushback: 0.22
     calm_clear: 0.28
   writing_noise:
-    clean: 0.30
-    lowercase_casual: 0.25
-    typos_abbrev: 0.25
-    rambling_voice: 0.20
+    clean: 0.70
+    lowercase_casual: 0.30
 
 presets:
   rushed_ops_lead:

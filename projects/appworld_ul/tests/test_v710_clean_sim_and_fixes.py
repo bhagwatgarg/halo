@@ -391,12 +391,12 @@ def test_part3_plural_batch_f6_hub_multipk_cascade_exclusion_and_prose_numeric()
 
 
 def test_part4_strategy1_defaults_and_temperature_scope() -> None:
-    """Strategy 1 defaults: pass_k=2, temp=0.0 -> 0.6, steering_retries=0; temperature_scope is thread-safe."""
+    """Strategy 1 defaults: pass_k=2, temp=0.0 -> 0.6, policy_max_tokens=4096; temperature_scope is thread-safe."""
     args = parse_rollout_args(["--dataset-jsonl", "data.jsonl"])
     assert args.pass_k == 2
     assert args.temperature == 0.0
     assert args.retry_temperature == 0.6
-    assert args.steering_retries == 0
+    assert args.policy_max_tokens == 4096
     assert args.max_turns == 28
 
     policy = OpenAICompatiblePolicyBackend(base_url="http://127.0.0.1:1/v1", model="dummy", api_key="k", temperature=0.0)

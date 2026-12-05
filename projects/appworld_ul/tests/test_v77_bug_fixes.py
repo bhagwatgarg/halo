@@ -594,15 +594,15 @@ def test_bug4_multi_app_order_ok_scopes_to_gated_tables() -> None:
 
 
 def test_bug5_world_gen_prompt_compacts_seed_rows_for_4_5_apps() -> None:
-    """4-5 app worlds request compact 2-3 seed rows; 1-3 app worlds keep 4-5."""
+    """Compact WorldGen prompt requests 2-3 concise seed rows across all app counts for fast compilation."""
     p4 = build_world_system_prompt(4)
     p5 = build_world_system_prompt(5)
     p2 = build_world_system_prompt(2)
-    assert "2-3 distinct, complete, natural rows" in p4
+    assert "2-3 distinct, concise, natural rows" in p4
     assert "Every table has >= 2 seed_rows" in p4
-    assert "2-3 distinct, complete, natural rows" in p5
-    assert "4-5 distinct, complete, natural rows" in p2
-    assert "Every table has >= 3 seed_rows" in p2
+    assert "2-3 distinct, concise, natural rows" in p5
+    assert "2-3 distinct, concise, natural rows" in p2
+    assert "Every table has >= 2 seed_rows" in p2
 
 
 def test_bug7_state_transition_from_state_validation_and_row_expansion() -> None:

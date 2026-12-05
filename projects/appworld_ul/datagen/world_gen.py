@@ -59,6 +59,36 @@ _HIST_DT_HINTS = ("created", "updated", "sent")
 _FWD_DT_HINTS = ("scheduled", "due", "expires", "valid_until", "starts_at", "ends_at", "delivered")
 
 
+_EVERYDAY_EXTRA_DOMAINS: frozenset[str] = frozenset(
+    {
+        "weekend_trip_flights_expenses",
+        "bed_and_breakfast_guest_stays",
+        "bakery_custom_cake_orders",
+        "cooking_school_class_stations",
+        "roommate_bill_splitting_wallet",
+        "credit_union_loan_payoff_plan",
+        "home_renovation_permit_budget",
+        "music_playlists_podcast_queue",
+        "indie_bookstore_event_calendar",
+        "podcast_episode_production_desk",
+        "local_courier_parcel_delivery",
+        "rental_fleet_maintenance",
+        "corporate_it_laptop_provisioning",
+        "corporate_expense_audit_vouchers",
+        "saas_vendor_procurement_renewals",
+        "insurance_claims_review",
+        "cloud_oncall_incident_rotations",
+        "software_release_change_board",
+        "employee_relocation_stipends",
+        "university_course_advising",
+        "municipal_parks_campground_permits",
+        "dental_practice_hygiene_chairs",
+        "physical_therapy_rehab_plans",
+    }
+)
+_TITLE_COL_HINT = frozenset("title subject headline summary label name item product dish song track album event trip".split())
+
+
 def _distinct_natural_label(
     base: str,
     col_name: str,
@@ -68,7 +98,8 @@ def _distinct_natural_label(
     existing: set[str],
     record_titles: Sequence[str] = (),
 ) -> str:
-    """Produce a realistic non-duplicated string value with zero mechanical '#idx' suffixes."""
+    """Produce a realistic non-duplicated string value using ONLY variations of that column's own seed value."""
+    del record_titles  # Never leak global world_lexicon titles into unrelated columns.
     low = col_name.lower()
     words = set(humanize_identifier(col_name).split())
     if words & _ORG_COL_HINT:
@@ -88,13 +119,8 @@ def _distinct_natural_label(
         while (cand := f"{stem}-{n}").lower() in existing:
             n += 1
         return cand
-    if any(k in low for k in ("name", "owner", "member", "contact", "patron", "foster", "author", "diver", "driver", "client", "patient", "staff", "lead", "assignee")):
+    if any(k in low for k in ("name", "owner", "member", "contact", "patron", "foster", "author", "diver", "driver", "client", "patient", "staff", "lead", "assignee")) and not (words & _TITLE_COL_HINT - {"name"}):
         return fake_person_name(seed + idx * 29, locale=locale, existing=existing)
-    if record_titles:
-        for off in range(len(record_titles)):
-            cand_t = str(record_titles[(idx + off + abs(seed)) % len(record_titles)] or "").strip()
-            if cand_t and cand_t.lower() not in existing and is_safe_synthetic_text(cand_t):
-                return cand_t
     clean_base = re.sub(r"\s+#\d+$", "", base).strip() or humanize_identifier(col_name).title()
     for q_off in range(len(_NATURAL_QUALIFIERS)):
         qual = _NATURAL_QUALIFIERS[(idx + q_off + abs(seed)) % len(_NATURAL_QUALIFIERS)]
@@ -159,8 +185,8 @@ _WORLD_SYSTEM_PROMPT = (
     "world_lexicon ({record_titles: [6-10 varied realistic domain-native record titles], row_modifiers: [], qualifier_pairs: [], missing_capabilities: [1-2 AFFIRMATIVE concrete feature requests NOT supported by any API, e.g. 'automated PDF invoice export', 'SMS push reminders' — NEVER starting with 'no ', 'no built-in ', 'not ', 'cannot ', 'without ', or 'missing ']}), persona_card.\n"
     "AppIR: {name, description, domain_tags, requires_login (bool), tables (1-2 tables/app), state_machines, endpoints}. "
     "Omit per-app dialect fields; NEVER emit an 'optional' key.\n"
-    "TableIR: {name, primary_key, columns (5-7 columns; MUST include owner_column if non-null, and every prose_embedded_field), "
-    "owner_column ('owner_email' or null), prose_columns, prose_embedded_fields, prose_target_column, seed_rows (4-5 distinct, complete, natural rows)}.\n"
+    "TableIR: {name, primary_key, columns (4-6 concise columns; MUST include owner_column if non-null, and every prose_embedded_field), "
+    "owner_column ('owner_email' or null), prose_columns, prose_embedded_fields, prose_target_column, seed_rows (2-3 distinct, concise, natural rows)}.\n"
     "ColumnIR: {name, col_type ('str'|'int'|'float'|'bool'|'datetime'|'enum'), nullable (bool), "
     "enum_values ([] unless enum), foreign_key (null or 'table.col'|'app.table.col'), default}.\n"
     "StateMachineIR: {name, table, status_column, states, initial_states, terminal_states, "
@@ -172,7 +198,7 @@ _WORLD_SYSTEM_PROMPT = (
     "blob_spec (null or {table, action:'list_path'|'read'|'write'|'delete', path_column, content_column})}.\n"
     "Strict invariants:\n"
     "1. Copy world_persona.owner_profile, world_persona.world_now, and world_persona.persona_card verbatim.\n"
-    "2. Every table has >= 3 seed_rows; every StateMachine table has >= 2 rows in initial_states and EVERY terminal state with no outgoing edges listed in terminal_states.\n"
+    "2. Every table has >= 2 seed_rows; every StateMachine table has >= 2 rows in initial_states and EVERY terminal state with no outgoing edges listed in terminal_states.\n"
     "3. Emit ONE generic 'state_transition' endpoint (action_name=null, state_machine='<sm>') per StateMachineIR.\n"
     "4. NEVER expose status_column in update.writable_fields or create required/optional/writable_fields.\n"
     "5. Keep all historical dates (created_at, updated_at, sent_at) <= world_now, created_at <= updated_at <= scheduled_at. "
@@ -190,25 +216,28 @@ _WORLD_SYSTEM_PROMPT = (
 
 
 def build_world_system_prompt(target_num_apps: int) -> str:
-    """Return the WorldGen system prompt tuned for ``target_num_apps`` (compact 2-3 seed rows when >=4 apps)."""
-    if target_num_apps >= 4:
-        seed_desc = "2-3 distinct, complete, natural rows (expanded deterministically to 10-18 rows)"
-        min_seed_rule = "Every table has >= 2 seed_rows"
-    else:
-        seed_desc = "4-5 distinct, complete, natural rows"
-        min_seed_rule = "Every table has >= 3 seed_rows"
-    return (
-        _WORLD_SYSTEM_PROMPT
-        .replace("{target_num_apps}", str(target_num_apps))
-        .replace("seed_rows (4-5 distinct, complete, natural rows)", f"seed_rows ({seed_desc})")
-        .replace("Every table has >= 3 seed_rows", min_seed_rule)
-    )
-def get_domains(split: str = "train", path: Path | str = DEFAULT_DOMAINS_PATH) -> list[dict[str, Any]]:
-    """Load non-AppWorld domain seeds for ``train`` or ``heldout`` splits."""
+    """Return the compact WorldGen system prompt tuned for ``target_num_apps`` (fast 2-3 seed rows)."""
+    return _WORLD_SYSTEM_PROMPT.replace("{target_num_apps}", str(target_num_apps))
+
+
+def get_domains(
+    split: str = "train",
+    path: Path | str = DEFAULT_DOMAINS_PATH,
+    *,
+    everyday_only: bool = True,
+) -> list[dict[str, Any]]:
+    """Load non-AppWorld domain seeds, defaulting to clean everyday consumer & normal workplace domains."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if split == "heldout":
-        return list(data.get("heldout_eval") or data.get("heldout") or [])
-    return list(data.get("train") or [])
+    raw = list(data.get("heldout_eval") or data.get("heldout") or []) if split == "heldout" else list(data.get("train") or [])
+    if not everyday_only or split == "heldout":
+        return raw
+    filtered = [
+        d
+        for d in raw
+        if str(d.get("category") or "") == "consumer_everyday"
+        or str(d.get("domain_id") or "") in _EVERYDAY_EXTRA_DOMAINS
+    ]
+    return filtered or raw
 
 
 def _clean_fill_markers(world: WorldIR) -> WorldIR:
@@ -559,7 +588,11 @@ def expand_world_rows(
                             row[fk_col] = matching_parents[0][tc]
 
         base_rows = list(tbl.seed_rows)
-        lexicon_titles = list(copied.world_lexicon.record_titles or ())
+        col_seed_pools: dict[str, list[str]] = {
+            c.name: [str(r.get(c.name)).strip() for r in base_rows if r.get(c.name) not in (None, "")]
+            for c in tbl.columns
+            if c.col_type == "str"
+        }
         while len(tbl.seed_rows) < target_count:
             idx = len(tbl.seed_rows)
             template = dict(base_rows[idx % len(base_rows)])
@@ -667,20 +700,25 @@ def expand_world_rows(
                     elif set(humanize_identifier(col.name).split()) & _PROSE_COL_HINT:
                         template[col.name] = f"Note for {template[tbl.primary_key]} in {humanize_identifier(tbl.name)}."
                     elif col.name in ucols or not set(humanize_identifier(col.name).split()) & _METRIC_COL_HINT:
-                        base_s = str(template.get(col.name) or humanize_identifier(tbl.name)).strip()
-                        template[col.name] = (
-                            _distinct_natural_label(
-                                base_s,
-                                col.name,
-                                idx,
-                                seed,
-                                locale,
-                                existing_vals[col.name],
-                                record_titles=lexicon_titles,
+                        col_words = set(humanize_identifier(col.name).split())
+                        seed_pool = col_seed_pools.get(col.name, [])
+                        # Non-unique attribute/categorical columns reuse strictly their own column seed values.
+                        if col.name not in ucols and seed_pool and not (col_words & _TITLE_COL_HINT):
+                            template[col.name] = seed_pool[idx % len(seed_pool)]
+                        else:
+                            base_s = str(template.get(col.name) or (seed_pool[idx % len(seed_pool)] if seed_pool else humanize_identifier(tbl.name))).strip()
+                            template[col.name] = (
+                                _distinct_natural_label(
+                                    base_s,
+                                    col.name,
+                                    idx,
+                                    seed,
+                                    locale,
+                                    existing_vals[col.name],
+                                )
+                                if base_s.lower() in existing_vals[col.name]
+                                else base_s
                             )
-                            if base_s.lower() in existing_vals[col.name]
-                            else base_s
-                        )
                     existing_vals[col.name].add(str(template.get(col.name) or "").lower())
 
             for left_f, right_f in lte_pairs.get((app_name, tbl_name), ()):
@@ -791,6 +829,32 @@ class AppPool:
         return out
 
 
+def save_cached_world(cache_dir: Path | str, world_ir: WorldIR, borrowed: tuple[str, ...] = ()) -> Path:
+    """Atomically save a compiled ``WorldIR`` to ``<cache_dir>/<world_id>.json`` for instant reuse."""
+    cdir = Path(cache_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    target = cdir / f"{world_ir.world_id}.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps({"world_ir": world_ir.model_dump(), "borrowed": list(borrowed)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    tmp.replace(target)
+    return target
+
+
+def load_cached_world(cache_dir: Path | str, world_id: str) -> tuple[WorldIR, tuple[str, ...]] | None:
+    """Load a previously compiled ``WorldIR`` from ``<cache_dir>/<world_id>.json`` if present."""
+    target = Path(cache_dir) / f"{world_id}.json"
+    if not target.is_file():
+        return None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return WorldIR.model_validate(raw["world_ir"]), tuple(str(x) for x in raw.get("borrowed", ()))
+    except Exception:
+        return None
+
+
 def generate_world(
     client: ChatClient,
     *,
@@ -803,10 +867,16 @@ def generate_world(
     target_num_apps: int | None = None,
     distractor_count: int | None = None,
     max_attempts: int = 3,
+    cache_dir: Path | str | None = None,
 ) -> tuple[WorldIR, tuple[str, ...]]:
-    """Generate, Faker-expand, validate, and distractor-equip a ``WorldIR`` with variable 1-5 native apps."""
+    """Generate, Faker-expand, validate, and distractor-equip a ``WorldIR`` with optional disk caching."""
     rng = random.Random(abs(seed) * 29 + 5)
     dom = domain_entry or {"domain_id": "operations_dispatch", "domain_hint": "operations dispatch and tracking"}
+    world_id = f"{dom['domain_id']}_w{seed}"
+    if cache_dir is not None:
+        cached = load_cached_world(cache_dir, world_id)
+        if cached is not None:
+            return cached
     prof = persona or sample_persona(seed, str(dom.get("domain_hint", "")))
     feat = dict(features or {})
     n_native = max(1, min(5, int(target_num_apps if target_num_apps is not None else sample_native_app_count(seed))))
@@ -814,7 +884,7 @@ def generate_world(
     sys_prompt = build_world_system_prompt(n_native)
 
     base_user_payload = {
-        "world_id": f"{dom['domain_id']}_w{seed}",
+        "world_id": world_id,
         "domain_hint": dom.get("domain_hint", dom["domain_id"]),
         "target_num_apps": n_native,
         "world_features": feat,
@@ -1012,6 +1082,8 @@ def generate_world(
                         world_ir = augmented
                         borrowed = tuple(d.name for d in distractors)
             app_pool.register_world(world_ir, primary_count=native_count)
+        if cache_dir is not None:
+            save_cached_world(cache_dir, world_ir, borrowed)
         return world_ir, borrowed
 
     raise RuntimeError(f"generate_world failed after {max_attempts} attempts: {last_issues}")
