@@ -512,6 +512,7 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
     assert "--enable-prefix-caching" in cmd
     assert "--gpu-memory-utilization" in cmd and cmd[cmd.index("--gpu-memory-utilization") + 1] == "0.90"
     assert "--enable-lora" in cmd
+    assert "--max-loras" in cmd and cmd[cmd.index("--max-loras") + 1] == "8"
     assert "--max-lora-rank" in cmd and cmd[cmd.index("--max-lora-rank") + 1] == "64"
     lora_idx = cmd.index("--lora-modules")
     assert cmd[lora_idx + 1 : lora_idx + 3] == [
@@ -529,6 +530,7 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
         policy_model="ckpt48",
         max_workers=30,
     )
+    assert "--manifest dev_ul_45" in eval_cmd
     assert "--policy-provider local_vllm" in eval_cmd
     assert "--policy-base-url https://demo.modal.run/v1" in eval_cmd
     assert "--policy-model ckpt48" in eval_cmd
@@ -540,7 +542,14 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
         policy_model="base",
         keep_think_history=False,
     )
+    assert eval_cmd_no_think
     assert "--policy-keep-think-history" not in eval_cmd_no_think
+
+    # Verify strict 1-container concurrency guard on serve_vllm_eval.
+    src = (_REPO_ROOT / "projects" / "appworld_ul" / "scripts" / "modal_train_and_eval.py").read_text(encoding="utf-8")
+    assert "max_containers=1" in src
+    assert "@modal.concurrent(max_inputs=100)" in src
+    assert "scaledown_window=120" in src
 
 
 def test_policy_keep_think_history_runner_and_eval_propagation(tmp_path: Path) -> None:

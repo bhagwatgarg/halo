@@ -360,6 +360,7 @@ def build_vllm_serve_command(
     enable_prefix_caching: bool = True,
     config_format: str = "mistral",
     lora_modules: Sequence[tuple[str, str]] = (),
+    max_loras: int = 8,
     max_lora_rank: int = DEFAULT_VLLM_MAX_LORA_RANK,
     served_model_name: str | None = None,
 ) -> list[str]:
@@ -384,7 +385,16 @@ def build_vllm_serve_command(
     if served_model_name:
         cmd.extend(["--served-model-name", str(served_model_name)])
     if lora_modules:
-        cmd.extend(["--enable-lora", "--max-lora-rank", str(int(max_lora_rank)), "--lora-modules"])
+        cmd.extend(
+            [
+                "--enable-lora",
+                "--max-loras",
+                str(int(max_loras)),
+                "--max-lora-rank",
+                str(int(max_lora_rank)),
+                "--lora-modules",
+            ]
+        )
         for name, path in lora_modules:
             cmd.append(f"{name}={path}")
     return cmd
@@ -394,7 +404,7 @@ def format_eval_cli_command(
     *,
     base_url: str,
     policy_model: str,
-    manifest: str = "dev_ul_57",
+    manifest: str = "dev_ul_45",
     max_workers: int = 30,
     user_sim_provider: str = "nebius",
     output_dir: str = "/tmp/appworld_ul_eval_modal",
@@ -463,7 +473,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     )
 
     cpu_data_image = train_image.add_local_dir(
-        "projects/appworld_ul",
+        str(Path(__file__).resolve().parents[1]),
         remote_path="/workspace/projects/appworld_ul",
         ignore=[".venv", ".cache", ".appworld_data", "__pycache__", "*.pyc"],
     )
@@ -588,15 +598,24 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         if general_replay_dataset.strip() and float(replay_ratio) > 0.0:
             from datasets import load_dataset  # noqa: PLC0415
 
+            total_input_rows = sum(
+                sum(1 for ln in Path(p).read_text(encoding="utf-8").splitlines() if ln.strip())
+                for p in inputs
+                if Path(p).is_file()
+            )
+            ratio = min(0.95, max(0.0, float(replay_ratio)))
+            needed_replay = int(math.ceil((ratio / max(1e-6, 1.0 - ratio)) * max(1, total_input_rows)))
+            pool_target = max(int(general_replay_pool_size), needed_replay * 3)
+
             replay_pool_path = out_path.parent / "general_replay_pool.jsonl"
             ds_iter = load_dataset(
                 general_replay_dataset.strip(),
                 split=general_replay_split.strip(),
                 streaming=True,
-            )
+            ).shuffle(seed=int(seed), buffer_size=max(1000, pool_target * 2))
             pool_lines: list[str] = []
             for idx, row in enumerate(ds_iter):
-                if idx >= int(general_replay_pool_size):
+                if idx >= pool_target:
                     break
                 msgs = row.get("messages") or row.get("conversations")
                 if isinstance(msgs, list) and msgs:
@@ -812,14 +831,16 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     @app.function(
         image=vllm_image,
         gpu="B200",
+        max_containers=1,
         volumes={VOLUME_MOUNT: volume},
         secrets=[
             modal.Secret.from_name("huggingface-secret"),
             *([modal.Secret.from_dict(_vllm_runtime_env)] if _vllm_runtime_env else []),
         ],
         timeout=4 * 3600,
-        scaledown_window=900,
+        scaledown_window=120,
     )
+    @modal.concurrent(max_inputs=100)
     @modal.web_server(8000, startup_timeout=900)
     def serve_vllm_eval() -> None:
         """Serve pure BF16 Ministral-3-14B at 64k context with optional multi-LoRA checkpoint switching."""
