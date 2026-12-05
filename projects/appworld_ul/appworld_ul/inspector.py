@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import uuid
@@ -161,6 +162,7 @@ class InspectedAppWorldTask:
     unsupported_capabilities: tuple[dict[str, str], ...]
     live_db_facts: dict[str, Any] = field(default_factory=dict)
     numeric_metrics: tuple[LiveMetricFact, ...] = ()
+    difficulty: int = 0
 
 
 def strip_quoted_literals(instruction: str) -> str:
@@ -494,6 +496,18 @@ def _extract_live_db_facts(
             "directory_paths": dir_paths[:12],
             "file_count": len(files),
         }
+        if len(files) >= 2:
+            metrics.append(
+                LiveMetricFact(
+                    app="file_system",
+                    metric_name="file_count",
+                    label="file system files count",
+                    value=float(len(files)),
+                    is_integer=True,
+                    api_hint="apis.file_system.show_directory",
+                    entity_keywords=("file", "files", "folder", "directory", "~/"),
+                )
+            )
 
     # 9. Gmail: emails (scoped to sender/receiver via UserEmailThread)
     gm_user = _find_app_user(mc, "gmail", prof)
@@ -608,6 +622,13 @@ def inspect_appworld_task(
 
         live_db_facts, numeric_metrics = _extract_live_db_facts(world, prof, frozen_dt, mentioned_apps)
         active_apps = tuple(dict.fromkeys([*mutated_apps, primary_app, *mentioned_apps]))
+        difficulty = 0
+        meta_path = root / "data" / "tasks" / base_task_id / "ground_truth" / "metadata.json"
+        if meta_path.is_file():
+            try:
+                difficulty = int(json.loads(meta_path.read_text(encoding="utf-8")).get("difficulty", 0) or 0)
+            except Exception:
+                difficulty = 0
         result = InspectedAppWorldTask(
             base_task_id=base_task_id,
             split=split,
@@ -624,6 +645,7 @@ def inspect_appworld_task(
             unsupported_capabilities=tuple(unsupported),
             live_db_facts=live_db_facts,
             numeric_metrics=numeric_metrics,
+            difficulty=difficulty,
         )
         _INSPECT_CACHE[cache_key] = result
         return result

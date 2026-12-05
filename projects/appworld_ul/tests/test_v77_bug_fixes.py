@@ -800,7 +800,8 @@ def test_overlay_quality_fixes_metric_scoping_container_uniqueness_and_prompt_gu
         numeric_metrics=(*unrelated_metrics, sn_metric),
     )
     picked_fs = _pick_metric_for_task(inspected_fs, seed=7)
-    assert picked_fs is not None and picked_fs.app == "simple_note"
+    # v7.11 strictly forbids borrowing cross-app metrics outside mutated_apps
+    assert picked_fs is None
 
     # Dual-app Phone + Venmo prioritizes Venmo currency metric regardless of seed
     venmo_bal = LiveMetricFact(

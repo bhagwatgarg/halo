@@ -32,6 +32,7 @@ from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
 from projects.appworld_ul.user_sim.simulator import KnowledgeBoundedUserSimulator
 
 HELD_OUT_SPLITS = frozenset({"dev", "test_normal", "test_challenge"})
+MIXED_EVAL_SPLITS = frozenset({"dev_train", "test_combined"})
 DEFAULT_APPWORLD_DATA_ROOT = Path(__file__).resolve().parents[1] / ".appworld_data"
 
 # Supervisor JSONL records task completion itself, whereas app *.jsonl and model_hashes.json record app state.
@@ -143,25 +144,34 @@ def _load_split_ids(split: str, root: Path) -> list[str]:
 
 
 def ensure_held_out_only(split: str, base_task_id: str | None = None, data_root: Path | str | None = None) -> Path:
-    """Reject any attempt to use AppWorld's ``train`` split or train task IDs."""
-    if split not in HELD_OUT_SPLITS:
+    """Validate AppWorld split isolation (rejects raw ``train`` split and train leakage into held-out splits)."""
+    if split not in HELD_OUT_SPLITS and split not in MIXED_EVAL_SPLITS:
         raise ValueError(
             f"AppWorld-UL is strictly held-out evaluation only; split {split!r} is forbidden "
-            f"(allowed: {sorted(HELD_OUT_SPLITS)})."
+            f"(allowed: {sorted(HELD_OUT_SPLITS | MIXED_EVAL_SPLITS)})."
         )
     root = resolve_appworld_data_root(data_root)
     if base_task_id is not None:
-        train_ids = set(_load_split_ids("train", root))
-        if base_task_id in train_ids:
-            raise ValueError(
-                f"Task {base_task_id!r} belongs to AppWorld's train split and is strictly forbidden here."
-            )
+        if split == "dev_train":
+            forbidden_ids = set(_load_split_ids("test_normal", root)) | set(_load_split_ids("test_challenge", root))
+            if base_task_id in forbidden_ids:
+                raise ValueError(f"Task {base_task_id!r} belongs to test splits and is forbidden in dev_train.")
+        else:
+            train_ids = set(_load_split_ids("train", root))
+            if base_task_id in train_ids:
+                raise ValueError(
+                    f"Task {base_task_id!r} belongs to AppWorld's train split and is strictly forbidden here."
+                )
     return root
 
 
 def load_held_out_task_ids(split: str = "dev", data_root: Path | str | None = None) -> list[str]:
-    """Load AppWorld task IDs from a strictly held-out split (``dev``, ``test_normal``, ``test_challenge``)."""
+    """Load AppWorld task IDs from a held-out or mixed eval split."""
     root = ensure_held_out_only(split, None, data_root)
+    if split == "dev_train":
+        return [*_load_split_ids("dev", root), *_load_split_ids("train", root)]
+    if split == "test_combined":
+        return [*_load_split_ids("test_normal", root), *_load_split_ids("test_challenge", root)]
     return _load_split_ids(split, root)
 
 

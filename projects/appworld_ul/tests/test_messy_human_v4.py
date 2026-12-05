@@ -265,9 +265,9 @@ def test_100_slot_offline_quota_simulation_and_diversity_audit() -> None:
         "C4_denied_confirmation",
         "F5_true_abort",
         "F1_bad_target_api_error",
-        "CASCADE_user_mistake",
     ):
         assert ops.get(op, 0) >= 1, f"Operator {op} missing from 100-slot simulation: {ops}"
+    assert ops.get("CASCADE_user_mistake", 0) == 0
     assert set(audit["writing_noise_counts"].keys()) >= {"clean", "lowercase_casual", "typos_abbrev"}
     assert audit["writing_noise_counts"].get("clean", 0) <= 42, f"Too many clean prompts: {audit['writing_noise_counts']}"
     assert "natural_label" in audit["entity_ref_mode_counts"]

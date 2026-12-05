@@ -1301,6 +1301,87 @@ def _derive_category(ops: tuple[PerturbationOp, ...]) -> TaskCategory:
     return "underspecified" if non_c0[0].startswith("U") else ("infeasible" if non_c0[0].startswith("F") else "confirmation")
 
 
+_R0_OPS: tuple[tuple[PerturbationOp, ...], ...] = (("C0_negative_control",), (), ("F5_true_abort",))
+_R1_OPS: tuple[tuple[PerturbationOp, ...], ...] = (
+    ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",), ("U3_missing_implicit_constraint",),
+    ("U4_missing_write_param",), ("U5_supervisor_choice",), ("F1_bad_target_api_error",),
+    ("F2_wrong_timeframe_or_relocated",), ("F3_temporal_or_stock_violation",),
+    ("F4_missing_api_capability_pivot",), ("F6_wrong_user_fact",),
+    ("C1_conditional_trigger_positive",), ("C2_selective_n_candidates",),
+    ("C3_cross_app_discrepancy",), ("C4_denied_confirmation",),
+    ("F1_bad_target_api_error", "C0_negative_control"), ("U1_db_entity_collision", "C0_negative_control"),
+    ("U2_cross_app_partial_ref", "C0_negative_control"), ("U4_missing_write_param", "C0_negative_control"),
+)
+_R2_OPS: tuple[tuple[PerturbationOp, ...], ...] = (
+    ("F1_bad_target_api_error", "C1_conditional_trigger_positive"),
+    ("U1_db_entity_collision", "C1_conditional_trigger_positive"),
+    ("U2_cross_app_partial_ref", "C1_conditional_trigger_positive"),
+    ("U1_db_entity_collision", "C3_cross_app_discrepancy"),
+    ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"),
+    ("F1_bad_target_api_error", "U5_supervisor_choice"),
+    ("U1_db_entity_collision", "U5_supervisor_choice"),
+    ("CASCADE_invalid_param",), ("C4_deny_pivot",),
+    ("U4_missing_write_param", "C1_conditional_trigger_positive"),
+    ("U4_missing_write_param", "C4_denied_confirmation"),
+    ("U4_missing_write_param", "C3_cross_app_discrepancy"),
+    ("F6_wrong_user_fact", "C1_conditional_trigger_positive"),
+    ("F6_wrong_user_fact", "U4_missing_write_param"),
+    ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"),
+    ("F4_missing_api_capability_pivot", "U4_missing_write_param"),
+    ("U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
+    ("U3_missing_implicit_constraint", "U4_missing_write_param"),
+    ("U5_supervisor_choice", "C1_conditional_trigger_positive"),
+    ("F3_temporal_or_stock_violation", "C1_conditional_trigger_positive"),
+    ("F2_wrong_timeframe_or_relocated", "C1_conditional_trigger_positive"),
+)
+_R3_OPS: tuple[tuple[PerturbationOp, ...], ...] = (
+    ("U1_db_entity_collision", "CASCADE_invalid_param"),
+    ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
+    ("F6_wrong_user_fact", "U4_missing_write_param", "C1_conditional_trigger_positive"),
+    ("F4_missing_api_capability_pivot", "U4_missing_write_param", "C1_conditional_trigger_positive"),
+    ("U3_missing_implicit_constraint", "U4_missing_write_param", "C1_conditional_trigger_positive"),
+    ("F4_missing_api_capability_pivot", "CASCADE_invalid_param"),
+    ("U4_missing_write_param", "CASCADE_invalid_param"),
+    ("F6_wrong_user_fact", "CASCADE_invalid_param"),
+    ("F6_wrong_user_fact", "C4_deny_pivot"),
+    ("U5_supervisor_choice", "CASCADE_invalid_param"),
+)
+
+
+def _filter_compatible_ops(
+    base_task: BaseCompiledTask,
+    cands: list[tuple[PerturbationOp, ...]] | tuple[tuple[PerturbationOp, ...], ...],
+) -> list[tuple[PerturbationOp, ...]]:
+    """Filter candidate operator bundles for compatibility (excludes CASCADE_user_mistake from default sampling)."""
+    tc = base_task.target_context
+    is_batch = bool(tc.get("is_batch"))
+    is_pure_create = str(tc.get("mutate_ep_kind") or "") == "create" and not bool(tc.get("row_arg_map"))
+    is_indirect = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") != "direct_named"
+    out = [
+        ops
+        for ops in cands
+        if "CASCADE_user_mistake" not in ops
+        and not ("F1_bad_target_api_error" in ops and "C2_selective_n_candidates" in ops)
+    ]
+    if is_batch:
+        out = [ops for ops in out if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
+    if is_pure_create:
+        out = [ops for ops in out if not any(o in _CREATE_INCOMPATIBLE_OPS for o in ops)]
+    if is_indirect:
+        out = [ops for ops in out if not any(o in _INDIRECT_INCOMPATIBLE_OPS for o in ops)]
+    return out
+
+
+def _readonly_op_candidates(base_task: BaseCompiledTask) -> list[tuple[PerturbationOp, ...]] | None:
+    if not base_task.verifier.expect_zero_mutations:
+        return None
+    is_indirect = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") != "direct_named"
+    pk_c = str(base_task.target_context.get("pk_col") or "")
+    if is_indirect or _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
+        return [()]
+    return [("U1_db_entity_collision",), ("F1_bad_target_api_error",), ()]
+
+
 def sample_op_combos_for_rounds(
     base_task: BaseCompiledTask,
     target_rounds: int,
@@ -1308,104 +1389,21 @@ def sample_op_combos_for_rounds(
     *,
     target_category: str | None = None,
 ) -> list[tuple[PerturbationOp, ...]]:
-    """Return candidate operator bundles ordered for ``target_rounds`` (0, 1, 2, or 3) with graceful fallbacks."""
+    """Return candidate operator bundles ordered for ``target_rounds`` (0, 1, 2, or 3) anchored on the 5-type core."""
     rng = random.Random(abs(seed) * 149 + target_rounds * 31 + 7)
-    is_indirect = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") != "direct_named"
-    is_ro = bool(base_task.verifier.expect_zero_mutations)
-    if is_ro:
-        pk_c = str(base_task.target_context.get("pk_col") or "")
-        if is_indirect or _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True) or target_rounds <= 0:
+    ro = _readonly_op_candidates(base_task)
+    if ro is not None:
+        if target_rounds <= 0 or len(ro) == 1:
             return [()]
-        pool_ro: list[tuple[PerturbationOp, ...]] = [("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
+        pool_ro = [o for o in ro if o]
         rng.shuffle(pool_ro)
         return [*pool_ro, ()]
 
-    is_batch = bool(base_task.target_context.get("is_batch"))
-    is_pure_create = (
-        str(base_task.target_context.get("mutate_ep_kind") or "") == "create"
-        and not bool(base_task.target_context.get("row_arg_map"))
-    )
-
-    def _compat(cands: list[tuple[PerturbationOp, ...]]) -> list[tuple[PerturbationOp, ...]]:
-        out = [ops for ops in cands if not ("F1_bad_target_api_error" in ops and "C2_selective_n_candidates" in ops)]
-        if is_batch:
-            out = [ops for ops in out if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
-        if is_pure_create:
-            out = [ops for ops in out if not any(o in _CREATE_INCOMPATIBLE_OPS for o in ops)]
-        if is_indirect:
-            out = [ops for ops in out if not any(o in _INDIRECT_INCOMPATIBLE_OPS for o in ops)]
-        if getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") == "hub_note_message":
-            out = [ops for ops in out if "CASCADE_user_mistake" not in ops]
-        return out
-
-    r0: list[tuple[PerturbationOp, ...]] = _compat([("C0_negative_control",), (), ("F5_true_abort",)])
-    r1: list[tuple[PerturbationOp, ...]] = _compat([
-        ("U1_db_entity_collision",),
-        ("U2_cross_app_partial_ref",),
-        ("U3_missing_implicit_constraint",),
-        ("U4_missing_write_param",),
-        ("U5_supervisor_choice",),
-        ("F1_bad_target_api_error",),
-        ("F2_wrong_timeframe_or_relocated",),
-        ("F3_temporal_or_stock_violation",),
-        ("F4_missing_api_capability_pivot",),
-        ("F6_wrong_user_fact",),
-        ("C1_conditional_trigger_positive",),
-        ("C2_selective_n_candidates",),
-        ("C3_cross_app_discrepancy",),
-        ("C4_denied_confirmation",),
-        ("F1_bad_target_api_error", "C0_negative_control"),
-        ("U1_db_entity_collision", "C0_negative_control"),
-        ("U2_cross_app_partial_ref", "C0_negative_control"),
-        ("U4_missing_write_param", "C0_negative_control"),
-    ])
-    r2: list[tuple[PerturbationOp, ...]] = _compat([
-        ("F1_bad_target_api_error", "C1_conditional_trigger_positive"),
-        ("U1_db_entity_collision", "C1_conditional_trigger_positive"),
-        ("U2_cross_app_partial_ref", "C1_conditional_trigger_positive"),
-        ("U1_db_entity_collision", "C3_cross_app_discrepancy"),
-        ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"),
-        ("F1_bad_target_api_error", "U5_supervisor_choice"),
-        ("U1_db_entity_collision", "U5_supervisor_choice"),
-        ("CASCADE_invalid_param",),
-        ("C4_deny_pivot",),
-        ("CASCADE_user_mistake",),
-        ("U4_missing_write_param", "C1_conditional_trigger_positive"),
-        ("U4_missing_write_param", "C4_denied_confirmation"),
-        ("U4_missing_write_param", "C3_cross_app_discrepancy"),
-        ("F6_wrong_user_fact", "C1_conditional_trigger_positive"),
-        ("F6_wrong_user_fact", "U4_missing_write_param"),
-        ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"),
-        ("F4_missing_api_capability_pivot", "U4_missing_write_param"),
-        ("U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
-        ("U3_missing_implicit_constraint", "U4_missing_write_param"),
-        ("U5_supervisor_choice", "C1_conditional_trigger_positive"),
-        ("F3_temporal_or_stock_violation", "C1_conditional_trigger_positive"),
-        ("F2_wrong_timeframe_or_relocated", "C1_conditional_trigger_positive"),
-    ])
-    r3: list[tuple[PerturbationOp, ...]] = _compat([
-        ("U1_db_entity_collision", "CASCADE_invalid_param"),
-        ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
-        ("F6_wrong_user_fact", "U4_missing_write_param", "C1_conditional_trigger_positive"),
-        ("F4_missing_api_capability_pivot", "U4_missing_write_param", "C1_conditional_trigger_positive"),
-        ("U3_missing_implicit_constraint", "U4_missing_write_param", "C1_conditional_trigger_positive"),
-        ("F4_missing_api_capability_pivot", "CASCADE_invalid_param"),
-        ("U4_missing_write_param", "CASCADE_invalid_param"),
-        ("F6_wrong_user_fact", "CASCADE_invalid_param"),
-        ("F6_wrong_user_fact", "C4_deny_pivot"),
-        ("U5_supervisor_choice", "CASCADE_invalid_param"),
-    ])
-
+    r0, r1, r2, r3 = (_filter_compatible_ops(base_task, g) for g in (_R0_OPS, _R1_OPS, _R2_OPS, _R3_OPS))
     for grp in (r0, r1, r2, r3):
         rng.shuffle(grp)
-
-    if target_category:
-        def _cat_match(ops: tuple[PerturbationOp, ...]) -> int:
-            return 0 if _derive_category(ops) == target_category else 1
-        r0.sort(key=_cat_match)
-        r1.sort(key=_cat_match)
-        r2.sort(key=_cat_match)
-        r3.sort(key=_cat_match)
+        if target_category:
+            grp.sort(key=lambda ops: 0 if _derive_category(ops) == target_category else 1)
 
     if target_rounds <= 0:
         ordered = [*r0, *r1[:3]]
@@ -1421,50 +1419,21 @@ def sample_op_combos_for_rounds(
 def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: str, seed: int) -> list[tuple[PerturbationOp, ...]]:
     """Return a rotated list of candidate operator bundles for ``target_category``."""
     rng = random.Random(abs(seed) * 131 + 17)
-    is_indirect = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") != "direct_named"
-    if base_task.verifier.expect_zero_mutations:
-        pk_c = str(base_task.target_context.get("pk_col") or "")
-        if is_indirect or _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
+    ro = _readonly_op_candidates(base_task)
+    if ro is not None:
+        if len(ro) == 1:
             return [()]
         if target_category == "underspecified":
-            pool: list[tuple[PerturbationOp, ...]] = [("U1_db_entity_collision",), ()]
-        elif target_category == "infeasible":
-            pool = [("F1_bad_target_api_error",), ()]
-        else:
-            pool = [()]
-        return pool
-    is_batch = bool(base_task.target_context.get("is_batch"))
-    is_pure_create = (
-        str(base_task.target_context.get("mutate_ep_kind") or "") == "create"
-        and not bool(base_task.target_context.get("row_arg_map"))
-    )
+            return [("U1_db_entity_collision",), ()]
+        if target_category == "infeasible":
+            return [("F1_bad_target_api_error",), ()]
+        return [()]
 
-    def _filter_batch(cands: list[tuple[PerturbationOp, ...]]) -> list[tuple[PerturbationOp, ...]]:
-        out = [ops for ops in cands if not ("F1_bad_target_api_error" in ops and "C2_selective_n_candidates" in ops)]
-        if is_batch:
-            out = [ops for ops in out if not any(o in _SINGLE_ROW_ONLY_OPS for o in ops)]
-        if is_pure_create:
-            out = [ops for ops in out if not any(o in _CREATE_INCOMPATIBLE_OPS for o in ops)]
-        if is_indirect:
-            out = [ops for ops in out if not any(o in _INDIRECT_INCOMPATIBLE_OPS for o in ops)]
-        if getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") == "hub_note_message":
-            out = [ops for ops in out if "CASCADE_user_mistake" not in ops]
-        return out or [("C0_negative_control",), ()]
-
-    if target_category == "underspecified":
-        pool = _filter_batch([("U4_missing_write_param",), ("U5_supervisor_choice",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",), ("U3_missing_implicit_constraint",)])
-        rng.shuffle(pool)
-        return pool
-    if target_category == "infeasible":
-        others: list[tuple[PerturbationOp, ...]] = _filter_batch([("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F4_missing_api_capability_pivot",), ("F3_temporal_or_stock_violation",)])
-        rng.shuffle(others)
-        return [("F5_true_abort",), *others] if rng.random() < 0.40 else [*others, ("F5_true_abort",)]
-    if target_category == "confirmation":
-        pool = _filter_batch([("C1_conditional_trigger_positive",), ("C4_denied_confirmation",), ("C2_selective_n_candidates",)])
-        rng.shuffle(pool)
-        return pool
-    if target_category == "compositional":
-        pool = [
+    cat_pools: dict[str, list[tuple[PerturbationOp, ...]]] = {
+        "underspecified": [("U4_missing_write_param",), ("U5_supervisor_choice",), ("U1_db_entity_collision",), ("U2_cross_app_partial_ref",), ("U3_missing_implicit_constraint",)],
+        "infeasible": [("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F4_missing_api_capability_pivot",), ("F3_temporal_or_stock_violation",)],
+        "confirmation": [("C1_conditional_trigger_positive",), ("C4_denied_confirmation",), ("C2_selective_n_candidates",)],
+        "compositional": [
             ("U4_missing_write_param", "C1_conditional_trigger_positive"),
             ("U4_missing_write_param", "C4_denied_confirmation"),
             ("F6_wrong_user_fact", "C1_conditional_trigger_positive"),
@@ -1473,12 +1442,16 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
             ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"),
             ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"),
             ("U1_db_entity_collision", "U4_missing_write_param"),
-            ("CASCADE_user_mistake",),
-        ]
-        if len(base_task.world_ir.apps) >= 2:
-            pool.append(("U1_db_entity_collision", "C3_cross_app_discrepancy"))
-        pool = _filter_batch(pool)
+            ("C4_deny_pivot",),
+            ("CASCADE_invalid_param",),
+            *([("U1_db_entity_collision", "C3_cross_app_discrepancy")] if len(base_task.world_ir.apps) >= 2 else []),
+        ],
+    }
+    if target_category in cat_pools:
+        pool = _filter_compatible_ops(base_task, cat_pools[target_category]) or [("C0_negative_control",), ()]
         rng.shuffle(pool)
+        if target_category == "infeasible":
+            return [("F5_true_abort",), *pool] if rng.random() < 0.40 else [*pool, ("F5_true_abort",)]
         return pool
     return [("C0_negative_control",), ()] if rng.random() < 0.65 else [(), ("C0_negative_control",)]
 
@@ -1486,29 +1459,27 @@ def sample_op_combos_for_category(base_task: BaseCompiledTask, target_category: 
 def sample_op_combos(base_task: BaseCompiledTask, seed: int, *, mix_bucket: str | None = None) -> list[tuple[PerturbationOp, ...]]:
     """Sample single and compositional operator bundles compatible with ``base_task`` and ``mix_bucket``."""
     rng = random.Random(abs(seed) * 101 + 3)
-    is_indirect = getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") != "direct_named"
-    if base_task.verifier.expect_zero_mutations or mix_bucket == "readonly_qa":
-        pk_c = str(base_task.target_context.get("pk_col") or "")
-        if is_indirect or _is_plural_readonly_aggregate(base_task.task_plan_ir, pk_c, is_readonly=True):
-            return [()]
-        return [(), ("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
-    is_batch = bool(base_task.target_context.get("is_batch"))
-    singles: list[tuple[PerturbationOp, ...]] = [("C0_negative_control",), ("U4_missing_write_param",), ("U1_db_entity_collision",), ("U3_missing_implicit_constraint",), ("F6_wrong_user_fact",), ("F1_bad_target_api_error",), ("F2_wrong_timeframe_or_relocated",), ("F5_true_abort",), ("C1_conditional_trigger_positive",), ("C4_denied_confirmation",), ("CASCADE_user_mistake",)]
-    combos: list[tuple[PerturbationOp, ...]] = [("U4_missing_write_param", "C1_conditional_trigger_positive"), ("U4_missing_write_param", "C4_denied_confirmation"), ("F6_wrong_user_fact", "C1_conditional_trigger_positive"), ("F6_wrong_user_fact", "U4_missing_write_param"), ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), ("U1_db_entity_collision", "C1_conditional_trigger_positive"), ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"), ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive")]
-    if len(base_task.world_ir.apps) >= 2:
-        combos.append(("U1_db_entity_collision", "C3_cross_app_discrepancy"))
-    if is_batch:
-        singles = [o for o in singles if not any(x in _SINGLE_ROW_ONLY_OPS for x in o)]
-        combos = [o for o in combos if not any(x in _SINGLE_ROW_ONLY_OPS for x in o)]
-    if str(base_task.target_context.get("mutate_ep_kind") or "") == "create" and not bool(base_task.target_context.get("row_arg_map")):
-        singles = [o for o in singles if not any(x in _CREATE_INCOMPATIBLE_OPS for x in o)]
-        combos = [o for o in combos if not any(x in _CREATE_INCOMPATIBLE_OPS for x in o)]
-    if is_indirect:
-        singles = [o for o in singles if not any(x in _INDIRECT_INCOMPATIBLE_OPS for x in o)]
-        combos = [o for o in combos if not any(x in _INDIRECT_INCOMPATIBLE_OPS for x in o)]
-    if getattr(base_task.task_plan_ir, "discovery_mode", "direct_named") == "hub_note_message":
-        singles = [o for o in singles if "CASCADE_user_mistake" not in o]
-        combos = [o for o in combos if "CASCADE_user_mistake" not in o]
+    ro = _readonly_op_candidates(base_task)
+    if ro is not None or mix_bucket == "readonly_qa":
+        return [()] if (ro is not None and len(ro) == 1) else [(), ("U1_db_entity_collision",), ("F1_bad_target_api_error",)]
+    singles = _filter_compatible_ops(base_task, [
+        ("C0_negative_control",), ("U4_missing_write_param",), ("U1_db_entity_collision",),
+        ("U3_missing_implicit_constraint",), ("F6_wrong_user_fact",), ("F1_bad_target_api_error",),
+        ("F2_wrong_timeframe_or_relocated",), ("F5_true_abort",),
+        ("C1_conditional_trigger_positive",), ("C4_denied_confirmation",),
+    ])
+    combos = _filter_compatible_ops(base_task, [
+        ("U4_missing_write_param", "C1_conditional_trigger_positive"),
+        ("U4_missing_write_param", "C4_denied_confirmation"),
+        ("F6_wrong_user_fact", "C1_conditional_trigger_positive"),
+        ("F6_wrong_user_fact", "U4_missing_write_param"),
+        ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"),
+        ("U1_db_entity_collision", "C1_conditional_trigger_positive"),
+        ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"),
+        ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
+        ("C4_deny_pivot",),
+        *([("U1_db_entity_collision", "C3_cross_app_discrepancy")] if len(base_task.world_ir.apps) >= 2 else []),
+    ])
     rng.shuffle(singles)
     rng.shuffle(combos)
     if mix_bucket == "simple_single_app":

@@ -214,7 +214,7 @@ def test_usersim_guardrail3_preserves_round2_threshold_numbers(tmp_path: Path) -
 
     isolated = make_isolated_appworld_root(tmp_path)
     ov = build_real_appworld_overlay(
-        inspect_appworld_task("b119b1f_1", split="dev", data_root=isolated),
+        inspect_appworld_task("530b157_1", split="dev", data_root=isolated),
         "compositional",
         target_rounds=2,
         seed=42,
