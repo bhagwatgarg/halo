@@ -332,7 +332,14 @@ def test_v7_thinking_tokens_cost_accounting_and_multiturn_stripping(monkeypatch:
     out1 = policy.generate([{"role": "user", "content": "Hello"}])
     assert out1.startswith("<think>\nLet me think step by step.\n</think>\nDone.")
     assert captured_payloads[0]["chat_template_kwargs"]["enable_thinking"] is True
-    assert policy.last_usage == {"prompt_tokens": 100, "completion_tokens": 50, "reasoning_tokens": 35, "total_tokens": 150}
+    assert policy.last_usage == {
+        "prompt_tokens": 100,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 100,
+        "completion_tokens": 50,
+        "reasoning_tokens": 35,
+        "total_tokens": 150,
+    }
 
     # Exact USD check: 100 * $1/1M + 50 * $2/1M = $0.000200 (reasoning_tokens NOT double-counted!)
     bsum = budget.summary()
@@ -491,9 +498,11 @@ def test_v71_turn_rewind_prompt_stripping_and_steering_reminders() -> None:
     rt = WorldRuntime(spec)
     try:
         seen_sys: list[str] = []
+        seen_tails: list[str] = []
 
         def _policy_fn(msgs: list[dict[str, str]], idx: int) -> str:
             seen_sys.append(msgs[0]["content"])
+            seen_tails.append(msgs[-1]["content"])
             if idx == 0:
                 return "Oops no code block at all."
             return "Finishing cleanly.\n```python\napis.supervisor.complete_task(status='success')\n```"
@@ -597,9 +606,11 @@ def test_v71_addendum_validate_agent_turn_rewinds_before_sqlite_mutation() -> No
         stats = {"checked": 0, "rewinds": 0}
         turn_fn = build_agent_turn_check_fn(spec, gate, stats)
         seen_sys: list[str] = []
+        seen_tails: list[str] = []
 
         def _policy_fn(msgs: list[dict[str, str]], idx: int) -> str:
             seen_sys.append(msgs[0]["content"])
+            seen_tails.append(msgs[-1]["content"])
             if idx == 0:
                 # Blind mutation on Turn 1 without inspecting live DB -> must be rewound BEFORE execution!
                 return (
@@ -635,7 +646,8 @@ def test_v71_addendum_validate_agent_turn_rewinds_before_sqlite_mutation() -> No
         asst_msgs = [m["content"] for m in tr.messages if m["role"] == "assistant"]
         assert len(asst_msgs) == 1
         assert "cancel_po" not in asst_msgs[0]
-        assert "Inspect live records" in seen_sys[1]
+        assert seen_sys[1] == seen_sys[0]
+        assert "Inspect live records" in seen_tails[1]
         assert "Inspect live records" not in tr.messages[0]["content"]
         # Zero hidden cheat-sheet data passed to validate_agent_turn
         assert "k_allowed" not in seen_payloads[0]["state"]
@@ -831,7 +843,7 @@ def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authorin
     assert _CalGate().validate_turn1("Cancel open POs.", CoarsePromptSpec(task_id="t", world_id="w", archetype="W2_paginated_scan_batch", owner_name="A", goal_action="Cancel open POs.")).passed is True
 
     # Fix 6: generate.py defaults --tasks-per-world to 6 and _FunnelStats tracks all funnel counters
-    assert parse_gen_args([]).tasks_per_world == 6
+    assert parse_gen_args([]).tasks_per_world == 8
     fnl = _FunnelStats()
     fnl.inc("worlds_attempted")
     fnl.inc("fallback_slots_used", 2)

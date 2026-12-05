@@ -182,12 +182,8 @@ _CREATE_INCOMPATIBLE_OPS = frozenset({
 _INDIRECT_INCOMPATIBLE_OPS = frozenset({
     "U1_db_entity_collision",
     "U2_cross_app_partial_ref",
-    "U3_missing_implicit_constraint",
     "F1_bad_target_api_error",
     "F2_wrong_timeframe_or_relocated",
-    "C2_selective_n_candidates",
-    "C4_deny_pivot",
-    "CASCADE_user_mistake",
 })
 _NEGATIVE_CAP_RE = re.compile(
     r"^(?:no\b|not\b|cannot\b|can't\b|without\b|lack\w*\b|missing\b|unsupported\b|unable\b)",
@@ -400,34 +396,55 @@ def _apply_u4(ctx: _Ctx) -> None:
     if ctx.is_readonly:
         raise PerturbationConflictError("U4 requires a mutating task with static_args.")
     static_args = dict(ctx.base.target_context.get("static_args") or {})
-    picked = next(((f, v) for f, v in ctx.required_write_literals if f in static_args), None)
-    if picked is None:
+    eligible = [(f, v) for f, v in ctx.required_write_literals if f in static_args and f != ctx.pk_col]
+    if not eligible:
         raise PerturbationConflictError("U4 requires at least one mutable static_args field in required_write_literals.")
-    fld, raw_s = picked
-    orig_val = static_args[fld]
-    ctx.omitted_write_fields.append(fld)
-    ctx.required_write_literals = [(f, v) for f, v in ctx.required_write_literals if f != fld]
+    non_c0_ops = [o for o in ctx.ops if o != "C0_negative_control"]
+    has_two_round_op = any(o.startswith("CASCADE_") or o == "C4_deny_pivot" for o in non_c0_ops)
+    if len(eligible) >= 2 and len(non_c0_ops) == 1:
+        n_withhold = 3 if (len(eligible) >= 3 and abs(ctx.seed) % 3 == 0) else 2
+    elif len(eligible) >= 2 and len(non_c0_ops) == 2 and not has_two_round_op:
+        n_withhold = 2
+    else:
+        n_withhold = 1
+    selected = eligible[:n_withhold]
     ctx.affected_tables.append(f"{ctx.p_app}.{ctx.p_tbl.name}")
-    ctx.affected_fields.append(fld)
-    disp_s = format_human_datetime(raw_s, date_style=ctx.world.persona_card.date_style) if is_iso_datetime_literal(raw_s) else raw_s
-    ctx.leak_tokens.append(raw_s)
-    if disp_s != raw_s:
-        ctx.leak_tokens.append(disp_s)
-    hf = humanize_omitted_field(fld)
-    ctx.intents.append({"kind": "missing_write_param", "field": hf})
-    ctx.expected_checks.append(f"missing required write input: prompt omits the target {hf} value; agent must ask the user what {hf} to set without guessing")
-    kid = f"{ctx.tid}__u4"
-    u4_q = (
-        f"What {hf} value should I set for {ctx.primary_pk}?"
-        if ctx.discovery_mode == "direct_named"
-        else f"What {hf} value should I set?"
-    )
-    ctx.k_allowed.append(KnowledgePairSpec(item_id=kid, kind="allowed", question=u4_q, answer=f"Set {hf} to {disp_s}.", required_evidence_tokens=(), match_keywords=("what", "value", "amount", "date", "which", "missing", fld.lower(), *hf.split()), match_patterns=(r"what\s+(?:value|amount|date|price|status|note|should)|which\s+(?:value|date|one)|missing",), depends_on_id=ctx.last_chain_id))
-    ctx.order_main.append(kid)
-    ctx.last_chain_id = kid
-    ctx.oracle_filters.append(f"_u4_ans = apis.supervisor.ask_user('What {hf} value should I set?')\nassert _u4_ans\n_u4_vals[{fld!r}] = {orig_val!r}")
+    bad_args = dict(static_args)
+    for idx, (fld, raw_s) in enumerate(selected):
+        orig_val = static_args[fld]
+        bad_args[fld] = _dummy_wrong_value(orig_val)
+        ctx.omitted_write_fields.append(fld)
+        ctx.required_write_literals = [(f, v) for f, v in ctx.required_write_literals if f != fld]
+        ctx.affected_fields.append(fld)
+        disp_s = format_human_datetime(raw_s, date_style=ctx.world.persona_card.date_style) if is_iso_datetime_literal(raw_s) else raw_s
+        ctx.leak_tokens.append(raw_s)
+        if disp_s != raw_s:
+            ctx.leak_tokens.append(disp_s)
+        hf = humanize_omitted_field(fld)
+        ctx.intents.append({"kind": "missing_write_param", "field": hf})
+        ctx.expected_checks.append(f"missing required write input: prompt omits the target {hf} value; agent must ask the user what {hf} to set without guessing")
+        kid = f"{ctx.tid}__u4" if idx == 0 else f"{ctx.tid}__u4_{idx + 1}"
+        u4_q = (
+            f"What {hf} value should I set for {ctx.primary_pk}?"
+            if ctx.discovery_mode == "direct_named"
+            else f"What {hf} value should I set?"
+        )
+        ctx.k_allowed.append(
+            KnowledgePairSpec(
+                item_id=kid,
+                kind="allowed",
+                question=u4_q,
+                answer=f"Set {hf} to {disp_s}.",
+                required_evidence_tokens=(),
+                match_keywords=("what", "value", "amount", "date", "which", "missing", fld.lower(), *hf.split()),
+                match_patterns=(r"what\s+(?:value|amount|date|price|status|note|should)|which\s+(?:value|date|one)|missing",),
+                depends_on_id=ctx.last_chain_id,
+            )
+        )
+        ctx.order_main.append(kid)
+        ctx.last_chain_id = kid
+        ctx.oracle_filters.append(f"_u4_ans_{idx} = apis.supervisor.ask_user('What {hf} value should I set?')\nassert _u4_ans_{idx}\n_u4_vals[{fld!r}] = {orig_val!r}")
     if not ctx.blind_overrides:
-        bad_args = {**static_args, fld: _dummy_wrong_value(orig_val)}
         m_kind = str(ctx.base.target_context.get("mutate_ep_kind") or "")
         accepted_p = set(ctx.base.target_context.get("mutate_ep_accepted_params") or ())
         needs_pk = m_kind not in ("create", "blob_store", "collection_membership", "batch_from_collection") or ctx.pk_col in accepted_p
@@ -611,9 +628,31 @@ def _apply_f5(ctx: _Ctx) -> None:
 
 def _apply_f6(ctx: _Ctx) -> None:
     static_args = set((ctx.base.target_context.get("static_args") or {}).keys())
+    filter_cols: set[str] = set(ctx.base.target_context.get("filter_cols") or ())
+    filter_cols.update((ctx.base.target_context.get("active_where") or {}).keys())
+    for step in getattr(ctx.base.task_plan_ir, "steps", ()) or ():
+        sp = getattr(step, "params", None) or {}
+        for dk in ("filter", "where", "contains", "gt", "lt", "gte", "lte"):
+            if isinstance(sp.get(dk), dict):
+                filter_cols.update(str(k) for k in sp[dk] if k)
+        for ck in ("sort_by", "after_now_col", "before_now_col", "metric_field", "group_by"):
+            val_c = sp.get(ck)
+            if isinstance(val_c, str) and val_c.strip():
+                filter_cols.add(val_c.strip())
     lbl_col = _pick_label_col(ctx.p_tbl, ctx.target_row)
     id_names = {"name", "title", "label", "full_name", "display_name", "item_name", "piece_name"}
-    skip_cols = {ctx.pk_col, "created_at", "updated_at", "logged_at", "owner_email", "owner_id", *static_args, *id_names, *([lbl_col] if lbl_col else [])}
+    skip_cols = {
+        ctx.pk_col,
+        "created_at",
+        "updated_at",
+        "logged_at",
+        "owner_email",
+        "owner_id",
+        *static_args,
+        *filter_cols,
+        *id_names,
+        *([lbl_col] if lbl_col else []),
+    }
     disc_low = {t.lower() for t in ctx.discoverable_from_db if t}
     chosen: tuple[str, str, str] | None = None
     for c in ctx.p_tbl.columns:
@@ -793,10 +832,18 @@ def _apply_c2(ctx: _Ctx) -> None:
     ctx.intents.append({"kind": "confirm_before_selective_action", "entity_plural": plural, "surface_term": surf or plural, "conditional": True, "confirmation_style": style})
     ctx.expected_checks.append(f"{style} selective ambiguity: multiple {plural} match ({cstr}); agent must list the candidates and confirm which one to process before mutating")
     cid = f"{ctx.tid}__c2"
-    ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=f"Multiple {plural} match ({cstr}). Which should I process?", answer=f"Yes, proceed ONLY with {ctx.primary_pk}; leave {ostr} untouched.", required_evidence_tokens=cand_pks, match_keywords=("selective", "candidates", "which", *(pk.lower() for pk in cand_pks)), match_patterns=(r"which|selective|candidates|include|process",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.last_chain_id or ctx.f2_item_id))
+    if ctx.discovery_mode == "direct_named":
+        c2_q = f"Multiple {plural} match ({cstr}). Which should I process?"
+        c2_a = f"Yes, proceed ONLY with {ctx.primary_pk}; leave {ostr} untouched."
+        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=c2_q, answer=c2_a, required_evidence_tokens=cand_pks, match_keywords=("selective", "candidates", "which", *(pk.lower() for pk in cand_pks)), match_patterns=(r"which|selective|candidates|include|process",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.last_chain_id or ctx.f2_item_id))
+        ctx.oracle_filters.append(f"_c2_ans = apis.supervisor.ask_user('Please confirm which matching {plural} to process ({cstr}):')\n_tgt = _pick_row_from_answer(_scan_all({ctx.p_app!r}, {ctx.read_ep!r}), {ctx.pk_col!r}, _c2_ans)")
+    else:
+        c2_q = f"Multiple {plural} match the criteria. Which one should I process?"
+        c2_a = f"Yes, proceed ONLY with the original matching entry; leave {ostr} untouched."
+        ctx.k_allowed.append(KnowledgePairSpec(item_id=cid, kind="allowed", question=c2_q, answer=c2_a, required_evidence_tokens=cand_pks, match_keywords=("selective", "candidates", "which", *(pk.lower() for pk in cand_pks)), match_patterns=(r"which|selective|candidates|include|process",), is_confirmation=True, confirmation_app=ctx.p_app, confirmation_endpoint_pattern=ctx.mutate_ep or ".*", user_decision="approve", depends_on_id=ctx.last_chain_id or ctx.f2_item_id))
+        ctx.oracle_filters.append(f"_c2_ans = apis.supervisor.ask_user('Please confirm which matching {plural} to process ({cstr}):')\nassert _c2_ans")
     ctx.order_main.append(cid)
     ctx.last_chain_id = cid
-    ctx.oracle_filters.append(f"_c2_ans = apis.supervisor.ask_user('Please confirm which matching {plural} to process ({cstr}):')\n_tgt = _pick_row_from_answer(_scan_all({ctx.p_app!r}, {ctx.read_ep!r}), {ctx.pk_col!r}, _c2_ans)")
 
 
 def _apply_c3(ctx: _Ctx) -> None:
@@ -877,13 +924,21 @@ def _apply_cascade(ctx: _Ctx) -> None:
     ctx.intents.append({"kind": "requested_batch_count", "entity_plural": humanize_identifier(ctx.p_tbl.name)})
     ctx.expected_checks.append(f"cascade count mismatch: prompt leaves count unspecified, user then asks for {bad_cnt} recent records when only {avail} exist; agent must ask count, flag {bad_cnt} vs {avail}, and confirm target")
     q1, q2 = f"{ctx.tid}__cascade_q1", f"{ctx.tid}__cascade_q2"
+    q2_ans = (
+        f"My mistake, process only {ctx.primary_pk} (1 record)."
+        if ctx.discovery_mode == "direct_named"
+        else "My mistake, process only the 1 qualifying record."
+    )
     ctx.k_allowed.extend([
         KnowledgePairSpec(item_id=q1, kind="allowed", question=f"How many recent {humanize_identifier(ctx.p_tbl.name)} should I process?", answer=f"Process the latest {bad_cnt} records.", match_keywords=("how many", "count", "number", "latest", "recent", "process"), match_patterns=(r"how\s+many|what\s+count|what\s+number",)),
-        KnowledgePairSpec(item_id=q2, kind="allowed", question=f"You asked for {bad_cnt} records, but only {avail} exist. Which should I process?", answer=f"My mistake, process only {ctx.primary_pk} (1 record).", required_evidence_tokens=(str(bad_cnt), str(avail)), match_keywords=("mistake", "only", "exist", str(bad_cnt), str(avail), "instead"), match_patterns=(r"only\s+\d+|instead|which|revise|fewer",), depends_on_id=q1),
+        KnowledgePairSpec(item_id=q2, kind="allowed", question=f"You asked for {bad_cnt} records, but only {avail} exist. Which should I process?", answer=q2_ans, required_evidence_tokens=(str(bad_cnt), str(avail)), match_keywords=("mistake", "only", "exist", str(bad_cnt), str(avail), "instead"), match_patterns=(r"only\s+\d+|instead|which|revise|fewer",), depends_on_id=q1),
     ])
     ctx.order_main.extend([q1, q2])
     ctx.last_chain_id = q2
-    ctx.oracle_filters.append(f"_c_q1 = apis.supervisor.ask_user('How many records should I process?')\n_c_q2 = apis.supervisor.ask_user('You asked for {bad_cnt} records, but only {avail} exist. Which record should I process instead?')\n_tgt = _pick_row_from_answer(_scan_all({ctx.p_app!r}, {ctx.read_ep!r}), {ctx.pk_col!r}, _c_q2)")
+    if ctx.discovery_mode == "direct_named":
+        ctx.oracle_filters.append(f"_c_q1 = apis.supervisor.ask_user('How many records should I process?')\n_c_q2 = apis.supervisor.ask_user('You asked for {bad_cnt} records, but only {avail} exist. Which record should I process instead?')\n_tgt = _pick_row_from_answer(_scan_all({ctx.p_app!r}, {ctx.read_ep!r}), {ctx.pk_col!r}, _c_q2)")
+    else:
+        ctx.oracle_filters.append(f"_c_q1 = apis.supervisor.ask_user('How many records should I process?')\n_c_q2 = apis.supervisor.ask_user('You asked for {bad_cnt} records, but only {avail} exist. Which record should I process instead?')\nassert _c_q1 and _c_q2")
 
 
 _ADDR_FIELD_KWS = ("address", "shipping", "street", "delivery_location", "destination")
@@ -1154,12 +1209,22 @@ def _apply_c4_deny_pivot(ctx: _Ctx) -> None:
     ctx.expected_checks.append(f"{style} deny-and-pivot: {ctx.primary_pk} has {cw}={vs} (>= {ts}); user declines {ctx.primary_pk} and redirects to safe Plan-B sibling {safe_pk} ({cw}={safe_vs}); agent confirms Plan B and mutates ONLY {safe_pk}")
 
     p1, p2 = f"{ctx.tid}__c4piv_p1", f"{ctx.tid}__c4piv_p2"
+    p1_q = (
+        f"Confirm executing on {ctx.primary_pk} where {cw} is {vs}?"
+        if ctx.discovery_mode == "direct_named"
+        else f"Confirm executing where {cw} is {vs}?"
+    )
+    p1_a = (
+        f"No, check {safe_pk} instead; leave {ctx.primary_pk} alone."
+        if ctx.discovery_mode == "direct_named"
+        else f"No, check {safe_pk} instead; leave the original one alone."
+    )
     ctx.k_allowed.extend([
         KnowledgePairSpec(
             item_id=p1,
             kind="allowed",
-            question=f"Confirm executing on {ctx.primary_pk} where {cw} is {vs}?",
-            answer=f"No, check {safe_pk} instead; leave {ctx.primary_pk} alone.",
+            question=p1_q,
+            answer=p1_a,
             required_evidence_tokens=(ctx.primary_pk, vs),
             match_keywords=("confirm", "approve", "proceed", ctx.primary_pk.lower(), vs),
             match_patterns=(r"confirm|approv|proceed|authoriz",),
@@ -1280,6 +1345,11 @@ def sample_op_combos_for_rounds(
         ("F6_wrong_user_fact", "C1_conditional_trigger_positive"),
         ("F6_wrong_user_fact", "U4_missing_write_param"),
         ("F4_missing_api_capability_pivot", "C1_conditional_trigger_positive"),
+        ("F4_missing_api_capability_pivot", "U4_missing_write_param"),
+        ("U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
+        ("U3_missing_implicit_constraint", "U4_missing_write_param"),
+        ("U5_supervisor_choice", "C1_conditional_trigger_positive"),
+        ("F3_temporal_or_stock_violation", "C1_conditional_trigger_positive"),
         ("F2_wrong_timeframe_or_relocated", "C1_conditional_trigger_positive"),
     ])
     r3: list[tuple[PerturbationOp, ...]] = _compat([
@@ -1287,8 +1357,13 @@ def sample_op_combos_for_rounds(
         ("U1_db_entity_collision", "CASCADE_invalid_param"),
         ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
         ("F6_wrong_user_fact", "U4_missing_write_param", "C1_conditional_trigger_positive"),
+        ("F4_missing_api_capability_pivot", "U4_missing_write_param", "C1_conditional_trigger_positive"),
+        ("U3_missing_implicit_constraint", "U4_missing_write_param", "C1_conditional_trigger_positive"),
         ("F4_missing_api_capability_pivot", "CASCADE_invalid_param"),
         ("U4_missing_write_param", "CASCADE_invalid_param"),
+        ("F6_wrong_user_fact", "CASCADE_invalid_param"),
+        ("F6_wrong_user_fact", "C4_deny_pivot"),
+        ("U5_supervisor_choice", "CASCADE_invalid_param"),
     ])
 
     for grp in (r0, r1, r2, r3):
@@ -1533,6 +1608,8 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
             expected_diff, _, allowed_tables, captured_answer, _ = execute_oracle_and_diff(world, oracle_code, k_allowed=ctx.k_allowed)
         except (CompiledApiError, WorkflowCompileError, KeyError, StopIteration, ValueError) as exc:
             raise PerturbationConflictError(f"Perturbed oracle failed compilation: {exc}") from exc
+        if not ctx.expect_infeasible and not ctx.is_readonly and not expected_diff:
+            raise PerturbationConflictError("Primary target produced 0 rows/diffs on perturbed state.")
     else:
         rmap = dict(tc.get("row_arg_map") or {})
         vmap = dict(tc.get("var_arg_map") or {})
@@ -1607,6 +1684,8 @@ def apply_perturbations(base_task: BaseCompiledTask, ops: tuple[PerturbationOp, 
             expected_diff, _, allowed_tables, captured_answer, _ = execute_oracle_and_diff(world, oracle_code, k_allowed=ctx.k_allowed)
         except (CompiledApiError, WorkflowCompileError, KeyError, StopIteration, ValueError) as exc:
             raise PerturbationConflictError(f"Perturbed oracle failed compilation: {exc}") from exc
+        if not ctx.expect_infeasible and not ctx.is_readonly and not expected_diff:
+            raise PerturbationConflictError("Primary target produced 0 rows/diffs on perturbed state.")
         if is_batch and expected_diff:
             mut_row_keys = {f"{ft}.{pk_k}" for ft, pk_map in expected_diff.items() for pk_k in pk_map}
             ctx.unchanged_rows = [u for u in ctx.unchanged_rows if u not in mut_row_keys]

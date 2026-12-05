@@ -72,12 +72,17 @@ class ChatResult:
 
     content: str
     prompt_tokens: int = 0
+    cached_tokens: int = 0
     completion_tokens: int = 0
     reasoning_tokens: int = 0
     reasoning_content: str = ""
     finish_reason: str = ""
     model: str = ""
     provider: str = ""
+
+    @property
+    def uncached_prompt_tokens(self) -> int:
+        return max(0, self.prompt_tokens - self.cached_tokens)
 
     @property
     def total_tokens(self) -> int:
@@ -133,6 +138,7 @@ class ChatClient:
         trace_path: Path | str | None = None,
         concurrency_semaphore: threading.Semaphore | None = None,
         enable_thinking: bool | None = None,
+        session_affinity: str | None = None,
     ) -> None:
         explicit_local = base_url is not None and provider is None
         r = resolve_provider_config(
@@ -162,7 +168,15 @@ class ChatClient:
         self.fallback_provider = None if (explicit_local and fallback_provider is None) else (r.fallback_provider if fallback_provider is None else (fallback_provider.strip() or None))
         self.fallback_model, self._fallback_used = fallback_model, False
         self.failover_events: list[dict[str, str]] = []
-        self.last_usage = {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0}
+        self.last_usage = {
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "uncached_prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.session_affinity = session_affinity.strip() or None if isinstance(session_affinity, str) else None
         self.trace_path = Path(trace_path) if trace_path is not None else None
         self._state_lock, self._semaphore = threading.Lock(), concurrency_semaphore
 
@@ -190,8 +204,18 @@ class ChatClient:
         with self._state_lock:
             return (self.provider, self.base_url, self.model, self.api_key_env, self.api_key, self._keyless, self.pricing, dict(self.request_extra))
 
-    def _post(self, endpoint: str, payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-        req = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key or 'EMPTY'}"}, method="POST")
+    def _post(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        api_key: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key or 'EMPTY'}"}
+        if extra_headers:
+            headers.update({k: v for k, v in extra_headers.items() if v})
+        req = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers, method="POST")
         if self._semaphore is not None:
             with self._semaphore, urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 return json.loads(resp.read().decode())
@@ -208,6 +232,7 @@ class ChatClient:
         stage: str | None = None,
         raise_on_truncation: bool = False,
         trace_meta: dict[str, Any] | None = None,
+        session_affinity: str | None = None,
     ) -> ChatResult:
         """Send chat messages to the configured endpoint and return a ``ChatResult``."""
         provider, base_url, model, api_key_env, api_key, keyless, pricing, req_extra = self._snapshot()
@@ -228,12 +253,18 @@ class ChatClient:
         for k, v in extra.items():
             payload.setdefault(k, v)
 
+        eff_affinity = (session_affinity.strip() or None) if isinstance(session_affinity, str) else self.session_affinity
+        req_headers = {"x-session-affinity": eff_affinity} if eff_affinity else None
         data: dict[str, Any] | None = None
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 3):
             endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
             try:
-                data = self._post(endpoint, payload, api_key)
+                data = (
+                    self._post(endpoint, payload, api_key, extra_headers=req_headers)
+                    if req_headers
+                    else self._post(endpoint, payload, api_key)
+                )
                 break
             except urllib.error.HTTPError as exc:
                 safe_detail = redact_secrets(exc.read().decode("utf-8", errors="replace"), [api_key])
@@ -286,13 +317,32 @@ class ChatClient:
             raise last_exc or RuntimeError(f"{eff_stage} failed without response.")
         u = data.get("usage") or {}
         pt, ct = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+        p_det = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+        cached_t = min(pt, max(0, int(p_det.get("cached_tokens") or u.get("cached_tokens") or 0)))
+        uncached_pt = max(0, pt - cached_t)
         c_det = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
         rt = int(c_det.get("reasoning_tokens") or u.get("reasoning_tokens") or 0)
-        usage_d = {"prompt_tokens": pt, "completion_tokens": ct, "reasoning_tokens": rt, "total_tokens": pt + ct}
+        usage_d = {
+            "prompt_tokens": pt,
+            "cached_tokens": cached_t,
+            "uncached_prompt_tokens": uncached_pt,
+            "completion_tokens": ct,
+            "reasoning_tokens": rt,
+            "total_tokens": pt + ct,
+        }
         with self._state_lock:
             self.last_usage = usage_d
         if self.budget is not None:
-            self.budget.record_usage(stage=eff_stage, model=model, prompt_tokens=pt, completion_tokens=ct, reasoning_tokens=rt, pricing=pricing, succeeded=True)
+            self.budget.record_usage(
+                stage=eff_stage,
+                model=model,
+                prompt_tokens=pt,
+                cached_tokens=cached_t,
+                completion_tokens=ct,
+                reasoning_tokens=rt,
+                pricing=pricing,
+                succeeded=True,
+            )
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"{eff_stage} returned no choices.")
@@ -314,6 +364,7 @@ class ChatClient:
         return ChatResult(
             content=content,
             prompt_tokens=pt,
+            cached_tokens=cached_t,
             completion_tokens=ct,
             reasoning_tokens=rt,
             reasoning_content=reasoning_content,
@@ -322,9 +373,27 @@ class ChatClient:
             provider=provider,
         )
 
-    def complete_json(self, messages: Sequence[dict[str, str]], *, temperature: float | None = None, max_tokens: int | None = None, stage: str | None = None, trace_meta: dict[str, Any] | None = None) -> tuple[dict[str, Any], ChatResult]:
+    def complete_json(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        stage: str | None = None,
+        trace_meta: dict[str, Any] | None = None,
+        session_affinity: str | None = None,
+    ) -> tuple[dict[str, Any], ChatResult]:
         """Request a JSON object response and parse the root dictionary."""
-        res = self.complete(messages, json_mode=True, temperature=temperature, max_tokens=max_tokens, stage=stage, raise_on_truncation=True, trace_meta=trace_meta)
+        res = self.complete(
+            messages,
+            json_mode=True,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stage=stage,
+            raise_on_truncation=True,
+            trace_meta=trace_meta,
+            session_affinity=session_affinity,
+        )
         parsed = extract_json_dict(res.content)
         if parsed is None:
             raise ValueError(f"Expected JSON object in {stage or self.stage_name} output; got: {res.content[:240]!r}")

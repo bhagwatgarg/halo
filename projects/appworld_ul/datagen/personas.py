@@ -189,6 +189,83 @@ class PersonaProfile:
             patience_and_tone=pat, date_ref_style=date_ref, writing_noise=noise, domain_category=self.domain_category,
         )
 
+    def world_persona_variants(
+        self,
+        count: int = 4,
+        seed: int = 0,
+        *,
+        config_path: str | Path | None = None,
+    ) -> list[PersonaProfile]:
+        """Build ``count`` (typically 3-4) distinct persona styles per world while preserving owner_profile/auth."""
+        n = max(1, int(count))
+        cfg = load_persona_config(config_path)
+        rng = random.Random(abs(seed) * 6151 + sum(ord(c) for c in self.name))
+        presets = dict(cfg.get("presets") or {})
+        levers = cfg["levers"]
+        preset_names = list(presets.keys())
+        rng.shuffle(preset_names)
+        noise_keys = list((levers.get("writing_noise") or _DEFAULT_WRITING_NOISE).keys())
+        rng.shuffle(noise_keys)
+        tone_keys = list((levers.get("patience_and_tone") or {}).keys()) or ["terse_busy", "casual_mobile", "impatient_pushback", "calm_clear"]
+        rng.shuffle(tone_keys)
+        region_codes = sorted(cfg["regions"])
+        rng.shuffle(region_codes)
+        date_styles = list((cfg.get("date_ref_style") or {"exact_date": 0.5, "relative_human": 0.5}).keys())
+
+        variants: list[PersonaProfile] = []
+        used_sigs: set[tuple[str, str, str]] = set()
+        for idx in range(n):
+            if idx == 0:
+                variants.append(self)
+                used_sigs.add((self.patience_and_tone, self.writing_noise, self.region.code))
+                continue
+            pname = preset_names[idx % len(preset_names)] if preset_names else "custom_sampled"
+            pc = presets.get(pname) or {}
+            disc = str(pc.get("disclosure") or "direct")
+            if disc == "drip_half_info":
+                disc = "direct"
+            mem = str(pc.get("memory_reliability") or "accurate")
+            scrut = str(pc.get("scrutiny") or "trusting")
+            pat = str(tone_keys[idx % len(tone_keys)])
+            noise = str(noise_keys[idx % len(noise_keys)])
+            rcode = region_codes[idx % len(region_codes)]
+            if (pat, noise, rcode) in used_sigs:
+                rcode = region_codes[(idx + 1) % len(region_codes)]
+                noise = str(noise_keys[(idx + 1) % len(noise_keys)])
+            rc = cfg["regions"][rcode]
+            reg = RegionSpec(
+                code=rcode,
+                faker_locale=str(rc["faker_locale"]),
+                currency=str(rc["currency"]),
+                timezone=str(rc["timezone"]),
+                tz_offset_hours=float(rc["tz_offset_hours"]),
+                date_style=str(rc["date_style"]),
+                fallback_cities=tuple(str(c) for c in (rc.get("fallback_cities") or ())),
+            )
+            date_ref = str(date_styles[idx % len(date_styles)])
+            used_sigs.add((pat, noise, rcode))
+            variants.append(
+                PersonaProfile(
+                    name=self.name,
+                    email=self.email,
+                    handle=self.handle,
+                    occupation=self.occupation,
+                    setting_kind=self.setting_kind,
+                    region=reg,
+                    city=self.city,
+                    world_now=self.world_now,
+                    preset=pname,
+                    disclosure=disc,
+                    memory_reliability=mem,
+                    scrutiny=scrut,
+                    patience_and_tone=pat,
+                    date_ref_style=date_ref,
+                    writing_noise=noise,
+                    domain_category=self.domain_category,
+                )
+            )
+        return variants
+
 
 def _faker_for(locale: str, seed: int) -> Faker:
     fk = Faker(locale)

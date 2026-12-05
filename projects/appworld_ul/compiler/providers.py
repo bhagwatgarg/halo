@@ -22,10 +22,11 @@ class BudgetExceededError(RuntimeError):
 
 @dataclass(frozen=True)
 class ModelPricing:
-    """Reference USD rates per 1M prompt and completion tokens."""
+    """Reference USD rates per 1M prompt, cached-prompt, and completion tokens."""
 
     input_usd_per_1m: float = 0.0
     output_usd_per_1m: float = 0.0
+    cached_input_usd_per_1m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -112,9 +113,18 @@ def estimate_cost_usd(
     prompt_tokens: int,
     completion_tokens: int,
     pricing: ModelPricing,
+    *,
+    cached_tokens: int = 0,
 ) -> float:
-    """Compute estimated USD cost from exact prompt/completion token counts and 1M rates."""
-    in_cost = (max(0, int(prompt_tokens)) / 1_000_000.0) * max(0.0, float(pricing.input_usd_per_1m))
+    """Compute estimated USD cost from prompt, cached prompt, and completion token counts."""
+    p_toks = max(0, int(prompt_tokens))
+    c_cached = min(p_toks, max(0, int(cached_tokens)))
+    uncached_p = max(0, p_toks - c_cached)
+    cached_rate = pricing.input_usd_per_1m if pricing.cached_input_usd_per_1m is None else pricing.cached_input_usd_per_1m
+    in_cost = (
+        (uncached_p / 1_000_000.0) * max(0.0, float(pricing.input_usd_per_1m))
+        + (c_cached / 1_000_000.0) * max(0.0, float(cached_rate))
+    )
     out_cost = (max(0, int(completion_tokens)) / 1_000_000.0) * max(0.0, float(pricing.output_usd_per_1m))
     return float(in_cost + out_cost)
 
@@ -179,9 +189,11 @@ def resolve_provider_config(
 
     pricing_map = dict(pcfg.get("pricing_usd_per_1m") or {})
     raw_rate = pricing_map.get(resolved_model) or pricing_map.get("default") or {}
+    raw_cached = raw_rate.get("cached_input")
     pricing = ModelPricing(
         input_usd_per_1m=float(raw_rate.get("input", 0.0)),
         output_usd_per_1m=float(raw_rate.get("output", 0.0)),
+        cached_input_usd_per_1m=float(raw_cached) if raw_cached is not None else None,
     )
 
     api_key_env = str(pcfg.get("api_key_env") or "")
@@ -269,6 +281,7 @@ class CallBudgetTracker:
         max_cost_usd: float | None = None,
         initial_calls: int = 0,
         initial_prompt_tokens: int = 0,
+        initial_cached_tokens: int = 0,
         initial_completion_tokens: int = 0,
         initial_reasoning_tokens: int = 0,
         initial_cost_usd: float = 0.0,
@@ -279,6 +292,7 @@ class CallBudgetTracker:
         self._lock = threading.RLock()
         self.calls = int(initial_calls)
         self.prompt_tokens = int(initial_prompt_tokens)
+        self.cached_tokens = min(self.prompt_tokens, max(0, int(initial_cached_tokens)))
         self.completion_tokens = int(initial_completion_tokens)
         self.reasoning_tokens = int(initial_reasoning_tokens)
         self.estimated_cost_usd = float(initial_cost_usd)
@@ -314,33 +328,48 @@ class CallBudgetTracker:
         stage: str,
         model: str,
         prompt_tokens: int = 0,
+        cached_tokens: int = 0,
         completion_tokens: int = 0,
         reasoning_tokens: int = 0,
         pricing: ModelPricing | None = None,
         succeeded: bool = True,
     ) -> dict[str, Any]:
-        """Record one completed/attempted LLM request with exact token & USD telemetry.
+        """Record one completed/attempted LLM request with exact token, cache, & USD telemetry.
 
         Note: ``completion_tokens`` already includes ``reasoning_tokens`` on OpenAI/Nebius APIs,
         so USD cost and ``total_tokens`` use ``prompt_tokens + completion_tokens`` without double-counting.
         """
         p_toks = max(0, int(prompt_tokens))
+        cached_toks = min(p_toks, max(0, int(cached_tokens)))
+        uncached_p = max(0, p_toks - cached_toks)
         c_toks = max(0, int(completion_tokens))
         r_toks = max(0, int(reasoning_tokens))
-        cost = estimate_cost_usd(p_toks, c_toks, pricing) if pricing is not None else 0.0
+        cost = estimate_cost_usd(p_toks, c_toks, pricing, cached_tokens=cached_toks) if pricing is not None else 0.0
         with self._lock:
             self.calls += 1
             self.prompt_tokens += p_toks
+            self.cached_tokens += cached_toks
             self.completion_tokens += c_toks
             self.reasoning_tokens += r_toks
             self.estimated_cost_usd += cost
 
             st_bucket = self.by_stage.setdefault(
                 stage or "unknown",
-                {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0},
+                {
+                    "calls": 0,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "uncached_prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "total_tokens": 0,
+                    "estimated_cost_usd": 0.0,
+                },
             )
             st_bucket["calls"] += 1
             st_bucket["prompt_tokens"] += p_toks
+            st_bucket["cached_tokens"] += cached_toks
+            st_bucket["uncached_prompt_tokens"] += uncached_p
             st_bucket["completion_tokens"] += c_toks
             st_bucket["reasoning_tokens"] += r_toks
             st_bucket["total_tokens"] += p_toks + c_toks
@@ -348,10 +377,21 @@ class CallBudgetTracker:
 
             m_bucket = self.by_model.setdefault(
                 model or "unknown",
-                {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0, "estimated_cost_usd": 0.0},
+                {
+                    "calls": 0,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "uncached_prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "total_tokens": 0,
+                    "estimated_cost_usd": 0.0,
+                },
             )
             m_bucket["calls"] += 1
             m_bucket["prompt_tokens"] += p_toks
+            m_bucket["cached_tokens"] += cached_toks
+            m_bucket["uncached_prompt_tokens"] += uncached_p
             m_bucket["completion_tokens"] += c_toks
             m_bucket["reasoning_tokens"] += r_toks
             m_bucket["total_tokens"] += p_toks + c_toks
@@ -362,6 +402,8 @@ class CallBudgetTracker:
                 "stage": stage or "unknown",
                 "model": model or "unknown",
                 "prompt_tokens": p_toks,
+                "cached_tokens": cached_toks,
+                "uncached_prompt_tokens": uncached_p,
                 "completion_tokens": c_toks,
                 "reasoning_tokens": r_toks,
                 "total_tokens": p_toks + c_toks,
@@ -374,9 +416,14 @@ class CallBudgetTracker:
     def summary(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of cumulative usage and caps."""
         with self._lock:
+            uncached_total = max(0, self.prompt_tokens - self.cached_tokens)
+            hit_rate = round(self.cached_tokens / self.prompt_tokens, 4) if self.prompt_tokens > 0 else 0.0
             return {
                 "calls": self.calls,
                 "prompt_tokens": self.prompt_tokens,
+                "cached_tokens": self.cached_tokens,
+                "uncached_prompt_tokens": uncached_total,
+                "cache_hit_rate": hit_rate,
                 "completion_tokens": self.completion_tokens,
                 "reasoning_tokens": self.reasoning_tokens,
                 "total_tokens": self.total_tokens,

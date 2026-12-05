@@ -34,6 +34,7 @@ _ID_OR_NUM_RE = re.compile(
 _META_TALK_RE = re.compile(r"\b(?:previous draft|fix_guidance|revised prompt|retry correction)\b", re.IGNORECASE)
 _CALL_A_SYSTEM_PROMPT = (
     "You write a short, natural Turn-1 message from a real human to their AI assistant (text/chat/ops ping).\n"
+    "Keep Turn 1 short and punchy: 1-2 concise sentences (~10-28 words) unless extra visible facts strictly require a brief third clause; never pad with filler.\n"
     "You are STRICTLY BLIND to backend DB collisions, hidden answers, and whether conditional gates trigger.\n"
     "Consume the Structured Fact Ledger directly:\n"
     "- goal_action: preserve EVERY action (including any secondary-app action or analytical ranking/average/count) in natural English. When goal_action describes a multi-row batch filter ('all ...'), preserve the shared filter criteria and NEVER narrow it to one person's name.\n"
@@ -419,6 +420,90 @@ def run_deterministic_gate(task: CompiledTaskSpec) -> list[str]:
     return failures
 
 
+def build_db_candidate_snapshot(task: CompiledTaskSpec) -> dict[str, Any] | None:
+    """Build a compact <=5-line live DB candidate snapshot + false-positive-safe reachability contract."""
+    disc_mode = getattr(task.task_plan_ir, "discovery_mode", "direct_named")
+    has_wrong_fact = bool(task.coarse_prompt.stated_wrong_claims) or (
+        "F6_wrong_user_fact" in (task.perturbation.ops if task.perturbation else ())
+    )
+    if disc_mode not in ("relational_ranked", "hub_note_message") and not has_wrong_fact:
+        return None
+
+    plan = task.task_plan_ir
+    world = task.world_ir
+    tmap = {(a.name, t.name): t for a in world.apps for t in a.tables}
+    # Locate target table & primary key(s) from expected_db_diff or plan.
+    target_pair: tuple[str, str] | None = None
+    target_pks: list[str] = []
+    if task.verifier.expected_db_diff:
+        ft = next(iter(task.verifier.expected_db_diff))
+        if "." in ft:
+            an, tn = ft.split(".", 1)
+            if (an, tn) in tmap:
+                target_pair = (an, tn)
+                target_pks = list(task.verifier.expected_db_diff[ft].keys())[:2]
+    if target_pair is None:
+        for pa in plan.primary_apps:
+            if (pa, plan.target_table) in tmap:
+                target_pair = (pa, plan.target_table)
+                if plan.target_pk:
+                    target_pks = [str(plan.target_pk)]
+                break
+    if target_pair is None:
+        return None
+
+    tbl = tmap[target_pair]
+    pk_col = tbl.primary_key
+    # Collect relevant filter/sort/join columns only.
+    rel_cols: list[str] = [pk_col]
+    for s in plan.steps:
+        p = s.params or {}
+        for dk in ("where", "filter", "contains", "gt", "lt", "gte", "lte"):
+            if isinstance(p.get(dk), dict):
+                rel_cols.extend(str(k) for k in p[dk])
+        for ck in ("sort_by", "left_key", "right_key", "metric_field", "group_by"):
+            if isinstance(p.get(ck), str) and p[ck]:
+                rel_cols.append(p[ck])
+    for wc in task.coarse_prompt.stated_wrong_claims:
+        if isinstance(wc, dict) and wc.get("field"):
+            f_norm = str(wc["field"]).replace(" ", "_").lower()
+            for c in tbl.columns:
+                if c.name.lower() == f_norm:
+                    rel_cols.append(c.name)
+    valid_cols = {c.name for c in tbl.columns}
+    keep_cols = list(dict.fromkeys(c for c in rel_cols if c in valid_cols))[:6]
+    if len(keep_cols) < 3:
+        for c in tbl.columns:
+            if c.name not in keep_cols and c.name != (tbl.owner_column or ""):
+                keep_cols.append(c.name)
+            if len(keep_cols) >= 4:
+                break
+
+    def _fmt_row(tag: str, row: dict[str, Any]) -> str:
+        kv = ", ".join(f"{c}={row.get(c)!r}" for c in keep_cols if c in row)
+        return f"{tag}: {kv}"[:180]
+
+    target_set = {str(x) for x in target_pks}
+    tgt_rows = [r for r in tbl.seed_rows if str(r.get(pk_col)) in target_set]
+    sib_rows = [r for r in tbl.seed_rows if str(r.get(pk_col)) not in target_set][:3]
+    lines: list[str] = [f"Table {target_pair[0]}.{target_pair[1]} (pk={pk_col}, cols={keep_cols}):"]
+    if tgt_rows:
+        lines.append(_fmt_row("INTENDED_TARGET", tgt_rows[0]))
+    for i, sr in enumerate(sib_rows, 1):
+        lines.append(_fmt_row(f"SIBLING_{i}", sr))
+
+    contract = {
+        "intended_reachable_entities": [f"{target_pair[0]}.{target_pair[1]}[{pk}]" for pk in (target_pks or [str(plan.target_pk)]) if pk],
+        "intentionally_omitted": [_humanize_omitted_field(f) for f in task.coarse_prompt.omitted_write_fields],
+        "intentionally_wrong_or_contradictory": [
+            {"field": c.get("field", ""), "user_claimed": c.get("user_claimed", ""), "actual_db": c.get("actual_db", "")}
+            for c in task.coarse_prompt.stated_wrong_claims
+            if isinstance(c, dict)
+        ],
+    }
+    return {"snapshot_lines": lines[:5], "contract": contract}
+
+
 def author_and_gate_task(
     task: CompiledTaskSpec,
     *,
@@ -489,6 +574,7 @@ def author_and_gate_task(
                 continue
             return None, gate1_errs
         if decision_gate is not None:
+            db_snap = build_db_candidate_snapshot(cand)
             d_rep = decision_gate.validate_turn1(
                 cand.prompt,
                 cand.coarse_prompt,
@@ -496,6 +582,7 @@ def author_and_gate_task(
                 k_allowed=cand.k_allowed,
                 k_prohibited=cand.k_prohibited,
                 expected_checks=expected_checks,
+                db_snapshot=db_snap,
             )
             if not d_rep.passed:
                 if attempt < 3:
@@ -508,6 +595,8 @@ def author_and_gate_task(
                 new_pctx["decision_gate"] = {
                     k: {"passed": v.passed, "p_true": v.probability_true} for k, v in d_rep.checks.items()
                 }
+                if d_rep.audit_warnings:
+                    new_pctx["decision_gate_audit_warnings"] = list(d_rep.audit_warnings)
                 cand = cand.model_copy(
                     update={"coarse_prompt": cand.coarse_prompt.model_copy(update={"persona_context": new_pctx})}
                 )

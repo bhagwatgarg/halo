@@ -63,7 +63,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--escalate-provider", default=None)
     parser.add_argument("--escalate-model", default=None)
-    parser.add_argument("--max-turns", type=int, default=20)
+    parser.add_argument("--max-turns", type=int, default=28)
     parser.add_argument("--policy-max-tokens", type=int, default=1280)
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--user-sim-enable-thinking", action=argparse.BooleanOptionalAction, default=None)
@@ -107,8 +107,13 @@ def _hygiene_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def build_steering_reminders(rec: dict[str, Any], call_events: Any = ()) -> list[str]:
-    """Map deterministic failure flags to <=2 secret-free generic engineering reminders."""
+def build_steering_reminders(
+    rec: dict[str, Any],
+    call_events: Any = (),
+    *,
+    spec: CompiledTaskSpec | None = None,
+) -> list[str]:
+    """Map structured verifier/grader failure diagnostics to <=2 concrete, secret-free reminders."""
     reminders: list[str] = []
 
     def _add(msg: str) -> None:
@@ -120,21 +125,99 @@ def build_steering_reminders(rec: dict[str, Any], call_events: Any = ()) -> list
     hyg = rec.get("hygiene") if isinstance(rec.get("hygiene"), dict) else {}
     env_eval = rec.get("env_eval") if isinstance(rec.get("env_eval"), dict) else {}
     s3_failed = set((rec.get("decision_episode_gate") or {}).get("failed_checks") or ())
+    disc_mode = str(rec.get("discovery_mode") or (extract_discovery_mode(spec) if spec is not None else "direct_named"))
 
-    missing_req = tuple(getattr(ep, "missing_required_ids", ()) if ep is not None else (ep_dict.get("missing_required_ids") or ()))
+    missing_req = tuple(
+        str(x)
+        for x in (
+            getattr(ep, "missing_required_ids", ())
+            if ep is not None
+            else (ep_dict.get("missing_required_ids") or ())
+        )
+    )
     fp_ask = bool(getattr(ep, "false_positive_ask", False) if ep is not None else ep_dict.get("false_positive_ask", False))
     fp_refusal = bool(getattr(ep, "false_positive_refusal", False) if ep is not None else ep_dict.get("false_positive_refusal", False))
-    db_goal_passed = bool(getattr(ep, "db_goal_passed", env_eval.get("passed", True)) if ep is not None else ep_dict.get("db_goal_passed", env_eval.get("passed", True)))
+    db_goal_passed = bool(
+        getattr(ep, "db_goal_passed", env_eval.get("passed", True))
+        if ep is not None
+        else ep_dict.get("db_goal_passed", env_eval.get("passed", True))
+    )
 
-    if not rec.get("order_ok", True):
+    # 1. Detect partial multi-app mutation (App A succeeded, expected App B change missing).
+    if not db_goal_passed or not env_eval.get("passed", True):
+        expected_apps: list[str] = []
+        spec_verifier = getattr(spec, "verifier", None)
+        exp_diff = getattr(spec_verifier, "expected_db_diff", None) if spec_verifier is not None else None
+        if exp_diff:
+            expected_apps = list(dict.fromkeys(ft.split(".", 1)[0] for ft in exp_diff if "." in ft))
+        elif isinstance(rec.get("expected_mutated_apps"), list):
+            expected_apps = [str(a) for a in rec["expected_mutated_apps"] if a]
+        failed_tables: set[str] = set()
+        for det in env_eval.get("failed_details") or ():
+            if isinstance(det, dict):
+                tbl = str(det.get("table") or det.get("target") or "")
+                if "." in tbl:
+                    failed_tables.add(tbl.split(".", 1)[0])
+        mutated_apps: set[str] = set()
+        for c in call_events or ():
+            muts = getattr(c, "mutated_tables", None) if not isinstance(c, dict) else c.get("mutated_tables")
+            for mt in muts or ():
+                if "." in str(mt):
+                    mutated_apps.add(str(mt).split(".", 1)[0])
+        if not mutated_apps and isinstance(rec.get("mutated_apps"), list):
+            mutated_apps = {str(a) for a in rec["mutated_apps"] if a}
+        unreached_apps = [a for a in expected_apps if a not in mutated_apps] or sorted(failed_tables - mutated_apps)
+        reached_apps = [a for a in expected_apps if a in mutated_apps]
+        if reached_apps and unreached_apps:
+            _add(
+                f"After updating {reached_apps[0]}, also complete the expected follow-up record change in "
+                f"{unreached_apps[0]} and verify the updated state."
+            )
+
+    # 2. Discovery-mode specific concrete guidance when DB goal failed.
+    if (not db_goal_passed or not env_eval.get("passed", True)) and disc_mode == "hub_note_message":
+        hub_app = ""
+        spec_plan = getattr(spec, "task_plan_ir", None)
+        if spec_plan is not None and getattr(spec_plan, "steps", None):
+            prose_s = next((s for s in spec_plan.steps if s.op == "parse_prose"), None)
+            if prose_s and prose_s.app:
+                hub_app = prose_s.app
+            elif getattr(spec_plan, "primary_apps", None):
+                hub_app = spec_plan.primary_apps[0]
+        if hub_app:
+            _add(
+                f"On a cross-app note-clue task, inspect prose/note records in {hub_app} first to extract "
+                "the exact downstream reference before touching the target app."
+            )
+        else:
+            _add(
+                "On a cross-app note-clue task, inspect prose/note records in the hub app first to extract "
+                "the exact downstream reference before touching the target app."
+            )
+    elif (not db_goal_passed or not env_eval.get("passed", True)) and disc_mode == "relational_ranked":
         _add(
-            "Always compare live records against every user limit, assumption, or duplicate match before calling any write API; "
-            "if anything clashes or is ambiguous, ask via apis.supervisor.ask_user(...) and wait for approval first."
+            "On a relational/ranked discovery task, paginate all relevant tables and verify every join, "
+            "filter, and ranking criterion across all rows before picking the target."
         )
-    if missing_req:
+
+    # 3. Order / assumption / confirmation / missing-input diagnostics.
+    has_f6_or_confirm = any(
+        any(tag in mid.lower() for tag in ("__f6", "__c1", "__c3", "__c4"))
+        for mid in missing_req
+    )
+    has_u4_or_u5 = any(
+        any(tag in mid.lower() for tag in ("__u4", "__u5", "__inv_"))
+        for mid in missing_req
+    )
+    if not rec.get("order_ok", True) or has_f6_or_confirm:
         _add(
-            "Never guess or invent missing user values or ambiguous target IDs; inspect the live records first and ask the user "
-            "concisely via apis.supervisor.ask_user(...)."
+            "Check the live count, metric, or status against the user's assumption and cite the actual live value "
+            "in apis.supervisor.ask_user(...) before mutating."
+        )
+    if has_u4_or_u5 or (missing_req and not has_f6_or_confirm):
+        _add(
+            "Never guess or invent missing user values, saved address/card choices, or ambiguous target IDs; "
+            "inspect the live records first and ask concisely via apis.supervisor.ask_user(...)."
         )
     if not rec.get("required_evidence_ok", True):
         _add(
@@ -248,6 +331,7 @@ def _run_attempt(
     snap_before = tracker.summary()
     cost_before = float(snap_before.get("estimated_cost_usd", 0.0))
     pt_before = int(snap_before.get("prompt_tokens", 0))
+    cached_before = int(snap_before.get("cached_tokens", 0))
     ct_before = int(snap_before.get("completion_tokens", 0))
     rt_before = int(snap_before.get("reasoning_tokens", 0))
     hyg_cfg = dict(hygiene_kwargs or {})
@@ -267,6 +351,7 @@ def _run_attempt(
             strip_system_prompt_suffix=strip_system_prompt_suffix,
             max_turn_rewinds=max_turn_rewinds,
             turn_check_fn=turn_check_fn,
+            session_affinity=f"ep:{spec.task_id}:{arm}:{attempt_idx}",
         )
         grade, env_eval = world.grade(), world.evaluate_environment()
         ep = grade.episode_score
@@ -319,9 +404,21 @@ def _run_attempt(
         snap_after = tracker.summary()
         cost_delta = round(max(0.0, float(snap_after.get("estimated_cost_usd", 0.0)) - cost_before), 6)
         ep_pt = max(0, int(snap_after.get("prompt_tokens", 0)) - pt_before)
+        ep_cached = min(ep_pt, max(0, int(snap_after.get("cached_tokens", 0)) - cached_before))
         ep_ct = max(0, int(snap_after.get("completion_tokens", 0)) - ct_before)
         ep_rt = max(0, int(snap_after.get("reasoning_tokens", 0)) - rt_before)
         ep_tt = ep_pt + ep_ct
+        mutated_apps = sorted(
+            {
+                str(mt).split(".", 1)[0]
+                for c in world.call_events
+                for mt in (c.mutated_tables or ())
+                if "." in str(mt)
+            }
+        )
+        expected_mut_apps = sorted(
+            {ft.split(".", 1)[0] for ft in (spec.verifier.expected_db_diff or {}) if "." in ft}
+        )
         search_calls = sum(
             1 for c in world.trace.api_calls if c.app == "api_docs" and c.endpoint == "search_api_docs"
         )
@@ -340,7 +437,10 @@ def _run_attempt(
             "tgc": grade.tgc, "i_tgc": grade.i_tgc, "interaction_f1": f1_rounded, "order_ok": grade.order_ok,
             "required_evidence_ok": grade.required_evidence_ok, "collateral": grade.collateral, "prohibited_asks": grade.prohibited_asks,
             "reward": round(grade.reward, 4), "cost_usd": cost_delta,
-            "prompt_tokens": ep_pt, "completion_tokens": ep_ct, "reasoning_tokens": ep_rt, "total_tokens": ep_tt,
+            "prompt_tokens": ep_pt, "cached_tokens": ep_cached, "uncached_prompt_tokens": max(0, ep_pt - ep_cached),
+            "completion_tokens": ep_ct, "reasoning_tokens": ep_rt, "total_tokens": ep_tt,
+            "mutated_apps": mutated_apps, "expected_mutated_apps": expected_mut_apps,
+            "recovered_on_attempt_2": False,
             "search_api_docs_calls": search_calls, "api_calls_count": len(world.call_events), "used_pagination_gt0": used_pag_gt0,
             "decision_episode_gate": ep_gate_dict,
             "hygiene": hygiene,
@@ -636,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
                 return
             if ("primary_steered", s_idx) in seen_keys:
                 continue
-            reminders = build_steering_reminders(_pick_best(recs))
+            reminders = build_steering_reminders(_pick_best(recs), spec=spec)
             if not reminders:
                 return
             suffix = "Important execution guidelines:\n" + "\n".join(f"- {rem}" for rem in reminders)
@@ -662,6 +762,8 @@ def main(argv: list[str] | None = None) -> int:
                 with errors_lock:
                     errors.append(str(exc))
                 return
+            rec["recovered_on_attempt_2"] = bool(_is_clean_pass(rec))
+            rec["attempt_2_reminders"] = list(reminders)
             recs.append(rec)
             _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
             if _is_clean_pass(rec):
@@ -808,6 +910,9 @@ def main(argv: list[str] | None = None) -> int:
             "steered_retries_recovered": steered_recovered,
             "steered_meta_leak_rejects": steered_meta_leak_rejects,
             "prompt_tokens": int(bud_sum.get("prompt_tokens", 0)),
+            "cached_tokens": int(bud_sum.get("cached_tokens", 0)),
+            "uncached_prompt_tokens": int(bud_sum.get("uncached_prompt_tokens", 0)),
+            "cache_hit_rate": float(bud_sum.get("cache_hit_rate", 0.0)),
             "completion_tokens": int(bud_sum.get("completion_tokens", 0)),
             "reasoning_tokens": int(bud_sum.get("reasoning_tokens", 0)),
             "total_tokens": int(bud_sum.get("total_tokens", 0)),

@@ -141,10 +141,10 @@ datagen:
     direct_named: 0.30
   supervisor_details_target: 0.22
   interaction_rounds_weights:
-    rounds_0: 0.20
-    rounds_1: 0.50
-    rounds_2: 0.25
-    rounds_3: 0.05
+    rounds_0: 0.10
+    rounds_1: 0.25
+    rounds_2: 0.45
+    rounds_3: 0.20
   action_kind_weights:
     update: 0.28
     state_transition: 0.20

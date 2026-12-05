@@ -7,6 +7,7 @@ import random
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import ValidationError
@@ -824,6 +825,7 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
         "preamble": preamble, "pre_mutate_lines": pre_m, "earlier_mutate_lines": earlier_m, "post_mutate_lines": post_m,
         "bound_secondary_pairs": bound_pairs, "var_rows": var_rows,
         "active_where": {k: v for s in plan.steps if s.op == "filter" for k, v in (s.params.get("where") or {}).items() if k != tbl_ir.primary_key},
+        "filter_cols": sorted(_collect_plan_filter_cols(plan)),
     }
     p_ctx = world_ir.persona_card.model_dump()
     if uses_sup_details:
@@ -893,6 +895,174 @@ def compile_task_plan(world_ir: WorldIR, plan: TaskPlanIR) -> BaseCompiledTask:
 
 
 _PROSE_COL_HINTS = frozenset("body content note notes message comment description memo details".split())
+
+
+def _collect_plan_filter_cols(plan: TaskPlanIR) -> set[str]:
+    """Collect all column names referenced in filter/where/comparison/sort clauses across ``plan.steps``."""
+    cols: set[str] = set()
+    for s in plan.steps:
+        p = s.params or {}
+        for dict_k in ("filter", "where", "contains", "gt", "lt", "gte", "lte"):
+            d = p.get(dict_k)
+            if isinstance(d, dict):
+                cols.update(str(k) for k in d if k)
+        for col_k in ("sort_by", "after_now_col", "before_now_col", "metric_field", "group_by"):
+            v = p.get(col_k)
+            if isinstance(v, str) and v.strip():
+                cols.add(v.strip())
+    return cols
+
+
+def _plan_sort_key(v: Any) -> tuple[int, float, str]:
+    """Mirror ``_sort_key`` in the compiled REPL preamble for deterministic offline equivalence checks."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return (0, float(v), "")
+    s = str(v or "").strip()
+    if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-":
+        try:
+            d = datetime.fromisoformat(s)
+            return (1, d.timestamp() if d.tzinfo else d.replace(tzinfo=UTC).timestamp(), s)
+        except ValueError:
+            pass
+    return (2, 0.0, s.lower())
+
+
+def _apply_local_filters(rows: Sequence[dict[str, Any]], params: dict[str, Any]) -> list[dict[str, Any]]:
+    """Apply non-join filter predicates whose keys exist on ``rows`` (used for sort-first equivalence checks)."""
+    out = [dict(r) for r in rows]
+    if not out:
+        return out
+    row_keys = set(out[0].keys())
+    if isinstance(params.get("where"), dict):
+        local_w = {k: v for k, v in params["where"].items() if k in row_keys}
+        if local_w:
+            out = [
+                r
+                for r in out
+                if all(
+                    (r.get(k) == v)
+                    or (not isinstance(r.get(k), bool) and isinstance(r.get(k), int) and str(r.get(k)) == str(v))
+                    or (not isinstance(v, bool) and isinstance(v, int) and r.get(k) == str(v))
+                    for k, v in local_w.items()
+                )
+            ]
+    if isinstance(params.get("contains"), dict):
+        local_c = {k: v for k, v in params["contains"].items() if k in row_keys}
+        if local_c:
+            out = [r for r in out if all(str(v).lower() in str(r.get(k, "")).lower() for k, v in local_c.items())]
+    return out
+
+
+def _check_relational_ranked_join_sort_equivalence(
+    *,
+    world_ir: WorldIR,
+    plan: TaskPlanIR,
+    var_source: dict[str, tuple[str, str]],
+    var_rows: dict[str, list[dict[str, Any]]],
+) -> None:
+    """Layer-1 Check B: verify sort-first vs join-first equivalence on multi-table relational_ranked plans."""
+    tmap = {(a.name, t.name): t for a in world_ir.apps for t in a.tables}
+    step_by_out: dict[str, PlanStepIR] = {}
+    for s in plan.steps:
+        ov = str((s.params or {}).get("out_var") or s.step_id)
+        step_by_out[ov] = s
+
+    cue_text = f"{plan.discovery_entry_cue or ''} {plan.summary_goal or ''}".lower()
+
+    def _has_explicit_join_qualifier(right_var: str) -> bool:
+        r_src = var_source.get(right_var)
+        r_tbl_name = r_src[1] if r_src else ""
+        r_stems = {
+            tok.rstrip("s")
+            for tok in re.findall(r"[a-z]{3,}", humanize_identifier(r_tbl_name).lower())
+            if len(tok.rstrip("s")) >= 3
+        }
+        r_step = step_by_out.get(right_var)
+        r_filter_vals: list[str] = []
+        if r_step is not None:
+            rp = r_step.params or {}
+            for dk in ("where", "filter", "contains"):
+                if isinstance(rp.get(dk), dict):
+                    for v in rp[dk].values():
+                        sv = str(v or "").strip().lower()
+                        if len(sv) >= 3:
+                            r_filter_vals.append(sv)
+        mentions_tbl = any(st in cue_text for st in r_stems) if r_stems else False
+        if r_filter_vals:
+            mentions_val = any(v in cue_text for v in r_filter_vals)
+            return mentions_val and (mentions_tbl or any(w in cue_text for w in ("with ", "having ", "that has ", "who has ", "entry", "record")))
+        has_rel_phrase = any(
+            w in cue_text
+            for w in ("with ", "having ", "that has ", "who has ", "linked ", "matching ", "assigned ", "associated ", "has an ", "has a ")
+        )
+        return mentions_tbl and has_rel_phrase
+
+    for s in plan.steps:
+        p = s.params or {}
+        is_ranked_filter = s.op == "filter" and "sort_by" in p and "limit" in p
+        is_ranked_agg = s.op == "aggregate" and str(p.get("mode") or "") in ("top_k_list", "group_argmax", "group_argmin")
+        if not (is_ranked_filter or is_ranked_agg):
+            continue
+
+        ov = str(p.get("out_var") or s.step_id)
+        iv = str(p.get("in_var") or "")
+        actual_rows = var_rows.get(ov) or []
+        if (is_ranked_filter or bool(p.get("return_rows"))) and not actual_rows:
+            raise WorkflowCompileError(
+                f"relational_ranked step {s.step_id!r} produced 0 rows on the base world state."
+            )
+
+        # Case 1: Ranked step itself has join_var, OR its input came from a join_var step.
+        join_step: PlanStepIR | None = None
+        if s.op == "filter" and p.get("join_var") and p.get("left_key") and p.get("right_key"):
+            join_step = s
+        elif iv in step_by_out:
+            prev = step_by_out[iv]
+            pp = prev.params or {}
+            if prev.op == "filter" and pp.get("join_var") and pp.get("left_key") and pp.get("right_key"):
+                join_step = prev
+
+        if join_step is None or not is_ranked_filter:
+            continue
+
+        jp = join_step.params or {}
+        left_var = str(jp.get("in_var") or "")
+        right_var = str(jp.get("join_var") or "")
+        lk, rk = str(jp.get("left_key") or ""), str(jp.get("right_key") or "")
+        left_rows = var_rows.get(left_var) or []
+        right_rows = var_rows.get(right_var) or []
+        if not left_rows or not right_rows:
+            continue
+
+        sb = str(p.get("sort_by") or "")
+        lim = int(p.get("limit", 1))
+        desc = bool(p.get("descending", False))
+        # Simulate alternative natural order: apply local Table-A filters -> sort/limit Table A -> then join Table B.
+        cand_a = _apply_local_filters(left_rows, jp)
+        if join_step is not s:
+            cand_a = _apply_local_filters(cand_a, p)
+        cand_a = [r for r in cand_a if r.get(sb) is not None]
+        cand_a_sorted = sorted(cand_a, key=lambda r: _plan_sort_key(r[sb]), reverse=desc)
+        top_a = cand_a_sorted[:lim]
+
+        right_keys = {str(r.get(rk)).strip() for r in right_rows if r.get(rk) is not None}
+        alt_joined = [r for r in top_a if r.get(lk) is not None and str(r.get(lk)).strip() in right_keys]
+
+        src_a = var_source.get(left_var) or var_source.get(ov)
+        pk_col = tmap[src_a].primary_key if (src_a and src_a in tmap) else lk
+        actual_pks = [str(r.get(pk_col)) for r in actual_rows if r.get(pk_col) is not None]
+        alt_pks = [str(r.get(pk_col)) for r in alt_joined if r.get(pk_col) is not None]
+
+        if (len(alt_joined) < len(actual_rows) or alt_pks != actual_pks) and not _has_explicit_join_qualifier(right_var):
+            r_src = var_source.get(right_var)
+            r_name = f"{r_src[0]}.{r_src[1]}" if r_src else right_var
+            raise WorkflowCompileError(
+                f"relational_ranked filter-vs-sort ambiguity on step {s.step_id!r}: sorting Table A by {sb!r} first "
+                f"picks {len(alt_joined)}/{len(actual_rows)} matching rows (alt_pks={alt_pks} vs join-first {actual_pks}) "
+                f"because Table A's standalone winner lacks a matching {r_name} entry. "
+                f"Either add an explicit qualifying clause in discovery_entry_cue/summary_goal naming the required {r_name} condition, "
+                "or pick a ranking where sort-first and join-first agree."
+            )
 
 
 def _boundary_contains(text: str, token: str) -> bool:
@@ -1044,6 +1214,12 @@ def _validate_indirect_plan(
                     raise WorkflowCompileError(
                         f"relational_ranked must NOT filter target {src[0]}.{src[1]} directly by primary key {t_obj.primary_key!r}."
                     )
+        _check_relational_ranked_join_sort_equivalence(
+            world_ir=world_ir,
+            plan=plan,
+            var_source=var_source,
+            var_rows=var_rows,
+        )
         _ = tbl_ir
 
 
@@ -1603,10 +1779,11 @@ def generate_task_plan(
     summary = _summarize_world(
         world_ir,
         exclude_apps=exclude_apps,
-        include_supervisor_preview=include_supervisor_lookup,
+        include_supervisor_preview=True,
     )
     if discovery_mode == "hub_note_message" and not summary.get("hub_prose_links"):
         raise WorkflowCompileError("hub_note_message requested but world has zero verified cross-app hub_prose_links.")
+    static_world_msg = json.dumps({"world_summary": summary}, ensure_ascii=False, sort_keys=True)
     last_err = ""
     sup_details: dict[str, Any] | None = None
     if include_supervisor_lookup:
@@ -1617,22 +1794,20 @@ def generate_task_plan(
         }
     retry_temps = (0.2, 0.45, 0.65)
     for attempt in range(max_attempts):
-        payload: dict[str, Any] = {
-            "world_summary": summary,
+        task_req: dict[str, Any] = {
             "plan_id": f"{archetype[:2].lower()}_{complexity_tier}_{seed}_{attempt}",
             "archetype": archetype,
             "complexity_tier": complexity_tier,
             "discovery_mode": discovery_mode,
+            "include_supervisor_lookup": bool(include_supervisor_lookup),
         }
         if app_topology is not None:
-            payload["app_topology"] = app_topology
+            task_req["app_topology"] = app_topology
         if preferred_action_kind and archetype != "W8_readonly_analytical_qa":
-            payload["preferred_action_kind"] = preferred_action_kind
-        if sup_details is not None:
-            payload["supervisor_details"] = sup_details
+            task_req["preferred_action_kind"] = preferred_action_kind
         if last_err:
-            payload["previous_error"] = last_err
-        call_sys = _PLAN_SYSTEM_PROMPT
+            task_req["previous_error"] = last_err
+        trailing_content = json.dumps(task_req, ensure_ascii=False, sort_keys=True)
         if last_err:
             link_hint = ""
             if discovery_mode == "hub_note_message" and summary.get("hub_prose_links"):
@@ -1644,8 +1819,8 @@ def generate_task_plan(
                 if discovery_mode != "direct_named"
                 else ""
             )
-            call_sys = (
-                f"{_PLAN_SYSTEM_PROMPT}\n\n"
+            trailing_content = (
+                f"{trailing_content}\n\n"
                 "[RETRY CORRECTION]\n"
                 f"Your previous TaskPlanIR failed compilation with: {last_err}\n"
                 f"Fix the failing step/filter/mutation/topology directly (avoid no-op writes, ensure non-empty filter results, "
@@ -1653,7 +1828,11 @@ def generate_task_plan(
                 "Output one valid TaskPlanIR JSON object."
             )
         raw, _ = client.complete_json(
-            [{"role": "system", "content": call_sys}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            [
+                {"role": "system", "content": _PLAN_SYSTEM_PROMPT},
+                {"role": "user", "content": static_world_msg},
+                {"role": "user", "content": trailing_content},
+            ],
             temperature=retry_temps[min(attempt, len(retry_temps) - 1)],
             stage="TASK_PLAN",
             trace_meta={
@@ -1664,6 +1843,7 @@ def generate_task_plan(
                 "attempt": attempt + 1,
                 "preferred_action_kind": preferred_action_kind,
             },
+            session_affinity=f"world:{world_ir.world_id}",
         )
         try:
             if isinstance(raw, dict) and isinstance(raw.get("steps"), list):

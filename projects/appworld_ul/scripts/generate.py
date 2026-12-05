@@ -40,7 +40,6 @@ from projects.appworld_ul.datagen.personas import (  # noqa: E402
 from projects.appworld_ul.datagen.perturb import (  # noqa: E402
     PerturbationConflictError,
     apply_perturbations,
-    build_counterfactual_twins,
     sample_op_combos,
     sample_op_combos_for_category,
     sample_op_combos_for_rounds,
@@ -72,7 +71,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default_max_cost_usd=0.20,
     )
     parser.add_argument("--num-worlds", type=int, default=5)
-    parser.add_argument("--tasks-per-world", type=int, default=6)
+    parser.add_argument("--tasks-per-world", type=int, default=8)
     parser.add_argument("--world-workers", type=int, default=2)
     parser.add_argument("--slot-workers", type=int, default=2)
     parser.add_argument("--model", default=None, help="Optional LLM model override across generation roles.")
@@ -186,12 +185,27 @@ def _generate_one_world(
     )
     plan_specs = sample_plan_specs(
         world_ir,
-        max(1, (args.tasks_per_world + 1) // 2),
+        max(1, args.tasks_per_world),
         w_seed,
         exclude_apps=borrowed,
         balancer=balancer,
     )
+    world_personas = persona.world_persona_variants(count=4, seed=w_seed)
+    seen_plan_sigs: set[tuple[Any, ...]] = set()
+    plan_sig_lock = threading.Lock()
     tasks: list[CompiledTaskSpec] = []
+
+    def _plan_signature(bt: Any) -> tuple[Any, ...]:
+        tp = bt.task_plan_ir
+        mut_eps = tuple((s.app, s.endpoint) for s in tp.steps if s.op == "mutate")
+        return (
+            str(tp.archetype),
+            str(tp.discovery_mode),
+            tuple(tp.primary_apps),
+            str(tp.target_table),
+            str(tp.target_pk),
+            mut_eps,
+        )
 
     def _run_slot(slot_idx: int, arch: Any, tier: Any, mix_bucket: str, *, seed_override: int | None = None) -> list[CompiledTaskSpec]:
         _inc("task_plan_slots_attempted")
@@ -243,71 +257,57 @@ def _generate_one_world(
             app_topology=picked_topo,
             discovery_mode=picked_discovery,
         )
+        sig = _plan_signature(base_task)
+        with plan_sig_lock:
+            if sig in seen_plan_sigs:
+                _inc("duplicate_base_plans_skipped")
+                return []
+            seen_plan_sigs.add(sig)
         _inc("task_plan_slots_compiled")
         if picked_topo:
             _inc(f"topology_compiled_{picked_topo}")
         _inc(f"discovery_compiled_{extract_discovery_mode(base_task)}")
         if borrowed:
             base_task.world_ir = world_ir
+        # Strictly at most 1 task per unique compiled base workflow plan.
         built: list[CompiledTaskSpec] = []
-        if world_idx % 4 == 0 and slot_idx == 0 and seed_override is None and not base_task.verifier.expect_zero_mutations:
-            try:
-                c1, c0 = build_counterfactual_twins(base_task, seed=s_seed)
-                _inc("proof_gate_candidates_checked", 2)
-                pg1, pg0 = run_proof_gate(c1), run_proof_gate(c0)
-                if pg1.passed and pg0.passed:
-                    _inc("proof_gate_candidates_passed", 2)
-                    built.extend([c1, c0])
-                else:
-                    _inc("proof_gate_candidates_skipped", 2)
-            except PerturbationConflictError:
-                pass
-        for sub_i in range(2):
-            if len(built) >= 2:
-                break
-            q_seed = s_seed + sub_i * 31
-            t_cat = (
-                balancer.pick_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
-                if balancer is not None
-                else sample_target_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
+        q_seed = s_seed
+        t_cat = (
+            balancer.pick_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
+            if balancer is not None
+            else sample_target_category(q_seed, readonly=base_task.verifier.expect_zero_mutations)
+        )
+        if balancer is not None:
+            target_rounds = balancer.pick_interaction_rounds(base_task, q_seed)
+            candidates = (
+                sample_op_combos_for_rounds(base_task, target_rounds, q_seed, target_category=t_cat)
+                + sample_op_combos_for_category(base_task, t_cat, q_seed)
             )
-            if balancer is not None:
-                target_rounds = balancer.pick_interaction_rounds(base_task, q_seed)
-                candidates = (
-                    sample_op_combos_for_rounds(base_task, target_rounds, q_seed, target_category=t_cat)
-                    + sample_op_combos_for_category(base_task, t_cat, q_seed)
-                )
-            else:
-                candidates = sample_op_combos_for_category(base_task, t_cat, q_seed) + sample_op_combos(base_task, q_seed, mix_bucket=mix_bucket)
-            for op_i, ops in enumerate(candidates):
-                try:
-                    cand = apply_perturbations(base_task, ops, seed=q_seed + op_i * 7)
-                except PerturbationConflictError:
-                    continue
-                _inc("proof_gate_candidates_checked")
-                if not run_proof_gate(cand).passed:
-                    _inc("proof_gate_candidates_skipped")
-                    continue
-                _inc("proof_gate_candidates_passed")
-                built.append(cand)
-                break
+        else:
+            candidates = sample_op_combos_for_category(base_task, t_cat, q_seed) + sample_op_combos(base_task, q_seed, mix_bucket=mix_bucket)
+        for op_i, ops in enumerate(candidates):
+            try:
+                cand = apply_perturbations(base_task, ops, seed=q_seed + op_i * 7)
+            except PerturbationConflictError:
+                continue
+            _inc("proof_gate_candidates_checked")
+            if not run_proof_gate(cand).passed:
+                _inc("proof_gate_candidates_skipped")
+                continue
+            _inc("proof_gate_candidates_passed")
+            built.append(cand)
+            break
         surviving: list[CompiledTaskSpec] = []
-        slot_persona = persona.with_task_levers(s_seed, task_category=built[0].category if built else None, has_non_confirm_k=any(not k.is_confirmation for k in built[0].k_allowed) if built else False)
-        for task_i, raw_task in enumerate(built):
+        base_variant = world_personas[slot_idx % len(world_personas)]
+        for raw_task in built[:1]:
             if borrowed:
                 raw_task = raw_task.model_copy(update={"borrowed_distractors": borrowed})
-            # Keep C1/C0 counterfactual twins on the same persona; vary levers per non-twin task.
-            is_twin = raw_task.perturbation.twin_of is not None or (
-                task_i == 0 and len(built) > 1 and built[1].perturbation.twin_of == raw_task.task_id
-            )
-            has_nc_k = any(not k.is_confirmation for k in raw_task.k_allowed)
-            task_persona = slot_persona if is_twin else persona.with_task_levers(s_seed + (task_i + 1) * 53, task_category=raw_task.category, has_non_confirm_k=has_nc_k)
             _inc("tasks_authored_attempted")
             auth_stats: dict[str, int] = {}
             authored, _ = author_and_gate_task(
                 raw_task,
                 llm_client=prose_client,
-                persona=task_persona,
+                persona=base_variant,
                 decision_gate=decision_gate,
                 stats=auth_stats,
             )
@@ -330,8 +330,8 @@ def _generate_one_world(
             except BudgetExceededError:
                 break
 
-    # Up to 2 sequential fallback TaskPlan slots on the already-compiled world if under target tasks_per_world.
-    for fb_i in range(2):
+    # Up to 3 sequential fallback TaskPlan slots on the already-compiled world if under target tasks_per_world.
+    for fb_i in range(3):
         if len(tasks) >= args.tasks_per_world:
             break
         fb_seed = w_seed + 503 + fb_i * 37

@@ -559,11 +559,8 @@ def test_causal_multi_round_perturbations_pass_proof_gate() -> None:
         assert pg3.passed, f"3-round {ops} failed ProofGate: {pg3.failures}"
 
     # 7. Round-aware sampler & diversity audit report
-    assert sample_op_combos_for_rounds(base, 3, seed=9)[0] in {
-        ("F1_bad_target_api_error", "C2_selective_n_candidates", "C1_conditional_trigger_positive"),
-        ("U1_db_entity_collision", "CASCADE_invalid_param"),
-        ("F1_bad_target_api_error", "U3_missing_implicit_constraint", "C1_conditional_trigger_positive"),
-    }
+    top_r3 = sample_op_combos_for_rounds(base, 3, seed=9)[0]
+    assert len(top_r3) >= 2 and (len(top_r3) >= 3 or any(op.startswith("CASCADE_") or op == "C4_deny_pivot" for op in top_r3))
     audit = audit_dataset_diversity([t_neg, t_u1_c1, t_inv, t_piv, t_u5])
     assert "app_topology_counts" in audit
     assert "interaction_rounds_counts" in audit

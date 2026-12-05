@@ -36,10 +36,10 @@ DEFAULT_DISCOVERY_MODE_TARGETS: dict[str, float] = {
     "direct_named": 0.30,
 }
 DEFAULT_INTERACTION_ROUNDS_TARGETS: dict[str, float] = {
-    "rounds_0": 0.20,
-    "rounds_1": 0.50,
-    "rounds_2": 0.25,
-    "rounds_3": 0.05,
+    "rounds_0": 0.10,
+    "rounds_1": 0.25,
+    "rounds_2": 0.45,
+    "rounds_3": 0.20,
 }
 DEFAULT_ACTION_KIND_TARGETS: dict[str, float] = {
     "update": 0.28,

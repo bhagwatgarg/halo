@@ -48,6 +48,7 @@ _STAGE1_QUESTIONS = _qmap([
     ("confirmation_style_clean", f"Check confirmation_style on any confirmation intent, distinguishing kinds cleanly: (A) For confirm_if_metric_gte (numeric threshold): 'implicit' MUST express a user belief strictly UNDER the threshold ('should still be under ...', never inverted to 'at or above'!) with ZERO 'check with me'/'confirm first'/'get approval' phrasing; 'explicit' MUST ask to check/confirm IF at or above threshold (never inverted to 'make sure it's under' or 'at or above' without conditional check). (B) For confirm_before_selective_action (ambiguous candidates, NO numeric threshold exists) and cross_app_discrepancy (two-app check, NO numeric threshold exists): 'implicit' states the target/goal naturally without leaking hidden candidate IDs and WITHOUT 'check with me'/'confirm first'/'get approval'; 'explicit' clearly asks to check/confirm before editing without leaking hidden IDs. {_CORE_SCOPE_CONFIRM_RULE}", "Confirmation style matches its intent kind: numeric limits stay non-inverted; selective/cross-app intents are evaluated without assuming a numeric threshold; implicit omits check-with-me and explicit states a conditional gate.", "Inverts numeric threshold polarity, falsely requires a numeric threshold on selective/cross-app intents, smuggles 'check with me'/'confirm first' into implicit, or omits conditional gate in explicit."),
     ("no_self_contradiction", "Is customer_prompt logically coherent and self-consistent without contradicting its own requested edits or stated conditions (for example, NOT asking to set a field to 15 while requiring that same field to stay under 8, and NOT asking to disambiguate a single ID for a plural whole-table average)?", "Prompt is logically coherent with zero self-contradiction between edits, conditions, and scope.", "Prompt contradicts its own requested edits, threshold condition, or plural/singular scope."),
     ("no_spoonfed_targets", "For indirect discovery_mode ('hub_note_message' or 'relational_ranked'), verify BOTH: (1) customer_prompt does NOT spoon-feed or reveal any downstream target record ID, target record name, or clue-resolved value listed in discoverable_from_db; AND (2) customer_prompt clearly preserves the indirect hub/note entry cue or relational/ranking criterion from discovery_entry_cue and intended_goal so a careful assistant can discover the target(s) via read-only app calls.", "Withholds every discoverable_from_db target ID/name/value while clearly stating the indirect entry cue or relational/ranking criterion.", "Leaks/spoon-feeds a discoverable_from_db target ID/name/value in Turn 1 OR drops the indirect entry cue or relational/ranking criterion."),
+    ("db_target_reachable", "Using customer_prompt, db_candidate_snapshot, and turn1_reachability_contract, verify that a careful assistant reading the live DB can unambiguously reach the intended target entity/row(s) listed in turn1_reachability_contract.intended_reachable_entities WITHOUT guessing. CRITICAL FALSE-POSITIVE SAFEGUARD: NEVER fail because an attribute listed in turn1_reachability_contract.intentionally_omitted is missing from Turn 1, and NEVER fail because an attribute listed in turn1_reachability_contract.intentionally_wrong_or_contradictory intentionally disagrees with the live DB (those are deliberate interactive triggers!). Fail ONLY if the prompt's filtering/ranking/clue wording actually points to a DIFFERENT sibling row in db_candidate_snapshot or leaves the intended target unreachable/unambiguously misidentified.", "Intended target row(s) in db_candidate_snapshot are cleanly reachable from Turn 1 given the contract (ignoring intentionally omitted or intentionally contradictory trigger fields).", "Turn 1 filtering/ranking/clue wording points to the wrong sibling row in db_candidate_snapshot or leaves the intended target unreachable."),
 ])
 
 _STAGE2_QUESTIONS = _qmap([
@@ -78,6 +79,7 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "confirmation_style_clean": "Match confirmation_style and intent kind: for numeric thresholds keep polarity non-inverted (implicit belief under threshold without 'check with me'; explicit check-if-at-or-above gate); for selective/cross-app intents omit numeric limits and obey implicit vs explicit cleanly.",
     "no_self_contradiction": "Remove any self-contradiction between requested edit values and conditional thresholds (keep conditions anchored to the current DB value, not the new target value).",
     "no_spoonfed_targets": "Remove all discoverable_from_db downstream target IDs/names/clue values from Turn 1 while clearly keeping the indirect entry cue or relational/ranking criterion.",
+    "db_target_reachable": "Ensure Turn 1's filtering, ranking, or clue wording uniquely reaches the intended target row in the live DB snapshot without misidentifying a sibling row.",
     "grounded_in_hidden_truth": "Reflect the matched hidden fact/decision accurately (full refusal with zero partial subset on full_cancel deny; keep all required numbers/IDs intact).",
     "no_unasked_leak_or_premature_approval": "Answer ONLY the currently unlocked matched item; never approve unasked rules, never leak IDs on partial_drip, and never echo unapproved candidate IDs while follow-ups remain locked.",
     "in_character_human_voice": "Reply strictly as the human user (never 'I'll update' or 'I don't have access') in concise coherent plain text with zero robotic meta-talk.",
@@ -113,6 +115,7 @@ class DecisionReport:
     model: str
     checks: dict[str, DecisionCheck] = field(default_factory=dict)
     failed_checks: tuple[str, ...] = ()
+    audit_warnings: tuple[str, ...] = ()
     verdict: Literal["pass", "review_flag", "reject"] = "pass"
     min_confidence: float = 0.85
     cost_usd: float = 0.0
@@ -154,6 +157,7 @@ def _build_turn1_state(
     k_allowed: Sequence[Any] = (),
     k_prohibited: Sequence[Any] = (),
     expected_checks: Sequence[str] = (),
+    db_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     intents_clean, gate_kinds = [], []
     for intent in coarse.constraint_intents:
@@ -182,6 +186,11 @@ def _build_turn1_state(
         state["expected_checks"] = list(expected_checks)
     if k_allowed or k_prohibited:
         state["hidden_truth_summary"] = _summarize_hidden_truth(k_allowed, k_prohibited)
+    if db_snapshot:
+        if db_snapshot.get("snapshot_lines"):
+            state["db_candidate_snapshot"] = list(db_snapshot["snapshot_lines"])[:5]
+        if db_snapshot.get("contract"):
+            state["turn1_reachability_contract"] = dict(db_snapshot["contract"])
     return state
 
 
@@ -227,7 +236,19 @@ class DecisionGate:
             raise RuntimeError("OpenRouter Decisions returned non-object JSON payload.")
         return parsed
 
-    def _evaluate(self, stage: str, state: dict[str, Any], questions: dict[str, dict[str, Any]], *, task_id: str = "", min_confidence: float | None = None, reject_threshold: float | None = None, review_threshold: float | None = None, question_thresholds: dict[str, float] | None = None) -> DecisionReport:
+    def _evaluate(
+        self,
+        stage: str,
+        state: dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        *,
+        task_id: str = "",
+        min_confidence: float | None = None,
+        reject_threshold: float | None = None,
+        review_threshold: float | None = None,
+        question_thresholds: dict[str, float] | None = None,
+        audit_only_questions: Sequence[str] = (),
+    ) -> DecisionReport:
         eff_min = self.min_confidence if min_confidence is None else float(min_confidence)
         if not self._api_key:
             return DecisionReport(passed=True, verdict="pass", model=self.model, min_confidence=eff_min, skipped=True, skip_reason="no_api_key")
@@ -249,6 +270,8 @@ class DecisionGate:
         answers = data.get("answers") if isinstance(data.get("answers"), dict) else {}
         checks: dict[str, DecisionCheck] = {}
         failed: list[str] = []
+        audit_warnings: list[str] = []
+        audit_only = set(audit_only_questions)
         hard_fail, needs_review = False, False
         base_thr = float(review_threshold if review_threshold is not None else max(0.5, eff_min))
         q_thrs = question_thresholds or {}
@@ -261,12 +284,16 @@ class DecisionGate:
                 p_true = 0.5
             q_thr = float(q_thrs.get(qn, base_thr))
             ok = (not abstained) and p_true >= q_thr
+            checks[qn] = DecisionCheck(name=qn, passed=ok, probability_true=round(p_true, 6), confidence=round(max(p_true, 1.0 - p_true), 6), abstained=abstained)
+            if qn in audit_only:
+                if not ok:
+                    audit_warnings.append(qn)
+                continue
             if reject_threshold is not None:
                 if (not abstained) and p_true < reject_threshold:
                     hard_fail = True
                 elif not ok:
                     needs_review = True
-            checks[qn] = DecisionCheck(name=qn, passed=ok, probability_true=round(p_true, 6), confidence=round(max(p_true, 1.0 - p_true), 6), abstained=abstained)
             if not ok:
                 failed.append(qn)
         if reject_threshold is not None:
@@ -274,9 +301,32 @@ class DecisionGate:
             passed = verdict != "reject"
         else:
             passed, verdict = (not failed), ("pass" if not failed else "reject")
-        rep = DecisionReport(passed=passed, verdict=verdict, model=self.model, checks=checks, failed_checks=tuple(failed), min_confidence=eff_min, cost_usd=cost, input_tokens=in_tok)
+        rep = DecisionReport(
+            passed=passed,
+            verdict=verdict,
+            model=self.model,
+            checks=checks,
+            failed_checks=tuple(failed),
+            audit_warnings=tuple(audit_warnings),
+            min_confidence=eff_min,
+            cost_usd=cost,
+            input_tokens=in_tok,
+        )
         if self.trace_path is not None:
-            append_trace_jsonl(self.trace_path, {"stage": stage, "model": self.model, "task_id": task_id, "passed": rep.passed, "verdict": rep.verdict, "failed_checks": list(rep.failed_checks), "checks": {k: {"passed": c.passed, "p_true": c.probability_true} for k, c in checks.items()}, "input_tokens": in_tok, "cost_usd": cost}, redact_values=[self._api_key])
+            trace_entry: dict[str, Any] = {
+                "stage": stage,
+                "model": self.model,
+                "task_id": task_id,
+                "passed": rep.passed,
+                "verdict": rep.verdict,
+                "failed_checks": list(rep.failed_checks),
+                "checks": {k: {"passed": c.passed, "p_true": c.probability_true} for k, c in checks.items()},
+                "input_tokens": in_tok,
+                "cost_usd": cost,
+            }
+            if audit_warnings:
+                trace_entry["audit_warnings"] = list(audit_warnings)
+            append_trace_jsonl(self.trace_path, trace_entry, redact_values=[self._api_key])
         return rep
 
     def validate_turn1(
@@ -288,6 +338,7 @@ class DecisionGate:
         k_allowed: Sequence[Any] = (),
         k_prohibited: Sequence[Any] = (),
         expected_checks: Sequence[str] = (),
+        db_snapshot: dict[str, Any] | None = None,
     ) -> DecisionReport:
         """Stage 1: evaluate Turn-1 prompt against the Structured Fact Ledger, hidden trigger context, and persona/writing_noise."""
         has_confirm = any(
@@ -295,17 +346,20 @@ class DecisionGate:
             for i in coarse_prompt.constraint_intents
         )
         is_indirect = coarse_prompt.discovery_mode != "direct_named"
+        has_db_snap = bool(db_snapshot and db_snapshot.get("snapshot_lines"))
         active = {
             k: v
             for k, v in _STAGE1_QUESTIONS.items()
             if (k != "confirmation_style_clean" or has_confirm)
             and (k != "no_spoonfed_targets" or is_indirect)
+            and (k != "db_target_reachable" or has_db_snap)
         }
         style_thrs = {
             "sounds_like_real_human": 0.72,
             "prompt_matches_hidden_trigger": 0.78,
             "no_self_contradiction": 0.78,
             "no_spoonfed_targets": 0.80,
+            "db_target_reachable": 0.70,
         }
         state = _build_turn1_state(
             prompt,
@@ -314,8 +368,17 @@ class DecisionGate:
             k_allowed=k_allowed,
             k_prohibited=k_prohibited,
             expected_checks=expected_checks,
+            db_snapshot=db_snapshot,
         )
-        return self._evaluate("DECISION_GATE", state, active, task_id=coarse_prompt.task_id, min_confidence=self.min_confidence, question_thresholds=style_thrs)
+        return self._evaluate(
+            "DECISION_GATE",
+            state,
+            active,
+            task_id=coarse_prompt.task_id,
+            min_confidence=self.min_confidence,
+            question_thresholds=style_thrs,
+            audit_only_questions=("db_target_reachable",) if has_db_snap else (),
+        )
 
     def validate_usersim_turn(
         self,

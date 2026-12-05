@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+import contextlib
+import threading
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -86,6 +88,7 @@ class OpenAICompatiblePolicyBackend:
         fallback_model: str | None = None,
         trace_path: Path | str | None = None,
         enable_thinking: bool | None = None,
+        session_affinity: str | None = None,
     ) -> None:
         self._client = ChatClient(
             role=role,
@@ -106,10 +109,22 @@ class OpenAICompatiblePolicyBackend:
             fallback_model=fallback_model,
             trace_path=trace_path,
             enable_thinking=enable_thinking,
+            session_affinity=session_affinity,
         )
+        self._affinity_local = threading.local()
+
+    @contextlib.contextmanager
+    def session_affinity_scope(self, affinity: str | None) -> Iterator[None]:
+        """Thread-safely scope ``x-session-affinity`` for the duration of one episode/attempt."""
+        prev = getattr(self._affinity_local, "value", None)
+        self._affinity_local.value = affinity.strip() or None if isinstance(affinity, str) else None
+        try:
+            yield
+        finally:
+            self._affinity_local.value = prev
 
     def __getattr__(self, name: str) -> Any:
-        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage", "enable_thinking"}:
+        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage", "enable_thinking", "session_affinity"}:
             return getattr(self._client, name)
         raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")
 
@@ -121,7 +136,8 @@ class OpenAICompatiblePolicyBackend:
             else dict(m)
             for m in messages
         ]
-        res = self._client.complete(outgoing, json_mode=False)
+        eff_affinity = getattr(self._affinity_local, "value", None)
+        res = self._client.complete(outgoing, json_mode=False, session_affinity=eff_affinity)
         if self._client.enable_thinking is True and res.reasoning_content and "<think>" not in res.content:
             if res.content and res.content != res.reasoning_content:
                 return f"<think>\n{res.reasoning_content}\n</think>\n{res.content}"
@@ -150,12 +166,13 @@ def run_episode(
     world: CodeWorldBackend,
     policy: PolicyBackend,
     *,
-    max_turns: int = 20,
+    max_turns: int = 28,
     max_observation_chars: int = DEFAULT_MAX_OBSERVATION_CHARS,
     system_prompt_suffix: str = "",
     strip_system_prompt_suffix: bool = False,
     max_turn_rewinds: int = 0,
     turn_check_fn: Callable[[Sequence[dict[str, str]], str, str], str | None] | None = None,
+    session_affinity: str | None = None,
 ) -> EpisodeTranscript:
     """Run a complete multi-turn Code Agent episode on any ``CodeWorldBackend``."""
     if max_turns < 1:
@@ -175,49 +192,55 @@ def run_episode(
     turns_used = 0
     turn_rewinds_used = 0
 
-    for turn_idx in range(1, max_turns + 1):
-        turns_used = turn_idx
-        world.trace.current_turn = turn_idx
-        assistant_text = policy.generate(list(messages))
+    scope_cm = (
+        policy.session_affinity_scope(session_affinity)
+        if session_affinity and hasattr(policy, "session_affinity_scope")
+        else contextlib.nullcontext()
+    )
+    with scope_cm:
+        for turn_idx in range(1, max_turns + 1):
+            turns_used = turn_idx
+            world.trace.current_turn = turn_idx
+            assistant_text = policy.generate(list(messages))
 
-        if max_turn_rewinds > 0 and turn_rewinds_used < max_turn_rewinds:
-            reminder: str | None = None
-            if count_code_blocks(assistant_text) != 1:
-                reminder = (
-                    "Respond with 1-2 concise sentences followed by a single ```python ... ``` "
-                    "code block (never zero and never multiple blocks)."
+            if max_turn_rewinds > 0 and turn_rewinds_used < max_turn_rewinds:
+                reminder: str | None = None
+                if count_code_blocks(assistant_text) != 1:
+                    reminder = (
+                        "Respond with 1-2 concise sentences followed by a single ```python ... ``` "
+                        "code block (never zero and never multiple blocks)."
+                    )
+                elif turn_check_fn is not None:
+                    proposed_code = extract_code_block(assistant_text) or ""
+                    custom_rem = turn_check_fn(messages, assistant_text, proposed_code)
+                    if custom_rem and custom_rem.strip():
+                        reminder = custom_rem.strip()
+                if reminder is not None:
+                    turn_rewinds_used += 1
+                    tmp_messages = [dict(m) for m in messages]
+                    tmp_messages.append({"role": "user", "content": f"Reminder: {reminder}"})
+                    assistant_text = policy.generate(tmp_messages)
+
+            messages.append({"role": "assistant", "content": assistant_text})
+
+            code = extract_code_block(assistant_text)
+            if code is None:
+                observation = (
+                    "No valid ```python ... ``` code block found in your response. "
+                    "Respond with 1-2 sentences and a single ```python ... ``` block using `apis`, "
+                    "or call `apis.supervisor.complete_task(...)`."
                 )
-            elif turn_check_fn is not None:
-                proposed_code = extract_code_block(assistant_text) or ""
-                custom_rem = turn_check_fn(messages, assistant_text, proposed_code)
-                if custom_rem and custom_rem.strip():
-                    reminder = custom_rem.strip()
-            if reminder is not None:
-                turn_rewinds_used += 1
-                tmp_messages = [dict(m) for m in messages]
-                tmp_messages[0]["content"] = f"{tmp_messages[0]['content']}\n\n- {reminder}"
-                assistant_text = policy.generate(tmp_messages)
+                messages.append({"role": "user", "content": f"Observation:\n{observation}"})
+                continue
 
-        messages.append({"role": "assistant", "content": assistant_text})
-
-        code = extract_code_block(assistant_text)
-        if code is None:
-            observation = (
-                "No valid ```python ... ``` code block found in your response. "
-                "Respond with 1-2 sentences and a single ```python ... ``` block using `apis`, "
-                "or call `apis.supervisor.complete_task(...)`."
-            )
+            result = world.execute(code)
+            observation = format_execution_observation(result, max_chars=max_observation_chars)
             messages.append({"role": "user", "content": f"Observation:\n{observation}"})
-            continue
-
-        result = world.execute(code)
-        observation = format_execution_observation(result, max_chars=max_observation_chars)
-        messages.append({"role": "user", "content": f"Observation:\n{observation}"})
-        if result.completed:
-            completed = True
-            break
-    else:
-        truncated = not completed
+            if result.completed:
+                completed = True
+                break
+        else:
+            truncated = not completed
 
     if strip_system_prompt_suffix and system_prompt_suffix:
         messages[0] = {"role": "system", "content": clean_system_prompt}

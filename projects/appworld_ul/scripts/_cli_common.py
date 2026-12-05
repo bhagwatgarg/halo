@@ -51,6 +51,8 @@ def load_budget_ledger(
         "cumulative": {
             "calls": 0,
             "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "uncached_prompt_tokens": 0,
             "completion_tokens": 0,
             "reasoning_tokens": 0,
             "total_tokens": 0,
@@ -77,6 +79,7 @@ def make_tracker_from_ledger(
         max_cost_usd=max_cost_usd,
         initial_calls=int(cum.get("calls", 0)),
         initial_prompt_tokens=int(cum.get("prompt_tokens", 0)),
+        initial_cached_tokens=int(cum.get("cached_tokens", 0)),
         initial_completion_tokens=int(cum.get("completion_tokens", 0)),
         initial_reasoning_tokens=int(cum.get("reasoning_tokens", 0)),
         initial_cost_usd=float(cum.get("estimated_cost_usd", 0.0)),
