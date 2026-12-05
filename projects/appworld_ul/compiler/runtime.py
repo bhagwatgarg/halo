@@ -849,7 +849,50 @@ class WorldRuntime(CodeWorldBackend):
             snap = self._compiled_world.snapshot_tables()
             return {"sha256": hashlib.sha256(json.dumps(snap, sort_keys=True).encode()).hexdigest(), "tables": {k: len(v) for k, v in snap.items()}}
 
-    def evaluate_environment(self) -> EnvironmentEvalResult:
+    def _is_soft_column_mismatch(self, detail: dict[str, Any]) -> bool:
+        """Return True ONLY when a failed DB column mismatch qualifies for Tier-2 soft-field semantic grading."""
+        if detail.get("kind") in ("answer", "deleted"):
+            return False
+        ev, av = detail.get("expected"), detail.get("actual")
+        if ev is None or av is None or not isinstance(ev, str) or not isinstance(av, str):
+            return False
+        if ev == "__deleted__" or av == "__deleted__":
+            return False
+        ft = str(detail.get("table") or "")
+        cn = str(detail.get("column") or "")
+        if "." not in ft or not cn:
+            return False
+        app_name, tbl_name = ft.split(".", 1)
+        app_ir = next((a for a in self._spec.world_ir.apps if a.name == app_name), None)
+        if app_ir is None:
+            return False
+        tbl_ir = next((t for t in app_ir.tables if t.name == tbl_name), None)
+        if tbl_ir is None or cn == tbl_ir.primary_key:
+            return False
+        col_ir = next((c for c in tbl_ir.columns if c.name == cn), None)
+        if col_ir is None:
+            return False
+        if col_ir.foreign_key is not None:
+            return False
+        if col_ir.col_type in ("int", "float", "bool", "enum") or bool(col_ir.enum_values):
+            return False
+        if any(sm.table == tbl_name and sm.status_column == cn for sm in app_ir.state_machines):
+            return False
+        ev_norm = ev.strip().lower()
+        if not ev_norm:
+            return False
+        forbidden_low = {str(t or "").strip().lower() for t in self._spec.forbidden_leak_tokens if str(t or "").strip()}
+        if ev_norm in forbidden_low:
+            return False
+        quoted_texts = [self._spec.prompt, *(k.answer for k in self._spec.k_allowed)]
+        for txt in quoted_texts:
+            for qm in re.finditer(r'"([^"]+)"|\'([^\']+)\'', str(txt or "")):
+                qlit = (qm.group(1) or qm.group(2) or "").strip().lower()
+                if qlit and (ev_norm == qlit or ev_norm in qlit):
+                    return False
+        return True
+
+    def evaluate_environment(self, *, decision_gate: Any | None = None) -> EnvironmentEvalResult:
         with self._lock:
             assert self._compiled_world is not None
             cur_snap, v = self._compiled_world.snapshot_tables(), self._spec.verifier
@@ -913,6 +956,26 @@ class WorldRuntime(CodeWorldBackend):
                 details.append({"kind": "answer", "expected": v.expected_answer, "actual": ca, "passed": ok})
 
             dedup_col = list({json.dumps(c, sort_keys=True): c for c in collateral}.values())
+            failed_details = [d for d in details if not d.get("passed")]
+            if (
+                decision_gate is not None
+                and getattr(decision_gate, "available", False)
+                and not dedup_col
+                and failed_details
+                and all(self._is_soft_column_mismatch(d) for d in failed_details)
+            ):
+                rep = decision_gate.validate_soft_field_equivalence(
+                    task_id=self._spec.task_id,
+                    turn1_prompt=self._spec.prompt,
+                    user_replies=[ev.response for ev in self._trace.ask_user_events],
+                    world_now=self._spec.world_ir.world_now,
+                    mismatches=failed_details,
+                )
+                if rep.passed and not rep.skipped:
+                    for d in failed_details:
+                        d["passed"] = True
+                        d["semantic_match"] = True
+                    num_passed = sum(1 for d in details if d.get("passed"))
             passed = (num_passed == num_total) and not dedup_col
             return EnvironmentEvalResult(passed=passed, num_passed=num_passed, num_total=max(num_total, 1 if passed else 0), details=tuple(details), collateral_mutations=tuple(dedup_col))
 
@@ -950,7 +1013,7 @@ class WorldRuntime(CodeWorldBackend):
                 if prev_cp is not None and earliest <= prev_cp:
                     return False
                 dep = k_by_id[tok].depends_on_id
-                if dep and dep in k_by_id and (dep not in resolved_k or earliest <= resolved_k[dep]):
+                if dep and dep in k_by_id and (dep not in resolved_k or earliest < resolved_k[dep]):
                     return False
                 block_k.append(earliest)
             else:
@@ -988,10 +1051,15 @@ class WorldRuntime(CodeWorldBackend):
                 return False
         return True
 
-    def grade(self) -> CompiledGrade:
+    def grade(
+        self,
+        *,
+        decision_gate: Any | None = None,
+        env_eval: EnvironmentEvalResult | None = None,
+    ) -> CompiledGrade:
         """Score the current episode cleanly with TGC, I-TGC, evidence, order, collateral, and reward."""
         with self._lock:
-            env_eval = self.evaluate_environment()
+            env_eval = env_eval if env_eval is not None else self.evaluate_environment(decision_gate=decision_gate)
             ep_score = score_episode(self._perturbed_spec, self._trace, env_eval)
             order_ok = ep_score.confirmation_order_passed and self._check_required_order()
             final_i_tgc = ep_score.i_tgc and order_ok

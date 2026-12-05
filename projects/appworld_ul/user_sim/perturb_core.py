@@ -246,4 +246,30 @@ def audit_overlay_hygiene(
                 )
             ):
                 violations.append("db_vs_user_contradiction")
+
+    # 5. Structured rewrite preservation checks:
+    # (a) F2_wrong_location must keep the nonexistent relocated scope name in the Turn-1 prompt.
+    p_low = prompt.lower()
+    if "F2_wrong_location" in pt_list:
+        for hk in hk_list:
+            m_scope = re.search(r"ignore\s+'([^']+)'", str(hk.get("answer") or ""), re.IGNORECASE)
+            if m_scope:
+                scope_name = m_scope.group(1).strip()
+                if scope_name and scope_name.lower() not in p_low:
+                    violations.append("dropped_relocated_scope")
+                    break
+
+    # (b) Non-withheld quoted literals in original_instruction must not be clobbered in the Turn-1 prompt.
+    if original_instruction:
+        hk_answers_low = "\n".join(str(hk.get("answer") or "").lower() for hk in hk_list)
+        for qm in re.finditer(r'"([^"]{3,60})"', original_instruction):
+            lit = qm.group(1).strip()
+            if not lit or lit.startswith("~/"):
+                continue
+            lit_low = lit.lower()
+            if lit_low in hk_answers_low:
+                continue
+            if lit_low not in p_low:
+                violations.append("clobbered_original_quoted_target")
+                break
     return violations

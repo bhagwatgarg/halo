@@ -211,7 +211,8 @@ def _run_attempt(
             session_affinity=f"ep:{spec.task_id}:{arm}:{attempt_idx}",
             temperature=temperature,
         )
-        grade, env_eval = world.grade(), world.evaluate_environment()
+        env_eval = world.evaluate_environment(decision_gate=episode_gate)
+        grade = world.grade(env_eval=env_eval)
         ep = grade.episode_score
         recall = (ep.num_elicited_required / ep.num_required) if ep.num_required > 0 else 1.0
         prec = (ep.num_relevant_asks / ep.num_asks) if ep.num_asks > 0 else 1.0
@@ -302,6 +303,7 @@ def _run_attempt(
             "search_api_docs_calls": search_calls, "api_calls_count": len(world.call_events), "used_pagination_gt0": used_pag_gt0,
             "decision_episode_gate": ep_gate_dict,
             "hygiene": hygiene,
+            "soft_field_matches": sum(1 for d in env_eval.details if d.get("semantic_match")),
             "env_eval": {"passed": env_eval.passed, "num_passed": env_eval.num_passed, "num_total": env_eval.num_total, "failed_details": [d for d in env_eval.details if not d.get("passed")][:6], "collateral_mutations": list(env_eval.collateral_mutations)[:6]},
             "messages": list(tr.messages), "episode_score": ep,
         }

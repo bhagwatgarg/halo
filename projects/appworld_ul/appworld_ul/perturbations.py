@@ -253,7 +253,7 @@ def _extract_grounded_slot(instruction: str, task_id: str, item_idx: int = 1) ->
             instruction[: qm.start()] + repl + instruction[qm.end() :],
             KnowledgeItem(
                 item_id=iid,
-                question_topic=f"exact {fld}",
+                question_topic=fld if fld.startswith("exact ") else f"exact {fld}",
                 answer=f'Use the exact text "{val}".',
                 match_keywords=("note", "message", "title", "text", "name", "prefix", "wording", "exact"),
                 match_patterns=(r"what\s+(?:note|message|title|text|name|prefix|wording)",),
@@ -584,6 +584,7 @@ def _check_overlay_prose_and_leaks(
     *,
     is_readonly: bool = False,
     constraint_intents: Sequence[Mapping[str, Any]] = (),
+    required_tokens: Sequence[str] = (),
 ) -> list[str]:
     errs: list[str] = []
     if not prompt or len(prompt.strip()) < 12:
@@ -608,6 +609,10 @@ def _check_overlay_prose_and_leaks(
         t = str(tok or "").strip()
         if len(t) >= 3 and re.search(rf"(?<![A-Za-z0-9_]){re.escape(t.lower())}(?![A-Za-z0-9_])", p_low):
             errs.append(f"Forbidden hidden answer token {t!r} leaked into Turn-1 prompt.")
+    for tok in required_tokens:
+        t = str(tok or "").strip()
+        if t and t.lower() not in p_low:
+            errs.append(f"Required verbatim token {t!r} missing from Turn-1 prompt (must be preserved verbatim).")
     return errs
 
 
@@ -787,6 +792,19 @@ def build_real_appworld_overlay(
             constraint_intents.extend(c_ints2)
             pert_types.append(pt2)
 
+    required_tokens: list[str] = []
+    for it in constraint_intents:
+        if it.get("kind") == "relocated_scope":
+            scope_tok = str(it.get("scope_name") or "").strip()
+            if scope_tok:
+                required_tokens.append(scope_tok)
+    forbidden_low = {str(t or "").strip().lower() for t in forbidden_leaks if str(t or "").strip()}
+    for qm in _QUOTED_RE.finditer(inspected.original_instruction):
+        lit = qm.group(1).strip()
+        if len(lit) >= 2 and lit.lower() not in forbidden_low:
+            required_tokens.append(lit)
+    required_tokens = list(dict.fromkeys(required_tokens))
+
     prohibited_qa = _build_prohibited_questions(ul_task_id, canonical_cat, is_negative_control=is_negative_control, metric=metric)
     coarse = CoarsePromptSpec(
         task_id=ul_task_id,
@@ -799,7 +817,8 @@ def build_real_appworld_overlay(
         style_noise=persona.writing_noise,
         constraint_intents=constraint_intents,
         persona_context=pctx,
-        omitted_write_fields=(),
+        required_verbatim_tokens=tuple(required_tokens),
+        omitted_write_fields=tuple(omitted_fields),
         stated_wrong_claims=(),
         confirmation_mode=conf_mode,
     )
@@ -828,7 +847,13 @@ def build_real_appworld_overlay(
         draft = author_turn1_prompt(
             coarse, llm_client, persona, fix_guidance=fix_hints, previous_draft=prev_draft, temperature=temp, interaction_plan=interaction_plan
         )
-        mech_errs = _check_overlay_prose_and_leaks(draft, forbidden_leaks, is_readonly=inspected.is_read_only, constraint_intents=constraint_intents)
+        mech_errs = _check_overlay_prose_and_leaks(
+            draft,
+            forbidden_leaks,
+            is_readonly=inspected.is_read_only,
+            constraint_intents=constraint_intents,
+            required_tokens=required_tokens,
+        )
         if mech_errs:
             if llm_client is not None and attempt < 3:
                 prev_draft, fix_hints = draft, mech_errs[:4]

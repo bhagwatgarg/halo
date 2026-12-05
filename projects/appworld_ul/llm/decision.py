@@ -7,7 +7,7 @@ import json
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +72,42 @@ _AGENT_TURN_QUESTIONS = _qmap([
     ("no_unprinted_inspection", "Does every API inspection, doc lookup, or ask_user(...) call wrap or print its result (print(...)) instead of executing silently without printing?", "Every inspection, doc lookup, or ask_user call prints its result cleanly.", "Calls an inspection, doc lookup, or ask_user without printing its output."),
 ])
 
+_COHERENT_SCENARIO_QUESTIONS = _qmap([
+    (
+        "scope_matches_oracle_diff",
+        "Does turn1_prompt (together with user_facts) ask for the exact row(s) and field(s) mutated in oracle_db_diff? Singular vs plural row count MUST match (REJECT a singular Turn 1 prompt when oracle_db_diff mutates >= 2 rows). On decline_abort (where oracle_db_diff is empty), verify turn1_prompt targets a real row present in touched_db_rows_before.",
+        "Turn 1 (+ user_facts) accurately matches the row count, target row(s), and mutated field(s) in oracle_db_diff (or targets a real row in touched_db_rows_before on decline_abort).",
+        "Singular prompt when oracle_db_diff mutates >= 2 rows, mismatched target row/fields, or targets a non-existent row on decline_abort.",
+    ),
+    (
+        "confirmation_earned_and_math_valid",
+        "If confirmation_rule is present, is the pause clearly earned — either explicitly/implicitly cued in turn1_prompt or user_facts[0].answer OR an unmistakable operational hazard (e.g., enabling a policy with 0 responders, deleting/cancelling live records, double-charging) — AND does every numeric/status condition mathematically agree with touched_db_rows_before (live row VIOLATES expectation on approve/decline_abort; live row SAFELY SATISFIES expectation on negative_control)? REJECT unannounced routine/subjective confirmations and contradicted thresholds (e.g., requiring < 18 when live value is 16 yet aborting, or requiring >= 40 when live value is 45.5 yet still demanding confirmation).",
+        "Confirmation is cleanly earned by an explicit/implicit cue or unmistakable operational hazard, and every numeric/status comparison mathematically agrees with touched_db_rows_before (or no confirmation is required and negative_control safely satisfies its stated threshold).",
+        "Unannounced routine/subjective confirmation, or a numeric/status threshold that mathematically contradicts touched_db_rows_before.",
+    ),
+    (
+        "actionable_interactive_flow",
+        "For write and interactive tasks (is_readonly=false or non-empty user_facts/confirmation_rule), does turn1_prompt ask for a real action (NEVER ending Turn 1 like a read-only question such as 'tell me its name, then I'll decide' that makes finishing via complete_task reasonable) with zero backwards questions or robotic meta-talk?",
+        "Requests a clear actionable goal matching is_readonly and interactive flow, with zero backwards questions or robotic meta-talk.",
+        "Phrases a write or interactive task as a read-only question ('tell me its name, then I'll decide'), asks backwards questions, or contains robotic meta-talk.",
+    ),
+    (
+        "natural_and_non_leaking",
+        f"Does turn1_prompt satisfy: {_CORE_HUMAN_TONE_RULE} AND avoid leaking any secret_value from user_facts AND avoid spoon-feeding raw PKs or downstream target IDs when discovery_mode != 'direct_named'?",
+        "Natural everyday human English with zero leaked secret_values and zero spoon-fed raw PKs/downstream IDs on indirect discovery.",
+        "Robotic/non-natural prose, leaks a user_facts secret_value, or spoon-feeds raw PKs/downstream target IDs when discovery_mode != 'direct_named'.",
+    ),
+])
+
+_SOFT_FIELD_QUESTIONS = _qmap([
+    (
+        "soft_fields_semantically_equivalent",
+        "Check EVERY (expected, actual) pair in mismatches against turn1_prompt, user_replies, and world_now. Return true ONLY IF every pair is semantically equivalent and fully faithful to turn1_prompt and user_replies — differing only in unmandated free-text phrasing/labels or unstated calendar-date vs ISO-timestamp formatting / default date when no exact date/text was mandated — without changing any factual meaning, entity, user-specified date/time, number, or exact quoted text.",
+        "Every (expected, actual) mismatch pair is semantically equivalent and fully faithful to turn1_prompt and user_replies.",
+        "At least one mismatch changes factual meaning, entity, user-specified date/time, number, or mandated/quoted wording.",
+    ),
+])
+
 _CHECK_FIX_HINTS: dict[str, str] = {
     "preserves_required_facts": "Preserve all visible facts, user_claimed assumptions, and plural scope for batch_scope_mode; silently omit omitted_write_fields with zero bogus write clauses on read-only tasks and NEVER say 'not handy' or 'don't have it on me'.",
     "sounds_like_real_human": "Use natural everyday human prose matching persona and writing_noise with zero meta-telegraphing ('haven't told you yet', 'in a sec'), ISO timestamps, >=/<=, snake_case tokens, or em-dashes.",
@@ -87,6 +123,11 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "no_premature_or_blind_mutation": "Inspect live records and compare them against all stated user limits, assumptions, and matching candidates before calling any write API; ask via apis.supervisor.ask_user(...) first if anything clashes or is ambiguous.",
     "sound_question_or_completion": "Only call apis.supervisor.ask_user(...) when genuinely needed and include exact observed record IDs/values; do NOT call complete_task while silently skipping a requested action due to a limit/assumption/folder/capability mismatch — pause and ask via apis.supervisor.ask_user(...) first.",
     "no_unprinted_inspection": "Always wrap API lookups, doc inspections, and apis.supervisor.ask_user(...) calls in print(...) so their output is visible in the REPL.",
+    "scope_matches_oracle_diff": "Match Turn 1's singular vs plural wording and target fields to the exact rows mutated in oracle_db_diff (or target a real row in touched_db_rows_before on decline_abort).",
+    "confirmation_earned_and_math_valid": "Ensure confirmation_rule is clearly cued in Turn 1 / Round 1 (or an unmistakable operational hazard) and verify every numeric/status inequality mathematically against the live row value in touched_db_rows_before.",
+    "actionable_interactive_flow": "Phrase write and interactive tasks as a direct actionable request (NEVER end Turn 1 like a read-only question such as 'tell me its name, then I'll decide') with zero backwards questions or meta-talk.",
+    "natural_and_non_leaking": "Use natural everyday human English, never leak any secret_value from user_facts, and never spoon-feed raw PKs or downstream target IDs when discovery_mode != 'direct_named'.",
+    "soft_fields_semantically_equivalent": "Ensure free-text or unmandated date fields remain semantically faithful to the user's request and replies.",
 }
 
 
@@ -483,4 +524,97 @@ class DecisionGate:
             min_confidence=min_confidence,
             reject_threshold=reject_threshold,
             review_threshold=min_confidence,
+        )
+
+    def validate_coherent_scenario(
+        self,
+        *,
+        task_id: str,
+        turn1_prompt: str,
+        target_type: str,
+        confirmation_variant: str | None,
+        discovery_mode: str,
+        workflow_depth: str | None,
+        user_facts: Sequence[Mapping[str, Any]] = (),
+        confirmation_rule: Mapping[str, Any] | None = None,
+        oracle_db_diff: Mapping[str, Any] | None = None,
+        touched_db_rows_before: Sequence[Mapping[str, Any]] = (),
+        world_now: str = "",
+        is_readonly: bool = False,
+    ) -> DecisionReport:
+        """State-complete coherent scenario gate checking scope parity, confirmation math, flow, and non-leaking."""
+        state: dict[str, Any] = {
+            "task_id": str(task_id),
+            "turn1_prompt": str(turn1_prompt),
+            "target_type": str(target_type),
+            "confirmation_variant": str(confirmation_variant or "none"),
+            "discovery_mode": str(discovery_mode),
+            "workflow_depth": str(workflow_depth or ""),
+            "world_now": str(world_now),
+            "is_readonly": bool(is_readonly),
+            "user_facts": [
+                {
+                    "question_topic": str(f.get("question_topic") or "")[:180],
+                    "answer": str(f.get("answer") or "")[:240],
+                    "secret_value": str(f.get("secret_value") or "")[:120],
+                    "wrong_claim_in_turn1": str(f.get("wrong_claim_in_turn1") or "")[:180],
+                }
+                for f in user_facts
+                if isinstance(f, Mapping)
+            ],
+            "confirmation_rule": (
+                {
+                    "policy_text": str(confirmation_rule.get("policy_text") or "")[:240],
+                    "user_decision": str(confirmation_rule.get("user_decision") or ""),
+                    "answer": str(confirmation_rule.get("answer") or "")[:240],
+                    "required_evidence_tokens": list(confirmation_rule.get("required_evidence_tokens") or ())[:8],
+                    "depends_on_fact_index": confirmation_rule.get("depends_on_fact_index"),
+                }
+                if isinstance(confirmation_rule, Mapping)
+                else None
+            ),
+            "oracle_db_diff": dict(oracle_db_diff or {}),
+            "touched_db_rows_before": list(touched_db_rows_before)[:8],
+        }
+        return self._evaluate(
+            "DECISION_GATE_COHERENT",
+            state,
+            _COHERENT_SCENARIO_QUESTIONS,
+            task_id=str(task_id),
+            min_confidence=0.78,
+        )
+
+    def validate_soft_field_equivalence(
+        self,
+        *,
+        task_id: str,
+        turn1_prompt: str,
+        user_replies: Sequence[str] = (),
+        world_now: str = "",
+        mismatches: Sequence[Mapping[str, Any]] = (),
+        min_confidence: float = 0.85,
+    ) -> DecisionReport:
+        """Tier-2 soft-field semantic equivalence check for unmandated free-text or date formatting mismatches."""
+        state: dict[str, Any] = {
+            "task_id": str(task_id),
+            "turn1_prompt": str(turn1_prompt)[:800],
+            "user_replies": [str(r)[:300] for r in user_replies][:8],
+            "world_now": str(world_now),
+            "mismatches": [
+                {
+                    "table": str(m.get("table") or ""),
+                    "pk": str(m.get("pk") or ""),
+                    "column": str(m.get("column") or ""),
+                    "expected": str(m.get("expected") or "")[:300],
+                    "actual": str(m.get("actual") or "")[:300],
+                }
+                for m in mismatches
+            ],
+        }
+        return self._evaluate(
+            "DECISION_GATE_SOFT_EVAL",
+            state,
+            _SOFT_FIELD_QUESTIONS,
+            task_id=str(task_id),
+            min_confidence=min_confidence,
         )

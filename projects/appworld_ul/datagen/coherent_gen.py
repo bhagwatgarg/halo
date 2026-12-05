@@ -139,6 +139,8 @@ PYTHON ORACLE RULES:
 - When logging in (handles all response_dialects including status_data_envelope): `pw = {c["account_name"]: c["password"] for c in apis.supervisor.show_account_passwords()}; res = apis.<app>.login(email=apis.supervisor.show_profile()["email"], password=pw["<app>"]); tok = (res.get("data") if isinstance(res.get("data"), dict) else res).get("access_token") or (res.get("data") if isinstance(res.get("data"), dict) else res).get("accessToken")`
 - NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
 - Grounding & chronology: every newly written non-ID scalar value in `oracle_python` MUST come from `turn1_prompt`, `user_facts`, or existing DB rows (never invent unstated numbers or unrequested long prose rewrites). Never create a duplicate row matching an existing row's identifying fields. If `turn1_prompt` refers to an upcoming/future/next event or dated record, target ONLY a row whose scheduled/event timestamp is >= `world_now`.
+- Confirmation & threshold math: every confirmation must either be clearly cued in Turn 1 / Round 1 (where the live DB row VIOLATES the stated limit/expectation) or be an unmistakable operational hazard (e.g., 0 responders); double-check inequality math against the exact live row value; NEVER phrase a write or two-round task as a read-only question ("tell me its name, then I'll decide").
+- Scope parity: match singular vs plural wording in Turn 1 to the exact number of rows `oracle_python` mutates.
 - Return valid JSON ONLY."""
 
 
@@ -282,6 +284,64 @@ def _compute_db_diff(
         if tbl_diff:
             diff[ft] = tbl_diff
     return diff
+
+
+def _extract_touched_rows(
+    before_snap: Mapping[str, list[dict[str, Any]]],
+    diff: Mapping[str, Mapping[str, Any]],
+    raw_conf: Mapping[str, Any] | None,
+    world_ir: WorldIR,
+    *,
+    max_rows: int = 8,
+) -> list[dict[str, Any]]:
+    """Collect up to ``max_rows`` compact rows from ``before_snap`` touched by ``diff`` or ``raw_conf`` evidence."""
+    pk_by_table = {f"{a.name}.{t.name}": t.primary_key for a in world_ir.apps for t in a.tables}
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, Any]] = []
+
+    def _compact_row(row: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            k: (v[:120] + "..." if isinstance(v, str) and len(v) > 120 else v)
+            for k, v in row.items()
+            if k not in ("password", "password_hash")
+        }
+
+    # 1. Exact rows corresponding to PKs in diff
+    for ft, pk_map in diff.items():
+        pkc = pk_by_table.get(ft, "")
+        if not pkc:
+            continue
+        bmap = {str(r.get(pkc)): r for r in before_snap.get(ft, []) if pkc in r}
+        for pk_s in pk_map:
+            key = (ft, str(pk_s))
+            if key in seen or str(pk_s) not in bmap:
+                continue
+            seen.add(key)
+            out.append({"table": ft, "row": _compact_row(bmap[str(pk_s)])})
+            if len(out) >= max_rows:
+                return out
+
+    # 2. Rows matching confirmation_rule.required_evidence_tokens
+    ev_toks = [
+        str(x).strip().lower()
+        for x in ((raw_conf or {}).get("required_evidence_tokens") or ())
+        if str(x).strip()
+    ]
+    if ev_toks:
+        for ft in sorted(before_snap):
+            pkc = pk_by_table.get(ft, "")
+            for r in before_snap.get(ft, []):
+                pk_s = str(r.get(pkc, "")) if pkc else json.dumps(r, sort_keys=True)
+                key = (ft, pk_s)
+                if key in seen:
+                    continue
+                row_vals = {str(v).strip().lower() for v in r.values() if v is not None}
+                if any(tok in row_vals for tok in ev_toks):
+                    seen.add(key)
+                    out.append({"table": ft, "row": _compact_row(r)})
+                    if len(out) >= max_rows:
+                        return out
+    return out
 
 
 def _check_turn1_hygiene(prompt: str, *, is_readonly: bool = False) -> list[str]:
@@ -1065,16 +1125,23 @@ def generate_coherent_task(
             forbidden_leak_tokens=tuple(dict.fromkeys(forbidden_leaks)),
         )
         if decision_gate is not None and decision_gate.available:
-            d_rep = decision_gate.validate_turn1(
-                spec.prompt,
-                spec.coarse_prompt,
-                spec.coarse_prompt.persona_context,
-                k_allowed=spec.k_allowed,
-                k_prohibited=spec.k_prohibited,
-                expected_checks=[f"target_type:{target_type}", f"variant:{eff_variant or 'none'}"],
+            touched_rows = _extract_touched_rows(before_snap, diff, raw_conf, world_ir)
+            d_rep = decision_gate.validate_coherent_scenario(
+                task_id=task_id,
+                turn1_prompt=turn1,
+                target_type=target_type,
+                confirmation_variant=eff_variant,
+                discovery_mode=eff_discovery,
+                workflow_depth=workflow_depth,
+                user_facts=raw_facts,
+                confirmation_rule=raw_conf,
+                oracle_db_diff=diff,
+                touched_db_rows_before=touched_rows,
+                world_now=world_ir.world_now,
+                is_readonly=is_readonly,
             )
             if not d_rep.passed and not d_rep.skipped:
-                last_errs = d_rep.failure_guidance() or ["DecisionGate rejected Turn-1 prompt."]
+                last_errs = d_rep.failure_guidance() or ["DecisionGate rejected coherent scenario."]
                 continue
         return spec, []
 
