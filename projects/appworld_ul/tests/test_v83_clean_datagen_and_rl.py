@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 from projects.appworld_ul.compiler.consistency import validate_world_ir
+from projects.appworld_ul.compiler.providers import resolve_provider_config
 from projects.appworld_ul.compiler.runtime import (
     WorldRuntime,
     build_compiled_world,
@@ -886,3 +887,177 @@ def test_fix3_human_label_secret_leak_guard_and_readable_prose_invariant() -> No
     good_world = bad_world.model_copy(update={"apps": [readable_app]})
     rep_good = validate_world_ir(good_world, min_apps=1, run_runtime_smoke=False)
     assert not any(iss.code == "PROSE_COLUMN_NOT_READABLE" for iss in rep_good.issues)
+
+
+def test_v83_retry_backoff_reasoning_effort_and_gpt55_config(tmp_path: Path) -> None:
+    # 1. HTTP 429 Retry-After parsing & exponential backoff + jitter bounds
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 4, "completion_tokens": 2}}).encode()
+
+    sleeps: list[float] = []
+    attempts = {"n": 0}
+
+    def _fake_urlopen_retry(req: Any, timeout: float = 30.0) -> _FakeResp:
+        del req, timeout
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise urllib.error.HTTPError("http://127.0.0.1:9/v1/chat/completions", 429, "Too Many Requests", {"Retry-After": "3.5"}, io.BytesIO(b"rate limit"))  # type: ignore[arg-type]
+        if attempts["n"] == 2:
+            raise urllib.error.HTTPError("http://127.0.0.1:9/v1/chat/completions", 429, "Too Many Requests", {"Retry-After": "120"}, io.BytesIO(b"rate limit"))  # type: ignore[arg-type]
+        if attempts["n"] == 3:
+            raise urllib.error.HTTPError("http://127.0.0.1:9/v1/chat/completions", 503, "Unavailable", {}, io.BytesIO(b"busy"))  # type: ignore[arg-type]
+        if attempts["n"] == 4:
+            raise urllib.error.URLError("transient reset")
+        return _FakeResp()
+
+    client = ChatClient(base_url="http://127.0.0.1:9/v1", model="dummy", api_key="k", max_retries=5)
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen_retry), patch("time.sleep", side_effect=sleeps.append):
+        res = client.complete([{"role": "user", "content": "hi"}])
+    assert res.content == "ok"
+    assert attempts["n"] == 5
+    assert len(sleeps) == 4
+    # Retry-After=3.5 -> [3.5, 4.0]
+    assert 3.5 <= sleeps[0] <= 4.0
+    # Retry-After=120 clamped to 30.0 -> [30.0, 30.5]
+    assert 30.0 <= sleeps[1] <= 30.5
+    # attempt=2 exponential: min(1.5 * 4 + [0,1], 20.0) -> [6.0, 7.0]
+    assert 6.0 <= sleeps[2] <= 7.0
+    # attempt=3 URLError exponential: min(1.5 * 8 + [0,1], 20.0) -> [12.0, 13.0]
+    assert 12.0 <= sleeps[3] <= 13.0
+
+    # 2. ChatClient(..., reasoning_effort="medium") omits temperature & chat_template_kwargs, sets reasoning_effort="medium"
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _capture_urlopen(req: Any, timeout: float = 30.0) -> _FakeResp:
+        del timeout
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    re_client = ChatClient(
+        role="policy",
+        provider="openai",
+        model="gpt-5.5",
+        api_key="test-key",
+        reasoning_effort="medium",
+    )
+    assert re_client.reasoning_effort == "medium"
+    assert re_client.request_extra.get("reasoning_effort") == "medium"
+    assert "chat_template_kwargs" not in re_client.request_extra
+
+    with patch("urllib.request.urlopen", side_effect=_capture_urlopen):
+        re_client.complete([{"role": "user", "content": "hello"}], temperature=0.7)
+    assert len(captured_payloads) == 1
+    sent = captured_payloads[0]
+    assert sent["reasoning_effort"] == "medium"
+    assert "temperature" not in sent
+    assert "chat_template_kwargs" not in sent
+    assert "max_completion_tokens" in sent
+
+    # Also verify non-_use_max_completion_tokens model with reasoning_effort strips temperature up front
+    re_generic = ChatClient(base_url="http://127.0.0.1:9/v1", model="custom-reasoning", api_key="k", reasoning_effort="high")
+    with patch("urllib.request.urlopen", side_effect=_capture_urlopen):
+        re_generic.complete([{"role": "user", "content": "hello"}], temperature=0.3)
+    sent_generic = captured_payloads[1]
+    assert sent_generic["reasoning_effort"] == "high"
+    assert "temperature" not in sent_generic
+    assert "chat_template_kwargs" not in sent_generic
+
+    # 3. scripts/run_eval.py parses --policy-reasoning-effort and threads it into sequential + parallel worker config
+    parsed = run_eval.parse_args(["--policy-provider", "openai", "--policy-model", "gpt-5.5", "--policy-reasoning-effort", "medium"])
+    assert parsed.policy_reasoning_effort == "medium"
+    assert run_eval.parse_args([]).policy_reasoning_effort is None
+
+    policy_cfg = resolve_provider_config("policy", provider="openai", model="gpt-5.5", api_key="test-key")
+    with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}):
+        seq_policy = run_eval._build_policy_client(parsed, policy_cfg, budget=None)
+    assert seq_policy.reasoning_effort == "medium"
+    assert seq_policy.request_extra.get("reasoning_effort") == "medium"
+
+    w = _build_world()
+    t1 = CompiledTaskSpec(
+        task_id="re_worker_1",
+        world_id=w.world_id,
+        scenario_id=w.world_id,
+        archetype="W1_multi_hop_join_mutate",
+        category="normal",
+        world_ir=w,
+        task_plan_ir=TaskPlanIR(plan_id="p1", archetype="W1_multi_hop_join_mutate", primary_apps=("transit",), steps=[PlanStepIR(step_id="s1", op="complete")]),
+        perturbation=PerturbationSpec(perturbation_id="pert1", category="normal"),
+        prompt="Update PASS-101 note to Done.",
+        coarse_prompt=CoarsePromptSpec(task_id="re_worker_1", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update"),
+        verifier=VerifierSpec(expected_db_diff={"transit.passes": {"PASS-101": {"note": "Done"}}}),
+    )
+    p1 = compiled_spec_to_perturbed_task_spec(t1)
+    worker_payload = run_eval._EvalWorkerPayload(
+        index=0,
+        suite="compiled",
+        spec=p1,
+        compiled_task_json=t1.model_dump_json(),
+        data_root=None,
+        experiment_name="exp_re",
+        max_turns=1,
+        output_dir=str(tmp_path),
+        policy_provider="openai",
+        policy_base_url="https://api.openai.com/v1",
+        policy_model="gpt-5.5",
+        policy_keyless=True,
+        policy_enable_thinking=None,
+        user_provider=None,
+        user_base_url=None,
+        user_model=None,
+        user_keyless=True,
+        user_enable_thinking=None,
+        decision_gate_turns=False,
+        provider_config=None,
+        secrets_dir=None,
+        budget_cap_usd=None,
+        policy_reasoning_effort="medium",
+    )
+    worker_captured: list[dict[str, Any]] = []
+
+    class _WorkerFakeResp:
+        def __enter__(self) -> _WorkerFakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            code = "```python\napis.transit.update_pass(pass_id='PASS-101', note='Done')\napis.supervisor.complete_task(status='success')\n```"
+            return json.dumps({"choices": [{"message": {"content": code}}], "usage": {"prompt_tokens": 5, "completion_tokens": 5}}).encode()
+
+    def _worker_urlopen(req: Any, timeout: float = 30.0) -> _WorkerFakeResp:
+        del timeout
+        worker_captured.append(json.loads(req.data.decode("utf-8")))
+        return _WorkerFakeResp()
+
+    with patch("urllib.request.urlopen", side_effect=_worker_urlopen):
+        w_res = run_eval._run_eval_worker(0, worker_payload)
+    assert w_res["score"].tgc == 1.0
+    assert worker_captured and worker_captured[0]["reasoning_effort"] == "medium"
+    assert "temperature" not in worker_captured[0]
+
+    # 4. providers.yaml: gpt-5.5 pricing, cached_input rates, and bumped role_defaults max_retries
+    assert policy_cfg.max_retries == 5
+    assert policy_cfg.pricing.input_usd_per_1m == 5.00
+    assert policy_cfg.pricing.cached_input_usd_per_1m == 0.50
+    assert policy_cfg.pricing.output_usd_per_1m == 30.00
+    assert policy_cfg.request_extra.get("_use_max_completion_tokens") is True
+
+    cfg_54_mini = resolve_provider_config("blind_teacher", provider="openai", model="gpt-5.4-mini", api_key="test-key")
+    assert cfg_54_mini.max_retries == 5
+    assert cfg_54_mini.pricing.cached_input_usd_per_1m == 0.025
+
+    cfg_54 = resolve_provider_config("user_sim", provider="openai", model="gpt-5.4", api_key="test-key")
+    assert cfg_54.max_retries == 4
+    assert cfg_54.pricing.cached_input_usd_per_1m == 0.25
+
+    cfg_tc = resolve_provider_config("task_codegen", provider="openai", model="gpt-5.5", api_key="test-key")
+    assert cfg_tc.max_retries == 4

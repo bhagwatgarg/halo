@@ -17,7 +17,7 @@ role_defaults:
     temperature: 0.0
     max_tokens: 4096
     timeout_s: 90.0
-    max_retries: 2
+    max_retries: 4
   prose_gen:
     temperature: 0.2
     max_tokens: 4096
@@ -27,7 +27,7 @@ role_defaults:
     temperature: 0.0
     max_tokens: 1024
     timeout_s: 60.0
-    max_retries: 2
+    max_retries: 4
     enable_thinking: true
     thinking_budget_tokens: 384
   paraphraser:
@@ -44,12 +44,12 @@ role_defaults:
     temperature: 0.0
     max_tokens: 4096
     timeout_s: 120.0
-    max_retries: 1
+    max_retries: 5
   blind_teacher:
     temperature: 0.0
     max_tokens: 4096
     timeout_s: 120.0
-    max_retries: 2
+    max_retries: 5
   open_baseline:
     temperature: 0.0
     max_tokens: 1536
@@ -199,11 +199,14 @@ providers:
     secret_file: "openai.key"
     keyless: false
     model_request_extra:
+      "gpt-5.5":
+        _use_max_completion_tokens: true
       "gpt-5.4-mini":
         _use_max_completion_tokens: true
       "gpt-5.4":
         _use_max_completion_tokens: true
     available_models:
+      - "gpt-5.5"
       - "gpt-5.4-mini"
       - "gpt-5.4"
       - "gpt-4.1"
@@ -219,11 +222,17 @@ providers:
       blind_teacher: "gpt-5.4-mini"
       open_baseline: "gpt-4.1-mini"
     pricing_usd_per_1m:
+      "gpt-5.5":
+        input: 5.00
+        cached_input: 0.50
+        output: 30.00
       "gpt-5.4-mini":
         input: 0.25
+        cached_input: 0.025
         output: 2.00
       "gpt-5.4":
         input: 2.50
+        cached_input: 0.25
         output: 10.00
       "gpt-4.1":
         input: 2.00

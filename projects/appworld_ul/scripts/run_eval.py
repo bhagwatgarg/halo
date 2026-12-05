@@ -135,6 +135,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Explicitly enable thinking/reasoning mode on the policy ChatClient.",
     )
     parser.add_argument(
+        "--policy-reasoning-effort",
+        choices=("low", "medium", "high"),
+        default=None,
+        help="Optional OpenAI reasoning_effort ('low', 'medium', 'high') for the policy ChatClient.",
+    )
+    parser.add_argument(
         "--user-sim-backend",
         choices=("local_vllm", "openai", "mock"),
         default="mock",
@@ -445,6 +451,7 @@ def _build_policy_client(
         budget=budget,
         require_api_key=not policy_cfg.keyless,
         enable_thinking=getattr(args, "policy_enable_thinking", None),
+        reasoning_effort=getattr(args, "policy_reasoning_effort", None),
     )
 
 
@@ -516,6 +523,7 @@ class _EvalWorkerPayload:
     provider_config: str | None
     secrets_dir: str | None
     budget_cap_usd: float | None
+    policy_reasoning_effort: str | None = None
 
 
 def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
@@ -580,6 +588,7 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
             budget=worker_budget,
             require_api_key=not payload.policy_keyless,
             enable_thinking=payload.policy_enable_thinking,
+            reasoning_effort=payload.policy_reasoning_effort,
         )
     elif task_obj is not None and task_obj.oracle_code_turns:
         policy = ScriptedPolicyBackend(task_obj.oracle_code_turns)
@@ -727,6 +736,7 @@ def main(argv: list[str] | None = None) -> None:
                     policy_model=(args.policy_model or policy_cfg.model) if policy_cfg is not None else None,
                     policy_keyless=bool(policy_cfg.keyless) if policy_cfg is not None else True,
                     policy_enable_thinking=getattr(args, "policy_enable_thinking", None),
+                    policy_reasoning_effort=getattr(args, "policy_reasoning_effort", None),
                     user_provider=user_cfg.provider if user_cfg is not None else None,
                     user_base_url=(args.user_sim_base_url or user_cfg.base_url) if user_cfg is not None else None,
                     user_model=(args.user_sim_model or user_cfg.model) if user_cfg is not None else None,

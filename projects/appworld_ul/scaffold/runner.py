@@ -88,6 +88,7 @@ class OpenAICompatiblePolicyBackend:
         fallback_model: str | None = None,
         trace_path: Path | str | None = None,
         enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
         session_affinity: str | None = None,
     ) -> None:
         eff_max_tokens = max(int(max_tokens or 0), 4096) if enable_thinking is True else max_tokens
@@ -110,6 +111,7 @@ class OpenAICompatiblePolicyBackend:
             fallback_model=fallback_model,
             trace_path=trace_path,
             enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
             session_affinity=session_affinity,
         )
         self._affinity_local = threading.local()
@@ -136,7 +138,7 @@ class OpenAICompatiblePolicyBackend:
             self._temp_local.value = prev
 
     def __getattr__(self, name: str) -> Any:
-        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage", "enable_thinking", "session_affinity"}:
+        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage", "enable_thinking", "reasoning_effort", "session_affinity"}:
             return getattr(self._client, name)
         raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")
 

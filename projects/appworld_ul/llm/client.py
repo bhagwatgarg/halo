@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import random
 import re
 import threading
 import time
@@ -89,6 +91,29 @@ class ChatResult:
         return self.prompt_tokens + self.completion_tokens
 
 
+def _retry_backoff_seconds(attempt: int, exc: Exception | None = None) -> float:
+    """Compute exponential backoff with jitter, honoring numeric HTTP Retry-After when present."""
+    if isinstance(exc, urllib.error.HTTPError):
+        headers = getattr(exc, "headers", None)
+        ra_raw: Any = None
+        if headers is not None:
+            if hasattr(headers, "get"):
+                ra_raw = headers.get("Retry-After")
+            if ra_raw is None and isinstance(headers, dict):
+                for hk, hv in headers.items():
+                    if str(hk).lower() == "retry-after":
+                        ra_raw = hv
+                        break
+        if ra_raw is not None:
+            try:
+                ra_val = float(str(ra_raw).strip())
+            except (TypeError, ValueError):
+                ra_val = math.nan
+            if math.isfinite(ra_val):
+                return max(0.5, min(ra_val, 30.0)) + random.uniform(0.0, 0.5)
+    return min(1.5 * (2**attempt) + random.uniform(0.0, 1.0), 20.0)
+
+
 def _apply_thinking_extra(
     req_extra: dict[str, Any],
     *,
@@ -138,6 +163,7 @@ class ChatClient:
         trace_path: Path | str | None = None,
         concurrency_semaphore: threading.Semaphore | None = None,
         enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
         session_affinity: str | None = None,
     ) -> None:
         explicit_local = base_url is not None and provider is None
@@ -156,12 +182,17 @@ class ChatClient:
         self.thinking_budget_tokens = r.thinking_budget_tokens
         self._explicit_enable_thinking = enable_thinking
         self.enable_thinking = enable_thinking if enable_thinking is not None else r.enable_thinking
+        eff_reasoning = reasoning_effort.strip().lower() or None if isinstance(reasoning_effort, str) else None
+        self._reasoning_effort = eff_reasoning
+        self.reasoning_effort = eff_reasoning
         req_extra = _apply_thinking_extra(
             {} if explicit_local else r.request_extra,
             explicit_thinking=enable_thinking,
             role_thinking=r.enable_thinking,
             explicit_local=explicit_local,
         )
+        if self._reasoning_effort:
+            req_extra["reasoning_effort"] = self._reasoning_effort
         self.pricing, self.request_extra = r.pricing, req_extra
         self.budget, self.stage_name = budget, stage_name or role
         self._keyless = r.keyless or (base_url is not None and api_key is None)
@@ -196,6 +227,8 @@ class ChatClient:
                 role_thinking=fb.enable_thinking,
                 explicit_local=False,
             )
+            if self._reasoning_effort:
+                fb_req_extra["reasoning_effort"] = self._reasoning_effort
             self.pricing, self.request_extra, self._keyless, self._fallback_used = fb.pricing, fb_req_extra, fb.keyless, True
             self.failover_events.append({"from_provider": old_p, "to_provider": self.provider, "to_model": self.model, "reason": redact_secrets(reason[:300], [old_k, self.api_key])})
             return True
@@ -244,14 +277,18 @@ class ChatClient:
 
         extra = dict(req_extra)
         use_comp = bool(extra.pop("_use_max_completion_tokens", False))
+        has_reasoning_effort = bool(self._reasoning_effort or extra.get("reasoning_effort"))
+        omit_temperature = use_comp or has_reasoning_effort
         payload: dict[str, Any] = {
             "model": model, "messages": list(messages),
             ("max_completion_tokens" if use_comp else "max_tokens"): self.max_tokens if max_tokens is None else int(max_tokens),
-            **({} if use_comp else {"temperature": self.temperature if temperature is None else float(temperature)}),
+            **({} if omit_temperature else {"temperature": self.temperature if temperature is None else float(temperature)}),
             **({"response_format": {"type": "json_object"}} if json_mode else {}),
         }
         for k, v in extra.items():
             payload.setdefault(k, v)
+        if has_reasoning_effort:
+            payload.pop("temperature", None)
 
         eff_affinity = (session_affinity.strip() or None) if isinstance(session_affinity, str) else self.session_affinity
         req_headers = {"x-session-affinity": eff_affinity} if eff_affinity else None
@@ -295,11 +332,13 @@ class ChatClient:
                         payload.pop("temperature", None)
                     for k, v in fb_extra.items():
                         payload.setdefault(k, v)
+                    if self._reasoning_effort or fb_extra.get("reasoning_effort"):
+                        payload.pop("temperature", None)
                     last_exc = RuntimeError(f"{eff_stage} HTTP {exc.code}: {safe_detail}")
                     continue
                 if exc.code in (429, 500, 502, 503, 504, 520, 522, 524, 529) and attempt < self.max_retries:
                     last_exc = RuntimeError(f"{eff_stage} HTTP {exc.code}: {safe_detail}")
-                    time.sleep(min(2.0 * (attempt + 1), 5.0))
+                    time.sleep(_retry_backoff_seconds(attempt, exc))
                     continue
                 if self.budget is not None:
                     self.budget.record_usage(stage=eff_stage, model=model, pricing=pricing, succeeded=False)
@@ -307,7 +346,7 @@ class ChatClient:
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
                 last_exc = RuntimeError(f"{eff_stage} request failed: {redact_secrets(str(exc), [api_key])}")
                 if attempt < self.max_retries:
-                    time.sleep(min(1.5 * (attempt + 1), 4.0))
+                    time.sleep(_retry_backoff_seconds(attempt, exc))
                     continue
                 if self.budget is not None:
                     self.budget.record_usage(stage=eff_stage, model=model, pricing=pricing, succeeded=False)
