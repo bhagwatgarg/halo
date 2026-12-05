@@ -56,8 +56,10 @@ max_grad_norm: 1.0
 max_length: 16384
 packing: true
 eval_packing: false
-# Set gradient_checkpointing: true (+ gradient_checkpointing_kwargs: {use_reentrant: false}) for 80 GB H100 fallback.
-gradient_checkpointing: false
+# gradient_checkpointing: true (+ use_reentrant: false) prevents OOM at max_length=20480 on 1x B200.
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
 dataloader_num_workers: 4
 
 # --- Epoch Discipline & Multi-Checkpoint Sweep ---

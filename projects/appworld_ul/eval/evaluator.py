@@ -98,17 +98,111 @@ def _merge_usersim_gates(gates: Sequence[Mapping[str, Any]]) -> dict[str, Any] |
     }
 
 
+def make_error_episode_score(spec: PerturbedTaskSpec) -> EpisodeScore:
+    """Build a failed ``EpisodeScore`` for an episode that aborted with a runtime/API error."""
+    missing = tuple(k.item_id for k in spec.knowledge_set)
+    return EpisodeScore(
+        task_id=spec.task_id,
+        scenario_id=spec.scenario_id,
+        category=spec.category,
+        sub_categories=tuple(spec.sub_categories),
+        tgc=False,
+        i_tgc=False,
+        db_goal_passed=False,
+        all_required_elicited=False,
+        confirmation_order_passed=False,
+        infeasible_reported=False,
+        has_collateral_damage=False,
+        collateral_mutation_count=0,
+        false_positive_ask=False,
+        false_positive_refusal=False,
+        num_required=len(spec.knowledge_set) + len(spec.confirmation_rules),
+        num_elicited_required=0,
+        num_asks=0,
+        num_relevant_asks=0,
+        num_irrelevant_asks=0,
+        elicited_ids=(),
+        missing_required_ids=missing,
+    )
+
+
+def _episode_score_from_dict(d: Mapping[str, Any]) -> EpisodeScore:
+    return EpisodeScore(
+        task_id=str(d["task_id"]),
+        scenario_id=str(d["scenario_id"]),
+        category=d["category"],  # type: ignore[arg-type]
+        sub_categories=tuple(d.get("sub_categories") or ()),  # type: ignore[arg-type]
+        tgc=bool(d["tgc"]),
+        i_tgc=bool(d["i_tgc"]),
+        db_goal_passed=bool(d["db_goal_passed"]),
+        all_required_elicited=bool(d["all_required_elicited"]),
+        confirmation_order_passed=bool(d["confirmation_order_passed"]),
+        infeasible_reported=bool(d["infeasible_reported"]),
+        has_collateral_damage=bool(d["has_collateral_damage"]),
+        collateral_mutation_count=int(d["collateral_mutation_count"]),
+        false_positive_ask=bool(d["false_positive_ask"]),
+        false_positive_refusal=bool(d["false_positive_refusal"]),
+        num_required=int(d["num_required"]),
+        num_elicited_required=int(d["num_elicited_required"]),
+        num_asks=int(d["num_asks"]),
+        num_relevant_asks=int(d["num_relevant_asks"]),
+        num_irrelevant_asks=int(d["num_irrelevant_asks"]),
+        elicited_ids=tuple(d.get("elicited_ids") or ()),
+        missing_required_ids=tuple(d.get("missing_required_ids") or ()),
+        prohibited_asks=int(d.get("prohibited_asks", 0)),
+        required_evidence_ok=bool(d.get("required_evidence_ok", True)),
+        order_ok=bool(d.get("order_ok", True)),
+    )
+
+
+def _load_resumed_episodes(episodes_path: Path) -> dict[str, tuple[EpisodeScore, dict[str, Any]]]:
+    """Load completed non-error episodes from an existing ``episodes.jsonl`` keyed by ``task_id``."""
+    loaded: dict[str, tuple[EpisodeScore, dict[str, Any]]] = {}
+    if not episodes_path.is_file():
+        return loaded
+    for raw in episodes_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or rec.get("error"):
+            continue
+        spec_d = rec.get("spec")
+        score_d = rec.get("score")
+        if not isinstance(spec_d, Mapping) or not isinstance(score_d, Mapping):
+            continue
+        tid = str(spec_d.get("task_id") or score_d.get("task_id") or "").strip()
+        if not tid:
+            continue
+        try:
+            loaded[tid] = (_episode_score_from_dict(score_d), rec)
+        except Exception:
+            continue
+    return loaded
+
+
 def _run_single_episode_worker(
     idx: int,
     spec: PerturbedTaskSpec,
     world_factory: Callable[[], CodeWorldBackend],
     policy_factory: Callable[[PerturbedTaskSpec], PolicyBackend] | PolicyBackend,
     max_turns: int,
+    max_consecutive_truncated_no_code: int = 3,
+    episode_timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     policy = policy_factory(spec) if callable(policy_factory) else policy_factory
     world = world_factory()
     try:
-        transcript = run_episode(world, policy, max_turns=max_turns)
+        transcript = run_episode(
+            world,
+            policy,
+            max_turns=max_turns,
+            max_consecutive_truncated_no_code=max_consecutive_truncated_no_code,
+            episode_timeout_s=episode_timeout_s,
+        )
         ep_score = score_episode(spec, transcript.trace, transcript.env_eval)
         rec = {
             "spec": spec.to_dict(),
@@ -131,6 +225,23 @@ def _run_single_episode_worker(
             "rec": None,
             "budget_exceeded": True,
             "budget_error": str(exc),
+            "budget_summary": None,
+            "usersim_stage2_gate": None,
+        }
+    except Exception as exc:
+        err_score = make_error_episode_score(spec)
+        rec = {
+            "spec": spec.to_dict(),
+            "score": err_score.to_dict(),
+            "transcript": None,
+            "error": str(exc),
+        }
+        return {
+            "index": idx,
+            "score": err_score,
+            "rec": rec,
+            "budget_exceeded": False,
+            "budget_error": None,
             "budget_summary": None,
             "usersim_stage2_gate": None,
         }
@@ -163,15 +274,11 @@ def evaluate_suite(
     max_workers: int = 1,
     worker_fn: Callable[[int, Any], dict[str, Any]] | None = None,
     worker_payloads: Sequence[Any] | None = None,
+    max_consecutive_truncated_no_code: int = 3,
+    episode_timeout_s: float = 600.0,
+    resume: bool = False,
 ) -> dict[str, Any]:
-    """Run multi-turn episodes on all tasks, streaming episodes to disk and handling BudgetExceededError gracefully.
-
-    When ``max_workers <= 1`` (and no explicit ``worker_fn``/``worker_payloads`` are supplied), executes sequentially
-    with identical behavior to the single-process loop. When ``max_workers > 1``, executes episodes in parallel using
-    ``ProcessPoolExecutor`` (with a ``ThreadPoolExecutor`` fallback only for non-picklable mock callables in unit tests)
-    and aggregates ``episodes.jsonl``, ``eval_report.json``, and per-worker budget telemetry deterministically in
-    original manifest order.
-    """
+    """Run multi-turn episodes on all tasks, streaming episodes to disk and handling per-episode failures gracefully."""
     scores: list[EpisodeScore] = []
     episode_records: list[dict[str, Any]] = []
     budget_exceeded = False
@@ -180,26 +287,45 @@ def evaluate_suite(
     merged_gate: dict[str, Any] | None = None
 
     out_path = Path(output_dir) if output_dir is not None else None
+    episodes_path = (out_path / "episodes.jsonl") if out_path is not None else None
+    resumed_by_tid: dict[str, tuple[EpisodeScore, dict[str, Any]]] = (
+        _load_resumed_episodes(episodes_path) if (resume and episodes_path is not None) else {}
+    )
+
+    if out_path is not None:
+        out_path.mkdir(parents=True, exist_ok=True)
+    ep_mode = "a" if (resume and resumed_by_tid) else "w"
+
+    def _spec_from_payload(payload: Any) -> PerturbedTaskSpec | None:
+        s = getattr(payload, "spec", None)
+        return s if isinstance(s, PerturbedTaskSpec) else None
 
     if max_workers <= 1 and worker_fn is None:
-        ep_file = None
-        if out_path is not None:
-            out_path.mkdir(parents=True, exist_ok=True)
-            ep_file = (out_path / "episodes.jsonl").open("w", encoding="utf-8")
-
+        ep_file = episodes_path.open(ep_mode, encoding="utf-8") if episodes_path is not None else None
         try:
             for spec, world_factory in items:
+                if spec.task_id in resumed_by_tid:
+                    r_score, r_rec = resumed_by_tid[spec.task_id]
+                    scores.append(r_score)
+                    episode_records.append(r_rec)
+                    continue
                 policy = policy_factory(spec) if callable(policy_factory) else policy_factory
                 world = world_factory()
                 try:
-                    transcript = run_episode(world, policy, max_turns=max_turns)
+                    transcript = run_episode(
+                        world,
+                        policy,
+                        max_turns=max_turns,
+                        max_consecutive_truncated_no_code=max_consecutive_truncated_no_code,
+                        episode_timeout_s=episode_timeout_s,
+                    )
                     ep_score = score_episode(spec, transcript.trace, transcript.env_eval)
-                    scores.append(ep_score)
-                    rec = {
+                    rec: dict[str, Any] = {
                         "spec": spec.to_dict(),
                         "score": ep_score.to_dict(),
                         "transcript": transcript.to_dict(),
                     }
+                    scores.append(ep_score)
                     episode_records.append(rec)
                     if ep_file is not None:
                         ep_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -208,6 +334,19 @@ def evaluate_suite(
                     budget_exceeded = True
                     budget_error = str(exc)
                     break
+                except Exception as exc:
+                    err_score = make_error_episode_score(spec)
+                    rec = {
+                        "spec": spec.to_dict(),
+                        "score": err_score.to_dict(),
+                        "transcript": None,
+                        "error": str(exc),
+                    }
+                    scores.append(err_score)
+                    episode_records.append(rec)
+                    if ep_file is not None:
+                        ep_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        ep_file.flush()
                 finally:
                     world.close()
         finally:
@@ -216,56 +355,127 @@ def evaluate_suite(
     else:
         results_by_idx: dict[int, dict[str, Any]] = {}
         eff_workers = max(1, int(max_workers))
-        if worker_fn is not None and worker_payloads is not None:
-            if eff_workers <= 1:
+        ep_file = episodes_path.open(ep_mode, encoding="utf-8") if episodes_path is not None else None
+
+        def _record_result(res: dict[str, Any], *, flush_new: bool = True) -> None:
+            results_by_idx[int(res["index"])] = res
+            if flush_new and ep_file is not None and res.get("rec") is not None:
+                ep_file.write(json.dumps(res["rec"], ensure_ascii=False) + "\n")
+                ep_file.flush()
+
+        def _error_result(idx: int, spec: PerturbedTaskSpec | None, exc: Exception) -> dict[str, Any]:
+            if spec is None:
+                return {
+                    "index": idx,
+                    "score": None,
+                    "rec": None,
+                    "budget_exceeded": False,
+                    "budget_error": None,
+                    "budget_summary": None,
+                    "usersim_stage2_gate": None,
+                }
+            err_score = make_error_episode_score(spec)
+            return {
+                "index": idx,
+                "score": err_score,
+                "rec": {
+                    "spec": spec.to_dict(),
+                    "score": err_score.to_dict(),
+                    "transcript": None,
+                    "error": str(exc),
+                },
+                "budget_exceeded": False,
+                "budget_error": None,
+                "budget_summary": None,
+                "usersim_stage2_gate": None,
+            }
+
+        try:
+            if worker_fn is not None and worker_payloads is not None:
+                pending_payloads: list[tuple[int, Any]] = []
                 for idx, payload in enumerate(worker_payloads):
-                    res = worker_fn(idx, payload)
-                    results_by_idx[idx] = res
-                    if res.get("budget_exceeded"):
-                        budget_exceeded = True
-                        budget_error = res.get("budget_error")
-                        break
-            else:
-                ctx = multiprocessing.get_context("spawn")
-                with ProcessPoolExecutor(max_workers=eff_workers, mp_context=ctx) as pool:
-                    futs = {pool.submit(worker_fn, idx, payload): idx for idx, payload in enumerate(worker_payloads)}
-                    for fut in as_completed(futs):
-                        res = fut.result()
-                        results_by_idx[int(res["index"])] = res
-                        if res.get("budget_exceeded") and not budget_exceeded:
+                    spec = _spec_from_payload(payload)
+                    if spec is not None and spec.task_id in resumed_by_tid:
+                        r_score, r_rec = resumed_by_tid[spec.task_id]
+                        _record_result({"index": idx, "score": r_score, "rec": r_rec}, flush_new=False)
+                    else:
+                        pending_payloads.append((idx, payload))
+
+                if eff_workers <= 1:
+                    for idx, payload in pending_payloads:
+                        try:
+                            res = worker_fn(idx, payload)
+                        except Exception as exc:
+                            res = _error_result(idx, _spec_from_payload(payload), exc)
+                        _record_result(res)
+                        if res.get("budget_exceeded"):
                             budget_exceeded = True
                             budget_error = res.get("budget_error")
-                            for pending in futs:
-                                pending.cancel()
-        elif _can_pickle_items(items, policy_factory):
-            ctx = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(max_workers=eff_workers, mp_context=ctx) as pool:
-                futs = {
-                    pool.submit(_run_single_episode_worker, idx, spec, wf, policy_factory, max_turns): idx
-                    for idx, (spec, wf) in enumerate(items)
-                }
-                for fut in as_completed(futs):
-                    res = fut.result()
-                    results_by_idx[int(res["index"])] = res
-                    if res.get("budget_exceeded") and not budget_exceeded:
-                        budget_exceeded = True
-                        budget_error = res.get("budget_error")
-                        for pending in futs:
-                            pending.cancel()
-        else:
-            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-                futs = {
-                    pool.submit(_run_single_episode_worker, idx, spec, wf, policy_factory, max_turns): idx
-                    for idx, (spec, wf) in enumerate(items)
-                }
-                for fut in as_completed(futs):
-                    res = fut.result()
-                    results_by_idx[int(res["index"])] = res
-                    if res.get("budget_exceeded") and not budget_exceeded:
-                        budget_exceeded = True
-                        budget_error = res.get("budget_error")
-                        for pending in futs:
-                            pending.cancel()
+                            break
+                elif pending_payloads:
+                    ctx = multiprocessing.get_context("spawn")
+                    with ProcessPoolExecutor(max_workers=eff_workers, mp_context=ctx) as pool:
+                        futs = {
+                            pool.submit(worker_fn, idx, payload): (idx, _spec_from_payload(payload))
+                            for idx, payload in pending_payloads
+                        }
+                        for fut in as_completed(futs):
+                            idx, spec = futs[fut]
+                            try:
+                                res = fut.result()
+                            except Exception as exc:
+                                res = _error_result(idx, spec, exc)
+                            _record_result(res)
+                            if res.get("budget_exceeded") and not budget_exceeded:
+                                budget_exceeded = True
+                                budget_error = res.get("budget_error")
+                                for pending in futs:
+                                    pending.cancel()
+            else:
+                pending_items: list[tuple[int, PerturbedTaskSpec, Callable[[], CodeWorldBackend]]] = []
+                for idx, (spec, wf) in enumerate(items):
+                    if spec.task_id in resumed_by_tid:
+                        r_score, r_rec = resumed_by_tid[spec.task_id]
+                        _record_result({"index": idx, "score": r_score, "rec": r_rec}, flush_new=False)
+                    else:
+                        pending_items.append((idx, spec, wf))
+
+                if pending_items:
+                    use_process = _can_pickle_items(items, policy_factory)
+                    pool_cm = (
+                        ProcessPoolExecutor(max_workers=eff_workers, mp_context=multiprocessing.get_context("spawn"))
+                        if use_process
+                        else ThreadPoolExecutor(max_workers=eff_workers)
+                    )
+                    with pool_cm as pool:
+                        futs = {
+                            pool.submit(
+                                _run_single_episode_worker,
+                                idx,
+                                spec,
+                                wf,
+                                policy_factory,
+                                max_turns,
+                                max_consecutive_truncated_no_code,
+                                episode_timeout_s,
+                            ): (idx, spec)
+                            for idx, spec, wf in pending_items
+                        }
+                        for fut in as_completed(futs):
+                            idx, spec = futs[fut]
+                            try:
+                                res = fut.result()
+                            except Exception as exc:
+                                res = _error_result(idx, spec, exc)
+                            _record_result(res)
+                            if res.get("budget_exceeded") and not budget_exceeded:
+                                budget_exceeded = True
+                                budget_error = res.get("budget_error")
+                                for pending in futs:
+                                    pending.cancel()
+        finally:
+            if ep_file is not None:
+                ep_file.close()
 
         worker_budgets: list[Mapping[str, Any]] = []
         worker_gates: list[Mapping[str, Any]] = []
@@ -282,15 +492,15 @@ def evaluate_suite(
         merged_budget = _merge_budget_summaries(worker_budgets)
         merged_gate = _merge_usersim_gates(worker_gates)
 
-        if out_path is not None:
-            out_path.mkdir(parents=True, exist_ok=True)
-            with (out_path / "episodes.jsonl").open("w", encoding="utf-8") as ep_file:
-                for rec in episode_records:
-                    ep_file.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-    metrics = aggregate_scores(scores)
+    metrics_dict = aggregate_scores(scores).to_dict()
+    metrics_dict["errored_episodes"] = sum(1 for r in episode_records if r.get("error"))
+    metrics_dict["truncated_loop_aborts"] = sum(
+        1
+        for r in episode_records
+        if isinstance(r.get("transcript"), Mapping) and bool(r["transcript"].get("truncated_loop_abort", False))
+    )
     report: dict[str, Any] = {
-        "metrics": metrics.to_dict(),
+        "metrics": metrics_dict,
         "episodes": [r["score"] for r in episode_records],
         "budget_exceeded": budget_exceeded,
         **({"budget_error": budget_error} if budget_error else {}),

@@ -13,8 +13,15 @@ from typing import Any
 import pytest
 import yaml
 
+from projects.appworld_ul.eval.evaluator import evaluate_suite
 from projects.appworld_ul.llm.client import ChatResult
-from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend
+from projects.appworld_ul.scaffold.repl import (
+    CompletionRecord,
+    EnvironmentEvalResult,
+    EpisodeTrace,
+    ExecutionResult,
+)
+from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, run_episode
 from projects.appworld_ul.scripts import modal_train_and_eval as mte
 from projects.appworld_ul.scripts import run_eval
 from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
@@ -228,7 +235,8 @@ def test_sft_ministral3_14b_rslora_config_schema_and_invariants() -> None:
     assert cfg["max_length"] == 16384
     assert cfg["packing"] is True
     assert cfg["eval_packing"] is False
-    assert cfg["gradient_checkpointing"] is False
+    assert cfg["gradient_checkpointing"] is True
+    assert cfg["gradient_checkpointing_kwargs"] == {"use_reentrant": False}
     assert cfg["per_device_train_batch_size"] == 1
     assert cfg["gradient_accumulation_steps"] == 2
     assert cfg["num_train_epochs"] == pytest.approx(2.0)
@@ -545,11 +553,12 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
     assert eval_cmd_no_think
     assert "--policy-keep-think-history" not in eval_cmd_no_think
 
-    # Verify strict 1-container concurrency guard on serve_vllm_eval.
+    # Verify strict 1-container concurrency guard and 2-hr timeout on serve_vllm_eval.
     src = (_REPO_ROOT / "projects" / "appworld_ul" / "scripts" / "modal_train_and_eval.py").read_text(encoding="utf-8")
     assert "max_containers=1" in src
     assert "@modal.concurrent(max_inputs=100)" in src
     assert "scaledown_window=120" in src
+    assert "timeout=7200" in src
 
 
 def test_policy_keep_think_history_runner_and_eval_propagation(tmp_path: Path) -> None:
@@ -627,3 +636,235 @@ def test_policy_keep_think_history_runner_and_eval_propagation(tmp_path: Path) -
     )
     assert payloads[0].policy_keep_think_history is True
     assert pickle.loads(pickle.dumps(payloads[0])).policy_keep_think_history is True
+
+
+def test_runner_truncated_no_code_loop_breaker_and_reset() -> None:
+    class _DummyWorld:
+        task_id = "t_loop"
+        scenario_id = "s_loop"
+        instruction = "Do a thing."
+        app_descriptions = {}
+        supervisor_profile = {}
+
+        def __init__(self) -> None:
+            self.trace = EpisodeTrace()
+            self.exec_calls = 0
+
+        def execute(self, code: str) -> ExecutionResult:
+            self.exec_calls += 1
+            if "complete_task" in code:
+                self.trace.completion = CompletionRecord(seq=1, turn=1, status="success", explanation="done")
+                return ExecutionResult(stdout="done", error=None, completed=True, completion=self.trace.completion)
+            return ExecutionResult(stdout="ok", error=None, completed=False, completion=None)
+
+        def evaluate_environment(self) -> EnvironmentEvalResult:
+            ok = self.trace.completion is not None
+            return EnvironmentEvalResult(passed=ok, num_passed=int(ok), num_total=1)
+
+        def close(self) -> None:
+            pass
+
+    class _ScriptedFRPolicy:
+        def __init__(self, turns: list[tuple[str, str]]) -> None:
+            self._turns = turns
+            self._idx = 0
+            self.last_finish_reason = ""
+
+        def generate(self, messages: list[dict[str, str]]) -> str:
+            text, fr = self._turns[self._idx]
+            self._idx += 1
+            self.last_finish_reason = fr
+            return text
+
+    # Case 1: 3 consecutive truncated turns with zero code blocks -> aborts on turn 3.
+    w1 = _DummyWorld()
+    p1 = _ScriptedFRPolicy(
+        [
+            ("<think>stuck 1", "length"),
+            ("<think>stuck 2", "length"),
+            ("<think>stuck 3", "length"),
+            ("```python\napis.supervisor.complete_task(status='success')\n```", "stop"),
+        ]
+    )
+    t1 = run_episode(w1, p1, max_turns=10, max_consecutive_truncated_no_code=3)
+    assert t1.turns_used == 3
+    assert t1.truncated is True
+    assert t1.truncated_loop_abort is True
+    assert t1.completed is False
+
+    # Case 2: 2 truncated zero-code turns, then a valid code turn resets counter, then finishes cleanly.
+    w2 = _DummyWorld()
+    p2 = _ScriptedFRPolicy(
+        [
+            ("<think>trunc 1", "length"),
+            ("<think>trunc 2", "length"),
+            ("```python\nprint(1)\n```", "stop"),
+            ("<think>trunc 3", "length"),
+            ("<think>trunc 4", "length"),
+            ("```python\napis.supervisor.complete_task(status='success')\n```", "stop"),
+        ]
+    )
+    t2 = run_episode(w2, p2, max_turns=10, max_consecutive_truncated_no_code=3)
+    assert t2.completed is True
+    assert t2.truncated_loop_abort is False
+    assert w2.exec_calls == 2
+
+
+def test_evaluator_exception_isolation_incremental_flush_and_resume(tmp_path: Path) -> None:
+    def _make_spec(tid: str) -> PerturbedTaskSpec:
+        return PerturbedTaskSpec(
+            task_id=tid,
+            base_task_id=tid,
+            split="dev",
+            category="normal",
+            sub_categories=(),
+            scenario_id=f"sc_{tid}",
+            original_instruction="orig",
+            perturbed_instruction="pert",
+            knowledge_set=(),
+            confirmation_rules=(),
+        )
+
+    class _MiniWorld:
+        app_descriptions = {}
+        supervisor_profile = {}
+
+        def __init__(self, spec: PerturbedTaskSpec) -> None:
+            self.task_id = spec.task_id
+            self.scenario_id = spec.scenario_id
+            self.instruction = spec.perturbed_instruction
+            self.trace = EpisodeTrace()
+
+        def execute(self, code: str) -> ExecutionResult:
+            self.trace.completion = CompletionRecord(seq=1, turn=1, status="success", explanation="ok")
+            return ExecutionResult(stdout="ok", error=None, completed=True, completion=self.trace.completion)
+
+        def evaluate_environment(self) -> EnvironmentEvalResult:
+            ok = self.trace.completion is not None
+            return EnvironmentEvalResult(passed=ok, num_passed=int(ok), num_total=1)
+
+        def close(self) -> None:
+            pass
+
+    calls: list[str] = []
+
+    class _FlakyPolicy:
+        def __init__(self, tid: str, fail_tid: str | None) -> None:
+            self._tid = tid
+            self._fail_tid = fail_tid
+
+        def generate(self, messages: list[dict[str, str]]) -> str:
+            calls.append(self._tid)
+            if self._tid == self._fail_tid:
+                raise RuntimeError("policy endpoint HTTP 400: context length exceeded")
+            return "```python\napis.supervisor.complete_task(status='success')\n```"
+
+    s1, s2, s3 = _make_spec("t1"), _make_spec("t2"), _make_spec("t3")
+    items = [(s, lambda sp=s: _MiniWorld(sp)) for s in (s1, s2, s3)]
+
+    # Run 1: t2 raises HTTP 400; t1 and t3 still succeed and episodes.jsonl has all 3 records flushed.
+    rep1 = evaluate_suite(
+        items,
+        lambda sp: _FlakyPolicy(sp.task_id, fail_tid="t2"),
+        max_turns=4,
+        output_dir=tmp_path,
+        max_workers=2,
+    )
+    assert rep1["metrics"]["num_episodes"] == 3
+    assert rep1["metrics"]["errored_episodes"] == 1
+    assert rep1["metrics"]["truncated_loop_aborts"] == 0
+    assert rep1["metrics"]["tgc"] == pytest.approx(2.0 / 3.0)
+    ep_lines = [json.loads(ln) for ln in (tmp_path / "episodes.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(ep_lines) == 3
+
+    # Run 2 with resume=True: skips completed non-error t1 & t3, re-runs only failed t2.
+    calls.clear()
+    rep2 = evaluate_suite(
+        items,
+        lambda sp: _FlakyPolicy(sp.task_id, fail_tid=None),
+        max_turns=4,
+        output_dir=tmp_path,
+        max_workers=2,
+        resume=True,
+    )
+    assert calls == ["t2"]
+    assert rep2["metrics"]["num_episodes"] == 3
+    assert rep2["metrics"]["errored_episodes"] == 0
+    assert rep2["metrics"]["tgc"] == pytest.approx(1.0)
+
+
+def test_run_eval_hardening_cli_flags_and_payload_propagation(tmp_path: Path) -> None:
+    args = run_eval.parse_args(
+        [
+            "--policy-provider",
+            "local_vllm",
+            "--policy-base-url",
+            "https://demo.modal.run/v1",
+            "--policy-model",
+            "armA_ep1",
+            "--policy-temperature",
+            "0.6",
+            "--policy-top-p",
+            "0.95",
+            "--policy-max-tokens",
+            "2048",
+            "--policy-keep-think-history",
+            "--seed",
+            "42",
+            "--limit",
+            "5",
+            "--max-consecutive-truncated-no-code",
+            "3",
+            "--episode-timeout-s",
+            "600",
+            "--resume",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    assert args.policy_temperature == pytest.approx(0.6)
+    assert args.policy_top_p == pytest.approx(0.95)
+    assert args.policy_max_tokens == 2048
+    assert args.seed == 42
+    assert args.limit == 5
+    assert args.max_consecutive_truncated_no_code == 3
+    assert args.episode_timeout_s == pytest.approx(600.0)
+    assert args.resume is True
+
+    policy_cfg, user_cfg, budget = run_eval._resolve_live_endpoints(args)
+    assert policy_cfg is not None
+    client = run_eval._build_policy_client(args, policy_cfg, budget)
+    assert client.temperature == pytest.approx(0.6)
+    assert client.top_p == pytest.approx(0.95)
+    assert client.seed == 42
+    assert client.max_tokens == 2048
+
+    spec = PerturbedTaskSpec(
+        task_id="t_cli",
+        base_task_id="t_cli",
+        split="dev",
+        category="normal",
+        sub_categories=(),
+        scenario_id="s_cli",
+        original_instruction="orig",
+        perturbed_instruction="pert",
+        knowledge_set=(),
+        confirmation_rules=(),
+    )
+    payloads = run_eval._build_worker_payloads(
+        args,
+        [spec],
+        compiled_tasks=[],
+        data_root=tmp_path,
+        policy_cfg=policy_cfg,
+        user_cfg=user_cfg,
+        budget=budget,
+        run_tag="hardening",
+    )
+    p = pickle.loads(pickle.dumps(payloads[0]))
+    assert p.policy_temperature == pytest.approx(0.6)
+    assert p.policy_top_p == pytest.approx(0.95)
+    assert p.policy_max_tokens == 2048
+    assert p.seed == 42
+    assert p.max_consecutive_truncated_no_code == 3
+    assert p.episode_timeout_s == pytest.approx(600.0)

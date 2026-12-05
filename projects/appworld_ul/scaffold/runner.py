@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +49,8 @@ class EpisodeTranscript:
     trace: EpisodeTrace
     env_eval: EnvironmentEvalResult
     turn_rewinds_used: int = 0
+    truncated_loop_abort: bool = False
+    episode_timeout: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +64,8 @@ class EpisodeTranscript:
             "trace": self.trace.to_dict(),
             "env_eval": self.env_eval.to_dict(),
             "turn_rewinds_used": self.turn_rewinds_used,
+            "truncated_loop_abort": self.truncated_loop_abort,
+            "episode_timeout": self.episode_timeout,
         }
 
 
@@ -76,6 +81,8 @@ class OpenAICompatiblePolicyBackend:
         role: str = "policy",
         provider: str | None = None,
         temperature: float | None = None,
+        top_p: float | None = None,
+        seed: int | None = None,
         max_tokens: int | None = None,
         timeout: float | None = None,
         max_retries: int | None = None,
@@ -101,6 +108,8 @@ class OpenAICompatiblePolicyBackend:
             base_url=base_url,
             api_key=api_key,
             temperature=temperature,
+            top_p=top_p,
+            seed=seed,
             max_tokens=eff_max_tokens,
             timeout_s=timeout,
             max_retries=max_retries,
@@ -118,6 +127,11 @@ class OpenAICompatiblePolicyBackend:
         )
         self._affinity_local = threading.local()
         self._temp_local = threading.local()
+        self._finish_reason_local = threading.local()
+
+    @property
+    def last_finish_reason(self) -> str:
+        return str(getattr(self._finish_reason_local, "value", "") or "")
 
     @contextlib.contextmanager
     def session_affinity_scope(self, affinity: str | None) -> Iterator[None]:
@@ -140,7 +154,7 @@ class OpenAICompatiblePolicyBackend:
             self._temp_local.value = prev
 
     def __getattr__(self, name: str) -> Any:
-        if name in {"provider", "base_url", "model", "api_key", "request_extra", "failover_events", "last_usage", "enable_thinking", "reasoning_effort", "session_affinity"}:
+        if name in {"provider", "base_url", "model", "api_key", "temperature", "top_p", "seed", "max_tokens", "request_extra", "failover_events", "last_usage", "enable_thinking", "reasoning_effort", "session_affinity"}:
             return getattr(self._client, name)
         raise AttributeError(f"{type(self).__name__!r} has no attribute {name!r}")
 
@@ -158,6 +172,7 @@ class OpenAICompatiblePolicyBackend:
         eff_affinity = getattr(self._affinity_local, "value", None)
         eff_temp = getattr(self._temp_local, "value", None)
         res = self._client.complete(outgoing, json_mode=False, temperature=eff_temp, session_affinity=eff_affinity)
+        self._finish_reason_local.value = str(getattr(res, "finish_reason", "") or "")
         if self._client.enable_thinking is True and res.reasoning_content and "<think>" not in res.content:
             if res.content and res.content != res.reasoning_content:
                 return f"<think>\n{res.reasoning_content}\n</think>\n{res.content}"
@@ -194,6 +209,8 @@ def run_episode(
     turn_check_fn: Callable[[Sequence[dict[str, str]], str, str], str | None] | None = None,
     session_affinity: str | None = None,
     temperature: float | None = None,
+    max_consecutive_truncated_no_code: int = 3,
+    episode_timeout_s: float = 600.0,
 ) -> EpisodeTranscript:
     """Run a complete multi-turn Code Agent episode on any ``CodeWorldBackend``."""
     if max_turns < 1:
@@ -210,8 +227,12 @@ def run_episode(
     ]
     completed = False
     truncated = False
+    truncated_loop_abort = False
+    episode_timeout = False
     turns_used = 0
     turn_rewinds_used = 0
+    consec_trunc_no_code = 0
+    t_start = time.monotonic()
 
     scope_cm = (
         policy.session_affinity_scope(session_affinity)
@@ -225,6 +246,10 @@ def run_episode(
     )
     with scope_cm, temp_cm:
         for turn_idx in range(1, max_turns + 1):
+            if episode_timeout_s > 0 and turn_idx > 1 and (time.monotonic() - t_start) >= episode_timeout_s:
+                episode_timeout = True
+                truncated = True
+                break
             turns_used = turn_idx
             world.trace.current_turn = turn_idx
             assistant_text = policy.generate(list(messages))
@@ -251,6 +276,15 @@ def run_episode(
 
             code = extract_code_block(assistant_text)
             if code is None:
+                last_fr = str(getattr(policy, "last_finish_reason", "") or "")
+                if last_fr == "length":
+                    consec_trunc_no_code += 1
+                else:
+                    consec_trunc_no_code = 0
+                if max_consecutive_truncated_no_code > 0 and consec_trunc_no_code >= max_consecutive_truncated_no_code:
+                    truncated_loop_abort = True
+                    truncated = True
+                    break
                 observation = (
                     "No valid ```python ... ``` code block found in your response. "
                     "Respond with 1-2 sentences and a single ```python ... ``` block using `apis`, "
@@ -259,6 +293,7 @@ def run_episode(
                 messages.append({"role": "user", "content": f"Observation:\n{observation}"})
                 continue
 
+            consec_trunc_no_code = 0
             result = world.execute(code)
             observation = format_execution_observation(result, max_chars=max_observation_chars)
             messages.append({"role": "user", "content": f"Observation:\n{observation}"})
@@ -283,4 +318,6 @@ def run_episode(
         trace=world.trace,
         env_eval=env_eval,
         turn_rewinds_used=turn_rewinds_used,
+        truncated_loop_abort=truncated_loop_abort,
+        episode_timeout=episode_timeout,
     )

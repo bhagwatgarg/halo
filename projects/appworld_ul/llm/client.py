@@ -150,6 +150,8 @@ class ChatClient:
         base_url: str | None = None,
         api_key: str | None = None,
         temperature: float | None = None,
+        top_p: float | None = None,
+        seed: int | None = None,
         max_tokens: int | None = None,
         timeout_s: float | None = None,
         max_retries: int | None = None,
@@ -176,7 +178,10 @@ class ChatClient:
         default_k = "EMPTY" if (r.keyless or base_url is not None) else ""
         self.api_key = (api_key.strip() or default_k) if api_key is not None else (r.api_key or default_k)
         self.temperature = r.temperature if temperature is None else float(temperature)
+        self.top_p = None if top_p is None else float(top_p)
+        self.seed = None if seed is None else int(seed)
         self.max_tokens = r.max_tokens if max_tokens is None else int(max_tokens)
+        self.last_finish_reason = ""
         self.timeout_s = r.timeout_s if timeout_s is None else float(timeout_s)
         self.max_retries = r.max_retries if max_retries is None else int(max_retries)
         self.thinking_budget_tokens = r.thinking_budget_tokens
@@ -261,6 +266,8 @@ class ChatClient:
         *,
         json_mode: bool = False,
         temperature: float | None = None,
+        top_p: float | None = None,
+        seed: int | None = None,
         max_tokens: int | None = None,
         stage: str | None = None,
         raise_on_truncation: bool = False,
@@ -279,10 +286,14 @@ class ChatClient:
         use_comp = bool(extra.pop("_use_max_completion_tokens", False))
         has_reasoning_effort = bool(self._reasoning_effort or extra.get("reasoning_effort"))
         omit_temperature = use_comp or has_reasoning_effort
+        eff_top_p = self.top_p if top_p is None else float(top_p)
+        eff_seed = self.seed if seed is None else int(seed)
         payload: dict[str, Any] = {
             "model": model, "messages": list(messages),
             ("max_completion_tokens" if use_comp else "max_tokens"): self.max_tokens if max_tokens is None else int(max_tokens),
             **({} if omit_temperature else {"temperature": self.temperature if temperature is None else float(temperature)}),
+            **({} if (omit_temperature or eff_top_p is None) else {"top_p": eff_top_p}),
+            **({} if eff_seed is None else {"seed": eff_seed}),
             **({"response_format": {"type": "json_object"}} if json_mode else {}),
         }
         for k, v in extra.items():
@@ -316,6 +327,12 @@ class ChatClient:
                     if "temperature" in payload and "temperature" in safe_detail.lower():
                         payload.pop("temperature", None)
                         stripped = True
+                    if "top_p" in payload and "top_p" in safe_detail.lower():
+                        payload.pop("top_p", None)
+                        stripped = True
+                    if "seed" in payload and "seed" in safe_detail.lower():
+                        payload.pop("seed", None)
+                        stripped = True
                     if "response_format" in payload and not stripped:
                         payload.pop("response_format", None)
                         stripped = True
@@ -324,7 +341,7 @@ class ChatClient:
                         continue
                 if (exc.code in (401, 402, 403) or (should_failover_http(exc.code, safe_detail) and attempt >= self.max_retries)) and self._activate_fallback(reason=f"HTTP {exc.code}: {safe_detail}"):
                     provider, base_url, model, api_key_env, api_key, keyless, pricing, req_extra = self._snapshot()
-                    payload = {k: v for k, v in payload.items() if k in {"model", "messages", "temperature", "max_tokens", "max_completion_tokens", "response_format"}}
+                    payload = {k: v for k, v in payload.items() if k in {"model", "messages", "temperature", "top_p", "seed", "max_tokens", "max_completion_tokens", "response_format"}}
                     payload["model"] = model
                     fb_extra = dict(req_extra)
                     if fb_extra.pop("_use_max_completion_tokens", False) and "max_tokens" in payload:
@@ -387,6 +404,8 @@ class ChatClient:
             raise RuntimeError(f"{eff_stage} returned no choices.")
         ch = choices[0]
         fr, msg = str(ch.get("finish_reason") or ""), ch.get("message") or {}
+        with self._state_lock:
+            self.last_finish_reason = fr
         reasoning_content = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
         raw_content = str(msg.get("content") or "")
         content = raw_content if raw_content else reasoning_content

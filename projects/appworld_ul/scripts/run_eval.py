@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import urllib.error
 import urllib.parse
@@ -41,7 +42,7 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
     load_arrow_jsonl,
 )
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
-from projects.appworld_ul.eval.evaluator import evaluate_suite  # noqa: E402
+from projects.appworld_ul.eval.evaluator import evaluate_suite, make_error_episode_score  # noqa: E402
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 from projects.appworld_ul.metrics.scoring import score_episode  # noqa: E402
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend  # noqa: E402
@@ -146,6 +147,48 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Forward prior assistant <think>...</think> blocks intact (exact train/eval parity & append-only KV prefix caching).",
+    )
+    parser.add_argument(
+        "--policy-temperature",
+        type=float,
+        default=None,
+        help="Override policy sampling temperature (e.g. 0.6 to avoid greedy <think> repetition loops).",
+    )
+    parser.add_argument(
+        "--policy-top-p",
+        type=float,
+        default=None,
+        help="Optional policy nucleus sampling top_p (sent in payload only when set, e.g. 0.95).",
+    )
+    parser.add_argument(
+        "--policy-max-tokens",
+        type=int,
+        default=None,
+        help="Optional per-turn policy max_tokens override (e.g. 2048).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional cap on the total number of evaluation tasks to run (applied before spawning workers).",
+    )
+    parser.add_argument(
+        "--max-consecutive-truncated-no-code",
+        type=int,
+        default=3,
+        help="Abort an episode after N consecutive finish_reason='length' turns with zero Python code blocks (<=0 disables).",
+    )
+    parser.add_argument(
+        "--episode-timeout-s",
+        type=float,
+        default=600.0,
+        help="Generous per-episode wall-clock cap in seconds (<=0 disables).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        default=False,
+        help="Skip tasks already completed without error in <output-dir>/episodes.jsonl and aggregate full report.",
     )
     parser.add_argument(
         "--user-sim-backend",
@@ -461,6 +504,10 @@ def _build_policy_client(
         base_url=args.policy_base_url or policy_cfg.base_url,
         model=args.policy_model or policy_cfg.model,
         api_key="EMPTY" if policy_cfg.keyless else None,
+        temperature=getattr(args, "policy_temperature", None),
+        top_p=getattr(args, "policy_top_p", None),
+        seed=getattr(args, "seed", None),
+        max_tokens=getattr(args, "policy_max_tokens", None),
         config_path=args.provider_config,
         secrets_dir=args.secrets_dir,
         budget=budget,
@@ -545,10 +592,18 @@ class _EvalWorkerPayload:
     budget_cap_usd: float | None
     policy_reasoning_effort: str | None = None
     policy_keep_think_history: bool = False
+    policy_temperature: float | None = None
+    policy_top_p: float | None = None
+    policy_max_tokens: int | None = None
+    seed: int | None = None
+    max_consecutive_truncated_no_code: int = 3
+    episode_timeout_s: float = 600.0
 
 
 def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
     """Execute one evaluation episode in an isolated worker process with independent clients and SQLite state."""
+    if payload.seed is not None:
+        random.seed(payload.seed)
     out_dir = Path(payload.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     provider_cfg_path = Path(payload.provider_config) if payload.provider_config else None
@@ -604,6 +659,10 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
             base_url=payload.policy_base_url,
             model=payload.policy_model,
             api_key="EMPTY" if payload.policy_keyless else None,
+            temperature=payload.policy_temperature,
+            top_p=payload.policy_top_p,
+            seed=payload.seed,
+            max_tokens=payload.policy_max_tokens,
             config_path=provider_cfg_path,
             secrets_dir=payload.secrets_dir,
             budget=worker_budget,
@@ -618,7 +677,13 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
         policy = _make_mock_appworld_policy(payload.spec)
 
     try:
-        transcript = run_episode(world, policy, max_turns=payload.max_turns)
+        transcript = run_episode(
+            world,
+            policy,
+            max_turns=payload.max_turns,
+            max_consecutive_truncated_no_code=payload.max_consecutive_truncated_no_code,
+            episode_timeout_s=payload.episode_timeout_s,
+        )
         ep_score = score_episode(payload.spec, transcript.trace, transcript.env_eval)
         rec = {
             "spec": payload.spec.to_dict(),
@@ -662,6 +727,31 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
             "budget_summary": worker_budget.summary() if worker_budget is not None else None,
             "usersim_stage2_gate": gate_info,
         }
+    except Exception as exc:
+        err_score = make_error_episode_score(payload.spec)
+        gate_info = (
+            {
+                "enabled": decision_gate is not None and decision_gate.available,
+                "checked": int(getattr(user_backend, "stage2_checked", 0)),
+                "retries": int(getattr(user_backend, "stage2_retries", 0)),
+            }
+            if hasattr(user_backend, "stage2_checked")
+            else None
+        )
+        return {
+            "index": idx,
+            "score": err_score,
+            "rec": {
+                "spec": payload.spec.to_dict(),
+                "score": err_score.to_dict(),
+                "transcript": None,
+                "error": str(exc),
+            },
+            "budget_exceeded": False,
+            "budget_error": None,
+            "budget_summary": worker_budget.summary() if worker_budget is not None else None,
+            "usersim_stage2_gate": gate_info,
+        }
     finally:
         world.close()
 
@@ -700,6 +790,12 @@ def _build_worker_payloads(
                 policy_enable_thinking=getattr(args, "policy_enable_thinking", None),
                 policy_reasoning_effort=getattr(args, "policy_reasoning_effort", None),
                 policy_keep_think_history=bool(getattr(args, "policy_keep_think_history", False)),
+                policy_temperature=getattr(args, "policy_temperature", None),
+                policy_top_p=getattr(args, "policy_top_p", None),
+                policy_max_tokens=getattr(args, "policy_max_tokens", None),
+                seed=getattr(args, "seed", None),
+                max_consecutive_truncated_no_code=int(getattr(args, "max_consecutive_truncated_no_code", 3)),
+                episode_timeout_s=float(getattr(args, "episode_timeout_s", 600.0)),
                 user_provider=user_cfg.provider if user_cfg is not None else None,
                 user_base_url=(args.user_sim_base_url or user_cfg.base_url) if user_cfg is not None else None,
                 user_model=(args.user_sim_model or user_cfg.model) if user_cfg is not None else None,
@@ -716,6 +812,8 @@ def _build_worker_payloads(
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.seed is not None:
+        random.seed(args.seed)
 
     manifest_name: str | None = None
     manifest_obj: dict[str, Any] | None = None
@@ -767,6 +865,10 @@ def main(argv: list[str] | None = None) -> None:
         specs = [s for s in specs if s.task_id in wanted or s.base_task_id in wanted]
     if args.overlay_jsonl is not None and args.max_tasks is not None:
         specs = specs[: args.max_tasks]
+    if args.limit is not None:
+        specs = specs[: max(0, int(args.limit))]
+        if args.suite == "compiled":
+            compiled_tasks = compiled_tasks[: len(specs)]
 
     if args.dry_run_dump:
         summary = _dump_dry_run_specs(
@@ -803,6 +905,9 @@ def main(argv: list[str] | None = None) -> None:
             max_workers=args.max_workers,
             worker_fn=_run_eval_worker,
             worker_payloads=payloads,
+            max_consecutive_truncated_no_code=args.max_consecutive_truncated_no_code,
+            episode_timeout_s=args.episode_timeout_s,
+            resume=bool(args.resume),
         )
         sys.stdout.write(json.dumps(report["metrics"], indent=2) + "\n")
         return
@@ -867,6 +972,9 @@ def main(argv: list[str] | None = None) -> None:
         policy_factory,
         max_turns=args.max_turns,
         output_dir=args.output_dir,
+        max_consecutive_truncated_no_code=args.max_consecutive_truncated_no_code,
+        episode_timeout_s=args.episode_timeout_s,
+        resume=bool(args.resume),
     )
     if budget is not None or hasattr(user_backend, "stage2_checked"):
         if budget is not None:

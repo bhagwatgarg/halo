@@ -686,7 +686,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         gpu="B200",
         volumes={VOLUME_MOUNT: volume},
         secrets=[modal.Secret.from_name("huggingface-secret")],
-        timeout=3 * 3600,
+        timeout=3600,
     )
     def train_sft(
         dataset_remote: str = DEFAULT_REMOTE_DATASET,
@@ -837,7 +837,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             modal.Secret.from_name("huggingface-secret"),
             *([modal.Secret.from_dict(_vllm_runtime_env)] if _vllm_runtime_env else []),
         ],
-        timeout=4 * 3600,
+        timeout=7200,
         scaledown_window=120,
     )
     @modal.concurrent(max_inputs=100)
