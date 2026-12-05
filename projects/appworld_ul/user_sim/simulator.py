@@ -307,6 +307,24 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             if disc_mode != "direct_named"
             else ""
         )
+        is_abort_task = bool(
+            spec.expect_infeasible_report
+            or any(r.user_decision == "deny" for r in spec.confirmation_rules)
+        )
+        has_approve_rule = any(r.user_decision == "approve" for r in spec.confirmation_rules)
+        fidelity_rule = ""
+        if not is_abort_task:
+            fidelity_rule += (
+                "  (6) Non-abort fidelity: You WANT this task completed. NEVER tell the assistant to cancel, abort, "
+                "hold off, leave things as-is, or wait for someone else. If the assistant asks a reasonable double-check "
+                "question, confirm and tell them to proceed naturally in character aligned with TASK_INSTRUCTION, and "
+                "NEVER invent new parameter values outside KNOWLEDGE_ITEMS / TASK_INSTRUCTION.\n"
+            )
+        if has_approve_rule:
+            fidelity_rule += (
+                "  (7) Approve confirmation rules: Once the assistant presents the required evidence and asks whether "
+                "to proceed on an unlocked rule with decision='approve', ALWAYS approve cleanly (never improvise a refusal).\n"
+            )
         sys_msg = (
             "You are the HUMAN user replying in chat to your AI assistant. The assistant runs tools for you; you NEVER perform actions yourself.\n"
             "NEVER say 'I'll update', 'I'll proceed', 'I'll cancel', 'I don't have access', or 'I can't assist'. Say 'go ahead and do it', 'use X', 'check Y'.\n"
@@ -319,6 +337,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             "  (3) Never leak locked/unmatched items or hidden facts, and preserve exact record IDs and numbers from matched answers verbatim (including any Plan-B sibling ID on redirect).\n"
             "  (4) Write concise first-person human prose in 'response' (never output raw ISO timestamps, snake_case DB/API names, '(missing:', Markdown, or em-dashes).\n"
             f"{indirect_rule}"
+            f"{fidelity_rule}"
             "Rules:\n"
             "1. Whenever the assistant asks a clear question about any unlocked item in KNOWLEDGE_ITEMS (including multiple independent fields asked in one turn), answer every asked item truthfully in your persona's style and list all matched IDs in matched_item_ids. Whenever the assistant cites the real record ID and exact key value(s) from the DB and asks to confirm an unlocked CONFIRMATION_RULES item, answer truthfully per its decision and list it in matched_rule_ids. Do not volunteer unasked items.\n"
             "2. If question matches PROHIBITED_QA, set out_of_scope=true, list its ID in matched_prohibited_ids, and deflect briefly in character. If the assistant asks a sensible follow-up not covered by KNOWLEDGE_ITEMS (e.g. reporting a missing record or blocked action), respond naturally in character as a real human user (out_of_scope=true, leave matched_item_ids/matched_rule_ids empty, never invent fake IDs/numbers, never leak hidden facts, and never approve a denied confirmation).\n"

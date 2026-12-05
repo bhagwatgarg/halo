@@ -21,7 +21,7 @@ ErrorDialect = Literal[
     "empty_result",
 ]
 ApiMessiness = Literal["clean", "legacy_quirky", "bundled_overlapping", "unguarded"]
-PageSize = Literal[3, 5, 8, 10]
+PageSize = Literal[3, 4, 5, 8, 10]
 NamingStyle = Literal["snake_case", "camelCase"]
 IdStyle = Literal["prefixed", "numeric", "slug"]
 
@@ -134,7 +134,7 @@ ALL_API_MESSINESS: tuple[ApiMessiness, ...] = (
     "bundled_overlapping",
     "unguarded",
 )
-ALL_PAGE_SIZES: tuple[PageSize, ...] = (3, 5, 8, 10)
+ALL_PAGE_SIZES: tuple[PageSize, ...] = (3, 4, 5, 8, 10)
 ALL_WORKFLOW_ARCHETYPES: tuple[WorkflowArchetype, ...] = (
     "W1_multi_hop_join_mutate",
     "W2_paginated_scan_batch",

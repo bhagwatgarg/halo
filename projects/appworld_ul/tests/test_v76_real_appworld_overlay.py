@@ -210,15 +210,27 @@ def test_run_eval_cli_with_overlay_jsonl_and_task_ids(tmp_path: Path) -> None:
 
 def test_usersim_guardrail3_preserves_round2_threshold_numbers(tmp_path: Path) -> None:
     """Guardrail 3 must fall back to canonical when LLM drops a numeric threshold from K1.answer."""
+    from projects.appworld_ul.appworld_ul.inspector import InspectedAppWorldTask, LiveMetricFact  # noqa: PLC0415
     from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend  # noqa: PLC0415
 
-    isolated = make_isolated_appworld_root(tmp_path)
-    ov = build_real_appworld_overlay(
-        inspect_appworld_task("530b157_1", split="dev", data_root=isolated),
-        "compositional",
-        target_rounds=2,
-        seed=42,
+    del tmp_path
+    ins_cart = InspectedAppWorldTask(
+        base_task_id="cart_guard_1",
+        split="dev",
+        scenario_id="cart_guard",
+        frozen_now="2025-05-10T10:00:00+00:00",
+        supervisor_profile={"first_name": "Alex", "last_name": "Kim", "email": "alex@example.org"},
+        original_instruction='Checkout my Amazon cart and add a note "Leave at door".',
+        is_read_only=False,
+        mutated_apps=("amazon",),
+        primary_app="amazon",
+        active_apps=("amazon",),
+        api_capabilities={"amazon": ("checkout_cart",)},
+        mutating_endpoints_by_app={"amazon": ("checkout_cart",)},
+        unsupported_capabilities=(),
+        numeric_metrics=(LiveMetricFact(app="amazon", metric_name="cart_total", label="my Amazon cart total", value=180.0, is_currency=True),),
     )
+    ov = build_real_appworld_overlay(ins_cart, "compositional", target_rounds=2, seed=42)
     spec = ov.to_perturbed_task_spec()
     k1 = spec.knowledge_set[0]
     assert "under" in k1.answer.lower()

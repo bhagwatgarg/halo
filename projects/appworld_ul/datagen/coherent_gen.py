@@ -43,6 +43,7 @@ from projects.appworld_ul.user_sim.perturb_core import (
 
 if TYPE_CHECKING:
     from projects.appworld_ul.datagen.balancer import DiversityBalancer
+    from projects.appworld_ul.llm.decision import DecisionGate
 
 _RAW_ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?\b")
 _COMPARATOR_RE = re.compile(r"(?:>=|<=|!=|==)")
@@ -57,11 +58,6 @@ _PERSONA_STYLES: tuple[tuple[str, str, str], ...] = (
     ("terse_busy", "clean", "short, direct everyday English (1-2 brief sentences)"),
     ("casual_mobile", "lowercase_casual", "relaxed casual English (proper spelling, no texting typos like 'pls' or 'thx')"),
     ("matter_of_fact", "clean", "concise matter-of-fact workplace or personal request (1-2 sentences)"),
-)
-_CONFIRMATION_CUE_RE = re.compile(
-    r"\b(?:confirm|check\s+with\s+me|before|should\s+still\s+be|under|above|over|limit|okay|"
-    r"let\s+me\s+know|make\s+sure|ask\s+me|double[- ]check|budget|cap|exceed|more\s+than|at\s+least|less\s+than)\b",
-    re.IGNORECASE,
 )
 DEFAULT_COHERENT_SLOT_WEIGHTS: dict[str, float] = {
     "clean_control": 0.15,
@@ -139,9 +135,10 @@ STRICT RULES BY TARGET TYPE:
 PYTHON ORACLE RULES:
 - Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.show_addresses()`, `apis.supervisor.show_payment_cards()`, `apis.supervisor.complete_task(...)`.
 - Check auth param name (`access_token` vs `accessToken`) and `requires_login` from WORLD CONTEXT. Pass ONLY declared `required`/`optional`/`writable`/`filterable`/auth/pagination params (never invent extra kwargs).
-- Pagination & unwrapping: `list_paginated`/`search` endpoints take 0-based `page_index` (or `pageIndex` if `camelCase`) and `page_limit` (or `pageLimit`). Unwrap list responses cleanly: `d = res.get("data", res) if isinstance(res, dict) else res; rows = d.get("items") or d.get("results") or d.get("records") or (next((v for v in d.values() if isinstance(v, list)), []) if isinstance(d, dict) else d)`. Always cap pagination loops (`for page_index in range(6): ... if not rows: break`).
+- Pagination & unwrapping: `list_paginated`/`search` endpoints take 0-based `page_index` (or `pageIndex` if `camelCase`) and `page_limit` (or `pageLimit`). IMPORTANT: `bare_list_dict` endpoints return a plain Python `list` directly (NEVER call `res.get(...)` without `isinstance(res, dict)`!). Always unwrap safely: `d = res.get("data", res) if isinstance(res, dict) else res; rows = d if isinstance(d, list) else (d.get("items") or d.get("results") or d.get("records") or next((v for v in d.values() if isinstance(v, list)), []))`. Always cap pagination loops (`for page_index in range(6): ... if not rows: break`).
 - When logging in (handles all response_dialects including status_data_envelope): `pw = {c["account_name"]: c["password"] for c in apis.supervisor.show_account_passwords()}; res = apis.<app>.login(email=apis.supervisor.show_profile()["email"], password=pw["<app>"]); tok = (res.get("data") if isinstance(res.get("data"), dict) else res).get("access_token") or (res.get("data") if isinstance(res.get("data"), dict) else res).get("accessToken")`
 - NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
+- Grounding & chronology: every newly written non-ID scalar value in `oracle_python` MUST come from `turn1_prompt`, `user_facts`, or existing DB rows (never invent unstated numbers or unrequested long prose rewrites). Never create a duplicate row matching an existing row's identifying fields. If `turn1_prompt` refers to an upcoming/future/next event or dated record, target ONLY a row whose scheduled/event timestamp is >= `world_now`.
 - Return valid JSON ONLY."""
 
 
@@ -205,24 +202,18 @@ def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = 
                     for k, v in r.items()
                 }
 
-            sample_rows = [_compact(r) for r in tbl.seed_rows[:4]]
-            p2_rows = [_compact(r) for r in tbl.seed_rows[app_ps : app_ps + 4]] if len(tbl.seed_rows) > app_ps else []
-            prose_rows = (
-                [_compact(r) for r in tbl.seed_rows if any(str(r.get(pc) or "").strip() for pc in tbl.prose_columns)][:4]
-                if tbl.prose_columns
-                else []
-            )
+            all_rows = [
+                {"page": (r_idx // app_ps) + 1, **_compact(r)}
+                for r_idx, r in enumerate(tbl.seed_rows)
+            ]
             tbl_d: dict[str, Any] = {
                 "name": tbl.name,
                 "pk": tbl.primary_key,
                 "columns": [f"{c.name}:{c.col_type}" for c in tbl.columns],
-                "rows": sample_rows,
+                "rows": all_rows,
             }
-            if p2_rows:
-                tbl_d["page_2_plus_rows"] = p2_rows
-            if prose_rows:
+            if tbl.prose_columns:
                 tbl_d["prose_columns"] = list(tbl.prose_columns)
-                tbl_d["prose_clue_rows"] = prose_rows
             tbls.append(tbl_d)
         apps_summary.append(
             {
@@ -383,14 +374,14 @@ def _build_slot_target_card(
     """Assemble a compact 5-line Slot Target Card for the user message (leaving static world prefix untouched)."""
     var_part = f" ({eff_variant})" if eff_variant else ""
     disc_hint = {
-        "hub_note_message": "Turn 1 MUST point to a cross-app note/message clue from prose_clue_rows WITHOUT naming the downstream target ID.",
+        "hub_note_message": "Turn 1 MUST point to a cross-app note/message clue from a prose table WITHOUT naming the downstream target ID.",
         "relational_ranked": "Turn 1 MUST identify the target by rank/filter (e.g. earliest, highest, most recent) WITHOUT naming the raw target ID.",
         "direct_named": "Turn 1 may reference the target naturally by name/item.",
     }[discovery_mode]
     apps_hint = f" from {list(app_names)}" if len(app_names) >= 2 else ""
     depth_map = {
         "multi_app_chain": f"multi_app_chain (oracle_python MUST call >= 2 distinct non-supervisor apps{apps_hint})",
-        "batch_multi_row": "batch_multi_row (oracle_python MUST mutate >= 2 rows unless decline_abort)",
+        "batch_multi_row": "batch_multi_row (oracle_python MUST mutate >= 2 rows)",
         "single_write_or_transition_or_delete": f"single_write (prefer action_verb={action_verb or 'update/create/state_transition/delete'})",
         "analytical_qa": "analytical_qa (is_readonly=true, multi-row lookup/aggregation, 0 mutations, pass exact answer to complete_task)",
     }
@@ -398,7 +389,7 @@ def _build_slot_target_card(
     if use_supervisor_details:
         depth_txt += "; ALSO call apis.supervisor.show_addresses() or apis.supervisor.show_payment_cards() in oracle_python"
     page_txt = (
-        "page_2_plus (pick a target row from page_2_plus_rows and paginate in oracle_python)"
+        "page_2_plus (pick a target row with page >= 2 and paginate in oracle_python)"
         if page_target == "page_2_plus"
         else "page_1_or_any"
     )
@@ -410,6 +401,168 @@ def _build_slot_target_card(
         f"5. persona_style={persona_style}",
     ]
     return "\n".join(lines)
+
+
+_SERVER_TS_HINTS = ("created", "updated", "added", "sent", "modified", "completed", "cancelled", "logged", "recorded")
+
+
+def _norm_ground(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[,$%]", "", str(text or "").lower().replace("_", " ").replace("-", " "))).strip()
+
+
+def _extract_ground_nums(text: str) -> set[float]:
+    out: set[float] = set()
+    for m in re.finditer(r"(?<![A-Za-z0-9_])-?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])", text or ""):
+        try:
+            out.add(float(m.group(0).replace(",", "")))
+        except ValueError:
+            continue
+    return out
+
+
+def _check_solvability_grounding(
+    world_ir: WorldIR,
+    *,
+    turn1: str,
+    raw_facts: Sequence[Mapping[str, Any]],
+    raw_conf: Mapping[str, Any] | None,
+    diff: Mapping[str, Mapping[str, Any]],
+    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
+    calls: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Deterministic solvability grounding invariant: no ungrounded writes, no duplicate creates, no past 'upcoming' targets."""
+    if not diff:
+        return []
+    errs: list[str] = []
+    tbl_by_full = {f"{a.name}.{t.name}": (a, t) for a in world_ir.apps for t in a.tables}
+    sm_status_cols = {(a.name, sm.table): sm.status_column for a in world_ir.apps for sm in a.state_machines}
+    ep_kinds = {(a.name, e.name): e.kind for a in world_ir.apps for e in a.endpoints}
+    ran_sm_transition = any(ep_kinds.get((c.get("app", ""), c.get("endpoint", ""))) == "state_transition" for c in calls)
+
+    sup_prof = world_ir.owner_profile.to_supervisor_dict(world_id=world_ir.world_id)
+    sup_bits = [
+        world_ir.owner_profile.name,
+        sup_prof["email"],
+        sup_prof["phone_number"],
+        *(f"{a['name']} {a['street_address']} {a['city']}" for a in _build_supervisor_addresses(world_ir)),
+        *(f"{c['card_name']} {str(c['card_number'])[-4:]}" for c in _build_supervisor_payment_cards(world_ir)),
+    ]
+    fact_bits = [
+        f"{f.get('answer', '')} {f.get('secret_value', '')}"
+        for f in raw_facts
+        if isinstance(f, Mapping)
+    ]
+    conf_bits = [str(raw_conf.get("answer") or "")] if isinstance(raw_conf, Mapping) else []
+    grounded_raw = "\n".join([turn1, *fact_bits, *conf_bits, *sup_bits])
+    grounded_norm = _norm_ground(grounded_raw)
+    grounded_nums = _extract_ground_nums(grounded_raw)
+    before_norm = _norm_ground(json.dumps(before_snap, ensure_ascii=False))
+    before_nums: set[float] = set()
+    _collect_db_numbers(before_snap, before_nums)
+
+    for ft, pk_changes in diff.items():
+        pair = tbl_by_full.get(ft)
+        if not pair:
+            continue
+        app, tbl = pair
+        col_map = {c.name: c for c in tbl.columns}
+        before_rows = list(before_snap.get(ft, ()))
+        bmap = {str(r.get(tbl.primary_key)): r for r in before_rows if tbl.primary_key in r}
+        sm_col = sm_status_cols.get((app.name, tbl.name))
+        fk_cols = [c.name for c in tbl.columns if c.foreign_key]
+        prose_cols = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
+
+        for pk_s, changes in pk_changes.items():
+            if not isinstance(changes, Mapping) or changes.get("__deleted__"):
+                continue
+            brow = bmap.get(pk_s)
+            is_create = brow is None
+
+            # 2. Reject duplicate create matching existing identifying fields in before_snap.
+            if is_create and before_rows:
+                lbl_c = next(
+                    (
+                        c.name
+                        for c in tbl.columns
+                        if c.col_type == "str"
+                        and c.name not in {tbl.primary_key, tbl.owner_column or ""}
+                        and not c.foreign_key
+                        and c.name not in prose_cols
+                        and not any(h in c.name.lower() for h in _SERVER_TS_HINTS)
+                    ),
+                    None,
+                )
+                id_cols = [*fk_cols, *([lbl_c] if lbl_c else [])]
+                if id_cols:
+                    new_sig = tuple(_norm_ground(str(changes.get(c) or "")) for c in id_cols)
+                    if all(new_sig) and any(
+                        tuple(_norm_ground(str(er.get(c) or "")) for c in id_cols) == new_sig
+                        for er in before_rows
+                    ):
+                        errs.append(
+                            f"Duplicate create in {ft}: new row duplicates existing identifying fields {tuple(id_cols)}."
+                        )
+
+            # 1. Every newly written non-ID scalar value must be grounded in turn1_prompt, user_facts, or before_snap.
+            for col_name, val in changes.items():
+                if val is None or isinstance(val, bool):
+                    continue
+                col = col_map.get(col_name)
+                if col_name == tbl.primary_key or col_name == tbl.owner_column:
+                    continue
+                if col is not None and col.foreign_key:
+                    continue
+                if is_create and col is not None and col.default is not None and val == col.default:
+                    continue
+                if any(h in col_name.lower() for h in _SERVER_TS_HINTS) or str(val) == world_ir.world_now:
+                    continue
+                if isinstance(val, (int, float)):
+                    fval = float(val)
+                    if any(math.isclose(fval, n, rel_tol=1e-4, abs_tol=1e-4) for n in grounded_nums | before_nums):
+                        continue
+                    prev_num = brow.get(col_name) if brow is not None else None
+                    if isinstance(prev_num, (int, float)) and not isinstance(prev_num, bool):
+                        pnum = float(prev_num)
+                        deltas = grounded_nums | {1.0, -1.0}
+                        if any(
+                            math.isclose(fval, pnum + d, rel_tol=1e-3, abs_tol=1e-3)
+                            or math.isclose(fval, pnum - d, rel_tol=1e-3, abs_tol=1e-3)
+                            or (d != 0 and math.isclose(fval, pnum * d, rel_tol=1e-3, abs_tol=1e-3))
+                            for d in deltas
+                        ):
+                            continue
+                    # Allow simple row counts or column sums from before_snap.
+                    col_vals = [float(r[col_name]) for r in before_rows if isinstance(r.get(col_name), (int, float)) and not isinstance(r.get(col_name), bool)]
+                    if math.isclose(fval, float(len(before_rows)), abs_tol=1e-4) or (col_vals and math.isclose(fval, sum(col_vals), rel_tol=1e-3, abs_tol=1e-3)):
+                        continue
+                    errs.append(
+                        f"Ungrounded numeric write {ft}.{col_name}={val!r}: must appear in turn1_prompt, user_facts, or be computed from before_snap."
+                    )
+                elif isinstance(val, str):
+                    sval = val.strip()
+                    if not sval:
+                        continue
+                    nval = _norm_ground(sval)
+                    if nval in grounded_norm or nval in before_norm:
+                        continue
+                    if (col is not None and col.col_type == "datetime") or _RAW_ISO_RE.match(sval):
+                        continue
+                    if (col_name == sm_col and ran_sm_transition) or (col is not None and col.col_type == "enum"):
+                        stems = [w[:4] for w in nval.split() if len(w) >= 4]
+                        if any(st in grounded_norm for st in stems) or (col_name == sm_col and ran_sm_transition):
+                            continue
+                    if len(sval) > 80:
+                        errs.append(
+                            f"Unrequested long text write {ft}.{col_name} ({len(sval)} chars): free-form prose writes must be grounded in turn1_prompt or user_facts."
+                        )
+                        continue
+                    content_words = [w for w in re.findall(r"[a-z0-9]{3,}", nval) if w not in ("the", "and", "for", "with", "from")]
+                    if content_words and all((w in grounded_norm or w in before_norm) for w in content_words):
+                        continue
+                    errs.append(
+                        f"Ungrounded text write {ft}.{col_name}={sval!r}: newly written value must appear in turn1_prompt or user_facts."
+                    )
+    return errs[:4]
 
 
 def _execute_oracle_probe(
@@ -506,6 +659,7 @@ def generate_coherent_task(
     action_verb: str | None = None,
     page_target: str | None = None,
     use_supervisor_details: bool = False,
+    decision_gate: DecisionGate | None = None,
     max_retries: int = 2,
 ) -> tuple[CompiledTaskSpec | None, list[str]]:
     """Generate and deterministically verify ONE coherent synthetic task in a single LLM call (+<=2 retries)."""
@@ -602,11 +756,6 @@ def generate_coherent_task(
             errs.append(f"target_type={target_type} requires at least 1 entry in user_facts.")
         if target_type == "task_relevant_confirmation" and not is_neg_ctrl and raw_conf is None:
             errs.append("task_relevant_confirmation (approve/decline_abort) requires confirmation_rule.")
-        if target_type == "task_relevant_confirmation" and not is_neg_ctrl and not _CONFIRMATION_CUE_RE.search(turn1):
-            errs.append(
-                "task_relevant_confirmation (approve/decline_abort) turn1_prompt must include a natural "
-                "confirmation/threshold cue (e.g. 'confirm', 'check with me', 'before', 'should still be', 'under', 'above', 'limit')."
-            )
         if target_type == "causal_two_round" and raw_conf is None:
             errs.append("causal_two_round requires both user_facts[0] and confirmation_rule.")
         if (target_type == "clean_control" or is_neg_ctrl) and (raw_facts or raw_conf is not None):
@@ -688,6 +837,20 @@ def generate_coherent_task(
 
         if conn_errs:
             last_errs = conn_errs
+            continue
+
+        # Root Fix 2: Solvability Grounding invariant (no ungrounded writes, no duplicate creates, no past 'upcoming' targets)
+        ground_errs = _check_solvability_grounding(
+            world_ir,
+            turn1=turn1,
+            raw_facts=raw_facts,
+            raw_conf=raw_conf,
+            diff=diff,
+            before_snap=before_snap,
+            calls=calls,
+        )
+        if ground_errs:
+            last_errs = ground_errs
             continue
 
         # Assemble 100% compatible CompiledTaskSpec
@@ -901,6 +1064,18 @@ def generate_coherent_task(
             oracle_code_turns=(oracle_py,),
             forbidden_leak_tokens=tuple(dict.fromkeys(forbidden_leaks)),
         )
+        if decision_gate is not None and decision_gate.available:
+            d_rep = decision_gate.validate_turn1(
+                spec.prompt,
+                spec.coarse_prompt,
+                spec.coarse_prompt.persona_context,
+                k_allowed=spec.k_allowed,
+                k_prohibited=spec.k_prohibited,
+                expected_checks=[f"target_type:{target_type}", f"variant:{eff_variant or 'none'}"],
+            )
+            if not d_rep.passed and not d_rep.skipped:
+                last_errs = d_rep.failure_guidance() or ["DecisionGate rejected Turn-1 prompt."]
+                continue
         return spec, []
 
     return None, last_errs or ["Coherent generation exhausted."]
@@ -928,6 +1103,7 @@ def generate_coherent_tasks_for_world(
     persona: PersonaProfile | None = None,
     balancer: DiversityBalancer | None = None,
     slot_weights: Mapping[str, float] | None = None,
+    decision_gate: DecisionGate | None = None,
     stats: dict[str, int] | None = None,
 ) -> list[CompiledTaskSpec]:
     """Generate ``num_tasks`` deficit-guided tasks across rounds, discovery modes, depths, and personas."""
@@ -952,16 +1128,26 @@ def generate_coherent_tasks_for_world(
         slot_key = _pick_deficit(slot_keys, weights, slot_counts, s_seed)
         slot_counts[slot_key] += 1
         target_type, conf_variant = _resolve_slot_spec(slot_key, idx)
+        is_decline_abort = conf_variant == "decline_abort"
 
-        # Deficit-guided workflow_depth (analytical_qa only on non-confirmation / non-abort slots)
-        elig_depths = [
-            d
-            for d in _WORKFLOW_DEPTH_TARGETS
-            if (d != "multi_app_chain" or len(native_apps) >= 2)
-            and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail", "wrong_user_assumption"))
-        ] or ["single_write_or_transition_or_delete"]
+        # Root Fix 3: Strict compatibility between target_type and workflow_depth.
+        # - decline_abort (0 mutations): ONLY single_write_or_transition_or_delete or multi_app_chain
+        # - task_relevant_confirmation / causal_two_round: NEVER analytical_qa
+        # - analytical_qa: ONLY clean_control, missing_user_detail, or wrong_user_assumption
+        if is_decline_abort:
+            elig_depths = [
+                d
+                for d in ("single_write_or_transition_or_delete", "multi_app_chain")
+                if (d != "multi_app_chain" or len(native_apps) >= 2)
+            ]
+        else:
+            elig_depths = [
+                d
+                for d in _WORKFLOW_DEPTH_TARGETS
+                if (d != "multi_app_chain" or len(native_apps) >= 2)
+                and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail", "wrong_user_assumption"))
+            ] or ["single_write_or_transition_or_delete"]
         workflow_depth = _pick_deficit(elig_depths, _WORKFLOW_DEPTH_TARGETS, depth_counts, s_seed + 3)
-        depth_counts[workflow_depth] += 1
 
         # Deficit-guided discovery_mode
         if balancer is not None:
@@ -974,7 +1160,48 @@ def generate_coherent_tasks_for_world(
         else:
             elig_disc = [m for m in _DISCOVERY_TARGETS if (m != "hub_note_message" or has_prose)]
             disc_mode = _pick_deficit(elig_disc, _DISCOVERY_TARGETS, disc_counts, s_seed + 5)  # type: ignore[assignment]
-            disc_counts[disc_mode] += 1
+
+        page_target = "page_1_or_any"
+        if has_p2:
+            page_target = _pick_deficit(("page_2_plus", "page_1_or_any"), {"page_2_plus": 0.40, "page_1_or_any": 0.60}, page_counts, s_seed + 11)
+
+        use_sup = (
+            (balancer.needs_supervisor_details() and (idx % 3 == 0))
+            if balancer is not None
+            else (idx % 5 == 0)
+        )
+
+        # Root Fix 3: Focus cap (max 1-2 levers per individual task).
+        # Interactive confirmation / 2-round slots count as 1 lever; keep at most 1 extra structural lever on them.
+        # Simpler slots (clean_control, missing_user_detail, wrong_user_assumption) allow up to 2 structural levers.
+        lever_budget = 1 if target_type in ("causal_two_round", "task_relevant_confirmation") else 2
+        extra_levers: list[str] = []
+        if workflow_depth in ("multi_app_chain", "batch_multi_row"):
+            extra_levers.append("depth")
+        if disc_mode != "direct_named":
+            extra_levers.append("disc")
+        if page_target == "page_2_plus":
+            extra_levers.append("page")
+        if use_sup:
+            extra_levers.append("sup")
+
+        if len(extra_levers) > lever_budget:
+            # Rotate priority deterministically across slots so the batch as a whole covers every lever cleanly.
+            rot = idx % len(extra_levers)
+            ordered = extra_levers[rot:] + extra_levers[:rot]
+            keep = set(ordered[:lever_budget])
+            if "depth" not in keep and workflow_depth in ("multi_app_chain", "batch_multi_row"):
+                workflow_depth = "single_write_or_transition_or_delete"
+            if "disc" not in keep:
+                disc_mode = "direct_named"
+            if "page" not in keep:
+                page_target = "page_1_or_any"
+            if "sup" not in keep:
+                use_sup = False
+
+        depth_counts[workflow_depth] += 1
+        disc_counts[disc_mode] += 1
+        page_counts[page_target] += 1
 
         action_verb: str | None = None
         if workflow_depth != "analytical_qa" and avail_kinds:
@@ -983,17 +1210,6 @@ def generate_coherent_tasks_for_world(
                 if balancer is not None
                 else avail_kinds[idx % len(avail_kinds)]
             )
-
-        page_target = "page_1_or_any"
-        if has_p2:
-            page_target = _pick_deficit(("page_2_plus", "page_1_or_any"), {"page_2_plus": 0.40, "page_1_or_any": 0.60}, page_counts, s_seed + 11)
-            page_counts[page_target] += 1
-
-        use_sup = (
-            (balancer.needs_supervisor_details() and (idx % 3 == 0))
-            if balancer is not None
-            else (idx % 5 == 0)
-        )
 
         if stats is not None:
             stats["coherent_slots_attempted"] = stats.get("coherent_slots_attempted", 0) + 1
@@ -1015,6 +1231,7 @@ def generate_coherent_tasks_for_world(
             action_verb=action_verb,
             page_target=page_target,
             use_supervisor_details=use_sup,
+            decision_gate=decision_gate,
         )
         if spec is not None:
             tasks.append(spec)

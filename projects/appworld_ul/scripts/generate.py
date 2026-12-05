@@ -37,6 +37,7 @@ from projects.appworld_ul.datagen.world_gen import (  # noqa: E402
 )
 from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment  # noqa: E402
 from projects.appworld_ul.llm.client import ChatClient  # noqa: E402
+from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 from projects.appworld_ul.scripts._cli_common import (  # noqa: E402
     add_provider_and_budget_args,
     load_budget_ledger,
@@ -130,6 +131,7 @@ def _generate_one_world(
     world_cache_dir: Path,
     funnel: _FunnelStats | None = None,
     balancer: DiversityBalancer | None = None,
+    decision_gate: DecisionGate | None = None,
 ) -> list[CompiledTaskSpec]:
     def _inc(k: str, d: int = 1) -> None:
         if funnel is not None:
@@ -189,6 +191,7 @@ def _generate_one_world(
         persona=persona,
         balancer=balancer,
         slot_weights=slot_weights,
+        decision_gate=decision_gate,
         stats=coh_stats,
     )
     if funnel is not None:
@@ -277,6 +280,17 @@ def main(argv: list[str] | None = None) -> int:
         balancer.seed_from_tasks(all_tasks)
     try:
         w_cli, t_cli = _client("world_codegen"), _client("task_codegen")
+        d_gate: DecisionGate | None = None
+        if args.decision_gate:
+            dg = DecisionGate(
+                config_path=args.provider_config,
+                secrets_dir=args.secrets_dir,
+                budget=tracker,
+                trace_path=trace_path,
+                concurrency_semaphore=sem,
+            )
+            if dg.available:
+                d_gate = dg
         todo = [i for i in range(args.num_worlds) if i not in done_indices]
         with ThreadPoolExecutor(max_workers=max(1, args.world_workers)) as wpool:
             futs = {
@@ -293,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
                     world_cache_dir=world_cache_dir,
                     funnel=funnel,
                     balancer=balancer,
+                    decision_gate=d_gate,
                 ): idx
                 for idx in todo
             }

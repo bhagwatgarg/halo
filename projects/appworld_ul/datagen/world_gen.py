@@ -17,7 +17,6 @@ from projects.appworld_ul.compiler.consistency import APPWORLD_BANLIST, validate
 from projects.appworld_ul.compiler.schema import (
     ALL_API_MESSINESS,
     ALL_ERROR_DIALECTS,
-    ALL_PAGE_SIZES,
     ALL_RESPONSE_DIALECTS,
     AppIR,
     OwnerProfileIR,
@@ -46,14 +45,15 @@ from projects.appworld_ul.datagen.personas import (
 from projects.appworld_ul.llm.client import ChatClient
 
 DEFAULT_DOMAINS_PATH = Path(__file__).resolve().parents[1] / "compiler" / "data" / "synthetic_domains.json"
-_PROSE_COL_HINT = frozenset("body content note notes message comment description memo details".split())
+_PROSE_COL_HINT = frozenset("body content note notes message comment description memo details remarks instructions agenda reason landmark directions overview feedback".split())
 _METRIC_COL_HINT = frozenset("amount total subtotal price cost fee balance limit budget stock qty quantity hours points count score".split())
 _GROUP_COL_HINT = frozenset("category tag tags department tier region bay zone queue location folder channel team".split())
 _CODE_COL_HINT = frozenset("code sku serial plate shelf bin bay lot ref number num badge".split())
 _ORG_COL_HINT = frozenset("vendor supplier org organization company clinic shelter home studio facility branch".split())
 _NATURAL_QUALIFIERS = (
-    "2", "3", "Spring", "Summer", "Autumn", "Winter", "Morning", "Evening",
-    "Weekend", "Backup", "Alt", "Updated", "Extra", "Draft", "Follow-up", "Copy",
+    "North", "South", "East", "West", "Harbor", "Hillside", "Lakeside", "Parkview",
+    "Riverside", "Oakwood", "Cedar", "Maple", "Pine", "Summit", "Valley", "Meadow",
+    "Spring", "Summer", "Autumn", "Winter", "Morning", "Evening", "Weekend", "Midday",
 )
 _HIST_DT_HINTS = ("created", "updated", "sent")
 _FWD_DT_HINTS = ("scheduled", "due", "expires", "valid_until", "starts_at", "ends_at", "delivered")
@@ -122,12 +122,14 @@ def _distinct_natural_label(
     if any(k in low for k in ("name", "owner", "member", "contact", "patron", "foster", "author", "diver", "driver", "client", "patient", "staff", "lead", "assignee")) and not (words & _TITLE_COL_HINT - {"name"}):
         return fake_person_name(seed + idx * 29, locale=locale, existing=existing)
     clean_base = re.sub(r"\s+#\d+$", "", base).strip() or humanize_identifier(col_name).title()
+    parts = clean_base.split()
+    tail_noun = parts[-1] if len(parts) >= 2 and len(parts[-1]) >= 3 and not parts[-1].isdigit() else clean_base
     for q_off in range(len(_NATURAL_QUALIFIERS)):
         qual = _NATURAL_QUALIFIERS[(idx + q_off + abs(seed)) % len(_NATURAL_QUALIFIERS)]
-        cand = f"{clean_base} {qual}"
+        cand = f"{qual} {tail_noun}" if len(parts) >= 2 else f"{qual} {clean_base}"
         if cand.lower() not in existing:
             return cand
-    return f"{clean_base} {chr(65 + (idx % 26))}{chr(65 + ((idx // 26) % 26))}"
+    return f"{_NATURAL_QUALIFIERS[idx % len(_NATURAL_QUALIFIERS)]} {tail_noun} {chr(65 + (idx % 26))}{chr(65 + ((idx // 26) % 26))}"
 
 
 def _normalize_row_chronology(tbl: TableIR, row: dict[str, Any], world_now_dt: datetime) -> None:
@@ -508,11 +510,11 @@ def expand_world_rows(
     world_ir: WorldIR,
     *,
     seed: int = 0,
-    min_rows: int = 10,
-    max_rows: int = 18,
+    min_rows: int = 8,
+    max_rows: int = 10,
     locale: str = "en_US",
 ) -> WorldIR:
-    """Expand every table in 1 clean Faker pass to ``10-18`` rows and shuffle row order for Page-2+ diversity."""
+    """Expand every table in 1 clean Faker pass to ``8-10`` distinct rows and shuffle row order for Page-2+ diversity."""
     copied = _clean_fill_markers(world_ir)
     rng = random.Random(abs(seed) * 131 + 17)
     world_now_dt = datetime.fromisoformat(copied.world_now)
@@ -536,19 +538,50 @@ def expand_world_rows(
                 elif ep.table and v.kind == "lte_field" and v.field and v.compare_field:
                     lte_pairs.setdefault((app.name, ep.table), []).append((v.field, v.compare_field))
 
+    eff_max = max(min_rows, max_rows)
     for app_name, tbl_name in _table_dependencies(copied):
         app, tbl = table_map[(app_name, tbl_name)]
         if not tbl.seed_rows:
             continue
-        target_count = rng.randint(min_rows, max_rows)
+        target_count = rng.randint(min_rows, eff_max)
         sm = sm_by_tbl.get((app_name, tbl_name))
         ucols = unique_cols.get((app_name, tbl_name), set())
         bpair = blob_cols.get((app_name, tbl_name))
+        prose_col_set = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
+        embedded_col_set = set(tbl.prose_embedded_fields)
+        fk_cols = [c.name for c in tbl.columns if c.foreign_key]
+        label_col = next(
+            (
+                c.name
+                for c in tbl.columns
+                if c.col_type == "str"
+                and c.name not in {tbl.primary_key, tbl.owner_column or ""}
+                and not c.foreign_key
+                and c.name not in prose_col_set
+                and (set(humanize_identifier(c.name).split()) & _TITLE_COL_HINT)
+            ),
+            None,
+        ) or next(
+            (
+                c.name
+                for c in tbl.columns
+                if c.col_type == "str"
+                and c.name not in {tbl.primary_key, tbl.owner_column or ""}
+                and not c.foreign_key
+                and c.name not in prose_col_set
+                and not (set(humanize_identifier(c.name).split()) & _PROSE_COL_HINT)
+            ),
+            None,
+        )
         existing_pks = {r[tbl.primary_key] for r in tbl.seed_rows}
         existing_vals: dict[str, set[str]] = {
             c.name: {str(r.get(c.name, "")).lower() for r in tbl.seed_rows if r.get(c.name) not in (None, "")}
             for c in tbl.columns
         }
+        seen_fk_labels: set[tuple[Any, ...]] = set()
+        if fk_cols and label_col:
+            for r in tbl.seed_rows:
+                seen_fk_labels.add((*(r.get(fc) for fc in fk_cols), str(r.get(label_col) or "").strip().lower()))
         for row in tbl.seed_rows:
             _hydrate_prose_fields(tbl, row, 0)
             _normalize_row_chronology(tbl, row, world_now_dt)
@@ -603,7 +636,7 @@ def expand_world_rows(
             updated_dt = min(world_now_dt - timedelta(minutes=15), created_dt + timedelta(days=rng.randint(1, 4)))
             sched_dt = (
                 world_now_dt + timedelta(days=rng.randint(2, 25))
-                if idx % 3 == 0
+                if idx % 2 == 0
                 else min(world_now_dt - timedelta(minutes=5), updated_dt + timedelta(hours=rng.randint(1, 36)))
             )
 
@@ -682,6 +715,7 @@ def expand_world_rows(
                     template[col.name] = bool((idx + rng.randint(0, 1)) % 2 == 0)
                 elif col.col_type == "str":
                     low = col.name.lower()
+                    col_words = set(humanize_identifier(col.name).split())
                     if bpair and col.name == bpair[0]:
                         base_p = str(template.get(col.name) or "/docs/item.txt")
                         cand_p = re.sub(r"(\.[A-Za-z0-9]+)?$", f"-{idx + 1}\\1", base_p, count=1)
@@ -693,33 +727,47 @@ def expand_world_rows(
                         template[col.name] = fake_email(person, email_domain)
                     elif is_person_label_col(col.name, tbl_name):
                         template[col.name] = fake_person_name(seed + idx * 23, locale=locale, existing=existing_vals[col.name])
-                    elif set(humanize_identifier(col.name).split()) & _GROUP_COL_HINT:
+                    elif col.name in prose_col_set or (col_words & _PROSE_COL_HINT):
+                        template[col.name] = f"Routine {humanize_identifier(tbl.name)} entry {template[tbl.primary_key]}."
+                    elif col.name in embedded_col_set:
+                        base_s = str(template.get(col.name) or humanize_identifier(col.name).title()).strip()
+                        template[col.name] = _distinct_natural_label(
+                            base_s, col.name, idx, seed + 41, locale, existing_vals[col.name]
+                        )
+                    elif (col_words & _TITLE_COL_HINT) or col.name in ucols:
+                        seed_pool = col_seed_pools.get(col.name, [])
+                        base_s = str(template.get(col.name) or (seed_pool[idx % len(seed_pool)] if seed_pool else humanize_identifier(tbl.name))).strip()
+                        template[col.name] = (
+                            _distinct_natural_label(
+                                base_s,
+                                col.name,
+                                idx,
+                                seed,
+                                locale,
+                                existing_vals[col.name],
+                            )
+                            if base_s.lower() in existing_vals[col.name]
+                            else base_s
+                        )
+                    elif col_words & _GROUP_COL_HINT:
                         seed_pool = [r.get(col.name) for r in base_rows if r.get(col.name)]
                         if seed_pool:
                             template[col.name] = seed_pool[idx % len(seed_pool)]
-                    elif set(humanize_identifier(col.name).split()) & _PROSE_COL_HINT:
-                        template[col.name] = f"Note for {template[tbl.primary_key]} in {humanize_identifier(tbl.name)}."
-                    elif col.name in ucols or not set(humanize_identifier(col.name).split()) & _METRIC_COL_HINT:
-                        col_words = set(humanize_identifier(col.name).split())
+                    elif not (col_words & _METRIC_COL_HINT):
                         seed_pool = col_seed_pools.get(col.name, [])
-                        # Non-unique attribute/categorical columns reuse strictly their own column seed values.
-                        if col.name not in ucols and seed_pool and not (col_words & _TITLE_COL_HINT):
+                        if seed_pool:
                             template[col.name] = seed_pool[idx % len(seed_pool)]
-                        else:
-                            base_s = str(template.get(col.name) or (seed_pool[idx % len(seed_pool)] if seed_pool else humanize_identifier(tbl.name))).strip()
-                            template[col.name] = (
-                                _distinct_natural_label(
-                                    base_s,
-                                    col.name,
-                                    idx,
-                                    seed,
-                                    locale,
-                                    existing_vals[col.name],
-                                )
-                                if base_s.lower() in existing_vals[col.name]
-                                else base_s
-                            )
                     existing_vals[col.name].add(str(template.get(col.name) or "").lower())
+
+            if fk_cols and label_col:
+                pair_key = (*(template.get(fc) for fc in fk_cols), str(template.get(label_col) or "").strip().lower())
+                if pair_key in seen_fk_labels:
+                    cur_lbl = str(template.get(label_col) or humanize_identifier(label_col).title()).strip()
+                    new_lbl = _distinct_natural_label(cur_lbl, label_col, idx + 7, seed + 53, locale, existing_vals[label_col])
+                    template[label_col] = new_lbl
+                    existing_vals[label_col].add(new_lbl.lower())
+                    pair_key = (*(template.get(fc) for fc in fk_cols), new_lbl.lower())
+                seen_fk_labels.add(pair_key)
 
             for left_f, right_f in lte_pairs.get((app_name, tbl_name), ()):
                 lv, rv = template.get(left_f), template.get(right_f)
@@ -897,7 +945,7 @@ def generate_world(
             "response_dialect": ALL_RESPONSE_DIALECTS[rng.randrange(len(ALL_RESPONSE_DIALECTS))],
             "error_dialect": ALL_ERROR_DIALECTS[rng.randrange(len(ALL_ERROR_DIALECTS))],
             "api_messiness": ALL_API_MESSINESS[rng.randrange(len(ALL_API_MESSINESS))],
-            "page_size": ALL_PAGE_SIZES[rng.randrange(len(ALL_PAGE_SIZES))],
+            "page_size": (4, 5)[rng.randrange(2)],
             "naming_style": "snake_case" if seed % 3 != 0 else "camelCase",
             "id_style": ("prefixed", "numeric", "slug")[seed % 3],
         },
@@ -933,6 +981,8 @@ def generate_world(
         # Enforce exact owner_profile, world_now, persona_card, and normalize minor LLM schema slips.
         raw["schema_version"] = "v2"
         raw["world_now"] = prof.world_now
+        if raw.get("page_size") not in (4, 5):
+            raw["page_size"] = (4, 5)[rng.randrange(2)]
         raw["owner_profile"] = OwnerProfileIR.model_validate(prof.owner_profile_dict()).model_dump()
         backstory = str((raw.get("persona_card") or {}).get("backstory") or "")
         if not is_safe_synthetic_text(backstory):
@@ -1039,7 +1089,15 @@ def generate_world(
             continue
 
         overrides = sample_app_dialect_overrides(seed + attempt, len(world_ir.apps))
-        patched_apps = [app.model_copy(update=ov) if ov else app for app, ov in zip(world_ir.apps, overrides, strict=True)]
+        patched_apps = []
+        for a_idx, (app, ov) in enumerate(zip(world_ir.apps, overrides, strict=True)):
+            if ov:
+                ov_clean = dict(ov)
+                if ov_clean.get("page_size") not in (4, 5):
+                    ov_clean["page_size"] = (4, 5)[(seed + a_idx) % 2]
+                patched_apps.append(app.model_copy(update=ov_clean))
+            else:
+                patched_apps.append(app)
         world_ir = expand_world_rows(
             world_ir.model_copy(update={"apps": patched_apps}),
             seed=seed + attempt,
