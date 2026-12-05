@@ -453,6 +453,71 @@ def _evidence_token_in_db(tok: str, db_blob: str, db_nums: set[float]) -> bool:
 
 
 _LABEL_COL_HINTS = ("name", "title", "label", "summary", "subject", "service", "policy", "route", "pass", "item", "product")
+_HUMAN_LABEL_EXACT_COLS = frozenset({"name", "title", "label", "display_name", "displayname"})
+_GENERIC_STATUS_VALUES = frozenset(
+    {
+        "open", "closed", "active", "inactive", "pending", "paused", "draft", "archived",
+        "completed", "cancelled", "canceled", "scheduled", "approved", "denied", "rejected",
+        "failed", "success", "true", "false", "none", "null", "high", "medium", "low",
+        "urgent", "normal", "in_progress", "resolved",
+    }
+)
+
+
+def _is_human_label_column(col_name: str) -> bool:
+    low = col_name.lower()
+    if low in _HUMAN_LABEL_EXACT_COLS:
+        return True
+    if low.endswith(("_name", "_title", "_label")):
+        return True
+    return col_name.endswith(("Name", "Title", "Label"))
+
+
+def _lookup_row_human_labels_for_pk(
+    secret_value: str,
+    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
+    world_ir: WorldIR,
+) -> list[str]:
+    """When ``secret_value`` matches a row's PK/ID in ``before_snap``, return that row's human name/title/label values."""
+    sec_norm = str(secret_value or "").strip()
+    if not sec_norm:
+        return []
+    sec_low = sec_norm.lower()
+    labels: list[str] = []
+    seen_low: set[str] = set()
+    for app in world_ir.apps:
+        sm_status_cols = {sm.table: sm.status_column for sm in app.state_machines}
+        for tbl in app.tables:
+            ft = f"{app.name}.{tbl.name}"
+            fk_set = {c.name for c in tbl.columns if c.foreign_key}
+            prose_set = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
+            skip_cols = {tbl.primary_key, tbl.owner_column or "", sm_status_cols.get(tbl.name, "")} | fk_set | prose_set
+            label_cols = [
+                c.name
+                for c in tbl.columns
+                if c.col_type == "str"
+                and not c.enum_values
+                and c.name not in skip_cols
+                and _is_human_label_column(c.name)
+            ]
+            if not label_cols:
+                continue
+            for row in before_snap.get(ft, ()):
+                pk_val = row.get(tbl.primary_key)
+                if pk_val is None or str(pk_val).strip().lower() != sec_low:
+                    continue
+                for cn in label_cols:
+                    cand = str(row.get(cn) or "").strip()
+                    cand_low = cand.lower()
+                    if (
+                        len(cand) >= 4
+                        and cand_low != sec_low
+                        and cand_low not in _GENERIC_STATUS_VALUES
+                        and cand_low not in seen_low
+                    ):
+                        seen_low.add(cand_low)
+                        labels.append(cand)
+    return labels
 
 
 def _enrich_evidence_tokens_with_labels(
@@ -1145,6 +1210,12 @@ def generate_coherent_task(
                             "(pass secret_value in a real API call arg or DB write; on decline_abort, filter/get using secret_value before aborting)."
                         )
                     forbidden_leaks.append(sec_val)
+                    for hlbl in _lookup_row_human_labels_for_pk(sec_val, before_snap, world_ir):
+                        if _token_in_text(hlbl, turn1):
+                            conn_errs.append(
+                                f"Hidden target row human label {hlbl!r} (for secret PK {sec_val!r}) leaked into turn1_prompt."
+                            )
+                        forbidden_leaks.append(hlbl)
         if raw_conf is not None:
             ev_toks = [str(x).strip() for x in (raw_conf.get("required_evidence_tokens") or ()) if str(x).strip()]
             for tok in ev_toks:

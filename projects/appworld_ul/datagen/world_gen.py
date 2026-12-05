@@ -206,7 +206,7 @@ _WORLD_SYSTEM_PROMPT = (
     "5. Keep all historical dates (created_at, updated_at, sent_at) <= world_now, created_at <= updated_at <= scheduled_at. "
     "If require_temporal_columns is true, include a future datetime column (e.g. scheduled_at/due_at) with >= 1 future seed row (> world_now) and an update endpoint.\n"
     "6. If require_container_endpoint is true, include a dedicated blob_store table (list_path/read/write endpoints) OR a 2-FK collection_membership join table with a dedicated primary_key (e.g. link_id/membership_id) PLUS two distinct non-PK FK columns for container_fk and member_fk (neither equal to primary_key; list_paginated + add/remove endpoints).\n"
-    "7. If require_prose_embedded is true, include 1 note/comment table with 'update' or 'state_transition' endpoint, prose_columns=['body'], prose_target_column='body', "
+    "7. If require_prose_embedded is true, include 1 note/comment table with BOTH a read endpoint ('list_paginated', 'search', or 'get_by_id') AND an 'update' or 'state_transition' endpoint, prose_columns=['body'], prose_target_column='body', "
     "prose_embedded_fields=[1-2 hidden column names], and write COMPLETE natural domain prose directly in seed_rows['body'] that already contains those hidden field values (NEVER output '<FILL_PROSE>' or '<FILL_BG_PROSE>'); "
     "when target_num_apps >= 2, also naturally reference real primary-key identifiers from another app's seed rows inside several prose rows so cross-app prose-clue discovery is grounded in DB state.\n"
     "8. Every primary domain table (non-join/non-blob) MUST have a string label column AND a non-negative numeric metric column.\n"
@@ -1008,16 +1008,78 @@ def generate_world(
                     for row in tbl_obj.get("seed_rows") or ():
                         if isinstance(row, dict) and oc not in row:
                             row[oc] = prof.email
+                if isinstance(tbl_obj.get("prose_columns"), list):
+                    tbl_obj["prose_columns"] = [pc for pc in tbl_obj["prose_columns"] if pc in col_names]
+                ptc = tbl_obj.get("prose_target_column")
+                if ptc == "" or (ptc is not None and ptc not in col_names):
+                    tbl_obj["prose_target_column"] = (
+                        tbl_obj["prose_columns"][0] if tbl_obj.get("prose_columns") else None
+                    )
                 if isinstance(tbl_obj.get("prose_embedded_fields"), list):
-                    tbl_obj["prose_embedded_fields"] = [ef for ef in tbl_obj["prose_embedded_fields"] if ef in col_names]
-                if tbl_obj.get("prose_target_column") == "":
-                    tbl_obj["prose_target_column"] = None
+                    pcols_keep = set(tbl_obj.get("prose_columns") or ())
+                    if tbl_obj.get("prose_target_column"):
+                        pcols_keep.add(tbl_obj["prose_target_column"])
+                    tbl_obj["prose_embedded_fields"] = [
+                        ef for ef in tbl_obj["prose_embedded_fields"] if ef in col_names and ef not in pcols_keep
+                    ]
             if isinstance(app_obj.get("endpoints"), list):
                 app_obj["endpoints"] = [
                     ep
                     for ep in app_obj["endpoints"]
                     if not (isinstance(ep, dict) and ep.get("kind") == "aggregate_compute" and not ep.get("aggregate_spec"))
                 ]
+                # Ensure every table with prose/note columns is exposed by at least one read/get/list endpoint.
+                readable_tbls: set[str] = set()
+                existing_ep_names: set[str] = set()
+                for ep in app_obj["endpoints"]:
+                    if not isinstance(ep, dict):
+                        continue
+                    if ep.get("name"):
+                        existing_ep_names.add(str(ep["name"]))
+                    if ep.get("kind") in ("list_paginated", "search", "get_by_id") and ep.get("table"):
+                        readable_tbls.add(str(ep["table"]))
+                    elif (
+                        ep.get("kind") == "blob_store"
+                        and isinstance(ep.get("blob_spec"), dict)
+                        and ep["blob_spec"].get("action") == "read"
+                        and ep["blob_spec"].get("table")
+                    ):
+                        readable_tbls.add(str(ep["blob_spec"]["table"]))
+                for tbl_obj in app_obj.get("tables") or ():
+                    if not isinstance(tbl_obj, dict) or not tbl_obj.get("name"):
+                        continue
+                    tname = str(tbl_obj["name"])
+                    if tname in readable_tbls:
+                        continue
+                    cols = tbl_obj.get("columns") or []
+                    has_prose_col = bool(tbl_obj.get("prose_columns") or tbl_obj.get("prose_target_column")) or any(
+                        isinstance(c, dict)
+                        and c.get("col_type") == "str"
+                        and str(c.get("name") or "").lower()
+                        in {"body", "content", "note", "notes", "message", "comment", "comments", "description", "memo", "remarks"}
+                        for c in cols
+                    )
+                    if has_prose_col:
+                        ep_name = f"list_{tname}"
+                        if ep_name in existing_ep_names:
+                            ep_name = f"list_{tname}_records"
+                        existing_ep_names.add(ep_name)
+                        readable_tbls.add(tname)
+                        app_obj["endpoints"].append(
+                            {
+                                "name": ep_name,
+                                "kind": "list_paginated",
+                                "description": f"List {humanize_identifier(tname)} records.",
+                                "table": tname,
+                                "requires_auth": bool(app_obj.get("requires_login", False)),
+                                "filterable_columns": [],
+                                "search_columns": [],
+                                "required_fields": [],
+                                "optional_fields": [],
+                                "writable_fields": [],
+                                "validators": [],
+                            }
+                        )
             for ep_obj in app_obj.get("endpoints") or ():
                 if not isinstance(ep_obj, dict):
                     continue

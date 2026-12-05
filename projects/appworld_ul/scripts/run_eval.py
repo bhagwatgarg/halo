@@ -8,8 +8,10 @@ import json
 import sys
 import urllib.error
 import urllib.request
+import uuid
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from projects.appworld_ul.appworld_ul.perturbations import (  # noqa: E402
 )
 from projects.appworld_ul.appworld_ul.runtime import AppWorldCodeBackend, resolve_appworld_data_root  # noqa: E402
 from projects.appworld_ul.compiler.providers import (  # noqa: E402
+    BudgetExceededError,
     CallBudgetTracker,
     ResolvedEndpointConfig,
     resolve_provider_config,
@@ -39,11 +42,13 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.eval.evaluator import evaluate_suite  # noqa: E402
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
+from projects.appworld_ul.metrics.scoring import score_episode  # noqa: E402
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend  # noqa: E402
 from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     OpenAICompatiblePolicyBackend,
     PolicyBackend,
     ScriptedPolicyBackend,
+    run_episode,
 )
 from projects.appworld_ul.user_sim.knowledge import ALL_PERTURBATION_CATEGORIES, PerturbedTaskSpec  # noqa: E402
 from projects.appworld_ul.user_sim.simulator import (  # noqa: E402
@@ -196,6 +201,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=Path("/tmp/appworld_ul_eval"),
         help="Output directory outside the repository tree.",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=1,
+        help="Number of parallel worker processes for evaluation (default: 1, sequential).",
     )
     return parser.parse_args(argv)
 
@@ -479,6 +490,151 @@ def _preflight_openai_endpoint(base_url: str, label: str) -> None:
         raise RuntimeError(f"{label} OpenAI-compatible server is not reachable at {models_url}: {exc}") from exc
 
 
+@dataclass(frozen=True)
+class _EvalWorkerPayload:
+    """Picklable per-task configuration for isolated ProcessPoolExecutor evaluation workers."""
+
+    index: int
+    suite: str
+    spec: PerturbedTaskSpec
+    compiled_task_json: str | None
+    data_root: str | None
+    experiment_name: str
+    max_turns: int
+    output_dir: str
+    policy_provider: str | None
+    policy_base_url: str | None
+    policy_model: str | None
+    policy_keyless: bool
+    policy_enable_thinking: bool | None
+    user_provider: str | None
+    user_base_url: str | None
+    user_model: str | None
+    user_keyless: bool
+    user_enable_thinking: bool | None
+    decision_gate_turns: bool
+    provider_config: str | None
+    secrets_dir: str | None
+    budget_cap_usd: float | None
+
+
+def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
+    """Execute one evaluation episode in an isolated worker process with independent clients and SQLite state."""
+    out_dir = Path(payload.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    provider_cfg_path = Path(payload.provider_config) if payload.provider_config else None
+    worker_budget = CallBudgetTracker(max_cost_usd=payload.budget_cap_usd) if payload.budget_cap_usd is not None else None
+
+    decision_gate: DecisionGate | None = None
+    if payload.user_provider is not None and payload.decision_gate_turns:
+        dg = DecisionGate(
+            config_path=provider_cfg_path,
+            secrets_dir=payload.secrets_dir,
+            budget=worker_budget,
+            trace_path=out_dir / "decision_traces.jsonl",
+        )
+        if dg.available:
+            decision_gate = dg
+
+    user_backend: UserSimulatorBackend
+    if payload.user_provider is not None:
+        user_backend = OpenAICompatibleUserBackend(
+            provider=payload.user_provider,
+            base_url=payload.user_base_url,
+            model=payload.user_model,
+            api_key="EMPTY" if payload.user_keyless else None,
+            config_path=provider_cfg_path,
+            secrets_dir=payload.secrets_dir,
+            budget=worker_budget,
+            require_api_key=not payload.user_keyless,
+            decision_gate=decision_gate,
+            trace_path=out_dir / "usersim_traces.jsonl",
+            enable_thinking=payload.user_enable_thinking,
+        )
+    else:
+        user_backend = DeterministicMockUserBackend()
+
+    task_obj: CompiledTaskSpec | None = None
+    if payload.suite == "compiled":
+        assert payload.compiled_task_json is not None
+        task_obj = CompiledTaskSpec.model_validate_json(payload.compiled_task_json)
+        world: CodeWorldBackend = build_compiled_world(task_obj, user_sim_backend=user_backend)
+    else:
+        assert payload.data_root is not None
+        world = AppWorldCodeBackend(
+            payload.spec,
+            KnowledgeBoundedUserSimulator(payload.spec, backend=user_backend),
+            data_root=Path(payload.data_root),
+            experiment_name=payload.experiment_name,
+        )
+
+    policy: PolicyBackend
+    if payload.policy_provider is not None:
+        policy = OpenAICompatiblePolicyBackend(
+            provider=payload.policy_provider,
+            base_url=payload.policy_base_url,
+            model=payload.policy_model,
+            api_key="EMPTY" if payload.policy_keyless else None,
+            config_path=provider_cfg_path,
+            secrets_dir=payload.secrets_dir,
+            budget=worker_budget,
+            require_api_key=not payload.policy_keyless,
+            enable_thinking=payload.policy_enable_thinking,
+        )
+    elif task_obj is not None and task_obj.oracle_code_turns:
+        policy = ScriptedPolicyBackend(task_obj.oracle_code_turns)
+    else:
+        policy = _make_mock_appworld_policy(payload.spec)
+
+    try:
+        transcript = run_episode(world, policy, max_turns=payload.max_turns)
+        ep_score = score_episode(payload.spec, transcript.trace, transcript.env_eval)
+        rec = {
+            "spec": payload.spec.to_dict(),
+            "score": ep_score.to_dict(),
+            "transcript": transcript.to_dict(),
+        }
+        gate_info = (
+            {
+                "enabled": decision_gate is not None and decision_gate.available,
+                "checked": int(getattr(user_backend, "stage2_checked", 0)),
+                "retries": int(getattr(user_backend, "stage2_retries", 0)),
+            }
+            if hasattr(user_backend, "stage2_checked")
+            else None
+        )
+        return {
+            "index": idx,
+            "score": ep_score,
+            "rec": rec,
+            "budget_exceeded": False,
+            "budget_error": None,
+            "budget_summary": worker_budget.summary() if worker_budget is not None else None,
+            "usersim_stage2_gate": gate_info,
+        }
+    except BudgetExceededError as exc:
+        gate_info = (
+            {
+                "enabled": decision_gate is not None and decision_gate.available,
+                "checked": int(getattr(user_backend, "stage2_checked", 0)),
+                "retries": int(getattr(user_backend, "stage2_retries", 0)),
+            }
+            if hasattr(user_backend, "stage2_checked")
+            else None
+        )
+        return {
+            "index": idx,
+            "score": None,
+            "rec": None,
+            "budget_exceeded": True,
+            "budget_error": str(exc),
+            "budget_summary": worker_budget.summary() if worker_budget is not None else None,
+            "usersim_stage2_gate": gate_info,
+        }
+    finally:
+        world.close()
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
@@ -549,6 +705,50 @@ def main(argv: list[str] | None = None) -> None:
         _preflight_openai_endpoint(args.policy_base_url or policy_cfg.base_url, "Policy")
     if user_cfg is not None and user_cfg.keyless:
         _preflight_openai_endpoint(args.user_sim_base_url or user_cfg.base_url, "User simulator")
+
+    if args.max_workers > 1:
+        compiled_by_id = {t.task_id: t for t in compiled_tasks} if args.suite == "compiled" else {}
+        payloads: list[_EvalWorkerPayload] = []
+        run_tag = uuid.uuid4().hex[:8]
+        for idx, spec in enumerate(specs):
+            task_json = compiled_by_id[spec.task_id].model_dump_json() if args.suite == "compiled" else None
+            payloads.append(
+                _EvalWorkerPayload(
+                    index=idx,
+                    suite=args.suite,
+                    spec=spec,
+                    compiled_task_json=task_json,
+                    data_root=str(data_root) if data_root is not None else None,
+                    experiment_name=f"appworld_ul_{run_tag}_w{idx:04d}",
+                    max_turns=args.max_turns,
+                    output_dir=str(args.output_dir),
+                    policy_provider=policy_cfg.provider if policy_cfg is not None else None,
+                    policy_base_url=(args.policy_base_url or policy_cfg.base_url) if policy_cfg is not None else None,
+                    policy_model=(args.policy_model or policy_cfg.model) if policy_cfg is not None else None,
+                    policy_keyless=bool(policy_cfg.keyless) if policy_cfg is not None else True,
+                    policy_enable_thinking=getattr(args, "policy_enable_thinking", None),
+                    user_provider=user_cfg.provider if user_cfg is not None else None,
+                    user_base_url=(args.user_sim_base_url or user_cfg.base_url) if user_cfg is not None else None,
+                    user_model=(args.user_sim_model or user_cfg.model) if user_cfg is not None else None,
+                    user_keyless=bool(user_cfg.keyless) if user_cfg is not None else True,
+                    user_enable_thinking=getattr(args, "user_sim_enable_thinking", None),
+                    decision_gate_turns=bool(args.decision_gate_turns),
+                    provider_config=str(args.provider_config) if args.provider_config is not None else None,
+                    secrets_dir=args.secrets_dir,
+                    budget_cap_usd=float(args.budget_cap_usd) if budget is not None else None,
+                )
+            )
+        report = evaluate_suite(
+            (),
+            _make_mock_appworld_policy,
+            max_turns=args.max_turns,
+            output_dir=args.output_dir,
+            max_workers=args.max_workers,
+            worker_fn=_run_eval_worker,
+            worker_payloads=payloads,
+        )
+        sys.stdout.write(json.dumps(report["metrics"], indent=2) + "\n")
+        return
 
     decision_gate: DecisionGate | None = None
     if user_cfg is not None and args.decision_gate_turns:

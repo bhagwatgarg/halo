@@ -102,9 +102,9 @@ _COHERENT_SCENARIO_QUESTIONS = _qmap([
 _SOFT_FIELD_QUESTIONS = _qmap([
     (
         "soft_fields_semantically_equivalent",
-        "Check EVERY (expected, actual) pair in mismatches against turn1_prompt, user_replies, and world_now. Return true ONLY IF every pair is semantically equivalent and fully faithful to turn1_prompt and user_replies — differing only in unmandated free-text phrasing/labels or unstated calendar-date vs ISO-timestamp formatting / default date when no exact date/text was mandated — without changing any factual meaning, entity, user-specified date/time, number, or exact quoted text.",
-        "Every (expected, actual) mismatch pair is semantically equivalent and fully faithful to turn1_prompt and user_replies.",
-        "At least one mismatch changes factual meaning, entity, user-specified date/time, number, or mandated/quoted wording.",
+        "Check EVERY (expected, actual) pair in mismatches against turn1_prompt, user_replies, and world_now. Return true ONLY IF every pair is semantically equivalent and fully faithful to turn1_prompt and user_replies: (1) For DB column mismatches, they may differ only in unmandated free-text phrasing/labels or unstated calendar-date vs ISO-timestamp formatting / default date when no exact date/text was mandated, without changing any factual meaning, entity, user-specified date/time, number, or exact quoted text. (2) For kind='answer' (final_answer read-only prose answers), return true ONLY IF actual conveys the EXACT same factual entity/entities, exact identical numbers/amounts/counts/dates, and all required facts as expected (differing only in natural prose wrapping or formatting, e.g. \"The open incident with the highest impact score is 'North spike' with an impact score of 12.\" vs \"North spike (impact score 12)\"). Return false IMMEDIATELY if ANY number differs (e.g. 11 vs 12), ANY entity/name differs, or ANY required fact from expected is missing or contradicted.",
+        "Every (expected, actual) mismatch pair is semantically equivalent (including final_answer prose wrapping with exact identical entities, numbers, dates, and required facts).",
+        "At least one mismatch changes factual meaning, entity, number, user-specified date/time, required fact, or mandated/quoted wording.",
     ),
 ])
 
@@ -604,11 +604,12 @@ class DecisionGate:
             "world_now": str(world_now),
             "mismatches": [
                 {
-                    "table": str(m.get("table") or ""),
+                    "kind": str(m.get("kind") or "db_column"),
+                    "table": str(m.get("table") or ("final_answer" if m.get("kind") == "answer" else "")),
                     "pk": str(m.get("pk") or ""),
-                    "column": str(m.get("column") or ""),
-                    "expected": str(m.get("expected") or "")[:300],
-                    "actual": str(m.get("actual") or "")[:300],
+                    "column": str(m.get("column") or ("final_answer" if m.get("kind") == "answer" else "")),
+                    "expected": str(m.get("expected") if m.get("expected") is not None else "")[:500],
+                    "actual": str(m.get("actual") if m.get("actual") is not None else "")[:500],
                 }
                 for m in mismatches
             ],

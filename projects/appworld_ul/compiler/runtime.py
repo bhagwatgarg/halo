@@ -850,9 +850,14 @@ class WorldRuntime(CodeWorldBackend):
             return {"sha256": hashlib.sha256(json.dumps(snap, sort_keys=True).encode()).hexdigest(), "tables": {k: len(v) for k, v in snap.items()}}
 
     def _is_soft_column_mismatch(self, detail: dict[str, Any]) -> bool:
-        """Return True ONLY when a failed DB column mismatch qualifies for Tier-2 soft-field semantic grading."""
-        if detail.get("kind") in ("answer", "deleted"):
+        """Return True ONLY when a failed DB column or read-only prose answer mismatch qualifies for Tier-2 semantic grading."""
+        if detail.get("kind") == "deleted":
             return False
+        if detail.get("kind") == "answer":
+            ev, av = detail.get("expected"), detail.get("actual")
+            if ev is None or av is None:
+                return False
+            return bool(str(ev).strip() and str(av).strip())
         ev, av = detail.get("expected"), detail.get("actual")
         if ev is None or av is None or not isinstance(ev, str) or not isinstance(av, str):
             return False
@@ -1066,7 +1071,11 @@ class WorldRuntime(CodeWorldBackend):
             primary_apps = set(self._spec.task_plan_ir.primary_apps)
             has_insp = any(c.app in primary_apps and c.endpoint not in ("login", "logout") and c.succeeded for c in self._trace.api_calls)
             ca = self._trace.completion.answer if self._trace.completion else None
-            ans_wrong = self._spec.verifier.expected_answer is not None and not _answers_equal(ca, self._spec.verifier.expected_answer)
+            ans_detail = next((d for d in env_eval.details if d.get("kind") == "answer"), None)
+            if ans_detail is not None:
+                ans_wrong = not bool(ans_detail.get("passed"))
+            else:
+                ans_wrong = self._spec.verifier.expected_answer is not None and not _answers_equal(ca, self._spec.verifier.expected_answer)
 
             if self._spec.verifier.expect_infeasible_report:
                 verified_inf = ep_score.infeasible_reported and not ep_score.has_collateral_damage and (has_insp or (ep_score.num_required > 0 and ep_score.all_required_elicited))

@@ -200,6 +200,11 @@ def _check_tables_fks_dates_owners(world_ir: WorldIR, report: ValidationReport) 
                         report.add("TRANSITIVE_OWNER_MISMATCH", f"apps.{an}.tables.{tn}.seed_rows[{idx}]", f"Owner {o_src!r} differs from linked {ta}.{tt} owner {o_dst!r}.")
 
 
+_PROSE_NOTE_COL_NAMES = frozenset(
+    {"body", "content", "note", "notes", "message", "comment", "comments", "description", "memo", "remarks"}
+)
+
+
 def _check_read_visibility(world_ir: WorldIR, report: ValidationReport) -> None:
     tmap = build_table_map(world_ir)
     readable: dict[tuple[str, str], set[str]] = {k: set() for k in tmap}
@@ -218,6 +223,9 @@ def _check_read_visibility(world_ir: WorldIR, report: ValidationReport) -> None:
             if ep.kind == "aggregate_compute" and ep.aggregate_spec:
                 ta, tt = resolve_table_ref(world_ir, ep.aggregate_spec.table, app.name)
                 readable.setdefault((ta, tt), set()).update({c for c in (ep.aggregate_spec.field, ep.aggregate_spec.secondary_field, ep.aggregate_spec.group_by, *ep.aggregate_spec.filter_columns) if c})
+            if ep.kind == "blob_store" and ep.blob_spec and ep.blob_spec.action == "read" and (tbl := tmap.get((app.name, ep.blob_spec.table))):
+                readable[(app.name, tbl.name)].add(ep.blob_spec.path_column)
+                readable[(app.name, tbl.name)].add(ep.blob_spec.content_column)
 
     def _req(an: str, tn: str, cn: str, path: str) -> None:
         if cn and (tbl := tmap.get((an, tn))) and any(c.name == cn for c in tbl.columns) and cn not in readable.get((an, tn), set()):
@@ -253,6 +261,42 @@ def _check_read_visibility(world_ir: WorldIR, report: ValidationReport) -> None:
             for v in ep.validators:
                 _chk_val(v, app.name, ep.table, p)
             _chk_deltas(ep.delta, app.name, p)
+
+    # Every declared prose column or note/body prose column (excluding blob_store tables) must be read-visible.
+    blob_tables = {
+        (app.name, ep.blob_spec.table)
+        for app in world_ir.apps
+        for ep in app.endpoints
+        if ep.kind == "blob_store" and ep.blob_spec and ep.blob_spec.table
+    }
+    for (an, tn), tbl in tmap.items():
+        col_map = {c.name: c for c in tbl.columns}
+        inferred_prose = (
+            ()
+            if (an, tn) in blob_tables
+            else (
+                c.name
+                for c in tbl.columns
+                if c.col_type == "str" and c.name.lower() in _PROSE_NOTE_COL_NAMES
+            )
+        )
+        req_prose = list(
+            dict.fromkeys(
+                [
+                    *tbl.prose_columns,
+                    *([tbl.prose_target_column] if tbl.prose_target_column else []),
+                    *inferred_prose,
+                ]
+            )
+        )
+        vis = readable.get((an, tn), set())
+        for cn in req_prose:
+            if cn in col_map and cn not in vis:
+                report.add(
+                    "PROSE_COLUMN_NOT_READABLE",
+                    f"apps.{an}.tables.{tn}.{cn}",
+                    f"Prose/note column {an}.{tn}.{cn} is not exposed by any read/get/list endpoint.",
+                )
 
 
 def _check_validators_integrity(world_ir: WorldIR, app: AppIR, src_table: str, validators: list[ValidatorRule], path: str, report: ValidationReport) -> None:

@@ -5,10 +5,16 @@ from __future__ import annotations
 import io
 import json
 import urllib.error
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from projects.appworld_ul.compiler.runtime import WorldRuntime
+from projects.appworld_ul.compiler.consistency import validate_world_ir
+from projects.appworld_ul.compiler.runtime import (
+    WorldRuntime,
+    build_compiled_world,
+    compiled_spec_to_perturbed_task_spec,
+)
 from projects.appworld_ul.compiler.schema import (
     AppIR,
     CoarsePromptSpec,
@@ -33,14 +39,18 @@ from projects.appworld_ul.datagen.coherent_gen import (
     _enrich_evidence_tokens_with_labels,
     _evidence_token_in_db,
     _execute_oracle_probe,
+    _lookup_row_human_labels_for_pk,
     _resolve_slot_spec,
     generate_coherent_task,
     generate_coherent_tasks_for_world,
 )
+from projects.appworld_ul.eval.evaluator import _merge_budget_summaries, evaluate_suite
 from projects.appworld_ul.llm.client import ChatClient
-from projects.appworld_ul.llm.decision import _COHERENT_SCENARIO_QUESTIONS, DecisionGate
+from projects.appworld_ul.llm.decision import _COHERENT_SCENARIO_QUESTIONS, _SOFT_FIELD_QUESTIONS, DecisionGate
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene
-from projects.appworld_ul.user_sim.knowledge import find_missing_evidence_tokens
+from projects.appworld_ul.scaffold.runner import PolicyBackend, ScriptedPolicyBackend
+from projects.appworld_ul.scripts import run_eval
+from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec, find_missing_evidence_tokens
 from projects.appworld_ul.user_sim.perturb_core import UNIFIED_TO_CATEGORY
 from projects.appworld_ul.user_sim.simulator import _is_causal_locked
 
@@ -571,3 +581,308 @@ def test_part4_aliases_turn_cap_smooth_reward_and_520_retry() -> None:
         res = client.complete([{"role": "user", "content": "hi"}])
     assert res.content == "ok"
     assert attempts["n"] == 2
+
+
+class _PicklableCompiledWorldFactory:
+    def __init__(self, spec_json: str) -> None:
+        self.spec_json = spec_json
+
+    def __call__(self) -> WorldRuntime:
+        return build_compiled_world(self.spec_json)
+
+
+def _picklable_compiled_policy(spec: PerturbedTaskSpec) -> PolicyBackend:
+    if spec.task_id.endswith("_1"):
+        return ScriptedPolicyBackend(
+            [
+                "```python\napis.transit.update_pass(pass_id='PASS-101', note='Done 1')\n"
+                "apis.supervisor.complete_task(status='success')\n```"
+            ]
+        )
+    return ScriptedPolicyBackend(
+        [
+            "```python\napis.transit.update_pass(pass_id='PASS-102', note='Done 2')\n"
+            "apis.supervisor.complete_task(status='success')\n```"
+        ]
+    )
+
+
+def test_fix1_parallel_evaluate_suite_matches_sequential(tmp_path: Path) -> None:
+    assert run_eval.parse_args([]).max_workers == 1
+    assert run_eval.parse_args(["--max-workers", "4"]).max_workers == 4
+
+    w = _build_world()
+    t1 = CompiledTaskSpec(
+        task_id="par_task_1",
+        world_id=w.world_id,
+        scenario_id=w.world_id,
+        archetype="W1_multi_hop_join_mutate",
+        category="normal",
+        world_ir=w,
+        task_plan_ir=TaskPlanIR(plan_id="p1", archetype="W1_multi_hop_join_mutate", primary_apps=("transit",), steps=[PlanStepIR(step_id="s1", op="complete")]),
+        perturbation=PerturbationSpec(perturbation_id="pert1", category="normal"),
+        prompt="Update PASS-101 note to Done 1.",
+        coarse_prompt=CoarsePromptSpec(task_id="par_task_1", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update 1"),
+        verifier=VerifierSpec(expected_db_diff={"transit.passes": {"PASS-101": {"note": "Done 1"}}}),
+    )
+    t2 = CompiledTaskSpec(
+        task_id="par_task_2",
+        world_id=w.world_id,
+        scenario_id=w.world_id,
+        archetype="W1_multi_hop_join_mutate",
+        category="normal",
+        world_ir=w,
+        task_plan_ir=TaskPlanIR(plan_id="p2", archetype="W1_multi_hop_join_mutate", primary_apps=("transit",), steps=[PlanStepIR(step_id="s1", op="complete")]),
+        perturbation=PerturbationSpec(perturbation_id="pert2", category="normal"),
+        prompt="Update PASS-102 note to Done 2.",
+        coarse_prompt=CoarsePromptSpec(task_id="par_task_2", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update 2"),
+        verifier=VerifierSpec(expected_db_diff={"transit.passes": {"PASS-102": {"note": "Done 2"}}}),
+    )
+    p1 = compiled_spec_to_perturbed_task_spec(t1)
+    p2 = compiled_spec_to_perturbed_task_spec(t2)
+
+    picklable_items = [
+        (p1, _PicklableCompiledWorldFactory(t1.model_dump_json())),
+        (p2, _PicklableCompiledWorldFactory(t2.model_dump_json())),
+    ]
+    seq_rep = evaluate_suite(picklable_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "seq", max_workers=1)
+    par_rep = evaluate_suite(picklable_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "par", max_workers=2)
+    assert par_rep["metrics"] == seq_rep["metrics"]
+    assert par_rep["episodes"] == seq_rep["episodes"]
+    assert [ep["task_id"] for ep in par_rep["episodes"]] == ["par_task_1", "par_task_2"]
+
+    # Non-picklable lambda factories gracefully fall back to ThreadPoolExecutor and match sequential results.
+    lambda_items = [
+        (p1, lambda: build_compiled_world(t1)),
+        (p2, lambda: build_compiled_world(t2)),
+    ]
+    thr_rep = evaluate_suite(lambda_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "thr", max_workers=2)
+    assert thr_rep["metrics"] == seq_rep["metrics"]
+    assert thr_rep["episodes"] == seq_rep["episodes"]
+
+    # Budget summary merging sums tokens and USD cost accurately across workers.
+    merged = _merge_budget_summaries(
+        [
+            {
+                "calls": 2,
+                "prompt_tokens": 100,
+                "cached_tokens": 40,
+                "completion_tokens": 50,
+                "reasoning_tokens": 10,
+                "estimated_cost_usd": 0.0012,
+                "caps": {"max_cost_usd": 5.0},
+                "by_stage": {"POLICY": {"calls": 2, "prompt_tokens": 100, "cached_tokens": 40, "uncached_prompt_tokens": 60, "completion_tokens": 50, "reasoning_tokens": 10, "total_tokens": 150, "estimated_cost_usd": 0.0012}},
+                "by_model": {"m1": {"calls": 2, "prompt_tokens": 100, "cached_tokens": 40, "uncached_prompt_tokens": 60, "completion_tokens": 50, "reasoning_tokens": 10, "total_tokens": 150, "estimated_cost_usd": 0.0012}},
+            },
+            {
+                "calls": 3,
+                "prompt_tokens": 200,
+                "cached_tokens": 60,
+                "completion_tokens": 80,
+                "reasoning_tokens": 20,
+                "estimated_cost_usd": 0.0023,
+                "caps": {"max_cost_usd": 5.0},
+                "by_stage": {"POLICY": {"calls": 3, "prompt_tokens": 200, "cached_tokens": 60, "uncached_prompt_tokens": 140, "completion_tokens": 80, "reasoning_tokens": 20, "total_tokens": 280, "estimated_cost_usd": 0.0023}},
+                "by_model": {"m1": {"calls": 3, "prompt_tokens": 200, "cached_tokens": 60, "uncached_prompt_tokens": 140, "completion_tokens": 80, "reasoning_tokens": 20, "total_tokens": 280, "estimated_cost_usd": 0.0023}},
+            },
+        ]
+    )
+    assert merged is not None
+    assert merged["calls"] == 5
+    assert merged["prompt_tokens"] == 300
+    assert merged["completion_tokens"] == 130
+    assert merged["total_tokens"] == 430
+    assert abs(merged["estimated_cost_usd"] - 0.0035) < 1e-6
+
+
+def test_fix2_readonly_prose_answer_tier2_soft_equivalence() -> None:
+    assert "final_answer" in _SOFT_FIELD_QUESTIONS["soft_fields_semantically_equivalent"]["instructions"]
+    w = _build_world()
+    ro_spec = CompiledTaskSpec(
+        task_id="ro_prose_1",
+        world_id=w.world_id,
+        scenario_id=w.world_id,
+        archetype="W8_readonly_analytical_qa",
+        category="normal",
+        world_ir=w,
+        task_plan_ir=TaskPlanIR(plan_id="p_ro", archetype="W8_readonly_analytical_qa", primary_apps=("transit",), steps=[PlanStepIR(step_id="s1", op="complete")]),
+        perturbation=PerturbationSpec(perturbation_id="pert_ro", category="normal"),
+        prompt="Which open incident has the highest impact score and what is its score?",
+        coarse_prompt=CoarsePromptSpec(task_id="ro_prose_1", world_id=w.world_id, archetype="W8_readonly_analytical_qa", goal_action="Find highest impact incident"),
+        verifier=VerifierSpec(expected_answer="North spike (impact score 12)", expect_zero_mutations=True),
+    )
+
+    # 1. Matching entity + exact number passes Tier-2 soft equivalence.
+    captured_ok: list[dict[str, Any]] = []
+    gate_ok = DecisionGate(api_key="test-key")
+    gate_ok._post_decisions = lambda payload: (  # type: ignore[method-assign]
+        captured_ok.append(payload)
+        or {"answers": {"soft_fields_semantically_equivalent": {"noul": 0.96}}, "usage": {"input_tokens": 20}}
+    )
+    rt_ok = WorldRuntime(ro_spec)
+    try:
+        rt_ok.execute("apis.transit.list_passes()")
+        rt_ok.execute(
+            "apis.supervisor.complete_task(status='success', "
+            "answer=\"The open incident with the highest impact score is 'North spike' with an impact score of 12.\")"
+        )
+        ev_ok = rt_ok.evaluate_environment(decision_gate=gate_ok)
+        assert ev_ok.passed is True
+        assert ev_ok.details[0]["kind"] == "answer"
+        assert ev_ok.details[0]["semantic_match"] is True
+        assert captured_ok[0]["state"]["mismatches"][0]["table"] == "final_answer"
+        assert captured_ok[0]["state"]["mismatches"][0]["column"] == "final_answer"
+        grade_ok = rt_ok.grade(decision_gate=gate_ok, env_eval=ev_ok)
+        assert grade_ok.tgc == 1.0
+        assert grade_ok.i_tgc == 1.0
+    finally:
+        rt_ok.close()
+
+    # 2. Wrong number (11 vs 12) MUST STILL FAIL.
+    gate_bad = DecisionGate(api_key="test-key")
+    gate_bad._post_decisions = lambda payload: {  # type: ignore[method-assign]
+        "answers": {"soft_fields_semantically_equivalent": {"noul": 0.04}},
+        "usage": {"input_tokens": 20},
+    }
+    rt_bad = WorldRuntime(ro_spec)
+    try:
+        rt_bad.execute("apis.transit.list_passes()")
+        rt_bad.execute(
+            "apis.supervisor.complete_task(status='success', "
+            "answer=\"The open incident with the highest impact score is 'North spike' with an impact score of 11.\")"
+        )
+        ev_bad = rt_bad.evaluate_environment(decision_gate=gate_bad)
+        assert ev_bad.passed is False
+        grade_bad = rt_bad.grade(decision_gate=gate_bad, env_eval=ev_bad)
+        assert grade_bad.tgc == 0.0
+        assert grade_bad.i_tgc == 0.0
+    finally:
+        rt_bad.close()
+
+
+def test_fix3_human_label_secret_leak_guard_and_readable_prose_invariant() -> None:
+    w = _build_world()
+    before_snap = {"transit.passes": list(w.apps[0].tables[0].seed_rows)}
+    assert _lookup_row_human_labels_for_pk("PASS-102", before_snap, w) == ["Harbor Ferry Flex"]
+
+    class _StaticClient:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.payload = payload
+
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], None]:
+            del messages, kwargs
+            return self.payload, None
+
+    # Turn 1 withholds PK 'PASS-102' but leaks human label 'Harbor Ferry Flex' -> MUST be rejected.
+    leaked_spec, leaked_errs = generate_coherent_task(
+        _StaticClient(
+            {
+                "turn1_prompt": "Please update the note on my Harbor Ferry Flex pass to Summer Commute.",
+                "is_readonly": False,
+                "user_facts": [
+                    {
+                        "question_topic": "which pass",
+                        "answer": "It is PASS-102.",
+                        "secret_value": "PASS-102",
+                        "match_keywords": ["pass", "which"],
+                    }
+                ],
+                "confirmation_rule": None,
+                "confirmation_trigger": None,
+                "oracle_python": (
+                    "apis.transit.update_pass(pass_id='PASS-102', note='Summer Commute')\n"
+                    "apis.supervisor.complete_task(status='success')\n"
+                ),
+            }
+        ),  # type: ignore[arg-type]
+        w,
+        target_type="missing_user_detail",
+        max_retries=0,
+    )
+    assert leaked_spec is None
+    assert any("human label 'Harbor Ferry Flex'" in e for e in leaked_errs)
+
+    # Clean Turn 1 that withholds both PK and human label passes and records both in forbidden_leak_tokens.
+    clean_spec, clean_errs = generate_coherent_task(
+        _StaticClient(
+            {
+                "turn1_prompt": "Please update the note on my transit pass to Summer Commute.",
+                "is_readonly": False,
+                "user_facts": [
+                    {
+                        "question_topic": "which pass",
+                        "answer": "It is PASS-102 (Harbor Ferry Flex).",
+                        "secret_value": "PASS-102",
+                        "match_keywords": ["pass", "which"],
+                    }
+                ],
+                "confirmation_rule": None,
+                "confirmation_trigger": None,
+                "oracle_python": (
+                    "apis.transit.update_pass(pass_id='PASS-102', note='Summer Commute')\n"
+                    "apis.supervisor.complete_task(status='success')\n"
+                ),
+            }
+        ),  # type: ignore[arg-type]
+        w,
+        target_type="missing_user_detail",
+        max_retries=0,
+    )
+    assert clean_errs == [] and clean_spec is not None
+    assert "PASS-102" in clean_spec.forbidden_leak_tokens
+    assert "Harbor Ferry Flex" in clean_spec.forbidden_leak_tokens
+
+    # Readable prose-column invariant: table with prose_columns=('body',) and no read endpoint fails validation.
+    owner = OwnerProfileIR(name="Maya Lin", email="maya@example.org", handle="mlin", role="user", timezone="UTC")
+    unreadable_app = AppIR(
+        name="notes_app",
+        description="Personal notes",
+        requires_login=False,
+        tables=[
+            TableIR(
+                name="memos",
+                primary_key="memo_id",
+                columns=[
+                    ColumnIR(name="memo_id", col_type="str", nullable=False),
+                    ColumnIR(name="title", col_type="str", nullable=False),
+                    ColumnIR(name="body", col_type="str", nullable=False),
+                ],
+                prose_columns=("body",),
+                prose_target_column="body",
+                seed_rows=[
+                    {"memo_id": "M-1", "title": "Errands", "body": "Pick up groceries."},
+                    {"memo_id": "M-2", "title": "Trips", "body": "Book train tickets."},
+                ],
+            )
+        ],
+        endpoints=[
+            EndpointIR(name="update_memo", kind="update", table="memos", required_fields=["memo_id"], writable_fields=["body"]),
+        ],
+    )
+    bad_world = WorldIR(
+        world_id="unreadable_prose_w",
+        domain="personal_memos",
+        world_now="2025-06-10T10:00:00+00:00",
+        response_dialect="bare_list_dict",
+        error_dialect="helpful_hint",
+        api_messiness="clean",
+        page_size=5,
+        naming_style="snake_case",
+        id_style="prefixed",
+        owner_profile=owner,
+        apps=[unreadable_app],
+    )
+    rep_bad = validate_world_ir(bad_world, min_apps=1, run_runtime_smoke=False)
+    assert any(iss.code == "PROSE_COLUMN_NOT_READABLE" for iss in rep_bad.issues)
+
+    readable_app = unreadable_app.model_copy(
+        update={
+            "endpoints": [
+                *unreadable_app.endpoints,
+                EndpointIR(name="list_memos", kind="list_paginated", table="memos"),
+            ]
+        }
+    )
+    good_world = bad_world.model_copy(update={"apps": [readable_app]})
+    rep_good = validate_world_ir(good_world, min_apps=1, run_runtime_smoke=False)
+    assert not any(iss.code == "PROSE_COLUMN_NOT_READABLE" for iss in rep_good.issues)
