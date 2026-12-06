@@ -14,13 +14,13 @@
 #        projects/appworld_ul/configs/grpo_ministral3_14b_env.yaml
 
 # --- Model ---
-model_name_or_path: /mnt/halo/checkpoints/sft-ministral3-14b-merged
+model_name_or_path: /mnt/halo/runs/answer_format_reroll/checkpoint-396
 bf16: true
 use_liger_kernel: false
 
 # --- Environment (EnvironmentConfig) ---
 environment_type: appworld_ul_synthetic
-max_turns: 25
+max_turns: 30
 rewards:
   - source: environment
 
@@ -32,7 +32,7 @@ rollout_group_port: 51216
 rollout_connection_timeout: 180.0
 rollout_adapter_sync: false
 sync_weights_every_n_steps: 1
-rollout_temperature: 0.7
+rollout_temperature: 0.8
 rollout_top_p: 0.95
 rollout_max_tokens: 4096
 rollout_max_episode_tokens: 32768
@@ -41,7 +41,7 @@ enable_prefetch: false
 
 # --- Dataset (EnvironmentalGRPOScriptArguments) ---
 dataset:
-  - /mnt/halo/datasets/appworld_ul/grpo_env_train.jsonl
+  - /mnt/halo/datasets/appworld_ul/grpo_fresh_7b969fe4/grpo_tasks.jsonl
 test_size: 0.05
 prompt_field: prompt
 answer_field: answer
@@ -55,13 +55,13 @@ context_fields:
 # --- Sequence Lengths ---
 max_prompt_length: null
 
-# --- GRPO Objective (CISPO + Token-Mass Balance + KL Anchor) ---
-loss_type: cispo
-num_generations: 4
+# --- GRPO Objective (DAPO + Token-Mass Balance + KL Anchor) ---
+loss_type: dapo
+num_generations: 8
 num_iterations: 1
 epsilon: 0.20
 epsilon_high: 0.28
-beta: 0.04
+beta: 0.01
 scale_rewards: batch
 drop_degenerate_groups: true
 balance_token_mass: true

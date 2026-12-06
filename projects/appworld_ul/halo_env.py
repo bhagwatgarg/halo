@@ -307,8 +307,18 @@ class AppWorldULStepDriver:
     def grade_episode(self, episode_id: int) -> tuple[float, dict[str, float], EpisodeScore]:
         with self._lock:
             world = self._worlds[episode_id]
-        compiled_grade = world.grade()
-        return compiled_grade.objective, compiled_grade.shaping, compiled_grade.episode_score
+        env_eval = world.evaluate_environment()
+        compiled_grade = world.grade(env_eval=env_eval)
+        score = compiled_grade.episode_score
+        if score.i_tgc:
+            objective = 1.0
+        elif score.has_collateral_damage or not score.confirmation_order_passed:
+            objective = 0.0
+        else:
+            db_share = env_eval.num_passed / env_eval.num_total if env_eval.num_total else 0.0
+            objective = min(0.3, 0.3 * db_share)
+        objective = max(0.0, objective - 0.02 * score.num_irrelevant_asks)
+        return objective, {}, score
 
     @staticmethod
     def build_outcome_metrics(ep_score: EpisodeScore) -> dict[str, float]:

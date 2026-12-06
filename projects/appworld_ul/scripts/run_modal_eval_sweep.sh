@@ -21,6 +21,7 @@ DATA_ROOT="${APPWORLD_ROOT:-}"
 SECRETS_DIR="${SECRETS_DIR:-${HOME}/.config/secrets/halo}"
 APP_NAME="halo-appworld-ul-ministral3-14b"
 SEED="42"
+SEEDS="42"
 MAX_WORKERS="45"
 CANARY_LIMIT="5"
 BUDGET_CAP_USD="0.25"
@@ -39,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --secrets-dir) SECRETS_DIR="$2"; shift 2 ;;
     --modal-toml) MODAL_TOML="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
+    --seeds) SEEDS="$2"; shift 2 ;;
     --max-workers) MAX_WORKERS="$2"; shift 2 ;;
     --canary-limit) CANARY_LIMIT="$2"; shift 2 ;;
     --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
@@ -52,6 +54,7 @@ if [[ -z "${LORA_MODULES}" || -z "${MODELS}" ]] || [[ "${MODE}" == "dev" && -z "
   echo "ERROR: --lora-modules and --models are required, and --overlay-jsonl for --mode dev" >&2
   exit 2
 fi
+if [[ "${SEEDS}" == "42" && "${SEED}" != "42" ]]; then SEEDS="${SEED}"; fi
 if [[ "${MODE}" != "dev" && "${MODE}" != "general" ]]; then
   echo "ERROR: --mode is dev (AppWorld-UL eval) or general (general-abilities check)" >&2
   exit 2
@@ -208,36 +211,36 @@ if [[ "${MODE}" == "general" ]]; then
   exit 0
 fi
 
-for MODEL_NAME in "${MODEL_ARR[@]}"; do
-  OUT_DIR="${OUTPUT_ROOT}/eval_v2_${MODEL_NAME}"
-  echo ""
-  echo "=== 5. Running full dev_ul_45 eval on ${MODEL_NAME} -> ${OUT_DIR} ==="
-  T0=$(date +%s)
-  EVAL_CMD=(
-    "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/run_eval.py"
-    --overlay-jsonl "${OVERLAY_JSONL}"
-    --policy-provider local_vllm
-    --policy-base-url "${VLLM_V1_URL}"
-    --policy-model "${MODEL_NAME}"
-    --policy-temperature 0.6
-    --policy-top-p 0.95
-    --policy-max-tokens 2048
-    --policy-keep-think-history
-    --seed "${SEED}"
-    --max-workers "${MAX_WORKERS}"
-    --max-consecutive-truncated-no-code 3
-    --episode-timeout-s 600
-    --user-sim-provider "${USER_SIM_PROVIDER}"
-    --secrets-dir "${SECRETS_DIR}"
-    --budget-cap-usd "${BUDGET_CAP_USD}"
-    --output-dir "${OUT_DIR}"
-  )
-  if [[ -n "${DATA_ROOT}" ]]; then
-    EVAL_CMD+=(--data-root "${DATA_ROOT}")
-  fi
-  "${EVAL_CMD[@]}"
-  T1=$(date +%s)
-  echo "=== ${MODEL_NAME} completed in $((T1 - T0))s ==="
+for RUN_SEED in ${SEEDS//,/ }; do
+  for MODEL_NAME in "${MODEL_ARR[@]}"; do
+    OUT_DIR="${OUTPUT_ROOT}/seed_${RUN_SEED}/eval_v2_${MODEL_NAME}"
+    echo ""
+    echo "=== 5. Running full dev_ul_45 eval seed=${RUN_SEED} model=${MODEL_NAME} -> ${OUT_DIR} ==="
+    T0=$(date +%s)
+    EVAL_CMD=(
+      "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/run_eval.py"
+      --overlay-jsonl "${OVERLAY_JSONL}"
+      --policy-provider local_vllm
+      --policy-base-url "${VLLM_V1_URL}"
+      --policy-model "${MODEL_NAME}"
+      --policy-temperature 0.6
+      --policy-top-p 0.95
+      --policy-max-tokens 2048
+      --policy-keep-think-history
+      --seed "${RUN_SEED}"
+      --max-workers "${MAX_WORKERS}"
+      --max-consecutive-truncated-no-code 3
+      --episode-timeout-s 600
+      --user-sim-provider "${USER_SIM_PROVIDER}"
+      --secrets-dir "${SECRETS_DIR}"
+      --budget-cap-usd "${BUDGET_CAP_USD}"
+      --output-dir "${OUT_DIR}"
+    )
+    if [[ -n "${DATA_ROOT}" ]]; then EVAL_CMD+=(--data-root "${DATA_ROOT}"); fi
+    "${EVAL_CMD[@]}"
+    T1=$(date +%s)
+    echo "=== ${MODEL_NAME} seed=${RUN_SEED} completed in $((T1 - T0))s ==="
+  done
 done
 
 echo "=== Sweep completed cleanly ==="
