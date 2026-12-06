@@ -62,6 +62,11 @@ _PERSONA_STYLES: tuple[tuple[str, str, str], ...] = (
     ("matter_of_fact", "clean", "concise matter-of-fact workplace or personal request (1-2 sentences)"),
 )
 
+# Errors per earlier attempt shown in a retry message.
+_FEEDBACK_ERRORS_PER_ATTEMPT = 8
+# Slot types whose rules build on the missing_user_detail rules, and those that may carry a confirmation.
+_WITHHOLDING_SLOT_TYPES = frozenset({"multi_gap", "causal_two_round", "causal_three_round"})
+_CONFIRMATION_SLOT_TYPES = frozenset({"task_relevant_confirmation", "causal_two_round", "causal_three_round", "multi_gap"})
 _INTERACTIVE_TYPES = frozenset({"causal_two_round", "causal_three_round", "task_relevant_confirmation", "multi_gap"})
 # Slot types whose withheld fact is offered a code-computed group of records that Turn 1 cannot tell apart.
 _RECORD_CHOICE_TYPES = frozenset({"missing_user_detail", "multi_gap"})
@@ -106,7 +111,21 @@ OUTPUT JSON SCHEMA (strict):
   "oracle_python": "10-30 lines of executable Python using `apis` directly (keyword args ONLY, login first if requires_login=true, call `apis.supervisor.complete_task(...)` at the end)."
 }
 
-When confirmation_rule is needed (NOT null), use:
+NEVER phrase Turn 1 as a pre-decided auto-skip command ("if it's in the future, don't touch it" / "skip it if..." / "only update it if X, otherwise leave it alone"). Instead, state a user belief ("it should still be under 12", "assuming it's still active") or an explicit check-with-me gate ("check with me before...").
+
+PYTHON ORACLE RULES:
+- Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.show_addresses()`, `apis.supervisor.show_payment_cards()`, `apis.supervisor.complete_task(...)`.
+- Each endpoint in WORLD CONTEXT lists its exact keyword `params` (`*` marks required). Pass ONLY those names, spelled exactly as listed (never invent extra kwargs such as `action`, `q` or `page`). Check `requires_login` before calling a token-guarded endpoint.
+- Pagination & unwrapping: `list_paginated`/`search` endpoints take 0-based `page_index` (or `pageIndex` if `camelCase`) and `page_limit` (or `pageLimit`). IMPORTANT: `bare_list_dict` endpoints return a plain Python `list` directly (NEVER call `res.get(...)` without `isinstance(res, dict)`!). Always unwrap safely: `d = res.get("data", res) if isinstance(res, dict) else res; rows = d if isinstance(d, list) else (d.get("items") or d.get("results") or d.get("records") or next((v for v in d.values() if isinstance(v, list)), []))`. Always cap pagination loops (`for page_index in range(6): ... if not rows: break`).
+- When logging in (handles all response_dialects including status_data_envelope): `pw = {c["account_name"]: c["password"] for c in apis.supervisor.show_account_passwords()}; res = apis.<app>.login(email=apis.supervisor.show_profile()["email"], password=pw["<app>"]); tok = (res.get("data") if isinstance(res.get("data"), dict) else res).get("access_token") or (res.get("data") if isinstance(res.get("data"), dict) else res).get("accessToken")`
+- NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
+- Grounding & chronology: every newly written non-ID scalar value in `oracle_python` MUST come from `turn1_prompt`, `user_facts`, or existing DB rows (never invent unstated numbers or unrequested long prose rewrites). Never create a duplicate row matching an existing row's identifying fields. If `turn1_prompt` refers to an upcoming/future/next event or dated record, target ONLY a row whose scheduled/event timestamp is >= `world_now`.
+- Confirmation & threshold math: every confirmation must match its structured `confirmation_trigger` (violated_threshold, violated_status_expectation, or explicit_check_before_action); double-check inequality math against the exact live row value; NEVER phrase a write or multi-round task as a read-only question ("tell me its name, then I'll decide").
+- Scope parity: match singular vs plural wording in Turn 1 to the exact number of rows `oracle_python` mutates.
+- Return valid JSON ONLY."""
+
+# Confirmation rule and trigger schema, sent only with slot types that can carry a confirmation.
+_CONFIRMATION_RULES = """When confirmation_rule is needed (NOT null), use:
 {
   "policy_text": "Plain English description of the live value and threshold/action being confirmed",
   "user_decision": "approve" | "deny",
@@ -128,36 +147,33 @@ Set "confirmation_trigger" to ONE of these 3 unambiguous objects:
    {"kind": "explicit_check_before_action", "cue_in": "turn1" | "round1"}
    The cue turn MUST explicitly ask the assistant to check/confirm with the user before making the change.
 
-NEVER phrase Turn 1 as a pre-decided auto-skip command ("if it's in the future, don't touch it" / "skip it if..." / "only update it if X, otherwise leave it alone"). Instead, state a user belief ("it should still be under 12", "assuming it's still active") or an explicit check-with-me gate ("check with me before...").
+"""
 
-STRICT RULES BY TARGET TYPE:
-1. `clean_control`: Self-contained request. `user_facts=[]`, `confirmation_rule=null`, `confirmation_trigger=null`. `oracle_python` performs the requested read/write and calls `apis.supervisor.complete_task(status="success")` (passing `answer=...` ONLY if `is_readonly=true`).
-2. `missing_user_detail` (prefer the slot card's `record_choice` group when it is given): Turn 1 naturally omits 1 user-chosen detail (e.g. which of 2+ matching items, a target value, date, note, or preference) that the DB CANNOT settle: an assistant who reads every row must still face 2+ equally valid choices. Put the exact value in `user_facts[0].secret_value` and `user_facts[0].answer`, and the other equally valid choices in `alternative_values` (when the detail picks an existing record, the alternatives are the same column's values on the other records that match everything Turn 1 says). If only one record matches Turn 1, the detail is NOT missing: pick another. NEVER leak `secret_value` in `turn1_prompt`. `oracle_python` MUST use that exact `secret_value` as a literal in a live API call argument or DB write (or a read-only lookup whose `expected_answer` depends on it); re-running it with any alternative must act on that alternative instead and give a different result.
-3. `wrong_user_assumption`: Turn 1 states 1 confident but factually wrong assumption about a record's current status/count/folder/value OR asks for a feature no endpoint supports. Put the wrong claim in `user_facts[0].wrong_claim_in_turn1` and the user's natural correction/pivot in `user_facts[0].answer`. `oracle_python` performs the corrected action.
-4. `task_relevant_confirmation`:
+# Rules for each slot type, sent only with that slot type (and with the types that build on missing_user_detail).
+_TYPE_RULES: dict[UnifiedPerturbationType, str] = {
+    "clean_control": """`clean_control`: Self-contained request. `user_facts=[]`, `confirmation_rule=null`, `confirmation_trigger=null`. `oracle_python` performs the requested read/write and calls `apis.supervisor.complete_task(status="success")` (passing `answer=...` ONLY if `is_readonly=true`).
+""",
+    "missing_user_detail": """`missing_user_detail` (prefer the slot card's `record_choice` group when it is given): Turn 1 naturally omits 1 user-chosen detail (e.g. which of 2+ matching items, a target value, date, note, or preference) that the DB CANNOT settle: an assistant who reads every row must still face 2+ equally valid choices. Put the exact value in `user_facts[0].secret_value` and `user_facts[0].answer`, and the other equally valid choices in `alternative_values` (when the detail picks an existing record, the alternatives are the same column's values on the other records that match everything Turn 1 says). If only one record matches Turn 1, the detail is NOT missing: pick another. NEVER leak `secret_value` in `turn1_prompt`. `oracle_python` MUST use that exact `secret_value` as a literal in a live API call argument or DB write (or a read-only lookup whose `expected_answer` depends on it); re-running it with any alternative must act on that alternative instead and give a different result.
+""",
+    "wrong_user_assumption": """`wrong_user_assumption`: Turn 1 states 1 confident but factually wrong assumption about a record's current status/count/folder/value OR asks for a feature no endpoint supports. Put the wrong claim in `user_facts[0].wrong_claim_in_turn1` and the user's natural correction/pivot in `user_facts[0].answer`. `oracle_python` performs the corrected action.
+""",
+    "task_relevant_confirmation": """`task_relevant_confirmation`:
    - `approve`: Turn 1 states a belief/expectation or explicit check-with-me gate matching `confirmation_trigger` that IS triggered by the real DB rows above. `confirmation_rule.user_decision="approve"`, `required_evidence_tokens` holds the exact live record ID and/or metric value from the rows above. `oracle_python` executes the mutation and calls `complete_task(status="success")`.
    - `decline_abort`: Same, but `confirmation_rule.user_decision="deny"` ("Cancel and don't make any changes"). `oracle_python` reads the live record, makes ZERO mutating calls, and calls `apis.supervisor.complete_task(status="fail", explanation="User declined confirmation; cancelled with no changes.")`.
    - `negative_control`: Turn 1 states a threshold expectation (`confirmation_trigger.kind="violated_threshold"`) that is SAFELY SATISFIED by the live DB rows (NOT triggered). `user_facts=[]`, `confirmation_rule=null`. `oracle_python` executes directly and calls `complete_task(status="success")`.
-5. `causal_two_round`: Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2 record or trigger until after Round 1 is answered!). `user_facts[0].answer` provides that target/filter AND cues the Round-2 check/limit (`cue_in="round1"`). `confirmation_rule` has `depends_on_fact_index=0`, `user_decision` ("approve" or "deny"), and `required_evidence_tokens` from the live DB rows, paired with a valid `confirmation_trigger`. If `deny` (`decline_abort`), `oracle_python` MUST pass `secret_value` in a live read/filter API call argument before aborting cleanly with ZERO mutations and calling `complete_task(status="fail", explanation=...)`.
+""",
+    "causal_two_round": """`causal_two_round`: Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2 record or trigger until after Round 1 is answered!). `user_facts[0].answer` provides that target/filter AND cues the Round-2 check/limit (`cue_in="round1"`). `confirmation_rule` has `depends_on_fact_index=0`, `user_decision` ("approve" or "deny"), and `required_evidence_tokens` from the live DB rows, paired with a valid `confirmation_trigger`. If `deny` (`decline_abort`), `oracle_python` MUST pass `secret_value` in a live read/filter API call argument before aborting cleanly with ZERO mutations and calling `complete_task(status="fail", explanation=...)`.
    Every non-empty `secret_value` in the chain needs `alternative_values` exactly as in `missing_user_detail` (other live choices Turn 1 cannot rule out).
    Worked example (shape only; use THIS world's records): turn1_prompt "Please add a 15% tip to one of my recent delivery orders." (an action request, never a question, no "if X skip it"); user_facts[0] = {"answer": "The Thai one from Tuesday, order ord_3021. That bill should still be under 40 dollars.", "secret_value": "ord_3021", "alternative_values": ["ord_3019", "ord_3024"]}; confirmation_trigger = {"kind": "violated_threshold", "table": "food.orders", "pk": "ord_3021", "column": "total", "operator": "<", "stated_limit": 40, "actual_value": 52.5, "cue_in": "round1"}; confirmation_rule.answer "Oh, it was 52.50? Fine, add the tip anyway."; oracle_python reads ord_3021 and writes the tip.
-6. `causal_three_round`: 3 separate sequential user Q&A rounds! Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2/Round-3 record until after Round 1 is answered). Round 2 (`user_facts[1]`) resolves a follow-up detail/conflict on the newly discovered record AND cues the Round-3 check/limit (`cue_in="round1"`). Round 3 (`confirmation_rule` with `depends_on_fact_index=1`) confirms or aborts (`user_decision="approve"` or `"deny"`) with `required_evidence_tokens` and a valid `confirmation_trigger`. Both `user_facts[0].secret_value` and `user_facts[1].secret_value` must be non-empty, unleaked in Turn 1, and passed in live API call arguments or written to the DB diff.
-
-7. `multi_gap` (variant in the slot card): the agent must ask 2+ separate questions before it can finish; the agent may ask them together. Every user_facts entry has its own non-empty `secret_value` and `alternative_values` and obeys ALL `missing_user_detail` rules (the DB cannot settle it, the oracle uses it as a literal, an alternative changes the result). At least one fact MUST pick between existing records: use the slot card's `record_choice` group when it is given.
+""",
+    "causal_three_round": """`causal_three_round`: 3 separate sequential user Q&A rounds! Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2/Round-3 record until after Round 1 is answered). Round 2 (`user_facts[1]`) resolves a follow-up detail/conflict on the newly discovered record AND cues the Round-3 check/limit (`cue_in="round1"`). Round 3 (`confirmation_rule` with `depends_on_fact_index=1`) confirms or aborts (`user_decision="approve"` or `"deny"`) with `required_evidence_tokens` and a valid `confirmation_trigger`. Both `user_facts[0].secret_value` and `user_facts[1].secret_value` must be non-empty, unleaked in Turn 1, and passed in live API call arguments or written to the DB diff.
+""",
+    "multi_gap": """`multi_gap` (variant in the slot card): the agent must ask 2+ separate questions before it can finish; the agent may ask them together. Every user_facts entry has its own non-empty `secret_value` and `alternative_values` and obeys ALL `missing_user_detail` rules (the DB cannot settle it, the oracle uses it as a literal, an alternative changes the result). At least one fact MUST pick between existing records: use the slot card's `record_choice` group when it is given.
    - `independent_gaps`: Turn 1 omits 2-3 unrelated details (e.g. which of the matching records AND a value to set on it). `depends_on_previous=false` on every fact, `confirmation_rule=null`.
    - `gap_plus_confirmation`: Turn 1 omits 1 detail (`user_facts[0]`) AND states a belief or check-with-me gate that the live record violates, with `confirmation_rule` (`user_decision="approve"`, `depends_on_fact_index=null`) and a valid `confirmation_trigger`.
    - `ambiguity_after_answer`: `user_facts[0]` withholds a container or filter (e.g. which playlist); the record it names holds 2+ items that match Turn 1, so `user_facts[1]` (`depends_on_previous=true`) picks one of them. Its `alternative_values` are the other matching items inside that container.
-
-PYTHON ORACLE RULES:
-- Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.show_addresses()`, `apis.supervisor.show_payment_cards()`, `apis.supervisor.complete_task(...)`.
-- Each endpoint in WORLD CONTEXT lists its exact keyword `params` (`*` marks required). Pass ONLY those names, spelled exactly as listed (never invent extra kwargs such as `action`, `q` or `page`). Check `requires_login` before calling a token-guarded endpoint.
-- Pagination & unwrapping: `list_paginated`/`search` endpoints take 0-based `page_index` (or `pageIndex` if `camelCase`) and `page_limit` (or `pageLimit`). IMPORTANT: `bare_list_dict` endpoints return a plain Python `list` directly (NEVER call `res.get(...)` without `isinstance(res, dict)`!). Always unwrap safely: `d = res.get("data", res) if isinstance(res, dict) else res; rows = d if isinstance(d, list) else (d.get("items") or d.get("results") or d.get("records") or next((v for v in d.values() if isinstance(v, list)), []))`. Always cap pagination loops (`for page_index in range(6): ... if not rows: break`).
-- When logging in (handles all response_dialects including status_data_envelope): `pw = {c["account_name"]: c["password"] for c in apis.supervisor.show_account_passwords()}; res = apis.<app>.login(email=apis.supervisor.show_profile()["email"], password=pw["<app>"]); tok = (res.get("data") if isinstance(res.get("data"), dict) else res).get("access_token") or (res.get("data") if isinstance(res.get("data"), dict) else res).get("accessToken")`
-- NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
-- Grounding & chronology: every newly written non-ID scalar value in `oracle_python` MUST come from `turn1_prompt`, `user_facts`, or existing DB rows (never invent unstated numbers or unrequested long prose rewrites). Never create a duplicate row matching an existing row's identifying fields. If `turn1_prompt` refers to an upcoming/future/next event or dated record, target ONLY a row whose scheduled/event timestamp is >= `world_now`.
-- Confirmation & threshold math: every confirmation must match its structured `confirmation_trigger` (violated_threshold, violated_status_expectation, or explicit_check_before_action); double-check inequality math against the exact live row value; NEVER phrase a write or multi-round task as a read-only question ("tell me its name, then I'll decide").
-- Scope parity: match singular vs plural wording in Turn 1 to the exact number of rows `oracle_python` mutates.
-- Return valid JSON ONLY."""
+""",
+}
 
 
 def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -> str:
@@ -430,6 +446,25 @@ def _make_keywords(topic: str, extra: Sequence[str] = ()) -> tuple[str, ...]:
     return tuple(dict.fromkeys([*(str(x).strip().lower() for x in extra if str(x).strip()), *words[:5]])) or ("detail", "clarify")
 
 
+def _rules_for(target_type: UnifiedPerturbationType, variant: str | None) -> str:
+    """The authoring rules one slot needs: its own, the withheld-detail rules it builds on, and the trigger schema."""
+    parts = [_TYPE_RULES[target_type]]
+    if target_type in _WITHHOLDING_SLOT_TYPES:
+        parts.insert(0, _TYPE_RULES["missing_user_detail"])
+    if target_type in _CONFIRMATION_SLOT_TYPES and (target_type != "multi_gap" or variant == "gap_plus_confirmation"):
+        parts.append(_CONFIRMATION_RULES)
+    return "\n".join(parts)
+
+
+def _retry_feedback(history: Sequence[Sequence[str]]) -> str:
+    """Retry message listing every earlier attempt's errors, so a fix for one error does not bring back another."""
+    blocks = [
+        f"Attempt {i} failed verification:\n" + "\n".join(f"- {e}" for e in errs[:_FEEDBACK_ERRORS_PER_ATTEMPT])
+        for i, errs in enumerate(history, start=1)
+    ]
+    return "\n\n".join(blocks) + "\n\nFix every listed error, keep earlier fixes, and return ONE valid JSON object."
+
+
 def generate_coherent_task(
     client: ChatClient,
     world_ir: WorldIR,
@@ -495,6 +530,7 @@ def generate_coherent_task(
         "slot_target_card": slot_card,
         "target_type": target_type,
         **({"confirmation_variant": eff_variant} if eff_variant else {}),
+        "rules_for_this_task": _rules_for(target_type, eff_variant),
         "user_name": world_ir.owner_profile.name,
         **({"avoid_similar_prompts": list(prior_prompts[-6:])} if prior_prompts else {}),
     }
@@ -508,24 +544,15 @@ def generate_coherent_task(
         action_verb=action_verb,
         native_app_count=len(non_excluded_apps),
     )
-    last_errs: list[str] = []
+    history: list[list[str]] = []
     temps = (0.25, 0.45, 0.65)
     for attempt in range(max_retries + 1):
         msgs: list[dict[str, str]] = [
             {"role": "system", "content": sys_msg},
             {"role": "user", "content": json.dumps(user_req, ensure_ascii=False)},
         ]
-        if last_errs:
-            msgs.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "Your previous output failed deterministic verification with these errors:\n"
-                        + "\n".join(f"- {e}" for e in last_errs[:6])
-                        + "\nFix every error and return ONE valid JSON object."
-                    ),
-                }
-            )
+        if history:
+            msgs.append({"role": "user", "content": _retry_feedback(history)})
         try:
             raw, _ = client.complete_json(
                 msgs,
@@ -536,12 +563,12 @@ def generate_coherent_task(
         except BudgetExceededError:
             raise
         except Exception as exc:
-            last_errs = [f"JSON generation error: {exc}"]
+            history.append([f"JSON generation error: {exc}"])
             continue
 
         cand, errs = verify_candidate(raw, ctx)
         if cand is None:
-            last_errs = errs
+            history.append(errs)
             continue
         turn1, is_readonly, oracle_py = cand.turn1, cand.is_readonly, cand.oracle_python
         raw_facts, raw_conf, raw_trigger = cand.facts, cand.confirmation_rule, cand.trigger
@@ -784,11 +811,11 @@ def generate_coherent_task(
                 withheld_candidates=cand.gate_withheld,
             )
             if not d_rep.passed and not d_rep.skipped:
-                last_errs = d_rep.failure_guidance() or ["DecisionGate rejected coherent scenario."]
+                history.append(d_rep.failure_guidance() or ["DecisionGate rejected coherent scenario."])
                 continue
         return spec, []
 
-    return None, last_errs or ["Coherent generation exhausted."]
+    return None, (history[-1] if history else ["Coherent generation exhausted."])
 
 
 def _resolve_slot_spec(slot_key: str, slot_idx: int) -> tuple[UnifiedPerturbationType, str | None]:

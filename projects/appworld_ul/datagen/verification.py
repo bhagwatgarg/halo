@@ -853,7 +853,11 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
 
 
 def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidate | None, list[str]]:
-    """Run every deterministic check on one model output; return the candidate, or None and the first failing stage's errors."""
+    """Run every deterministic check on one model output; return the candidate, or None and every error found.
+
+    Checks that need the oracle's outcome run only when the oracle executes cleanly and its outcome has the right
+    shape; all other stages always run, so one retry can fix every problem at once.
+    """
     turn1 = normalize_dashes(raw.get("turn1_prompt"))
     is_readonly = bool(raw.get("is_readonly", False))
     oracle_py = str(raw.get("oracle_python") or "").strip()
@@ -862,7 +866,7 @@ def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidat
     trigger = raw.get("confirmation_trigger") if isinstance(raw.get("confirmation_trigger"), dict) else None
 
     errs = _shape_errors(ctx, turn1, is_readonly, oracle_py, facts, conf)
-    if errs:
+    if not oracle_py:
         return None, errs
     expect_abort = (
         (ctx.target_type in ("task_relevant_confirmation", "causal_two_round", "causal_three_round") and ctx.variant == "decline_abort")
@@ -871,10 +875,10 @@ def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidat
     world_ir = ctx.world_ir
     diff, answer, calls, before_snap, status, exec_err = execute_oracle_probe(world_ir, oracle_py)
     if exec_err:
-        return None, [f"oracle_python failed in WorldRuntime:\n{exec_err[-600:]}"]
-    errs = _outcome_errors(ctx, is_readonly, expect_abort, diff, answer, status)
-    if errs:
-        return None, errs
+        return None, [*errs, f"oracle_python failed in WorldRuntime:\n{exec_err[-600:]}"]
+    outcome_errs = _outcome_errors(ctx, is_readonly, expect_abort, diff, answer, status)
+    if outcome_errs:
+        return None, [*errs, *outcome_errs]
 
     cand = Candidate(
         turn1=turn1,
@@ -890,15 +894,12 @@ def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidat
         before_snap=before_snap,
         called_apps=tuple(dict.fromkeys(c["app"] for c in calls if c["app"] not in ("api_docs", "supervisor"))),
     )
-    errs = _connection_errors(ctx, cand)
-    if errs:
-        return None, errs
-
+    errs.extend(_connection_errors(ctx, cand))
     withheld = [
         f for f in facts if isinstance(f, dict) and ctx.target_type in WITHHOLDING_TYPES and str(f.get("secret_value") or "").strip()
     ]
     counterfactual = ctx.target_type in COUNTERFACTUAL_TYPES
-    errs = [
+    errs.extend(
         e
         for f in withheld
         for e in check_blind_unsolvable(
@@ -910,11 +911,11 @@ def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidat
             expect_abort=expect_abort,
             run_oracle=functools.partial(_oracle_outcome, world_ir) if counterfactual else None,
         )
-    ]
-    if errs:
-        return None, errs
-    errs = _check_solvability_grounding(
-        world_ir, turn1=turn1, raw_facts=facts, raw_conf=conf, diff=diff, before_snap=before_snap, calls=calls
+    )
+    errs.extend(
+        _check_solvability_grounding(
+            world_ir, turn1=turn1, raw_facts=facts, raw_conf=conf, diff=diff, before_snap=before_snap, calls=calls
+        )
     )
     if errs:
         return None, errs

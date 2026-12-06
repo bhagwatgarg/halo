@@ -140,6 +140,12 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "natural_and_non_leaking": "Use natural everyday human English, never leak any secret_value from user_facts, and never spoon-feed raw PKs or downstream target IDs when discovery_mode != 'direct_named'.",
     "soft_fields_semantically_equivalent": "Ensure free-text or unmandated date fields remain semantically faithful to the user's request and replies.",
 }
+# What each check saw when it failed, to tell the author why a candidate was rejected.
+_FAILURE_DESCRIPTIONS: dict[str, str] = {
+    name: str(q["criteria"]["false"])
+    for questions in (_STAGE1_QUESTIONS, _STAGE2_QUESTIONS, _STAGE3_QUESTIONS, _AGENT_TURN_QUESTIONS, _COHERENT_SCENARIO_QUESTIONS, _SOFT_FIELD_QUESTIONS)
+    for name, q in questions.items()
+}
 
 
 def _humanize_iso(value: str) -> str:
@@ -176,7 +182,15 @@ class DecisionReport:
     skip_reason: str = ""
 
     def failure_guidance(self) -> list[str]:
-        return [f"{n}: {_CHECK_FIX_HINTS.get(n, 'Fix this naturalness/contract issue.')}" for n in self.failed_checks]
+        """One line per failed check: what the reviewer saw, how sure it was, and how to fix it."""
+        out = []
+        for n in self.failed_checks:
+            seen = _FAILURE_DESCRIPTIONS.get(n, "")
+            check = self.checks.get(n)
+            sure = f" (reviewer confidence {1.0 - check.probability_true:.0%})" if check is not None else ""
+            fix = _CHECK_FIX_HINTS.get(n, "Fix this naturalness/contract issue.")
+            out.append(f"{n}: rejected because: {seen}{sure}. Fix: {fix}" if seen else f"{n}: {fix}")
+        return out
 
 
 def _summarize_hidden_truth(k_allowed: Sequence[Any] = (), k_prohibited: Sequence[Any] = ()) -> dict[str, Any]:
