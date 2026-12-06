@@ -22,7 +22,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from projects.appworld_ul.compiler.providers import load_provider_registry, resolve_provider_config  # noqa: E402
+from projects.appworld_ul.compiler.providers import resolve_provider_config  # noqa: E402
+from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 
 _SCRIPTS = Path(__file__).resolve().parent
 _PROJECT = _SCRIPTS.parent
@@ -94,12 +95,18 @@ def _generator_hash() -> str:
 
 
 def _provenance(args: argparse.Namespace) -> dict[str, Any]:
-    registry = load_provider_registry()
+    """Resolve every model the build calls; raise before any spend when a key is missing, the gate's included."""
     models = {}
     for role in _MODEL_ROLES:
-        cfg = resolve_provider_config(role)
+        cfg = resolve_provider_config(role, secrets_dir=args.secrets_dir, require_api_key=True)
         models[role] = f"{cfg.provider}:{cfg.model}"
-    decision = next((p.get("decision_model") for p in registry.providers.values() if p.get("decision_model")), None)
+    gate = DecisionGate(secrets_dir=args.secrets_dir)
+    if not gate.available:
+        raise SystemExit(
+            "The decision gate has no OpenRouter key, and without it generation and grading would quietly change. "
+            "Set OPENROUTER_API_KEY or put openrouter.key in --secrets-dir."
+        )
+    decision = gate.model
     return {
         "mode": args.mode,
         "git_commit": _git("rev-parse", "HEAD"),
@@ -147,7 +154,7 @@ def _run_stage(name: str, cmd: list[str], *, watch: Path, log: Path, stall_s: fl
         proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=_REPO_ROOT, start_new_session=True)
         last_change, last_seen = time.time(), 0.0
         while proc.poll() is None:
-            time.sleep(15)
+            time.sleep(min(15.0, stall_s / 4))
             seen = _newest_mtime([watch, log])
             if seen > last_seen:
                 last_seen, last_change = seen, time.time()
