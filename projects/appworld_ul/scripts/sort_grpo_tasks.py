@@ -48,13 +48,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     recipe = yaml.safe_load(args.recipe.read_text(encoding="utf-8"))
+    rows = [json.loads(line) for line in args.tasks.read_text(encoding="utf-8").splitlines() if line.strip()]
     optional = [
         *(["--data-root", str(args.data_root)] if args.data_root else []),
         *(["--secrets-dir", str(args.secrets_dir)] if args.secrets_dir else []),
     ]
     for seed in range(args.attempts):
         out_dir = args.eval_root / f"seed_{seed}" / f"eval_v2_{args.policy_model}"
-        if (out_dir / "eval_report.json").is_file():
+        episodes = out_dir / "episodes.jsonl"
+        if episodes.is_file() and len(episodes.read_text(encoding="utf-8").splitlines()) >= len(rows):
             continue
         subprocess.run(
             [
@@ -64,6 +66,10 @@ def main(argv: list[str] | None = None) -> int:
                 "compiled",
                 "--dataset-jsonl",
                 str(args.tasks),
+                # run_eval takes two compiled tasks unless told how many.
+                "--max-tasks",
+                str(len(rows)),
+                "--resume",
                 "--policy-provider",
                 "local_vllm",
                 "--policy-base-url",
@@ -92,7 +98,6 @@ def main(argv: list[str] | None = None) -> int:
             ],
             check=True,
         )
-    rows = [json.loads(line) for line in args.tasks.read_text(encoding="utf-8").splitlines() if line.strip()]
     rollouts = read_rollouts(args.eval_root, args.policy_model, args.attempts, args.recipe)
     attempts: dict[str, list[bool]] = {}
     for r in rollouts:

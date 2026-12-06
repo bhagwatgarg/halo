@@ -124,3 +124,27 @@ def test_gpu_guard_refuses_while_a_container_is_live(tmp_path: Path, monkeypatch
     monkeypatch.setattr(gpu_guard, "_modal_json", lambda *args: [{"container_id": "c1"}])
     with pytest.raises(SystemExit, match="active container"):
         gpu_guard.main(["--budget-usd", "1", "--usd-per-hour", "9.6", "--state-dir", str(tmp_path), "x", "true"])
+
+
+def test_grpo_filter_runs_every_task_on_each_missing_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _graded_episodes(tmp_path / "evals", "pol", {t: v[:3] for t, v in _SOLVES.items()})
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text("".join(json.dumps({"task_id": t, "category": "normal"}) + "\n" for t in _SOLVES))
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], check: bool) -> None:
+        calls.append(cmd)
+        _graded_episodes(tmp_path / "late", "pol", {t: [v[3]] for t, v in _SOLVES.items()})
+        (tmp_path / "evals/seed_3").mkdir()
+        (tmp_path / "late/seed_0/eval_v2_pol").rename(tmp_path / "evals/seed_3/eval_v2_pol")
+
+    monkeypatch.setattr(sort_grpo_tasks.subprocess, "run", _fake_run)
+    sort_grpo_tasks.main(
+        [
+            *("--tasks", str(tasks), "--output", str(tmp_path / "kept.jsonl"), "--eval-root", str(tmp_path / "evals")),
+            *("--policy-base-url", "http://u", "--policy-model", "pol", "--user-sim-provider", "nebius"),
+            *("--budget-cap-usd", "1"),
+        ]
+    )
+    assert len(calls) == 1 and calls[0][calls[0].index("--seed") + 1] == "3"
+    assert calls[0][calls[0].index("--max-tasks") + 1] == "3" and "--resume" in calls[0]
