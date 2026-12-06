@@ -12,10 +12,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import projects.appworld_ul.appworld_ul.runtime as aw_runtime
 from projects.appworld_ul.appworld_ul.runtime import resolve_appworld_data_root
 from projects.appworld_ul.compiler.providers import (
+    DEFAULT_PROVIDERS_CONFIG_PATH,
     BudgetExceededError,
     CallBudgetTracker,
     ModelPricing,
@@ -421,7 +423,10 @@ def test_multi_dir_secrets_search_and_nebius_to_jarvislabs_failover(
         max_retries=0,
         require_api_key=True,
     )
-    out = llm.complete([{"role": "system", "content": "sys"}, {"role": "user", "content": '{"stage": "1_WORLD_IR_GEN"}'}], json_mode=True).content
+    out = llm.complete(
+        [{"role": "system", "content": "sys"}, {"role": "user", "content": '{"stage": "1_WORLD_IR_GEN"}'}],
+        json_mode=True,
+    ).content
     assert json.loads(out) == {"ok": True}
     assert llm.provider == "jarvislabs"
     assert llm.model == "deepseek-v4.1-flash-1017"
@@ -483,6 +488,27 @@ def test_reserved_calls_cannot_together_overshoot_the_usd_cap() -> None:
 def test_a_lone_call_starts_while_budget_is_left_and_none_after_it_is_spent() -> None:
     tracker = CallBudgetTracker(max_cost_usd=0.10)
     with tracker.reserve_call(worst_case_usd=0.50):
-        tracker.record_usage(stage="s", model="m", completion_tokens=1, pricing=ModelPricing(input_usd_per_1m=0.0, output_usd_per_1m=150_000.0))
+        tracker.record_usage(
+            stage="s",
+            model="m",
+            completion_tokens=1,
+            pricing=ModelPricing(input_usd_per_1m=0.0, output_usd_per_1m=150_000.0),
+        )
     with pytest.raises(BudgetExceededError), tracker.reserve_call(worst_case_usd=0.0):
         pass
+
+
+def test_the_user_sim_provider_is_set_by_its_role_independently_of_the_teacher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HALO_LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("HALO_LLM_MODEL", raising=False)
+    cfg = yaml.safe_load(DEFAULT_PROVIDERS_CONFIG_PATH.read_text(encoding="utf-8"))
+    cfg["role_defaults"]["user_sim"]["provider"] = "mistral"
+    path = tmp_path / "providers.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    user = resolve_provider_config("user_sim", config_path=path)
+    teacher = resolve_provider_config("blind_teacher", config_path=path)
+    assert (user.provider, user.model) == ("mistral", "ministral-8b-2512")
+    assert teacher.provider == cfg["default_provider"]
+    assert resolve_provider_config("user_sim", provider="nebius", config_path=path).provider == "nebius"

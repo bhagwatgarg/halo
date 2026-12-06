@@ -121,10 +121,11 @@ def estimate_cost_usd(
     p_toks = max(0, int(prompt_tokens))
     c_cached = min(p_toks, max(0, int(cached_tokens)))
     uncached_p = max(0, p_toks - c_cached)
-    cached_rate = pricing.input_usd_per_1m if pricing.cached_input_usd_per_1m is None else pricing.cached_input_usd_per_1m
-    in_cost = (
-        (uncached_p / 1_000_000.0) * max(0.0, float(pricing.input_usd_per_1m))
-        + (c_cached / 1_000_000.0) * max(0.0, float(cached_rate))
+    cached_rate = (
+        pricing.input_usd_per_1m if pricing.cached_input_usd_per_1m is None else pricing.cached_input_usd_per_1m
+    )
+    in_cost = (uncached_p / 1_000_000.0) * max(0.0, float(pricing.input_usd_per_1m)) + (c_cached / 1_000_000.0) * max(
+        0.0, float(cached_rate)
     )
     out_cost = (max(0, int(completion_tokens)) / 1_000_000.0) * max(0.0, float(pricing.output_usd_per_1m))
     return float(in_cost + out_cost)
@@ -145,7 +146,8 @@ def resolve_provider_config(
     """Resolve provider settings for ``role`` using YAML defaults plus env/explicit overrides.
 
     Precedence:
-      - ``provider``: explicit arg -> ``$HALO_LLM_PROVIDER`` (for LLM roles) -> ``default_provider`` in YAML.
+      - ``provider``: explicit arg -> ``$HALO_LLM_PROVIDER`` (for LLM roles) -> the role's ``provider`` in
+        ``role_defaults`` -> ``default_provider`` in YAML.
       - ``model``: explicit arg -> ``$HALO_LLM_MODEL`` (when provider matches env or is default) -> role mapping.
       - ``api_key``: explicit arg -> env var -> ``.env`` -> ``secrets_dir``/``$HALO_SECRETS_DIR``.
     """
@@ -153,12 +155,15 @@ def resolve_provider_config(
     env_provider = os.environ.get("HALO_LLM_PROVIDER", "").strip()
     env_model = os.environ.get("HALO_LLM_MODEL", "").strip()
 
+    role_provider = str(registry.role_defaults.get(role, {}).get("provider") or "").strip()
     if provider is not None and provider.strip():
         chosen_provider = provider.strip()
     elif role in _NON_LLM_ROLES and role in registry.providers:
         chosen_provider = role
     elif env_provider:
         chosen_provider = env_provider
+    elif role_provider:
+        chosen_provider = role_provider
     else:
         chosen_provider = registry.default_provider
 

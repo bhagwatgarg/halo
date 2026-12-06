@@ -25,6 +25,8 @@ APP_NAME="halo-appworld-ul-ministral3-14b"
 SEED="42"
 SEEDS=""
 MAX_WORKERS="45"
+# REPL turns per dev episode; the answer-format dev scores were measured at 30.
+MAX_TURNS="30"
 CANARY_LIMIT="5"
 BUDGET_CAP_USD="0.25"
 USER_SIM_PROVIDER="nebius"
@@ -44,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --seed) SEED="$2"; shift 2 ;;
     --seeds) SEEDS="${2//,/ }"; shift 2 ;;
     --max-workers) MAX_WORKERS="$2"; shift 2 ;;
+    --max-turns) MAX_TURNS="$2"; shift 2 ;;
     --canary-limit) CANARY_LIMIT="$2"; shift 2 ;;
     --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
     --user-sim-provider) USER_SIM_PROVIDER="$2"; shift 2 ;;
@@ -166,6 +169,7 @@ if [[ "${MODE}" == "dev" && "${CANARY_LIMIT}" -gt 0 ]]; then
     --seed "${SEED}"
     --limit "${CANARY_LIMIT}"
     --max-workers "${CANARY_LIMIT}"
+    --max-turns "${MAX_TURNS}"
     --max-consecutive-truncated-no-code 3
     --episode-timeout-s 600
     --user-sim-provider "${USER_SIM_PROVIDER}"
@@ -230,6 +234,7 @@ for RUN_SEED in ${SEEDS:-${SEED}}; do
       --policy-keep-think-history
       --seed "${RUN_SEED}"
       --max-workers "${MAX_WORKERS}"
+      --max-turns "${MAX_TURNS}"
       --max-consecutive-truncated-no-code 3
       --episode-timeout-s 600
       --user-sim-provider "${USER_SIM_PROVIDER}"
