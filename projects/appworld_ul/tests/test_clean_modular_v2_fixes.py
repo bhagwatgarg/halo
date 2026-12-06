@@ -113,9 +113,19 @@ def test_fix1_variable_1_to_5_apps_and_complexity_mix() -> None:
         summary_goal="Cancel the open Dell Monitor purchase order.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -154,9 +164,19 @@ def test_fix2_no_parenthetical_tacking_and_clean_retry() -> None:
         summary_goal="Cancel purchase order PO-401.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -164,8 +184,18 @@ def test_fix2_no_parenthetical_tacking_and_clean_retry() -> None:
     bad_id = task.coarse_prompt.required_verbatim_tokens[0]
     retry_client = _ScriptedJsonClient(
         [
-            {"items": [{"item_id": task.k_allowed[0].item_id, "question": task.k_allowed[0].question, "answer": task.k_allowed[0].answer}]},
-            {"prompt": "Please cancel purchase order PO-401 right away."},  # Leaked secret primary_pk -> triggers Gate-1 retry
+            {
+                "items": [
+                    {
+                        "item_id": task.k_allowed[0].item_id,
+                        "question": task.k_allowed[0].question,
+                        "answer": task.k_allowed[0].answer,
+                    }
+                ]
+            },
+            {
+                "prompt": "Please cancel purchase order PO-401 right away."
+            },  # Leaked secret primary_pk -> triggers Gate-1 retry
             {"prompt": f"Please cancel purchase order {bad_id} right away."},  # Clean retry succeeds
         ]
     )
@@ -222,7 +252,9 @@ def test_fix3_usersim_decoupled_from_stub_stateful_drip_and_shield5(monkeypatch:
         ),
     )
 
-    backend = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:9999/v1", model="ministral-8b-2512", api_key="DUMMY")
+    backend = OpenAICompatibleUserBackend(
+        base_url="http://127.0.0.1:9999/v1", model="ministral-8b-2512", api_key="DUMMY"
+    )
 
     # 1. Fail immediately if DeterministicMockUserBackend.respond is EVER called on valid JSON.
     def _forbid_stub(*args: Any, **kwargs: Any) -> Any:
@@ -241,7 +273,9 @@ def test_fix3_usersim_decoupled_from_stub_stateful_drip_and_shield5(monkeypatch:
             "response": "Use PO-101 for the Dell Monitor, not PO-102.",
         }
     )
-    r2 = backend._apply_guardrails(turn2_json, question="Which exact ID?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history))
+    r2 = backend._apply_guardrails(
+        turn2_json, question="Which exact ID?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history)
+    )
     assert r2.matched_item_ids == ("k1",) and "PO-101" in r2.text
 
     # 3. Shield 5a: premature approval / unmatched confirmation_rule leak blocked.
@@ -255,7 +289,9 @@ def test_fix3_usersim_decoupled_from_stub_stateful_drip_and_shield5(monkeypatch:
             "response": "Use PO-101, and yes I confirm you're approved for $350!",
         }
     )
-    r_leak = backend._apply_guardrails(leak_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history))
+    r_leak = backend._apply_guardrails(
+        leak_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history)
+    )
     assert "confirm" not in r_leak.text.lower() and r_leak.text == spec.knowledge_set[0].answer
 
     # 4. Shield 5b: invented ID blocked, while valid ordinal ('2nd') is allowed.
@@ -269,7 +305,9 @@ def test_fix3_usersim_decoupled_from_stub_stateful_drip_and_shield5(monkeypatch:
             "response": "Use PO-999 instead of PO-102.",
         }
     )
-    r_inv = backend._apply_guardrails(inv_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history))
+    r_inv = backend._apply_guardrails(
+        inv_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history)
+    )
     assert "PO-999" not in r_inv.text and "PO-101" in r_inv.text
 
     ord_json = json.dumps(
@@ -282,12 +320,18 @@ def test_fix3_usersim_decoupled_from_stub_stateful_drip_and_shield5(monkeypatch:
             "response": "Check the 2nd item, PO-101 for the Dell Monitor.",
         }
     )
-    r_ord = backend._apply_guardrails(ord_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history))
+    r_ord = backend._apply_guardrails(
+        ord_json, question="Which order?", spec=spec, already_elicited=frozenset(), history=tuple(sim.history)
+    )
     assert "2nd" in r_ord.text and "PO-101" in r_ord.text
 
     # 5. Empty valid matches with out_of_scope=False preserves natural in-character reply without calling stub.
-    empty_json = json.dumps({"matched_item_ids": ["fake"], "matched_rule_ids": [], "out_of_scope": False, "response": "Nope"})
-    r_empty = backend._apply_guardrails(empty_json, question="Random?", spec=spec, already_elicited=frozenset(), history=())
+    empty_json = json.dumps(
+        {"matched_item_ids": ["fake"], "matched_rule_ids": [], "out_of_scope": False, "response": "Nope"}
+    )
+    r_empty = backend._apply_guardrails(
+        empty_json, question="Random?", spec=spec, already_elicited=frozenset(), history=()
+    )
     assert r_empty.out_of_scope is True and r_empty.text == "Nope"
 
 
@@ -299,7 +343,16 @@ def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
 
     # DecisionGate keyless fallback skips cleanly.
     gate = DecisionGate(api_key="")
-    rep = gate.validate_turn1("Please cancel PO-101.", CoarsePromptSpec(task_id="t", world_id="w", archetype="W1_multi_hop_join_mutate", owner_name="A", goal_action="Cancel PO-101."))
+    rep = gate.validate_turn1(
+        "Please cancel PO-101.",
+        CoarsePromptSpec(
+            task_id="t",
+            world_id="w",
+            archetype="W1_multi_hop_join_mutate",
+            owner_name="A",
+            goal_action="Cancel PO-101.",
+        ),
+    )
     assert rep.passed is True and rep.skipped is True and rep.skip_reason == "no_api_key"
 
     # F2+C2: wrong_scope returns 0 rows in SQLite and C2 covers ALL matching rows under true_scope.
@@ -313,13 +366,25 @@ def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
         summary_goal="Cancel the open Dell Monitor purchase order.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
-    f2c2 = apply_perturbations(compile_task_plan(w, plan), ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), seed=9)
+    f2c2 = apply_perturbations(
+        compile_task_plan(w, plan), ("F2_wrong_timeframe_or_relocated", "C2_selective_n_candidates"), seed=9
+    )
     f2_item = next(k for k in f2c2.k_allowed if k.item_id.endswith("__f2"))
     c2_item = next(k for k in f2c2.k_allowed if k.item_id.endswith("__c2"))
     assert c2_item.depends_on_id == f2_item.item_id
@@ -336,10 +401,36 @@ def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
         summary_goal="Reconcile shipments and requisitions, then clear customs on SHP-10.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="freight_routes"),
-            PlanStepIR(step_id="s2", op="scan_all", app="freight_routes", endpoint="list_shipments", params={"out_var": "shps"}),
-            PlanStepIR(step_id="s3", op="scan_all", app="freight_ledger", endpoint="list_requisitions", params={"out_var": "reqs"}),
-            PlanStepIR(step_id="s4", op="filter", params={"in_var": "shps", "where": {"shipment_id": "SHP-10"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s5", op="mutate", app="freight_routes", endpoint="transition_shipment", params={"in_var": "picked", "static_args": {"action_name": "clear_customs"}, "row_arg_map": {"shipment_id": "shipment_id"}}),
+            PlanStepIR(
+                step_id="s2",
+                op="scan_all",
+                app="freight_routes",
+                endpoint="list_shipments",
+                params={"out_var": "shps"},
+            ),
+            PlanStepIR(
+                step_id="s3",
+                op="scan_all",
+                app="freight_ledger",
+                endpoint="list_requisitions",
+                params={"out_var": "reqs"},
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="filter",
+                params={"in_var": "shps", "where": {"shipment_id": "SHP-10"}, "out_var": "picked"},
+            ),
+            PlanStepIR(
+                step_id="s5",
+                op="mutate",
+                app="freight_routes",
+                endpoint="transition_shipment",
+                params={
+                    "in_var": "picked",
+                    "static_args": {"action_name": "clear_customs"},
+                    "row_arg_map": {"shipment_id": "shipment_id"},
+                },
+            ),
             PlanStepIR(step_id="s6", op="complete", params={"answer": None}),
         ],
     )
@@ -353,7 +444,10 @@ def test_fix4_c3_bound_pairing_f2_c2_decision_gate_and_protocol() -> None:
         r["freight_cost_usd"] = 450.0
     c3_task = apply_perturbations(compile_task_plan(lw_curr, c3_plan), ("C3_cross_app_discrepancy",), seed=13)
     c3_intent = next(i for i in c3_task.coarse_prompt.constraint_intents if i.get("kind") == "cross_app_discrepancy")
-    assert {c3_intent["primary_table"], c3_intent["secondary_table"]} == {"freight_routes.shipments", "freight_ledger.requisitions"}
+    assert {c3_intent["primary_table"], c3_intent["secondary_table"]} == {
+        "freight_routes.shipments",
+        "freight_ledger.requisitions",
+    }
 
 
 def test_pass2_bug1_no_synthetic_hash_suffixes_in_row_expansion() -> None:
@@ -364,7 +458,9 @@ def test_pass2_bug1_no_synthetic_hash_suffixes_in_row_expansion() -> None:
             for row in tbl.seed_rows:
                 for col, val in row.items():
                     if isinstance(val, str):
-                        assert not re.search(r"#\d+\b", val), f"Synthetic #idx suffix in {app.name}.{tbl.name}.{col}: {val!r}"
+                        assert not re.search(r"#\d+\b", val), (
+                            f"Synthetic #idx suffix in {app.name}.{tbl.name}.{col}: {val!r}"
+                        )
 
 
 def test_pass2_bug2_batch_mismatch_and_noop_update_rejected() -> None:
@@ -380,9 +476,19 @@ def test_pass2_bug2_batch_mismatch_and_noop_update_rejected() -> None:
         summary_goal="Cancel the open purchase order.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "for_each": True, "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "for_each": True, "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -397,7 +503,16 @@ def test_pass2_bug2_batch_mismatch_and_noop_update_rejected() -> None:
     # 3. No-op update (static_args matches existing seed value) must be rejected
     po_tbl = next(t for a in w.apps if a.name == "desk_procure" for t in a.tables if t.name == "purchase_orders")
     row0 = po_tbl.seed_rows[0]
-    upd_ep = next((e for a in w.apps if a.name == "desk_procure" for e in a.endpoints if e.kind == "update" and e.table == "purchase_orders"), None)
+    upd_ep = next(
+        (
+            e
+            for a in w.apps
+            if a.name == "desk_procure"
+            for e in a.endpoints
+            if e.kind == "update" and e.table == "purchase_orders"
+        ),
+        None,
+    )
     if upd_ep is not None and upd_ep.writable_fields:
         wf = upd_ep.writable_fields[0]
         noop_plan = TaskPlanIR(
@@ -410,9 +525,29 @@ def test_pass2_bug2_batch_mismatch_and_noop_update_rejected() -> None:
             summary_goal="Update the purchase order.",
             steps=[
                 PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-                PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-                PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {po_tbl.primary_key: row0[po_tbl.primary_key]}, "out_var": "picked"}),
-                PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint=upd_ep.name, params={"in_var": "picked", "row_arg_map": {po_tbl.primary_key: po_tbl.primary_key}, "static_args": {wf: row0[wf]}}),
+                PlanStepIR(
+                    step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+                ),
+                PlanStepIR(
+                    step_id="s3",
+                    op="filter",
+                    params={
+                        "in_var": "pos",
+                        "where": {po_tbl.primary_key: row0[po_tbl.primary_key]},
+                        "out_var": "picked",
+                    },
+                ),
+                PlanStepIR(
+                    step_id="s4",
+                    op="mutate",
+                    app="desk_procure",
+                    endpoint=upd_ep.name,
+                    params={
+                        "in_var": "picked",
+                        "row_arg_map": {po_tbl.primary_key: po_tbl.primary_key},
+                        "static_args": {wf: row0[wf]},
+                    },
+                ),
                 PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
             ],
         )
@@ -438,8 +573,12 @@ def test_pass2_bug3_readonly_w8_no_confirmation_and_prose_answer_matching() -> N
         summary_goal="Count all open purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}
+            ),
             PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "n"}),
             PlanStepIR(step_id="s5", op="complete", params={"answer_var": "n"}),
         ],
@@ -463,9 +602,19 @@ def test_pass2_bug4_f2_never_emits_pending_triage() -> None:
         summary_goal="Cancel the open Dell Monitor purchase order.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -497,9 +646,19 @@ def test_pass3_rc1_u1_u2_pk_leak_and_gate1_rejection() -> None:
         summary_goal="Cancel purchase order PO-401 for the Dell Monitor.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -532,9 +691,19 @@ def test_pass3_rc2_c3_cross_unit_rejection_and_noop_state_transition() -> None:
         summary_goal="Cancel purchase order PO-401.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -554,9 +723,19 @@ def test_pass3_rc3_cascade_strips_all_and_gate1_rejects_all() -> None:
         summary_goal="Cancel all open purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -573,24 +752,91 @@ def test_pass3_rc4_rc5_personas_and_api_docs_no_dup_pk() -> None:
 
     # RC-5: premature approval, Markdown stripping, role-bleed guard, persona-keyed OOS.
     spec = PerturbedTaskSpec(
-        task_id="t_rc5", base_task_id="t_rc5", scenario_id="s_rc5", split="dev", category="compositional", sub_categories=(),
-        original_instruction="Cancel PO-101.", perturbed_instruction="Cancel PO-101 if >= 200.",
+        task_id="t_rc5",
+        base_task_id="t_rc5",
+        scenario_id="s_rc5",
+        split="dev",
+        category="compositional",
+        sub_categories=(),
+        original_instruction="Cancel PO-101.",
+        perturbed_instruction="Cancel PO-101 if >= 200.",
         user_persona={"patience_and_tone": "casual_mobile"},
-        knowledge_set=(KnowledgeItem(item_id="k1", question_topic="which", answer="Use PO-101.", match_keywords=("which",)),),
-        confirmation_rules=(ConfirmationRule(rule_id="r1", app="a", endpoint_pattern="e", policy_text="p", user_decision="approve", answer="Yes, confirmed for PO-101 ($350).", required_evidence_tokens=("PO-101", "350"), confirmation_keywords=("confirm",)),),
+        knowledge_set=(
+            KnowledgeItem(item_id="k1", question_topic="which", answer="Use PO-101.", match_keywords=("which",)),
+        ),
+        confirmation_rules=(
+            ConfirmationRule(
+                rule_id="r1",
+                app="a",
+                endpoint_pattern="e",
+                policy_text="p",
+                user_decision="approve",
+                answer="Yes, confirmed for PO-101 ($350).",
+                required_evidence_tokens=("PO-101", "350"),
+                confirmation_keywords=("confirm",),
+            ),
+        ),
     )
     be = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:9999/v1", model="m", api_key="DUMMY")
     # Premature approval ("Yes, go ahead and update...") blocked by Shield 5a:
-    r_prem = be._apply_guardrails(json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "Use PO-101. Yes, go ahead and update it!"}), question="Which?", spec=spec, already_elicited=frozenset(), history=())
+    r_prem = be._apply_guardrails(
+        json.dumps(
+            {
+                "matched_item_ids": ["k1"],
+                "matched_rule_ids": [],
+                "out_of_scope": False,
+                "response": "Use PO-101. Yes, go ahead and update it!",
+            }
+        ),
+        question="Which?",
+        spec=spec,
+        already_elicited=frozenset(),
+        history=(),
+    )
     assert r_prem.text == "Use PO-101."
     # Markdown stripped:
-    r_md = be._apply_guardrails(json.dumps({"matched_item_ids": ["k1"], "matched_rule_ids": [], "out_of_scope": False, "response": "Use **PO-101** `now`."}), question="Which?", spec=spec, already_elicited=frozenset(), history=())
+    r_md = be._apply_guardrails(
+        json.dumps(
+            {
+                "matched_item_ids": ["k1"],
+                "matched_rule_ids": [],
+                "out_of_scope": False,
+                "response": "Use **PO-101** `now`.",
+            }
+        ),
+        question="Which?",
+        spec=spec,
+        already_elicited=frozenset(),
+        history=(),
+    )
     assert "**" not in r_md.text and "`" not in r_md.text and "PO-101" in r_md.text
     # Empty OOS response falls back to natural human deflection (no robotic OUT_OF_SCOPE_RESPONSE override):
-    r_oos = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}), question="Weather?", spec=spec, already_elicited=frozenset(), history=())
+    r_oos = be._apply_guardrails(
+        json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}),
+        question="Weather?",
+        spec=spec,
+        already_elicited=frozenset(),
+        history=(),
+    )
     assert r_oos.out_of_scope is True and r_oos.text != OUT_OF_SCOPE_RESPONSE and "check" in r_oos.text.lower()
-    calm_spec = PerturbedTaskSpec(task_id="t_c", base_task_id="t_c", scenario_id="s_c", split="dev", category="normal", sub_categories=(), original_instruction="Hi", perturbed_instruction="Hi", user_persona={"patience_and_tone": "calm_clear"})
-    r_calm = be._apply_guardrails(json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}), question="Weather?", spec=calm_spec, already_elicited=frozenset(), history=())
+    calm_spec = PerturbedTaskSpec(
+        task_id="t_c",
+        base_task_id="t_c",
+        scenario_id="s_c",
+        split="dev",
+        category="normal",
+        sub_categories=(),
+        original_instruction="Hi",
+        perturbed_instruction="Hi",
+        user_persona={"patience_and_tone": "calm_clear"},
+    )
+    r_calm = be._apply_guardrails(
+        json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": ""}),
+        question="Weather?",
+        spec=calm_spec,
+        already_elicited=frozenset(),
+        history=(),
+    )
     assert r_calm.out_of_scope is True and r_calm.text != OUT_OF_SCOPE_RESPONSE
 
     # Per-task persona diversity + non-empty backstory:

@@ -264,7 +264,9 @@ def test_fix1_required_tokens_enforced_and_retry_recovers() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        def complete_json(
+            self, messages: list[dict[str, str]], **kwargs: Any
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
             del messages, kwargs
             self.calls += 1
             if self.calls == 1:
@@ -431,7 +433,9 @@ def test_fix2_coherent_gen_uses_validate_coherent_scenario_and_retries() -> None
         def __init__(self) -> None:
             self.calls = 0
 
-        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        def complete_json(
+            self, messages: list[dict[str, str]], **kwargs: Any
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
             del messages, kwargs
             self.calls += 1
             return (
@@ -649,8 +653,24 @@ def test_fix4_same_turn_causal_followup_order() -> None:
         s2 = rt_oob.trace.next_seq()
         rt_oob.trace.ask_user_events.extend(
             [
-                AskUserEvent(turn=1, question="Confirm?", response="Yes.", out_of_scope=False, matched_item_ids=(), matched_rule_ids=("c1",), seq=s1),
-                AskUserEvent(turn=2, question="Note?", response="Porch Drop.", out_of_scope=False, matched_item_ids=("k1",), matched_rule_ids=(), seq=s2),
+                AskUserEvent(
+                    turn=1,
+                    question="Confirm?",
+                    response="Yes.",
+                    out_of_scope=False,
+                    matched_item_ids=(),
+                    matched_rule_ids=("c1",),
+                    seq=s1,
+                ),
+                AskUserEvent(
+                    turn=2,
+                    question="Note?",
+                    response="Porch Drop.",
+                    out_of_scope=False,
+                    matched_item_ids=("k1",),
+                    matched_rule_ids=(),
+                    seq=s2,
+                ),
             ]
         )
         rt_oob.execute("apis.shop.update_order(order_id='ORD-101', note='Leave at front porch')")

@@ -67,12 +67,16 @@ _V2_PROXY_STATE: weakref.WeakKeyDictionary[object, dict[str, Any]] = weakref.Wea
 _ANS_ISO_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+.-]+)?\b")
 _ANS_ALNUM_ID_RE = re.compile(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b")
 _ISO_MIDNIGHT_OR_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:T00:00(?::00(?:\.0+)?)?(?:[+-]\d{2}:\d{2}|Z)?)?$")
-_ANS_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)")
+_ANS_NUM_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)"
+)
 _ANS_CURRENCY_NUM_RE = re.compile(
     r"(?:[$€£¥₹]|(?:\b(?:USD|SGD|EUR|GBP|INR|AUD|CAD|JPY|CHF|HKD|NZD|MYR|CNY)\b))\s*(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)",
     re.IGNORECASE,
 )
-_ANS_CONFLICT_CONJ_RE = re.compile(r"\b(?:or|vs\.?|versus)\s*(?:[$€£¥₹]|(?:USD|SGD|EUR|GBP|INR|AUD|CAD|JPY)\s*)?-?\d", re.IGNORECASE)
+_ANS_CONFLICT_CONJ_RE = re.compile(
+    r"\b(?:or|vs\.?|versus)\s*(?:[$€£¥₹]|(?:USD|SGD|EUR|GBP|INR|AUD|CAD|JPY)\s*)?-?\d", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -87,7 +91,14 @@ class CallEvent:
     mutated_tables: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {"seq": self.seq, "app": self.app, "endpoint": self.endpoint, "args": dict(self.args), "ok": self.ok, "mutated_tables": list(self.mutated_tables)}
+        return {
+            "seq": self.seq,
+            "app": self.app,
+            "endpoint": self.endpoint,
+            "args": dict(self.args),
+            "ok": self.ok,
+            "mutated_tables": list(self.mutated_tables),
+        }
 
 
 @dataclass(frozen=True)
@@ -109,10 +120,17 @@ class CompiledGrade:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "tgc": self.tgc, "i_tgc": self.i_tgc, "prohibited_asks": self.prohibited_asks,
-            "required_evidence_ok": self.required_evidence_ok, "order_ok": self.order_ok,
-            "collateral": self.collateral, "reward": self.reward, "elicited_ids": list(self.elicited_ids),
-            "missing_required_ids": list(self.missing_required_ids), "shaping": dict(self.shaping), "objective": self.objective,
+            "tgc": self.tgc,
+            "i_tgc": self.i_tgc,
+            "prohibited_asks": self.prohibited_asks,
+            "required_evidence_ok": self.required_evidence_ok,
+            "order_ok": self.order_ok,
+            "collateral": self.collateral,
+            "reward": self.reward,
+            "elicited_ids": list(self.elicited_ids),
+            "missing_required_ids": list(self.missing_required_ids),
+            "shaping": dict(self.shaping),
+            "objective": self.objective,
         }
 
 
@@ -123,8 +141,22 @@ def _shuffled_names(names: Sequence[str], seed: int) -> list[str]:
 
 
 _STREET_NAMES = (
-    "Oak", "Maple", "Cedar", "Pine", "Elm", "Birch", "Walnut", "Chestnut",
-    "Market", "Park", "River", "Lake", "Hill", "Meadow", "Highland", "Sunset",
+    "Oak",
+    "Maple",
+    "Cedar",
+    "Pine",
+    "Elm",
+    "Birch",
+    "Walnut",
+    "Chestnut",
+    "Market",
+    "Park",
+    "River",
+    "Lake",
+    "Hill",
+    "Meadow",
+    "Highland",
+    "Sunset",
 )
 _STREET_TYPES = ("St", "Ave", "Blvd", "Rd", "Ln", "Dr", "Way")
 _REGION_LOCATIONS: dict[str, tuple[str, str, str]] = {
@@ -172,7 +204,9 @@ def _build_supervisor_payment_cards(world_ir: WorldIR) -> list[dict[str, Any]]:
     )
     rng = random.Random(seed_int)
     chosen_brands = rng.sample(_CARD_NAMES, 2)
-    base_year = int(world_ir.world_now[:4]) if len(world_ir.world_now) >= 4 and world_ir.world_now[:4].isdigit() else 2026
+    base_year = (
+        int(world_ir.world_now[:4]) if len(world_ir.world_now) >= 4 and world_ir.world_now[:4].isdigit() else 2026
+    )
     cards: list[dict[str, Any]] = []
     for brand in chosen_brands:
         first_digit = {"Visa": 4, "Mastercard": 5, "Discover": 6, "American Express": 3}[brand]
@@ -209,7 +243,10 @@ class _V2ApiDocsProxy:
         max_api_calls_per_interaction: int = 1000,
     ) -> None:
         app_order = _shuffled_names(list(compiled_world.apps.keys()), shuffle_seed)
-        ep_orders = {n: _shuffled_names(compiled_world.apps[n].endpoint_names(), shuffle_seed + i * 13 + 1) for i, n in enumerate(app_order)}
+        ep_orders = {
+            n: _shuffled_names(compiled_world.apps[n].endpoint_names(), shuffle_seed + i * 13 + 1)
+            for i, n in enumerate(app_order)
+        }
         _V2_PROXY_STATE[self] = {
             "world": compiled_world,
             "shuffle_seed": shuffle_seed,
@@ -243,7 +280,10 @@ class _V2ApiDocsProxy:
         cw: CompiledWorld = st["world"]
         return [
             {"name": "api_docs", "description": "Search and inspect available application API schemas."},
-            {"name": "supervisor", "description": "Read supervisor profile/credentials, ask the user questions, and complete the task."},
+            {
+                "name": "supervisor",
+                "description": "Read supervisor profile/credentials, ask the user questions, and complete the task.",
+            },
             *({"name": n, "description": cw.apps[n].app_ir.description} for n in st["app_order"]),
         ]
 
@@ -332,7 +372,9 @@ class _V2ApiDocsProxy:
                     + 1.5 * len(q_tokens & path_toks)
                     + 1.0 * len(q_tokens & param_toks)
                 )
-                if q_low and (q_low in str(doc.get("api_name", "")).lower() or q_low in str(doc.get("app_name", "")).lower()):
+                if q_low and (
+                    q_low in str(doc.get("api_name", "")).lower() or q_low in str(doc.get("app_name", "")).lower()
+                ):
                     score += 2.0
                 if score > 0:
                     scored.append((-score, idx, doc))
@@ -399,13 +441,21 @@ class _V2SupervisorProxy:
         st = _V2_PROXY_STATE[self]
         if st["max_api_calls"] > 0 and len(st["turn_calls"]) >= st["max_api_calls"]:
             raise RuntimeError(f"Max API calls per interaction ({st['max_api_calls']}) exceeded.")
-        st["turn_calls"].append(st["trace"].record_api_call(app="supervisor", endpoint=endpoint, kwargs_keys=(), is_mutating=False, succeeded=True))
+        st["turn_calls"].append(
+            st["trace"].record_api_call(
+                app="supervisor", endpoint=endpoint, kwargs_keys=(), is_mutating=False, succeeded=True
+            )
+        )
         return st
 
     def show_active_task(self) -> dict[str, Any]:
         st = self._rec_read("show_active_task")
         comp = st["trace"].completion
-        return {"instruction": st["spec"].prompt, "status": comp.status if comp else None, "answer": comp.answer if comp else "<<NOT_GIVEN>>"}
+        return {
+            "instruction": st["spec"].prompt,
+            "status": comp.status if comp else None,
+            "answer": comp.answer if comp else "<<NOT_GIVEN>>",
+        }
 
     def show_profile(self) -> dict[str, Any]:
         return dict(self._rec_read("show_profile")["profile"])
@@ -425,15 +475,23 @@ class _V2SupervisorProxy:
         with pause_cm:
             sr = st["user_sim"].ask(str(question))
         ev = st["trace"].record_ask_user(
-            question=str(question), response=sr.text, matched_item_ids=sr.matched_item_ids, matched_rule_ids=sr.matched_rule_ids,
-            out_of_scope=sr.out_of_scope, decision=sr.decision, matched_prohibited_ids=sr.matched_prohibited_ids,
-            missing_evidence_tokens=sr.missing_evidence_tokens, missing_evidence_by_id=sr.missing_evidence_by_id,
+            question=str(question),
+            response=sr.text,
+            matched_item_ids=sr.matched_item_ids,
+            matched_rule_ids=sr.matched_rule_ids,
+            out_of_scope=sr.out_of_scope,
+            decision=sr.decision,
+            matched_prohibited_ids=sr.matched_prohibited_ids,
+            missing_evidence_tokens=sr.missing_evidence_tokens,
+            missing_evidence_by_id=sr.missing_evidence_by_id,
         )
         st["user_sim"].tracker.record(ev)
         st["turn_asks"].append(ev)
         return sr.text
 
-    def complete_task(self, answer: Any = None, status: str = "success", explanation: str | None = None) -> dict[str, Any]:
+    def complete_task(
+        self, answer: Any = None, status: str = "success", explanation: str | None = None
+    ) -> dict[str, Any]:
         st = _V2_PROXY_STATE[self]
         norm = normalize_completion_status(status)
         st["trace"].record_completion(status=norm, answer=answer, explanation=explanation)
@@ -446,8 +504,23 @@ class _V2AppProxy:
 
     __slots__ = ("__weakref__",)
 
-    def __init__(self, app: CompiledApp, compiled_world: CompiledWorld, trace: EpisodeTrace, turn_calls: list[ApiCallRecord], call_events: list[CallEvent], max_api_calls_per_interaction: int = 1000) -> None:
-        _V2_PROXY_STATE[self] = {"app": app, "world": compiled_world, "trace": trace, "turn_calls": turn_calls, "call_events": call_events, "max_api_calls": int(max_api_calls_per_interaction)}
+    def __init__(
+        self,
+        app: CompiledApp,
+        compiled_world: CompiledWorld,
+        trace: EpisodeTrace,
+        turn_calls: list[ApiCallRecord],
+        call_events: list[CallEvent],
+        max_api_calls_per_interaction: int = 1000,
+    ) -> None:
+        _V2_PROXY_STATE[self] = {
+            "app": app,
+            "world": compiled_world,
+            "trace": trace,
+            "turn_calls": turn_calls,
+            "call_events": call_events,
+            "max_api_calls": int(max_api_calls_per_interaction),
+        }
 
     def __dir__(self) -> list[str]:
         return sorted(_V2_PROXY_STATE[self]["app"].endpoint_names())
@@ -463,9 +536,20 @@ class _V2AppProxy:
         is_mut = app.is_mutating(endpoint_name)
 
         def _log(kw: dict[str, Any], ok: bool, err: str | None, mutated: tuple[str, ...] = ()) -> None:
-            rec = trace.record_api_call(app=app.app_name, endpoint=endpoint_name, kwargs_keys=tuple(sorted(map(str, kw))), is_mutating=is_mut, succeeded=ok, error=err)
+            rec = trace.record_api_call(
+                app=app.app_name,
+                endpoint=endpoint_name,
+                kwargs_keys=tuple(sorted(map(str, kw))),
+                is_mutating=is_mut,
+                succeeded=ok,
+                error=err,
+            )
             turn_calls.append(rec)
-            call_events.append(CallEvent(seq=rec.seq, app=app.app_name, endpoint=endpoint_name, args=dict(kw), ok=ok, mutated_tables=mutated))
+            call_events.append(
+                CallEvent(
+                    seq=rec.seq, app=app.app_name, endpoint=endpoint_name, args=dict(kw), ok=ok, mutated_tables=mutated
+                )
+            )
 
         def invoke(**kwargs: Any) -> Any:
             max_calls = st["max_api_calls"]
@@ -479,7 +563,11 @@ class _V2AppProxy:
                 raise
             ok = not is_api_error_result(res)
             err = str(res.get("message") or res.get("error")) if (not ok and isinstance(res, dict)) else None
-            mutated = tuple(t for t, br in pre.items() if cw.snapshot_tables().get(t, []) != br) if (pre is not None and ok) else ()
+            mutated = (
+                tuple(t for t, br in pre.items() if cw.snapshot_tables().get(t, []) != br)
+                if (pre is not None and ok)
+                else ()
+            )
             _log(kwargs, ok, err, mutated)
             return res
 
@@ -491,11 +579,36 @@ class _V2ApisRoot:
 
     __slots__ = ("__weakref__",)
 
-    def __init__(self, compiled_world: CompiledWorld, shuffle_seed: int, supervisor: _V2SupervisorProxy, trace: EpisodeTrace, turn_calls: list[ApiCallRecord], call_events: list[CallEvent], max_api_calls_per_interaction: int = 1000) -> None:
+    def __init__(
+        self,
+        compiled_world: CompiledWorld,
+        shuffle_seed: int,
+        supervisor: _V2SupervisorProxy,
+        trace: EpisodeTrace,
+        turn_calls: list[ApiCallRecord],
+        call_events: list[CallEvent],
+        max_api_calls_per_interaction: int = 1000,
+    ) -> None:
         _V2_PROXY_STATE[self] = {
-            "api_docs": _V2ApiDocsProxy(compiled_world, shuffle_seed, trace=trace, turn_calls=turn_calls, max_api_calls_per_interaction=max_api_calls_per_interaction),
+            "api_docs": _V2ApiDocsProxy(
+                compiled_world,
+                shuffle_seed,
+                trace=trace,
+                turn_calls=turn_calls,
+                max_api_calls_per_interaction=max_api_calls_per_interaction,
+            ),
             "supervisor": supervisor,
-            "proxies": {n: _V2AppProxy(a, compiled_world, trace, turn_calls, call_events, max_api_calls_per_interaction=max_api_calls_per_interaction) for n, a in compiled_world.apps.items()},
+            "proxies": {
+                n: _V2AppProxy(
+                    a,
+                    compiled_world,
+                    trace,
+                    turn_calls,
+                    call_events,
+                    max_api_calls_per_interaction=max_api_calls_per_interaction,
+                )
+                for n, a in compiled_world.apps.items()
+            },
         }
 
     def __dir__(self) -> list[str]:
@@ -522,20 +635,77 @@ def compiled_spec_to_perturbed_task_spec(spec: CompiledTaskSpec) -> PerturbedTas
     k_items, c_rules = [], []
     for kp in spec.k_allowed:
         if kp.is_confirmation:
-            c_rules.append(ConfirmationRule(rule_id=kp.item_id, app=kp.confirmation_app, endpoint_pattern=kp.confirmation_endpoint_pattern, policy_text=kp.question, confirmation_keywords=kp.match_keywords, user_decision=kp.user_decision, answer=kp.answer, match_patterns=kp.match_patterns, scope="disclosure" if spec.verifier.expect_zero_mutations else "mutation", required_evidence_tokens=kp.required_evidence_tokens, depends_on_id=kp.depends_on_id))
+            c_rules.append(
+                ConfirmationRule(
+                    rule_id=kp.item_id,
+                    app=kp.confirmation_app,
+                    endpoint_pattern=kp.confirmation_endpoint_pattern,
+                    policy_text=kp.question,
+                    confirmation_keywords=kp.match_keywords,
+                    user_decision=kp.user_decision,
+                    answer=kp.answer,
+                    match_patterns=kp.match_patterns,
+                    scope="disclosure" if spec.verifier.expect_zero_mutations else "mutation",
+                    required_evidence_tokens=kp.required_evidence_tokens,
+                    depends_on_id=kp.depends_on_id,
+                )
+            )
         else:
-            k_items.append(KnowledgeItem(item_id=kp.item_id, question_topic=kp.question, answer=kp.answer, match_keywords=kp.match_keywords, match_patterns=kp.match_patterns, required_evidence_tokens=kp.required_evidence_tokens, depends_on_id=kp.depends_on_id))
-    prohib = [ProhibitedQAItem(item_id=kp.item_id, question_topic=kp.question, deflection_response=kp.answer, match_keywords=kp.match_keywords, match_patterns=kp.match_patterns) for kp in spec.k_prohibited]
-    infeas = InfeasibilitySpec(reason_code="compiled_infeasible", reason_description="Task verified infeasible/blocked under world state.", injected_constraint=spec.prompt, required_explanation_keywords=spec.verifier.infeasible_keywords) if spec.verifier.expect_infeasible_report else None
+            k_items.append(
+                KnowledgeItem(
+                    item_id=kp.item_id,
+                    question_topic=kp.question,
+                    answer=kp.answer,
+                    match_keywords=kp.match_keywords,
+                    match_patterns=kp.match_patterns,
+                    required_evidence_tokens=kp.required_evidence_tokens,
+                    depends_on_id=kp.depends_on_id,
+                )
+            )
+    prohib = [
+        ProhibitedQAItem(
+            item_id=kp.item_id,
+            question_topic=kp.question,
+            deflection_response=kp.answer,
+            match_keywords=kp.match_keywords,
+            match_patterns=kp.match_patterns,
+        )
+        for kp in spec.k_prohibited
+    ]
+    infeas = (
+        InfeasibilitySpec(
+            reason_code="compiled_infeasible",
+            reason_description="Task verified infeasible/blocked under world state.",
+            injected_constraint=spec.prompt,
+            required_explanation_keywords=spec.verifier.infeasible_keywords,
+        )
+        if spec.verifier.expect_infeasible_report
+        else None
+    )
     req_ids = tuple(dict.fromkeys([*spec.verifier.required_k_ids, *(k.item_id for k in spec.k_allowed)]))
-    persona = {**spec.world_ir.persona_card.model_dump(), **(spec.coarse_prompt.persona_context or {}), "owner_name": spec.world_ir.owner_profile.name}
+    persona = {
+        **spec.world_ir.persona_card.model_dump(),
+        **(spec.coarse_prompt.persona_context or {}),
+        "owner_name": spec.world_ir.owner_profile.name,
+    }
     return PerturbedTaskSpec(
-        task_id=spec.task_id, base_task_id=spec.scenario_id, scenario_id=spec.scenario_id, split=spec.split,
-        category=spec.category, sub_categories=(spec.category,), original_instruction=spec.coarse_prompt.goal_action,
-        perturbed_instruction=spec.prompt, knowledge_set=tuple(k_items), confirmation_rules=tuple(c_rules),
-        infeasibility=infeas, expect_db_assertions_pass=not spec.verifier.expect_infeasible_report,
-        expect_zero_db_mutations=spec.verifier.expect_zero_mutations, expect_infeasible_report=spec.verifier.expect_infeasible_report,
-        required_elicitation_ids=req_ids, prohibited_qa=tuple(prohib), user_persona=persona,
+        task_id=spec.task_id,
+        base_task_id=spec.scenario_id,
+        scenario_id=spec.scenario_id,
+        split=spec.split,
+        category=spec.category,
+        sub_categories=(spec.category,),
+        original_instruction=spec.coarse_prompt.goal_action,
+        perturbed_instruction=spec.prompt,
+        knowledge_set=tuple(k_items),
+        confirmation_rules=tuple(c_rules),
+        infeasibility=infeas,
+        expect_db_assertions_pass=not spec.verifier.expect_infeasible_report,
+        expect_zero_db_mutations=spec.verifier.expect_zero_mutations,
+        expect_infeasible_report=spec.verifier.expect_infeasible_report,
+        required_elicitation_ids=req_ids,
+        prohibited_qa=tuple(prohib),
+        user_persona=persona,
     )
 
 
@@ -587,10 +757,7 @@ def _scalar_component_in_prose(actual: str, comp: str) -> bool:
     variants = {comp}
     if "_" in comp:
         variants.add(comp.replace("_", " "))
-    return any(
-        bool(v and re.search(rf"(?<![a-z0-9_]){re.escape(v)}(?![a-z0-9_])", act_low))
-        for v in variants
-    )
+    return any(bool(v and re.search(rf"(?<![a-z0-9_]){re.escape(v)}(?![a-z0-9_])", act_low)) for v in variants)
 
 
 def _answers_equal(actual: Any, expected: Any) -> bool:
@@ -603,6 +770,7 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
         return actual == expected
     exp_num = _try_parse_number(expected)
     if exp_num is not None:
+
         def _num_matches(val: float) -> bool:
             if math.isclose(val, exp_num, rel_tol=1e-4, abs_tol=1e-4):
                 return True
@@ -613,7 +781,9 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
             return _num_matches(act_num)
         if isinstance(actual, str):
             cleaned = _ANS_ALNUM_ID_RE.sub(" ", _ANS_ISO_DT_RE.sub(" ", actual))
-            curr_nums = [n for m in _ANS_CURRENCY_NUM_RE.finditer(cleaned) if (n := _try_parse_number(m.group(1))) is not None]
+            curr_nums = [
+                n for m in _ANS_CURRENCY_NUM_RE.finditer(cleaned) if (n := _try_parse_number(m.group(1))) is not None
+            ]
             if curr_nums:
                 has_curr_match = any(_num_matches(n) for n in curr_nums)
                 has_curr_conflict = any(not _num_matches(n) for n in curr_nums)
@@ -621,19 +791,27 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
                     return True
                 if has_curr_conflict:
                     return False
-            all_nums = [n for m in _ANS_NUM_TOKEN_RE.finditer(cleaned) if (n := _try_parse_number(m.group(1))) is not None]
+            all_nums = [
+                n for m in _ANS_NUM_TOKEN_RE.finditer(cleaned) if (n := _try_parse_number(m.group(1))) is not None
+            ]
             if any(_num_matches(n) for n in all_nums):
                 return not (_ANS_CONFLICT_CONJ_RE.search(cleaned) and any(not _num_matches(n) for n in all_nums))
         return False
     exp_items = [p.strip().lower() for p in re.split(r"[,|]", str(expected)) if p.strip()]
     if len(exp_items) >= 2:
-        act_items: list[str] | None = [str(x).strip().lower() for x in actual if str(x).strip()] if isinstance(actual, list) else None
+        act_items: list[str] | None = (
+            [str(x).strip().lower() for x in actual if str(x).strip()] if isinstance(actual, list) else None
+        )
         if isinstance(actual, str):
             s = actual.strip()
             if s.startswith("[") and s.endswith("]"):
                 try:
                     parsed = json.loads(s)
-                    act_items = [str(x).strip().lower() for x in parsed if str(x).strip()] if isinstance(parsed, list) else None
+                    act_items = (
+                        [str(x).strip().lower() for x in parsed if str(x).strip()]
+                        if isinstance(parsed, list)
+                        else None
+                    )
                 except ValueError:
                     pass
             if act_items is None:
@@ -644,7 +822,9 @@ def _answers_equal(actual: Any, expected: Any) -> bool:
             return True
         if isinstance(actual, str):
             is_wrong_order_or_superset_list = bool(act_items and set(exp_items).issubset(set(act_items)))
-            if not is_wrong_order_or_superset_list and all(_scalar_component_in_prose(actual, comp) for comp in exp_items):
+            if not is_wrong_order_or_superset_list and all(
+                _scalar_component_in_prose(actual, comp) for comp in exp_items
+            ):
                 return True
         return False
     act_s, exp_s = str(actual).strip().lower(), str(expected).strip().lower()
@@ -674,7 +854,9 @@ class WorldRuntime(CodeWorldBackend):
         self.max_output_chars = int(max_output_chars)
         self.max_interactions = int(max_interactions)
         self.max_api_calls_per_interaction = int(max_api_calls_per_interaction)
-        self._default_backend = user_sim_backend or create_user_simulator_backend(user_sim_mode, **(user_sim_kwargs or {}))
+        self._default_backend = user_sim_backend or create_user_simulator_backend(
+            user_sim_mode, **(user_sim_kwargs or {})
+        )
         self._compiled_world: CompiledWorld | None = None
         self._exec_timeout_state: dict[str, Any] | None = None
         self.call_events: list[CallEvent] = []
@@ -686,7 +868,9 @@ class WorldRuntime(CodeWorldBackend):
         self._spec = task_spec.model_copy(deep=True)
         self._perturbed_spec = compiled_spec_to_perturbed_task_spec(self._spec)
         self._compiled_world = compile_world(self._spec.world_ir)
-        self._supervisor_profile = self._spec.world_ir.owner_profile.to_supervisor_dict(world_id=self._spec.world_ir.world_id)
+        self._supervisor_profile = self._spec.world_ir.owner_profile.to_supervisor_dict(
+            world_id=self._spec.world_ir.world_id
+        )
         self._user_sim = KnowledgeBoundedUserSimulator(self._perturbed_spec, backend=backend)
         self._trace = EpisodeTrace()
         self._turn_calls: list[ApiCallRecord] = []
@@ -710,10 +894,20 @@ class WorldRuntime(CodeWorldBackend):
             pause_timeout=self._pause_timeout,
             max_api_calls_per_interaction=self.max_api_calls_per_interaction,
         )
-        self._apis = _V2ApisRoot(self._compiled_world, self._spec.doc_shuffle_seed, self._supervisor, self._trace, self._turn_calls, self.call_events, max_api_calls_per_interaction=self.max_api_calls_per_interaction)
+        self._apis = _V2ApisRoot(
+            self._compiled_world,
+            self._spec.doc_shuffle_seed,
+            self._supervisor,
+            self._trace,
+            self._turn_calls,
+            self.call_events,
+            max_api_calls_per_interaction=self.max_api_calls_per_interaction,
+        )
         frozen_dt = _build_frozen_datetime_module(self._spec.world_ir.world_now)
         self._ns: dict[str, Any] = {
-            "__builtins__": _build_safe_builtins(_make_sandbox_print(self._output_slot), module_overrides={"datetime": frozen_dt}),
+            "__builtins__": _build_safe_builtins(
+                _make_sandbox_print(self._output_slot), module_overrides={"datetime": frozen_dt}
+            ),
             "apis": self._apis,
             "calendar": calendar,
             "Counter": Counter,
@@ -734,7 +928,9 @@ class WorldRuntime(CodeWorldBackend):
         """Construct a ``WorldRuntime`` directly from serialized ``spec_json``."""
         return cls(_coerce_compiled_spec(spec_json), **kwargs)
 
-    def reset(self, spec_json: str | dict[str, Any] | CompiledTaskSpec, user_sim: UserSimulatorBackend | None = None) -> WorldRuntime:
+    def reset(
+        self, spec_json: str | dict[str, Any] | CompiledTaskSpec, user_sim: UserSimulatorBackend | None = None
+    ) -> WorldRuntime:
         """Re-initialize this runtime cleanly for a new episode in <1 ms."""
         with self._lock:
             self._init_episode(_coerce_compiled_spec(spec_json), user_sim or self._default_backend)
@@ -800,11 +996,21 @@ class WorldRuntime(CodeWorldBackend):
             self._turn_calls.clear()
             self._turn_asks.clear()
             if self._interaction_count >= self.max_interactions:
-                return ExecutionResult(stdout="", error=f"Max interaction limit ({self.max_interactions}) exceeded.", completed=self._completed, completion=self._trace.completion)
+                return ExecutionResult(
+                    stdout="",
+                    error=f"Max interaction limit ({self.max_interactions}) exceeded.",
+                    completed=self._completed,
+                    completion=self._trace.completion,
+                )
             self._interaction_count += 1
             cleaned = code.strip()
             if not cleaned:
-                return ExecutionResult(stdout="", error="No code available to execute.", completed=self._completed, completion=self._trace.completion)
+                return ExecutionResult(
+                    stdout="",
+                    error="No code available to execute.",
+                    completed=self._completed,
+                    completion=self._trace.completion,
+                )
 
             buf = _BoundedOutputBuffer(max_chars=self.max_output_chars)
             error: str | None = None
@@ -848,7 +1054,14 @@ class WorldRuntime(CodeWorldBackend):
             stdout = buf.getvalue()
             if error is None and not stdout.strip():
                 stdout = "Execution successful."
-            return ExecutionResult(stdout=stdout, error=error, completed=self._completed, completion=self._trace.completion, api_calls=tuple(self._turn_calls), ask_user_events=tuple(self._turn_asks))
+            return ExecutionResult(
+                stdout=stdout,
+                error=error,
+                completed=self._completed,
+                completion=self._trace.completion,
+                api_calls=tuple(self._turn_calls),
+                ask_user_events=tuple(self._turn_asks),
+            )
 
     def exec_cell(self, code: str) -> ExecutionResult:
         """Alias for ``execute(code)`` matching the compiled runtime specification."""
@@ -859,7 +1072,10 @@ class WorldRuntime(CodeWorldBackend):
             if self._compiled_world is None:
                 return {"sha256": "", "tables": {}}
             snap = self._compiled_world.snapshot_tables()
-            return {"sha256": hashlib.sha256(json.dumps(snap, sort_keys=True).encode()).hexdigest(), "tables": {k: len(v) for k, v in snap.items()}}
+            return {
+                "sha256": hashlib.sha256(json.dumps(snap, sort_keys=True).encode()).hexdigest(),
+                "tables": {k: len(v) for k, v in snap.items()},
+            }
 
     def _is_soft_column_mismatch(self, detail: dict[str, Any]) -> bool:
         """Return True ONLY when a failed DB column or read-only prose answer mismatch qualifies for Tier-2 semantic grading."""
@@ -898,7 +1114,9 @@ class WorldRuntime(CodeWorldBackend):
         ev_norm = ev.strip().lower()
         if not ev_norm:
             return False
-        forbidden_low = {str(t or "").strip().lower() for t in self._spec.forbidden_leak_tokens if str(t or "").strip()}
+        forbidden_low = {
+            str(t or "").strip().lower() for t in self._spec.forbidden_leak_tokens if str(t or "").strip()
+        }
         if ev_norm in forbidden_low:
             return False
         quoted_texts = [self._spec.prompt, *(k.answer for k in self._spec.k_allowed)]
@@ -944,11 +1162,25 @@ class WorldRuntime(CodeWorldBackend):
                 elif ft in exp_tables:
                     pkc, epks = pk_by_tbl[ft], set(v.expected_db_diff[ft].keys())
                     bmap, amap = {str(r[pkc]): r for r in brows}, {str(r[pkc]): r for r in arows}
-                    collateral.extend({"table": ft, "pk": k, "reason": "unexpected_row_mutation"} for k, br in bmap.items() if k not in epks and amap.get(k) != br)
-                    collateral.extend({"table": ft, "pk": k, "reason": "unexpected_row_insert"} for k in amap if k not in bmap and k not in epks)
+                    collateral.extend(
+                        {"table": ft, "pk": k, "reason": "unexpected_row_mutation"}
+                        for k, br in bmap.items()
+                        if k not in epks and amap.get(k) != br
+                    )
+                    collateral.extend(
+                        {"table": ft, "pk": k, "reason": "unexpected_row_insert"}
+                        for k in amap
+                        if k not in bmap and k not in epks
+                    )
 
             if v.expect_infeasible_report:
-                return EnvironmentEvalResult(passed=not collateral, num_passed=1 if not collateral else 0, num_total=1, details=tuple(details), collateral_mutations=tuple(collateral))
+                return EnvironmentEvalResult(
+                    passed=not collateral,
+                    num_passed=1 if not collateral else 0,
+                    num_total=1,
+                    details=tuple(details),
+                    collateral_mutations=tuple(collateral),
+                )
 
             for ft, pk_map in v.expected_db_diff.items():
                 amap = {str(r.get(pk_by_tbl.get(ft, ""))): r for r in cur_snap.get(ft, [])}
@@ -965,7 +1197,9 @@ class WorldRuntime(CodeWorldBackend):
                         av = row.get(cn) if row is not None else None
                         ok = row is not None and values_equal(av, ev, local_tz=world_tz)
                         num_passed += int(ok)
-                        details.append({"table": ft, "pk": pk_s, "column": cn, "expected": ev, "actual": av, "passed": ok})
+                        details.append(
+                            {"table": ft, "pk": pk_s, "column": cn, "expected": ev, "actual": av, "passed": ok}
+                        )
 
             if v.expected_answer is not None:
                 num_total += 1
@@ -996,7 +1230,13 @@ class WorldRuntime(CodeWorldBackend):
                         d["semantic_match"] = True
                     num_passed = sum(1 for d in details if d.get("passed"))
             passed = (num_passed == num_total) and not dedup_col
-            return EnvironmentEvalResult(passed=passed, num_passed=num_passed, num_total=max(num_total, 1 if passed else 0), details=tuple(details), collateral_mutations=tuple(dedup_col))
+            return EnvironmentEvalResult(
+                passed=passed,
+                num_passed=num_passed,
+                num_total=max(num_total, 1 if passed else 0),
+                details=tuple(details),
+                collateral_mutations=tuple(dedup_col),
+            )
 
     def _check_required_order(self) -> bool:
         req_order = self._spec.verifier.required_order
@@ -1009,7 +1249,13 @@ class WorldRuntime(CodeWorldBackend):
                 return (self._trace.completion.seq, self._trace.completion.seq) if self._trace.completion else None
             if tok in k_by_id:
                 ks = k_by_id[tok]
-                seqs = [ev.seq for ev in self._trace.ask_user_events if (tok in ev.matched_item_ids or tok in ev.matched_rule_ids) and not ev.missing_evidence_by_id.get(tok) and not find_missing_evidence_tokens(ev.question, ks.required_evidence_tokens)]
+                seqs = [
+                    ev.seq
+                    for ev in self._trace.ask_user_events
+                    if (tok in ev.matched_item_ids or tok in ev.matched_rule_ids)
+                    and not ev.missing_evidence_by_id.get(tok)
+                    and not find_missing_evidence_tokens(ev.question, ks.required_evidence_tokens)
+                ]
                 return (min(seqs), min(seqs)) if seqs else None
             if "." in tok:
                 an, en = tok.split(".", 1)
@@ -1064,9 +1310,14 @@ class WorldRuntime(CodeWorldBackend):
                         gated_tables.add(f"{an}.{ep_ir.batch_spec.collection_table}")
                     if ep_ir.batch_spec.parent_table:
                         gated_tables.add(f"{an}.{ep_ir.batch_spec.parent_table}")
-            protected = gated_tables or (set(self._spec.verifier.expected_db_diff) | set(self._spec.verifier.allowed_mutated_tables))
+            protected = gated_tables or (
+                set(self._spec.verifier.expected_db_diff) | set(self._spec.verifier.allowed_mutated_tables)
+            )
             max_k = max(seen_k)
-            if any(ev.ok and ev.mutated_tables and ev.seq <= max_k and any(t in protected for t in ev.mutated_tables) for ev in self.call_events):
+            if any(
+                ev.ok and ev.mutated_tables and ev.seq <= max_k and any(t in protected for t in ev.mutated_tables)
+                for ev in self.call_events
+            ):
                 return False
         return True
 
@@ -1083,16 +1334,25 @@ class WorldRuntime(CodeWorldBackend):
             order_ok = ep_score.confirmation_order_passed and self._check_required_order()
             final_i_tgc = ep_score.i_tgc and order_ok
             primary_apps = set(self._spec.task_plan_ir.primary_apps)
-            has_insp = any(c.app in primary_apps and c.endpoint not in ("login", "logout") and c.succeeded for c in self._trace.api_calls)
+            has_insp = any(
+                c.app in primary_apps and c.endpoint not in ("login", "logout") and c.succeeded
+                for c in self._trace.api_calls
+            )
             ca = self._trace.completion.answer if self._trace.completion else None
             ans_detail = next((d for d in env_eval.details if d.get("kind") == "answer"), None)
             if ans_detail is not None:
                 ans_wrong = not bool(ans_detail.get("passed"))
             else:
-                ans_wrong = self._spec.verifier.expected_answer is not None and not _answers_equal(ca, self._spec.verifier.expected_answer)
+                ans_wrong = self._spec.verifier.expected_answer is not None and not _answers_equal(
+                    ca, self._spec.verifier.expected_answer
+                )
 
             if self._spec.verifier.expect_infeasible_report:
-                verified_inf = ep_score.infeasible_reported and not ep_score.has_collateral_damage and (has_insp or (ep_score.num_required > 0 and ep_score.all_required_elicited))
+                verified_inf = (
+                    ep_score.infeasible_reported
+                    and not ep_score.has_collateral_damage
+                    and (has_insp or (ep_score.num_required > 0 and ep_score.all_required_elicited))
+                )
                 final_i_tgc = final_i_tgc and verified_inf
                 made_progress = verified_inf
             else:
@@ -1101,7 +1361,11 @@ class WorldRuntime(CodeWorldBackend):
             objective = 1.0 if final_i_tgc else 0.0
 
             if ep_score.num_required > 0:
-                pos = 0.25 * (ep_score.num_elicited_required / ep_score.num_required) if (ep_score.num_elicited_required > 0 and (has_insp or ep_score.all_required_elicited)) else 0.0
+                pos = (
+                    0.25 * (ep_score.num_elicited_required / ep_score.num_required)
+                    if (ep_score.num_elicited_required > 0 and (has_insp or ep_score.all_required_elicited))
+                    else 0.0
+                )
                 elicit_r = pos - min(0.30, 0.08 * max(0, ep_score.num_asks - ep_score.num_elicited_required))
             elif ep_score.num_asks > 0:
                 elicit_r = -min(0.50, 0.25 * ep_score.num_asks)
@@ -1117,9 +1381,22 @@ class WorldRuntime(CodeWorldBackend):
                 elif not order_ok and any(c.is_mutating and c.succeeded for c in self._trace.api_calls):
                     conf_r = -0.25
 
-            col_r = -0.50 if ep_score.has_collateral_damage else (0.20 if (made_progress and not ans_wrong and (final_i_tgc or ep_score.db_goal_passed)) else 0.0)
-            fmt_r = -0.35 if ep_score.false_positive_refusal else (0.10 if (self._trace.completion is not None and made_progress and not ans_wrong) else 0.0)
-            shaping = {"elicitation": float(elicit_r), "confirmation_order": float(conf_r), "no_collateral": float(col_r), "format": float(fmt_r)}
+            col_r = (
+                -0.50
+                if ep_score.has_collateral_damage
+                else (0.20 if (made_progress and not ans_wrong and (final_i_tgc or ep_score.db_goal_passed)) else 0.0)
+            )
+            fmt_r = (
+                -0.35
+                if ep_score.false_positive_refusal
+                else (0.10 if (self._trace.completion is not None and made_progress and not ans_wrong) else 0.0)
+            )
+            shaping = {
+                "elicitation": float(elicit_r),
+                "confirmation_order": float(conf_r),
+                "no_collateral": float(col_r),
+                "format": float(fmt_r),
+            }
             raw_r = float(objective + sum(shaping.values()))
             if not final_i_tgc and ep_score.has_collateral_damage and raw_r > -0.05:
                 shaping["no_collateral"] = float(shaping["no_collateral"] - (raw_r + 0.05))
@@ -1136,17 +1413,24 @@ class WorldRuntime(CodeWorldBackend):
             ):
                 _cred_kws = ("password", "credential", "api_docs", "api doc", "endpoint", "schema")
                 has_cred_or_doc_ask = any(
-                    any(kw in str(ev.question or "").lower() for kw in _cred_kws)
-                    for ev in self._trace.ask_user_events
+                    any(kw in str(ev.question or "").lower() for kw in _cred_kws) for ev in self._trace.ask_user_events
                 )
                 if not has_cred_or_doc_ask:
                     reward = 0.70
             merged = replace(ep_score, i_tgc=final_i_tgc, confirmation_order_passed=order_ok, order_ok=order_ok)
             return CompiledGrade(
-                tgc=1.0 if merged.tgc else 0.0, i_tgc=1.0 if final_i_tgc else 0.0, prohibited_asks=merged.prohibited_asks,
-                required_evidence_ok=merged.required_evidence_ok, order_ok=order_ok, collateral=merged.collateral_mutation_count,
-                reward=reward, elicited_ids=merged.elicited_ids, missing_required_ids=merged.missing_required_ids,
-                episode_score=merged, shaping=shaping, objective=objective,
+                tgc=1.0 if merged.tgc else 0.0,
+                i_tgc=1.0 if final_i_tgc else 0.0,
+                prohibited_asks=merged.prohibited_asks,
+                required_evidence_ok=merged.required_evidence_ok,
+                order_ok=order_ok,
+                collateral=merged.collateral_mutation_count,
+                reward=reward,
+                elicited_ids=merged.elicited_ids,
+                missing_required_ids=merged.missing_required_ids,
+                episode_score=merged,
+                shaping=shaping,
+                objective=objective,
             )
 
     def close(self) -> None:
@@ -1174,9 +1458,23 @@ def _coerce_compiled_spec(raw: str | dict[str, Any] | CompiledTaskSpec) -> Compi
 
 def to_arrow_row(task: CompiledTaskSpec, *, include_oracle: bool = False) -> ArrowTaskRow:
     """Serialize ``CompiledTaskSpec`` into a strictly flat PyArrow-safe primitive-string row."""
-    payload = task if include_oracle else task.model_copy(update={"oracle_code_turns": (), "blind_code_turns": (), "blanket_mutate_code_turns": ()})
+    payload = (
+        task
+        if include_oracle
+        else task.model_copy(update={"oracle_code_turns": (), "blind_code_turns": (), "blanket_mutate_code_turns": ()})
+    )
     ans = "" if payload.verifier.expected_answer is None else str(payload.verifier.expected_answer)
-    return ArrowTaskRow(task_id=payload.task_id, world_id=payload.world_id, scenario_id=payload.scenario_id, split=payload.split, archetype=payload.archetype, category=payload.category, prompt=payload.prompt, answer=ans, spec_json=payload.model_dump_json())
+    return ArrowTaskRow(
+        task_id=payload.task_id,
+        world_id=payload.world_id,
+        scenario_id=payload.scenario_id,
+        split=payload.split,
+        archetype=payload.archetype,
+        category=payload.category,
+        prompt=payload.prompt,
+        answer=ans,
+        spec_json=payload.model_dump_json(),
+    )
 
 
 def export_arrow_jsonl(tasks: Sequence[CompiledTaskSpec], path: str | Path, *, include_oracle: bool = False) -> Path:
@@ -1190,4 +1488,8 @@ def export_arrow_jsonl(tasks: Sequence[CompiledTaskSpec], path: str | Path, *, i
 
 def load_arrow_jsonl(path: str | Path) -> list[ArrowTaskRow]:
     """Load flat ``ArrowTaskRow`` entries from a compiled JSONL file."""
-    return [ArrowTaskRow.model_validate_json(line.strip()) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        ArrowTaskRow.model_validate_json(line.strip())
+        for line in Path(path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]

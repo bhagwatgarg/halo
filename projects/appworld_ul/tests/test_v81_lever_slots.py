@@ -39,7 +39,9 @@ from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend
 
 
 def _two_app_world() -> WorldIR:
-    owner = OwnerProfileIR(name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="designer", timezone="UTC")
+    owner = OwnerProfileIR(
+        name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="designer", timezone="UTC"
+    )
     order_rows = [
         {
             "order_id": f"ORD-{101 + i}",
@@ -85,8 +87,20 @@ def _two_app_world() -> WorldIR:
                     )
                 ],
                 endpoints=[
-                    EndpointIR(name="list_orders", kind="list_paginated", table="orders", requires_auth=False, filterable_columns=("status",)),
-                    EndpointIR(name="update_order", kind="update", table="orders", requires_auth=False, writable_fields=("item_title", "amount", "status")),
+                    EndpointIR(
+                        name="list_orders",
+                        kind="list_paginated",
+                        table="orders",
+                        requires_auth=False,
+                        filterable_columns=("status",),
+                    ),
+                    EndpointIR(
+                        name="update_order",
+                        kind="update",
+                        table="orders",
+                        requires_auth=False,
+                        writable_fields=("item_title", "amount", "status"),
+                    ),
                 ],
             ),
             AppIR(
@@ -262,7 +276,11 @@ def test_part3_venmo_like_and_reminder_fixes() -> None:
         api_capabilities={"venmo": ("remind_payment_request",)},
         mutating_endpoints_by_app={"venmo": ("add_friend", "remove_friend", "remind_payment_request")},
         unsupported_capabilities=(),
-        numeric_metrics=(LiveMetricFact(app="venmo", metric_name="venmo_balance", label="my Venmo balance", value=6140.0, is_currency=True),),
+        numeric_metrics=(
+            LiveMetricFact(
+                app="venmo", metric_name="venmo_balance", label="my Venmo balance", value=6140.0, is_currency=True
+            ),
+        ),
     )
     assert _pick_metric_for_task(ins_rem, seed=42) is None
     rule_rem, intent_rem, _, _, _ = _build_confirmation_rule("t_rem", ins_rem, None, style="explicit", deny=True)
@@ -357,7 +375,9 @@ def test_part4_showcase_computes_full_lever_distribution_without_audit_json(tmp_
 def test_root_fix1_no_row_cloning_or_duplicate_fk_labels() -> None:
     """Root Fix 1: expand_world_rows produces 8-10 distinct rows with zero Copy/Draft suffixes, zero cloned prose/landmarks, and zero duplicate (fk, label) twins."""
     assert not ({"Copy", "Draft", "Follow-up", "Backup", "Alt"} & set(_NATURAL_QUALIFIERS))
-    owner = OwnerProfileIR(name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="ops", timezone="UTC")
+    owner = OwnerProfileIR(
+        name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="ops", timezone="UTC"
+    )
     world = WorldIR(
         world_id="v81_rf1_w1",
         domain="community_supper_club",
@@ -404,8 +424,20 @@ def test_root_fix1_no_row_cloning_or_duplicate_fk_labels() -> None:
                             ColumnIR(name="price", col_type="float"),
                         ],
                         seed_rows=[
-                            {"tier_id": "TR-1", "group_id": "GRP-1", "owner_email": owner.email, "tier_name": "Team 50", "price": 50.0},
-                            {"tier_id": "TR-2", "group_id": "GRP-2", "owner_email": owner.email, "tier_name": "Starter 20", "price": 20.0},
+                            {
+                                "tier_id": "TR-1",
+                                "group_id": "GRP-1",
+                                "owner_email": owner.email,
+                                "tier_name": "Team 50",
+                                "price": 50.0,
+                            },
+                            {
+                                "tier_id": "TR-2",
+                                "group_id": "GRP-2",
+                                "owner_email": owner.email,
+                                "tier_name": "Starter 20",
+                                "price": 20.0,
+                            },
                         ],
                     ),
                     TableIR(
@@ -514,7 +546,11 @@ def test_root_fix2_solvability_grounding_invariant() -> None:
         turn1="Create a new order for Item 1.",
         raw_facts=[],
         raw_conf=None,
-        diff={"wardrobe_orders.orders": {"ORD-999": {"order_id": "ORD-999", "item_title": "Item 1", "amount": 100.0, "status": "pending"}}},
+        diff={
+            "wardrobe_orders.orders": {
+                "ORD-999": {"order_id": "ORD-999", "item_title": "Item 1", "amount": 100.0, "status": "pending"}
+            }
+        },
         before_snap=before_snap,
         calls=[],
     )
@@ -569,12 +605,14 @@ def test_root_fix3_compatible_1_2_lever_cards_and_usersim_fidelity_prompt() -> N
         assert "batch_multi_row" not in card
         assert "analytical_qa" not in card
         # Beyond its slot type a card carries at most _HARD_REQUIREMENTS structural demands.
-        extras = sum([
-            "multi_app_chain" in card,
-            "direct_named" not in card,
-            "page_2_plus" in card,
-            "show_addresses()" in card,
-        ])
+        extras = sum(
+            [
+                "multi_app_chain" in card,
+                "direct_named" not in card,
+                "page_2_plus" in card,
+                "show_addresses()" in card,
+            ]
+        )
         assert extras <= _HARD_REQUIREMENTS, f"Too many stacked levers on decline_abort card:\n{card}"
 
     # Non-abort & approve fidelity instructions present in UserSim system prompt
@@ -624,9 +662,15 @@ def test_venmo_payment_uses_transfer_confirmation_not_balance_upper_bound() -> N
         api_capabilities={"venmo": ("create_transaction",)},
         mutating_endpoints_by_app={"venmo": ("create_transaction",)},
         unsupported_capabilities=(),
-        numeric_metrics=(LiveMetricFact(app="venmo", metric_name="venmo_balance", label="my Venmo balance", value=7345.0, is_currency=True),),
+        numeric_metrics=(
+            LiveMetricFact(
+                app="venmo", metric_name="venmo_balance", label="my Venmo balance", value=7345.0, is_currency=True
+            ),
+        ),
     )
-    rule, intent, r2_clause, _, _ = _build_confirmation_rule("t_pay", ins_pay, ins_pay.numeric_metrics[0], style="implicit", deny=False)
+    rule, intent, r2_clause, _, _ = _build_confirmation_rule(
+        "t_pay", ins_pay, ins_pay.numeric_metrics[0], style="implicit", deny=False
+    )
     assert "should still be under" not in r2_clause.lower()
     assert "under $" not in r2_clause.lower()
     assert "transfer amount" in rule.policy_text.lower()

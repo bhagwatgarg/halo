@@ -80,12 +80,23 @@ def test_aggregate_top_k_list_desc_asc_and_empty_error() -> None:
         summary_goal="List the titles of the top 2 highest-total open purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}
+            ),
             PlanStepIR(
                 step_id="s4",
                 op="aggregate",
-                params={"in_var": "open_pos", "mode": "top_k_list", "sort_by": "total", "limit": 2, "field": "title", "out_var": "top2"},
+                params={
+                    "in_var": "open_pos",
+                    "mode": "top_k_list",
+                    "sort_by": "total",
+                    "limit": 2,
+                    "field": "title",
+                    "out_var": "top2",
+                },
             ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": "$var:top2"}),
         ],
@@ -125,7 +136,11 @@ def test_aggregate_top_k_list_desc_asc_and_empty_error() -> None:
             "steps": [
                 plan_desc.steps[0],
                 plan_desc.steps[1],
-                PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "nonexistent"}, "out_var": "open_pos"}),
+                PlanStepIR(
+                    step_id="s3",
+                    op="filter",
+                    params={"in_var": "pos", "where": {"status": "nonexistent"}, "out_var": "open_pos"},
+                ),
                 plan_desc.steps[3],
                 plan_desc.steps[4],
             ],
@@ -148,8 +163,12 @@ def test_aggregate_group_argmax_string_and_return_rows_downstream_mutate() -> No
         summary_goal="Find the highest-total open purchase order title for each budget.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}
+            ),
             PlanStepIR(
                 step_id="s4",
                 op="aggregate",
@@ -205,8 +224,12 @@ def test_aggregate_group_argmax_string_and_return_rows_downstream_mutate() -> No
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
             PlanStepIR(step_id="s2", op="login", app="desk_dir"),
-            PlanStepIR(step_id="s3", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s4", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(
+                step_id="s3", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s4", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}
+            ),
             PlanStepIR(
                 step_id="s5",
                 op="aggregate",
@@ -224,7 +247,12 @@ def test_aggregate_group_argmax_string_and_return_rows_downstream_mutate() -> No
                 op="mutate",
                 app="desk_dir",
                 endpoint="add_group_member",
-                params={"in_var": "top_rows", "static_args": {"group_id": "GRP-2"}, "row_arg_map": {"staff_id": "staff_id"}, "out_var": "added"},
+                params={
+                    "in_var": "top_rows",
+                    "static_args": {"group_id": "GRP-2"},
+                    "row_arg_map": {"staff_id": "staff_id"},
+                    "out_var": "added",
+                },
             ),
             PlanStepIR(step_id="s7", op="complete", params={"answer": None}),
         ],
@@ -250,9 +278,19 @@ def test_aggregate_avg_min_max_and_empty_error() -> None:
             summary_goal=f"Compute the {mode} total of open purchase orders.",
             steps=[
                 PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-                PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-                PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
-                PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": mode, "field": "total", "out_var": "val"}),
+                PlanStepIR(
+                    step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+                ),
+                PlanStepIR(
+                    step_id="s3",
+                    op="filter",
+                    params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"},
+                ),
+                PlanStepIR(
+                    step_id="s4",
+                    op="aggregate",
+                    params={"in_var": "open_pos", "mode": mode, "field": "total", "out_var": "val"},
+                ),
                 PlanStepIR(step_id="s5", op="complete", params={"answer": "$var:val"}),
             ],
         )
@@ -269,9 +307,17 @@ def test_aggregate_avg_min_max_and_empty_error() -> None:
         summary_goal="Compute the avg total of nonexistent purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "none"}, "out_var": "open_pos"}),
-            PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "avg", "field": "total", "out_var": "val"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "none"}, "out_var": "open_pos"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="aggregate",
+                params={"in_var": "open_pos", "mode": "avg", "field": "total", "out_var": "val"},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": "$var:val"}),
         ],
     )
@@ -342,7 +388,9 @@ def test_bug1_w8_rejects_non_scalar_answer_and_vague_summary_goal() -> None:
         summary_goal="List the open purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
             PlanStepIR(step_id="s3", op="complete", params={"answer": "$var:pos"}),
         ],
     )
@@ -360,7 +408,9 @@ def test_bug1_w8_rejects_non_scalar_answer_and_vague_summary_goal() -> None:
         summary_goal="Answer an analytical question about purchase orders without modifying any records.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
             PlanStepIR(step_id="s3", op="aggregate", params={"in_var": "pos", "mode": "count", "out_var": "cnt"}),
             PlanStepIR(step_id="s4", op="complete", params={"answer": "$var:cnt"}),
         ],
@@ -375,10 +425,22 @@ def test_bug2_w7_batch_owner_scope_guard_and_no_single_label_narrowing() -> None
     # Use desk_procure.purchase_orders with vendor/title or desk_dir.staff: add a writable update endpoint on staff for test.
     staff_app = next(a for a in world.apps if a.name == "desk_dir")
     update_ep = staff_app.endpoints[1].model_copy(
-        update={"name": "update_staff", "kind": "update", "table": "staff", "writable_fields": ("team",), "required_fields": ("staff_id",), "optional_fields": ("team",)}
+        update={
+            "name": "update_staff",
+            "kind": "update",
+            "table": "staff",
+            "writable_fields": ("team",),
+            "required_fields": ("staff_id",),
+            "optional_fields": ("team",),
+        }
     )
     world2 = world.model_copy(
-        update={"apps": tuple(a.model_copy(update={"endpoints": (*a.endpoints, update_ep)}) if a.name == "desk_dir" else a for a in world.apps)}
+        update={
+            "apps": tuple(
+                a.model_copy(update={"endpoints": (*a.endpoints, update_ep)}) if a.name == "desk_dir" else a
+                for a in world.apps
+            )
+        }
     )
     # Narrowed summary_goal mentioning only "Alex Chen" when both Alex Chen (STF-10) and Sara Patel (STF-11) are mutated must raise.
     bad_batch = TaskPlanIR(
@@ -393,7 +455,13 @@ def test_bug2_w7_batch_owner_scope_guard_and_no_single_label_narrowing() -> None
             PlanStepIR(step_id="s1", op="login", app="desk_dir"),
             PlanStepIR(step_id="s2", op="scan_all", app="desk_dir", endpoint="list_staff", params={"out_var": "st"}),
             PlanStepIR(step_id="s3", op="filter", params={"in_var": "st", "limit": 2, "out_var": "two"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_dir", endpoint="update_staff", params={"in_var": "two", "row_arg_map": {"staff_id": "staff_id"}, "static_args": {"team": "platform"}}),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_dir",
+                endpoint="update_staff",
+                params={"in_var": "two", "row_arg_map": {"staff_id": "staff_id"}, "static_args": {"team": "platform"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -401,7 +469,9 @@ def test_bug2_w7_batch_owner_scope_guard_and_no_single_label_narrowing() -> None
         compile_task_plan(world2, bad_batch)
 
     # Proper shared-criteria batch goal compiles cleanly and apply_perturbations does NOT narrow to a single row's natural_label.
-    good_batch = bad_batch.model_copy(update={"summary_goal": "Move all first two staff records to the platform team."})
+    good_batch = bad_batch.model_copy(
+        update={"summary_goal": "Move all first two staff records to the platform team."}
+    )
     base = compile_task_plan(world2, good_batch)
     clean = apply_perturbations(base, (), seed=42)
     assert clean.coarse_prompt.entity_ref_mode != "natural_label"
@@ -420,8 +490,12 @@ def test_bug3_w8_disallows_f2_and_u2() -> None:
         summary_goal="Count how many open purchase orders exist.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}
+            ),
             PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "n"}),
             PlanStepIR(step_id="s5", op="complete", params={"answer": "$var:n"}),
         ],
@@ -452,9 +526,19 @@ def test_bug4_c2_prevents_pk_leak_and_adds_confirmation_intent() -> None:
         summary_goal="Cancel purchase order PO-401.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -501,7 +585,12 @@ def test_bug5_f3_enforces_real_api_validator_and_iso_date_only_diff() -> None:
         }
     )
     world2 = world.model_copy(
-        update={"apps": tuple(a.model_copy(update={"endpoints": (*a.endpoints, resched_ep)}) if a.name == "desk_procure" else a for a in world.apps)}
+        update={
+            "apps": tuple(
+                a.model_copy(update={"endpoints": (*a.endpoints, resched_ep)}) if a.name == "desk_procure" else a
+                for a in world.apps
+            )
+        }
     )
     plan = TaskPlanIR(
         plan_id="f3_resched",
@@ -513,14 +602,22 @@ def test_bug5_f3_enforces_real_api_validator_and_iso_date_only_diff() -> None:
         summary_goal="Reschedule purchase order PO-401 due date to July 25 2025.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
             PlanStepIR(
                 step_id="s4",
                 op="mutate",
                 app="desk_procure",
                 endpoint="reschedule_po",
-                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}, "static_args": {"due_at": "2025-07-25T17:00:00-04:00"}},
+                params={
+                    "in_var": "picked",
+                    "row_arg_map": {"po_id": "po_id"},
+                    "static_args": {"due_at": "2025-07-25T17:00:00-04:00"},
+                },
             ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
@@ -551,9 +648,19 @@ def test_bug6_u3_forbids_all_phrasing_and_sets_unspecified_recent() -> None:
         summary_goal="Cancel all open purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )

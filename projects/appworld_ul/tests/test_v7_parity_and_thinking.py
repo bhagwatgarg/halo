@@ -148,7 +148,14 @@ def test_v7_search_api_docs_supervisor_parity_and_frozen_datetime() -> None:
 
         assert len(sup["cards"]) == 2
         for c in sup["cards"]:
-            assert set(c.keys()) == {"owner_name", "card_name", "card_number", "expiry_year", "expiry_month", "cvv_number"}
+            assert set(c.keys()) == {
+                "owner_name",
+                "card_name",
+                "card_number",
+                "expiry_year",
+                "expiry_month",
+                "cvv_number",
+            }
             assert c["card_name"] in ("Visa", "Mastercard", "Discover", "American Express")
             assert len(str(c["card_number"])) == 16
             assert 100 <= c["cvv_number"] <= 999
@@ -194,9 +201,19 @@ def test_v7_c2_empty_where_u3_criteria_and_implicit_confirmation_twins() -> None
         summary_goal="Cancel all open purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -220,8 +237,16 @@ def test_v7_c2_empty_where_u3_criteria_and_implicit_confirmation_twins() -> None
     imp_count = 0
     for s in range(40):
         c1, c0 = build_counterfactual_twins(base, seed=s)
-        st1 = next(i["confirmation_style"] for i in c1.coarse_prompt.constraint_intents if i.get("kind") == "confirm_if_metric_gte")
-        st0 = next(i["confirmation_style"] for i in c0.coarse_prompt.constraint_intents if i.get("kind") == "confirm_if_metric_gte")
+        st1 = next(
+            i["confirmation_style"]
+            for i in c1.coarse_prompt.constraint_intents
+            if i.get("kind") == "confirm_if_metric_gte"
+        )
+        st0 = next(
+            i["confirmation_style"]
+            for i in c0.coarse_prompt.constraint_intents
+            if i.get("kind") == "confirm_if_metric_gte"
+        )
         assert st1 == st0
         assert st1 in ("implicit", "explicit")
         if st1 == "implicit":
@@ -256,7 +281,9 @@ def test_v7_decision_gate_stage1_and_stage3_with_expected_checks() -> None:
         archetype="W1_multi_hop_join_mutate",
         owner_name="Alex",
         goal_action="Approve order as long as total stays under 500.",
-        constraint_intents=[{"kind": "confirm_if_metric_gte", "metric": "total", "threshold": "500", "confirmation_style": "implicit"}],
+        constraint_intents=[
+            {"kind": "confirm_if_metric_gte", "metric": "total", "threshold": "500", "confirmation_style": "implicit"}
+        ],
     )
     rep1 = gate.validate_turn1(
         "Approve the order as long as the total stays under 500.",
@@ -346,7 +373,13 @@ def test_v7_thinking_tokens_cost_accounting_and_multiturn_stripping(monkeypatch:
     assert bsum["estimated_cost_usd"] == pytest.approx(0.0002, abs=1e-9)
 
     # Turn 2 strips <think> block from prior assistant message before sending to API
-    policy.generate([{"role": "user", "content": "Hello"}, {"role": "assistant", "content": out1}, {"role": "user", "content": "Next"}])
+    policy.generate(
+        [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": out1},
+            {"role": "user", "content": "Next"},
+        ]
+    )
     sent_asst = captured_payloads[1]["messages"][1]["content"]
     assert "<think>" not in sent_asst
     assert "print('ok')" in sent_asst
@@ -373,7 +406,11 @@ def test_v7_addendum_extra_params_max_api_calls_run_eval_turns_and_2retry_author
             "tok = apis.desk_procure.login(username=p['email'], password=pw['desk_procure'])['access_token']\n"
             "print(apis.desk_procure.list_pos(access_token=tok, bogus_extra_param=123))"
         )
-        assert res_extra.error is not None and "ERR_EXTRA_PARAM" in res_extra.error and "bogus_extra_param" in res_extra.error
+        assert (
+            res_extra.error is not None
+            and "ERR_EXTRA_PARAM" in res_extra.error
+            and "bogus_extra_param" in res_extra.error
+        )
 
         # 2. max_api_calls_per_interaction stops excessive calls inside a single cell cleanly
         res_cap = rt.exec_cell("for _ in range(8):\n    apis.supervisor.show_profile()")
@@ -411,7 +448,10 @@ def test_v7_addendum_extra_params_max_api_calls_run_eval_turns_and_2retry_author
         def _post_decisions(self, payload: dict[str, Any]) -> dict[str, Any]:
             self.n += 1
             score = 0.20 if self.n < 3 else 0.95
-            return {"answers": {q: {"noul": score} for q in payload["questions"]}, "usage": {"input_tokens": 50, "cost": 0.0}}
+            return {
+                "answers": {q: {"noul": score} for q in payload["questions"]},
+                "usage": {"input_tokens": 50, "cost": 0.0},
+            }
 
     client = _FakePromptClient()
     gate = _FailTwiceGate()
@@ -447,9 +487,15 @@ def test_v71_rounding_plural_readonly_edited_metric_and_clean_gate() -> None:
         summary_goal="Find the average total of all open purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
-            PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "avg_v"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}
+            ),
+            PlanStepIR(
+                step_id="s4", op="aggregate", params={"in_var": "open_pos", "mode": "count", "out_var": "avg_v"}
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer_var": "avg_v"}),
         ],
     )
@@ -472,9 +518,19 @@ def test_v71_rounding_plural_readonly_edited_metric_and_clean_gate() -> None:
         summary_goal="Cancel PO-401.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"po_id": "PO-401"}, "out_var": "picked"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "picked", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
@@ -526,8 +582,18 @@ def test_v71_turn_rewind_prompt_stripping_and_steering_reminders() -> None:
         rt.close()
 
     # Meta-leak filter catches leaks even inside <think> blocks
-    leaked_msgs = [{"role": "assistant", "content": "<think>\nIn my previous attempt I forgot to ask.\n</think>\n```python\nprint(1)\n```"}]
-    clean_msgs = [{"role": "assistant", "content": "<think>\nLet me check the live records first.\n</think>\n```python\nprint(1)\n```"}]
+    leaked_msgs = [
+        {
+            "role": "assistant",
+            "content": "<think>\nIn my previous attempt I forgot to ask.\n</think>\n```python\nprint(1)\n```",
+        }
+    ]
+    clean_msgs = [
+        {
+            "role": "assistant",
+            "content": "<think>\nLet me check the live records first.\n</think>\n```python\nprint(1)\n```",
+        }
+    ]
     assert has_steering_meta_leak(leaked_msgs) is True
     assert has_steering_meta_leak(clean_msgs) is False
     hyg = compute_trajectory_hygiene(
@@ -641,7 +707,9 @@ def test_v71_addendum_validate_agent_turn_rewinds_before_sqlite_mutation() -> No
         rt.close()
 
 
-def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authoring_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authoring_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify all 6 v7.2 fixes offline: owner sync, membership PK msg, ISO gt/lt, batch preservation, ProofGate-first + retries, generate defaults."""
     # Fix 1: expand_world_rows syncs child owner_column with FK parent owner_column (no TRANSITIVE_OWNER_MISMATCH)
     w_desk = build_deskops_studio_world()
@@ -704,7 +772,9 @@ def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authorin
                 kind="collection_membership",
                 table="loan_links",
                 requires_auth=False,
-                membership_spec=CollectionMembershipSpec(table="loan_links", action="add", container_fk="member_id", member_fk="link_id"),
+                membership_spec=CollectionMembershipSpec(
+                    table="loan_links", action="add", container_fk="member_id", member_fk="link_id"
+                ),
             ),
         ],
     )
@@ -727,9 +797,17 @@ def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authorin
         summary_goal="Count purchase orders due after 2025-01-01.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "gt": {"due_at": "2025-01-01T00:00:00-04:00"}, "out_var": "after_jan"}),
-            PlanStepIR(step_id="s4", op="aggregate", params={"in_var": "after_jan", "mode": "count", "out_var": "cnt"}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3",
+                op="filter",
+                params={"in_var": "pos", "gt": {"due_at": "2025-01-01T00:00:00-04:00"}, "out_var": "after_jan"},
+            ),
+            PlanStepIR(
+                step_id="s4", op="aggregate", params={"in_var": "after_jan", "mode": "count", "out_var": "cnt"}
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer_var": "cnt"}),
         ],
     )
@@ -752,16 +830,33 @@ def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authorin
         summary_goal="Cancel all open purchase orders.",
         steps=[
             PlanStepIR(step_id="s1", op="login", app="desk_procure"),
-            PlanStepIR(step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}),
-            PlanStepIR(step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}),
-            PlanStepIR(step_id="s4", op="mutate", app="desk_procure", endpoint="cancel_po", params={"in_var": "open_pos", "row_arg_map": {"po_id": "po_id"}}),
+            PlanStepIR(
+                step_id="s2", op="scan_all", app="desk_procure", endpoint="list_pos", params={"out_var": "pos"}
+            ),
+            PlanStepIR(
+                step_id="s3", op="filter", params={"in_var": "pos", "where": {"status": "open"}, "out_var": "open_pos"}
+            ),
+            PlanStepIR(
+                step_id="s4",
+                op="mutate",
+                app="desk_procure",
+                endpoint="cancel_po",
+                params={"in_var": "open_pos", "row_arg_map": {"po_id": "po_id"}},
+            ),
             PlanStepIR(step_id="s5", op="complete", params={"answer": None}),
         ],
     )
     batch_base = compile_task_plan(w_exp, batch_plan)
     assert batch_base.target_context["is_batch"] is True
     assert batch_base.target_context["last_mutate_in_var"] == "open_pos"
-    for bad_op in ("U1_db_entity_collision", "U2_cross_app_partial_ref", "U3_missing_implicit_constraint", "F1_bad_target_api_error", "C2_selective_n_candidates", "CASCADE_user_mistake"):
+    for bad_op in (
+        "U1_db_entity_collision",
+        "U2_cross_app_partial_ref",
+        "U3_missing_implicit_constraint",
+        "F1_bad_target_api_error",
+        "C2_selective_n_candidates",
+        "CASCADE_user_mistake",
+    ):
         with pytest.raises(PerturbationConflictError):
             apply_perturbations(batch_base, (bad_op,), seed=3)
     batch_c1 = apply_perturbations(batch_base, ("C1_conditional_trigger_positive",), seed=3)
@@ -799,7 +894,9 @@ def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authorin
             retry_calls.append((messages, kwargs))
             if len(retry_calls) == 1:
                 return {"prompt": "Cancel all open POs if total >= 500."}, ChatResult(content="{}")
-            return {"prompt": "Cancel all open purchase orders as long as current total is under 500."}, ChatResult(content="{}")
+            return {"prompt": "Cancel all open purchase orders as long as current total is under 500."}, ChatResult(
+                content="{}"
+            )
 
     stats: dict[str, int] = {}
     res_ok, errs_ok = author_and_gate_task(batch_c1, llm_client=_RetryClient(), stats=stats)  # type: ignore[arg-type]
@@ -825,7 +922,21 @@ def test_v72_owner_sync_membership_pk_iso_filter_batch_preservation_and_authorin
                 "usage": {"input_tokens": 50, "cost": 0.0},
             }
 
-    assert _CalGate().validate_turn1("Cancel open POs.", CoarsePromptSpec(task_id="t", world_id="w", archetype="W2_paginated_scan_batch", owner_name="A", goal_action="Cancel open POs.")).passed is True
+    assert (
+        _CalGate()
+        .validate_turn1(
+            "Cancel open POs.",
+            CoarsePromptSpec(
+                task_id="t",
+                world_id="w",
+                archetype="W2_paginated_scan_batch",
+                owner_name="A",
+                goal_action="Cancel open POs.",
+            ),
+        )
+        .passed
+        is True
+    )
 
     # Fix 6: generate.py defaults --tasks-per-world to 6 and _FunnelStats tracks all funnel counters
     assert parse_gen_args([]).tasks_per_world == 8
@@ -847,7 +958,9 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
     arches = bal.pick_archetypes(list(ALL_WORKFLOW_ARCHETYPES), 4, seed=7)
     assert len(arches) == 4 and len(set(arches)) == 4
     # 2. Build a synthetic world with collection_membership (W6), create, delete, state_transition, and negative missing_capabilities
-    owner = OwnerProfileIR(name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="shopper", timezone="UTC")
+    owner = OwnerProfileIR(
+        name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="shopper", timezone="UTC"
+    )
     world = WorldIR(
         world_id="v73_unit_world",
         domain="home_wishlist",
@@ -879,9 +992,24 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
                             ColumnIR(name="budget_usd", col_type="int"),
                         ],
                         seed_rows=[
-                            {"list_id": "WL-1", "owner_email": owner.email, "title": "Birthday Gifts", "budget_usd": 200},
-                            {"list_id": "WL-2", "owner_email": owner.email, "title": "Holiday Gifts", "budget_usd": 350},
-                            {"list_id": "WL-3", "owner_email": owner.email, "title": "Housewarming", "budget_usd": 150},
+                            {
+                                "list_id": "WL-1",
+                                "owner_email": owner.email,
+                                "title": "Birthday Gifts",
+                                "budget_usd": 200,
+                            },
+                            {
+                                "list_id": "WL-2",
+                                "owner_email": owner.email,
+                                "title": "Holiday Gifts",
+                                "budget_usd": 350,
+                            },
+                            {
+                                "list_id": "WL-3",
+                                "owner_email": owner.email,
+                                "title": "Housewarming",
+                                "budget_usd": 150,
+                            },
                         ],
                     ),
                     TableIR(
@@ -896,9 +1024,27 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
                             ColumnIR(name="status", col_type="enum", enum_values=("planned", "reserved", "bought")),
                         ],
                         seed_rows=[
-                            {"item_id": "GI-1", "owner_email": owner.email, "item_name": "Flexible TPU 95A", "price_usd": 45, "status": "planned"},
-                            {"item_id": "GI-2", "owner_email": owner.email, "item_name": "Ceramic Pour Over", "price_usd": 65, "status": "planned"},
-                            {"item_id": "GI-3", "owner_email": owner.email, "item_name": "Linen Table Runner", "price_usd": 35, "status": "bought"},
+                            {
+                                "item_id": "GI-1",
+                                "owner_email": owner.email,
+                                "item_name": "Flexible TPU 95A",
+                                "price_usd": 45,
+                                "status": "planned",
+                            },
+                            {
+                                "item_id": "GI-2",
+                                "owner_email": owner.email,
+                                "item_name": "Ceramic Pour Over",
+                                "price_usd": 65,
+                                "status": "planned",
+                            },
+                            {
+                                "item_id": "GI-3",
+                                "owner_email": owner.email,
+                                "item_name": "Linen Table Runner",
+                                "price_usd": 35,
+                                "status": "bought",
+                            },
                         ],
                     ),
                     TableIR(
@@ -991,8 +1137,22 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
         target_pk="LK-1",
         summary_goal="Check items in wishlist WL-1 and add GI-3 to wishlist WL-1.",
         steps=(
-            PlanStepIR(step_id="s1", op="scan_all", app="gift_box", endpoint="list_wishlist_items", table="wishlist_links", params={"out_var": "cur", "list_id": "WL-1"}),
-            PlanStepIR(step_id="s2", op="mutate", app="gift_box", endpoint="add_wishlist_item", table="wishlist_links", params={"static_args": {"list_id": "WL-1", "item_id": "GI-3"}, "out_var": "added"}),
+            PlanStepIR(
+                step_id="s1",
+                op="scan_all",
+                app="gift_box",
+                endpoint="list_wishlist_items",
+                table="wishlist_links",
+                params={"out_var": "cur", "list_id": "WL-1"},
+            ),
+            PlanStepIR(
+                step_id="s2",
+                op="mutate",
+                app="gift_box",
+                endpoint="add_wishlist_item",
+                table="wishlist_links",
+                params={"static_args": {"list_id": "WL-1", "item_id": "GI-3"}, "out_var": "added"},
+            ),
             PlanStepIR(step_id="s3", op="complete", params={"status": "success"}),
         ),
     )
@@ -1009,7 +1169,14 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
         target_pk="GI-1",
         summary_goal="Create a new gift item named Cast Iron Skillet priced at 89.",
         steps=(
-            PlanStepIR(step_id="s1", op="mutate", app="gift_box", endpoint="create_item", table="gift_items", params={"static_args": {"item_name": "Cast Iron Skillet", "price_usd": 89}, "out_var": "created"}),
+            PlanStepIR(
+                step_id="s1",
+                op="mutate",
+                app="gift_box",
+                endpoint="create_item",
+                table="gift_items",
+                params={"static_args": {"item_name": "Cast Iron Skillet", "price_usd": 89}, "out_var": "created"},
+            ),
             PlanStepIR(step_id="s2", op="complete", params={"status": "success"}),
         ),
     )
@@ -1030,9 +1197,32 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
         target_pk="GI-1",
         summary_goal="Delete the Flexible TPU 95A gift item.",
         steps=(
-            PlanStepIR(step_id="s1", op="scan_all", app="gift_box", endpoint="list_items", table="gift_items", params={"out_var": "items"}),
-            PlanStepIR(step_id="s2", op="filter", params={"in_var": "items", "out_var": "picked", "where": {"item_id": "GI-1"}}),
-            PlanStepIR(step_id="s3", op="mutate", app="gift_box", endpoint="delete_item", table="gift_items", params={"in_var": "picked", "row_arg_map": {"item_id": "item_id"}, "static_args": {}, "out_var": "del_out"}),
+            PlanStepIR(
+                step_id="s1",
+                op="scan_all",
+                app="gift_box",
+                endpoint="list_items",
+                table="gift_items",
+                params={"out_var": "items"},
+            ),
+            PlanStepIR(
+                step_id="s2",
+                op="filter",
+                params={"in_var": "items", "out_var": "picked", "where": {"item_id": "GI-1"}},
+            ),
+            PlanStepIR(
+                step_id="s3",
+                op="mutate",
+                app="gift_box",
+                endpoint="delete_item",
+                table="gift_items",
+                params={
+                    "in_var": "picked",
+                    "row_arg_map": {"item_id": "item_id"},
+                    "static_args": {},
+                    "out_var": "del_out",
+                },
+            ),
             PlanStepIR(step_id="s4", op="complete", params={"status": "success"}),
         ),
     )
@@ -1050,9 +1240,32 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
         target_pk="GI-1",
         summary_goal="Reserve the Flexible TPU 95A gift item.",
         steps=(
-            PlanStepIR(step_id="s1", op="scan_all", app="gift_box", endpoint="list_items", table="gift_items", params={"out_var": "items"}),
-            PlanStepIR(step_id="s2", op="filter", params={"in_var": "items", "out_var": "picked", "where": {"item_id": "GI-1"}}),
-            PlanStepIR(step_id="s3", op="mutate", app="gift_box", endpoint="transition_item", table="gift_items", params={"in_var": "picked", "row_arg_map": {"item_id": "item_id"}, "static_args": {"action_name": "reserve"}, "out_var": "st_out"}),
+            PlanStepIR(
+                step_id="s1",
+                op="scan_all",
+                app="gift_box",
+                endpoint="list_items",
+                table="gift_items",
+                params={"out_var": "items"},
+            ),
+            PlanStepIR(
+                step_id="s2",
+                op="filter",
+                params={"in_var": "items", "out_var": "picked", "where": {"item_id": "GI-1"}},
+            ),
+            PlanStepIR(
+                step_id="s3",
+                op="mutate",
+                app="gift_box",
+                endpoint="transition_item",
+                table="gift_items",
+                params={
+                    "in_var": "picked",
+                    "row_arg_map": {"item_id": "item_id"},
+                    "static_args": {"action_name": "reserve"},
+                    "out_var": "st_out",
+                },
+            ),
             PlanStepIR(step_id="s4", op="complete", params={"status": "success"}),
         ),
     )
@@ -1062,7 +1275,9 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
 
     # 5. _apply_f4 sanitizes negative missing_capabilities ("no built-in...") into clean affirmative fallback
     f4_task = apply_perturbations(st_base, ("F4_missing_api_capability_pivot",), seed=5)
-    f4_intent = next(i for i in f4_task.coarse_prompt.constraint_intents if i.get("kind") == "missing_capability_request")
+    f4_intent = next(
+        i for i in f4_task.coarse_prompt.constraint_intents if i.get("kind") == "missing_capability_request"
+    )
     assert not str(f4_intent["capability"]).lower().startswith(("no ", "not ", "cannot ", "without ", "missing "))
     assert run_proof_gate(f4_task).passed is True
 
@@ -1078,7 +1293,12 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
     # 7. Audit distribution_coverage & batch compositional combos
     audit = audit_dataset_diversity([create_u4, delete_clean, st_clean, f4_task, u2_task])
     dc = audit["distribution_coverage"]
-    assert "domain_category" in dc and "mutate_action_kind" in dc and "multi_app_personal_share" in dc and "supervisor_details_share" in dc
+    assert (
+        "domain_category" in dc
+        and "mutate_action_kind" in dc
+        and "multi_app_personal_share" in dc
+        and "supervisor_details_share" in dc
+    )
     assert dc["mutate_action_kind"]["create"]["actual_count"] == 1
     assert dc["mutate_action_kind"]["delete"]["actual_count"] == 1
     assert dc["mutate_action_kind"]["state_transition"]["actual_count"] == 3
@@ -1128,7 +1348,9 @@ def test_v74_world_expansion_rotation_lexicon_and_chronology() -> None:
         page_size=5,
         naming_style="snake_case",
         id_style="prefixed",
-        owner_profile=OwnerProfileIR(name="Maya Lin", email="maya@example.com", handle="maya_lin", role="hiker", timezone="America/Los_Angeles"),
+        owner_profile=OwnerProfileIR(
+            name="Maya Lin", email="maya@example.com", handle="maya_lin", role="hiker", timezone="America/Los_Angeles"
+        ),
         persona_card=WorldPersonaCard(setting_kind="personal"),
         world_lexicon=WorldLexiconIR(
             record_titles=(
@@ -1208,7 +1430,13 @@ def test_v74_world_expansion_rotation_lexicon_and_chronology() -> None:
                 ],
                 endpoints=[
                     EndpointIR(name="list_checks", kind="list_paginated", table="gear_checks", requires_auth=False),
-                    EndpointIR(name="update_check", kind="update", table="gear_checks", requires_auth=False, writable_fields=["title", "weight_g"]),
+                    EndpointIR(
+                        name="update_check",
+                        kind="update",
+                        table="gear_checks",
+                        requires_auth=False,
+                        writable_fields=["title", "weight_g"],
+                    ),
                 ],
             )
         ],
@@ -1232,7 +1460,9 @@ def test_v74_world_expansion_rotation_lexicon_and_chronology() -> None:
 
     # 3. Zero chronological or historical-after-now violations across all seed + expanded rows
     rep = validate_world_ir(expanded)
-    chrono_issues = [i for i in rep.issues if i.code in ("CHRONOLOGICAL_ORDER_VIOLATION", "HISTORICAL_DATE_AFTER_WORLD_NOW")]
+    chrono_issues = [
+        i for i in rep.issues if i.code in ("CHRONOLOGICAL_ORDER_VIOLATION", "HISTORICAL_DATE_AFTER_WORLD_NOW")
+    ]
     assert not chrono_issues, f"Chronology issues remained: {chrono_issues}"
 
 
@@ -1249,7 +1479,9 @@ def test_v74_task_plan_wrong_label_rejection_and_target_entity_kind() -> None:
         page_size=5,
         naming_style="snake_case",
         id_style="prefixed",
-        owner_profile=OwnerProfileIR(name="Sam Rivera", email="sam@example.com", handle="sam_rivera", role="ranger", timezone="America/Denver"),
+        owner_profile=OwnerProfileIR(
+            name="Sam Rivera", email="sam@example.com", handle="sam_rivera", role="ranger", timezone="America/Denver"
+        ),
         persona_card=WorldPersonaCard(setting_kind="work"),
         apps=[
             AppIR(
@@ -1274,7 +1506,13 @@ def test_v74_task_plan_wrong_label_rejection_and_target_entity_kind() -> None:
                 ],
                 endpoints=[
                     EndpointIR(name="list_checks", kind="list_paginated", table="safety_checks", requires_auth=False),
-                    EndpointIR(name="update_check", kind="update", table="safety_checks", requires_auth=False, writable_fields=["score"]),
+                    EndpointIR(
+                        name="update_check",
+                        kind="update",
+                        table="safety_checks",
+                        requires_auth=False,
+                        writable_fields=["score"],
+                    ),
                 ],
             )
         ],
@@ -1289,16 +1527,36 @@ def test_v74_task_plan_wrong_label_rejection_and_target_entity_kind() -> None:
         target_pk="CHK-2",
         summary_goal="Update the Spring fire-ring audit check score to 95.",
         steps=(
-            PlanStepIR(step_id="s1", op="scan_all", app="ranger_ops", endpoint="list_checks", table="safety_checks", params={"out_var": "rows"}),
-            PlanStepIR(step_id="s2", op="filter", params={"in_var": "rows", "out_var": "picked", "where": {"check_id": "CHK-2"}}),
-            PlanStepIR(step_id="s3", op="mutate", app="ranger_ops", endpoint="update_check", table="safety_checks", params={"in_var": "picked", "row_arg_map": {"check_id": "check_id"}, "static_args": {"score": 95}}),
+            PlanStepIR(
+                step_id="s1",
+                op="scan_all",
+                app="ranger_ops",
+                endpoint="list_checks",
+                table="safety_checks",
+                params={"out_var": "rows"},
+            ),
+            PlanStepIR(
+                step_id="s2",
+                op="filter",
+                params={"in_var": "rows", "out_var": "picked", "where": {"check_id": "CHK-2"}},
+            ),
+            PlanStepIR(
+                step_id="s3",
+                op="mutate",
+                app="ranger_ops",
+                endpoint="update_check",
+                table="safety_checks",
+                params={"in_var": "picked", "row_arg_map": {"check_id": "check_id"}, "static_args": {"score": 95}},
+            ),
             PlanStepIR(step_id="s4", op="complete", params={"status": "success"}),
         ),
     )
     with pytest.raises(WorkflowCompileError, match="wrong safety_checks label"):
         compile_task_plan(world, bad_plan)
 
-    good_plan = bad_plan.model_copy(update={"plan_id": "good_lbl", "summary_goal": "Update the Pre-arrival safety sweep check score to 95."})
+    good_plan = bad_plan.model_copy(
+        update={"plan_id": "good_lbl", "summary_goal": "Update the Pre-arrival safety sweep check score to 95."}
+    )
     compiled = compile_task_plan(world, good_plan)
     assert compiled.coarse_prompt.natural_target_hints.get("target_entity_kind") == "safety checks"
 
@@ -1335,6 +1593,7 @@ def test_v74_plan_prompt_examples_and_smart_action_pairing() -> None:
 
 def test_v74_f2_excludes_state_machine_status_on_state_transition() -> None:
     """Fix 6: _apply_f2 rejects state_machine.status_column on state_transition tasks, but allows separate folder/queue columns."""
+
     def _make_st_world(*, with_folder: bool) -> WorldIR:
         cols = [
             ColumnIR(name="req_id", col_type="str"),
@@ -1344,9 +1603,24 @@ def test_v74_f2_excludes_state_machine_status_on_state_transition() -> None:
         if with_folder:
             cols.append(ColumnIR(name="folder", col_type="enum", enum_values=["inbox", "archive", "triage"]))
         rows = [
-            {"req_id": "R-1", "title": "Camera Loan", "status": "requested", **({"folder": "inbox"} if with_folder else {})},
-            {"req_id": "R-2", "title": "Tripod Loan", "status": "requested", **({"folder": "inbox"} if with_folder else {})},
-            {"req_id": "R-3", "title": "Mic Loan", "status": "approved", **({"folder": "inbox"} if with_folder else {})},
+            {
+                "req_id": "R-1",
+                "title": "Camera Loan",
+                "status": "requested",
+                **({"folder": "inbox"} if with_folder else {}),
+            },
+            {
+                "req_id": "R-2",
+                "title": "Tripod Loan",
+                "status": "requested",
+                **({"folder": "inbox"} if with_folder else {}),
+            },
+            {
+                "req_id": "R-3",
+                "title": "Mic Loan",
+                "status": "approved",
+                **({"folder": "inbox"} if with_folder else {}),
+            },
         ]
         return WorldIR(
             world_id="w_v74_f2",
@@ -1359,7 +1633,13 @@ def test_v74_f2_excludes_state_machine_status_on_state_transition() -> None:
             page_size=5,
             naming_style="snake_case",
             id_style="prefixed",
-            owner_profile=OwnerProfileIR(name="Alex Kim", email="alex@example.com", handle="alex_kim", role="coordinator", timezone="America/New_York"),
+            owner_profile=OwnerProfileIR(
+                name="Alex Kim",
+                email="alex@example.com",
+                handle="alex_kim",
+                role="coordinator",
+                timezone="America/New_York",
+            ),
             persona_card=WorldPersonaCard(setting_kind="work"),
             apps=[
                 AppIR(
@@ -1375,12 +1655,22 @@ def test_v74_f2_excludes_state_machine_status_on_state_transition() -> None:
                             states=["requested", "approved", "archived"],
                             initial_states=["requested"],
                             terminal_states=["approved", "archived"],
-                            transitions=[TransitionRule(from_state="requested", to_state="approved", action_name="approve")],
+                            transitions=[
+                                TransitionRule(from_state="requested", to_state="approved", action_name="approve")
+                            ],
                         )
                     ],
                     endpoints=[
-                        EndpointIR(name="list_requests", kind="list_paginated", table="loan_requests", requires_auth=False),
-                        EndpointIR(name="transition_request", kind="state_transition", table="loan_requests", requires_auth=False, state_machine="loan_sm"),
+                        EndpointIR(
+                            name="list_requests", kind="list_paginated", table="loan_requests", requires_auth=False
+                        ),
+                        EndpointIR(
+                            name="transition_request",
+                            kind="state_transition",
+                            table="loan_requests",
+                            requires_auth=False,
+                            state_machine="loan_sm",
+                        ),
                     ],
                 )
             ],
@@ -1395,9 +1685,29 @@ def test_v74_f2_excludes_state_machine_status_on_state_transition() -> None:
         target_pk="R-1",
         summary_goal="Approve the Camera Loan request.",
         steps=(
-            PlanStepIR(step_id="s1", op="scan_all", app="loan_desk", endpoint="list_requests", table="loan_requests", params={"out_var": "rows"}),
-            PlanStepIR(step_id="s2", op="filter", params={"in_var": "rows", "out_var": "picked", "where": {"req_id": "R-1"}}),
-            PlanStepIR(step_id="s3", op="mutate", app="loan_desk", endpoint="transition_request", table="loan_requests", params={"in_var": "picked", "row_arg_map": {"req_id": "req_id"}, "static_args": {"action_name": "approve"}}),
+            PlanStepIR(
+                step_id="s1",
+                op="scan_all",
+                app="loan_desk",
+                endpoint="list_requests",
+                table="loan_requests",
+                params={"out_var": "rows"},
+            ),
+            PlanStepIR(
+                step_id="s2", op="filter", params={"in_var": "rows", "out_var": "picked", "where": {"req_id": "R-1"}}
+            ),
+            PlanStepIR(
+                step_id="s3",
+                op="mutate",
+                app="loan_desk",
+                endpoint="transition_request",
+                table="loan_requests",
+                params={
+                    "in_var": "picked",
+                    "row_arg_map": {"req_id": "req_id"},
+                    "static_args": {"action_name": "approve"},
+                },
+            ),
             PlanStepIR(step_id="s4", op="complete", params={"status": "success"}),
         ),
     )
@@ -1447,4 +1757,3 @@ def test_v74_implicit_threshold_belief_phrasing() -> None:
     )
     p_exp = author_turn1_prompt(coarse_exp, client=None)
     assert "check with me" in p_exp.lower()
-

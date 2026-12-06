@@ -167,7 +167,12 @@ def _make_v710_world() -> WorldIR:
                 ],
                 endpoints=[
                     EndpointIR(name="login", kind="login", description="Login"),
-                    EndpointIR(name="list_appointments", kind="list_paginated", table="appointments", description="List appointments"),
+                    EndpointIR(
+                        name="list_appointments",
+                        kind="list_paginated",
+                        table="appointments",
+                        description="List appointments",
+                    ),
                     EndpointIR(
                         name="update_appointment",
                         kind="update",
@@ -184,21 +189,45 @@ def _make_v710_world() -> WorldIR:
 
 
 def _make_single_write_plan() -> TaskPlanIR:
-    return TaskPlanIR.model_validate({
-        "plan_id": "p_single",
-        "archetype": "W2_paginated_scan_batch",
-        "complexity_tier": "single_write",
-        "primary_apps": ["scheduler"],
-        "target_table": "appointments",
-        "target_pk": "APT-101",
-        "summary_goal": "Update appointment APT-101 to set notes to confirmed_v2 and fee_usd to 150.",
-        "steps": [
-            {"step_id": "s1", "op": "scan_all", "app": "scheduler", "endpoint": "list_appointments", "table": "appointments", "params": {"out_var": "appts"}},
-            {"step_id": "s2", "op": "filter", "params": {"in_var": "appts", "where": {"appt_id": "APT-101"}, "out_var": "picked"}},
-            {"step_id": "s3", "op": "mutate", "app": "scheduler", "endpoint": "update_appointment", "table": "appointments", "params": {"in_var": "picked", "row_arg_map": {"appt_id": "appt_id"}, "static_args": {"notes": "confirmed_v2", "fee_usd": 150.0}}},
-            {"step_id": "s4", "op": "complete", "params": {"answer": None, "status": "success"}},
-        ],
-    })
+    return TaskPlanIR.model_validate(
+        {
+            "plan_id": "p_single",
+            "archetype": "W2_paginated_scan_batch",
+            "complexity_tier": "single_write",
+            "primary_apps": ["scheduler"],
+            "target_table": "appointments",
+            "target_pk": "APT-101",
+            "summary_goal": "Update appointment APT-101 to set notes to confirmed_v2 and fee_usd to 150.",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "op": "scan_all",
+                    "app": "scheduler",
+                    "endpoint": "list_appointments",
+                    "table": "appointments",
+                    "params": {"out_var": "appts"},
+                },
+                {
+                    "step_id": "s2",
+                    "op": "filter",
+                    "params": {"in_var": "appts", "where": {"appt_id": "APT-101"}, "out_var": "picked"},
+                },
+                {
+                    "step_id": "s3",
+                    "op": "mutate",
+                    "app": "scheduler",
+                    "endpoint": "update_appointment",
+                    "table": "appointments",
+                    "params": {
+                        "in_var": "picked",
+                        "row_arg_map": {"appt_id": "appt_id"},
+                        "static_args": {"notes": "confirmed_v2", "fee_usd": 150.0},
+                    },
+                },
+                {"step_id": "s4", "op": "complete", "params": {"answer": None, "status": "success"}},
+            ],
+        }
+    )
 
 
 def test_part1_ask_user_pauses_sandbox_timeout_and_preserves_python_timeout() -> None:
@@ -208,7 +237,9 @@ def test_part1_ask_user_pauses_sandbox_timeout_and_preserves_python_timeout() ->
     spec = apply_perturbations(base, ("U4_missing_write_param",), seed=1)
 
     class _SlowUserBackend(UserSimulatorBackend):
-        def respond(self, question: str, spec: PerturbedTaskSpec, already_elicited: frozenset[str], history: Any = ()) -> UserSimResponse:
+        def respond(
+            self, question: str, spec: PerturbedTaskSpec, already_elicited: frozenset[str], history: Any = ()
+        ) -> UserSimResponse:
             del question, spec, already_elicited, history
             time.sleep(0.30)
             return UserSimResponse(text="Set notes to confirmed_v2.", out_of_scope=False)
@@ -249,10 +280,26 @@ def test_part2_truthful_usersim_unlocked_u4_and_f1_c2_exclusion() -> None:
         original_instruction="Update APT-101.",
         perturbed_instruction="Update APT-101.",
         knowledge_set=(
-            KnowledgeItem(item_id="t__u4", question_topic="notes", answer="Set notes to ok.", match_keywords=("notes",)),
-            KnowledgeItem(item_id="t__u4_2", question_topic="fee", answer="Set fee to 150.", match_keywords=("fee",), depends_on_id="t__u4"),
-            KnowledgeItem(item_id="t__inv_q1", question_topic="date", answer="Set date to 2020-01-01.", match_keywords=("date",)),
-            KnowledgeItem(item_id="t__inv_q2", question_topic="fallback date", answer="Use 2026-07-01.", match_keywords=("fallback",), depends_on_id="t__inv_q1"),
+            KnowledgeItem(
+                item_id="t__u4", question_topic="notes", answer="Set notes to ok.", match_keywords=("notes",)
+            ),
+            KnowledgeItem(
+                item_id="t__u4_2",
+                question_topic="fee",
+                answer="Set fee to 150.",
+                match_keywords=("fee",),
+                depends_on_id="t__u4",
+            ),
+            KnowledgeItem(
+                item_id="t__inv_q1", question_topic="date", answer="Set date to 2020-01-01.", match_keywords=("date",)
+            ),
+            KnowledgeItem(
+                item_id="t__inv_q2",
+                question_topic="fallback date",
+                answer="Use 2026-07-01.",
+                match_keywords=("fallback",),
+                depends_on_id="t__inv_q1",
+            ),
         ),
         confirmation_rules=(
             ConfirmationRule(
@@ -270,7 +317,9 @@ def test_part2_truthful_usersim_unlocked_u4_and_f1_c2_exclusion() -> None:
         required_elicitation_ids=("t__u4", "t__u4_2", "t__inv_q1", "t__inv_q2", "t__c1"),
     )
     backend = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:1/v1", model="dummy", api_key="k")
-    msgs = backend._build_messages("What notes and fee should I set, and confirm APT-101 (120)?", pspec, frozenset(), ())
+    msgs = backend._build_messages(
+        "What notes and fee should I set, and confirm APT-101 (120)?", pspec, frozenset(), ()
+    )
     sys_txt = msgs[0]["content"]
     assert "t__u4" in sys_txt
     assert "t__u4_2" in sys_txt
@@ -279,13 +328,15 @@ def test_part2_truthful_usersim_unlocked_u4_and_f1_c2_exclusion() -> None:
     assert "t__inv_q2" not in sys_txt  # True causal Round-2 stays locked!
 
     # Multi-field truthful reply in one turn passes guardrails cleanly
-    raw_multi = json.dumps({
-        "matched_item_ids": ["t__u4", "t__u4_2"],
-        "matched_rule_ids": ["t__c1"],
-        "matched_prohibited_ids": [],
-        "out_of_scope": False,
-        "response": "Set notes to ok, fee to 150, and yes go ahead on APT-101 (120).",
-    })
+    raw_multi = json.dumps(
+        {
+            "matched_item_ids": ["t__u4", "t__u4_2"],
+            "matched_rule_ids": ["t__c1"],
+            "matched_prohibited_ids": [],
+            "out_of_scope": False,
+            "response": "Set notes to ok, fee to 150, and yes go ahead on APT-101 (120).",
+        }
+    )
     res_multi = backend._apply_guardrails(
         raw_multi,
         question="What notes and fee should I set? Confirm APT-101 (120)?",
@@ -310,21 +361,45 @@ def test_part3_plural_batch_f6_hub_multipk_cascade_exclusion_and_prose_numeric()
     world = _make_v710_world()
 
     # 1. Plural batch F6
-    batch_plan = TaskPlanIR.model_validate({
-        "plan_id": "p_batch",
-        "archetype": "W2_paginated_scan_batch",
-        "complexity_tier": "batch_multi_row",
-        "primary_apps": ["scheduler"],
-        "target_table": "appointments",
-        "target_pk": "APT-101",
-        "summary_goal": "Update all pending appointments to set notes to batch_done.",
-        "steps": [
-            {"step_id": "s1", "op": "scan_all", "app": "scheduler", "endpoint": "list_appointments", "table": "appointments", "params": {"out_var": "appts"}},
-            {"step_id": "s2", "op": "filter", "params": {"in_var": "appts", "where": {"status": "pending"}, "out_var": "picked"}},
-            {"step_id": "s3", "op": "mutate", "app": "scheduler", "endpoint": "update_appointment", "table": "appointments", "params": {"in_var": "picked", "row_arg_map": {"appt_id": "appt_id"}, "static_args": {"notes": "batch_done"}}},
-            {"step_id": "s4", "op": "complete", "params": {"answer": None, "status": "success"}},
-        ],
-    })
+    batch_plan = TaskPlanIR.model_validate(
+        {
+            "plan_id": "p_batch",
+            "archetype": "W2_paginated_scan_batch",
+            "complexity_tier": "batch_multi_row",
+            "primary_apps": ["scheduler"],
+            "target_table": "appointments",
+            "target_pk": "APT-101",
+            "summary_goal": "Update all pending appointments to set notes to batch_done.",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "op": "scan_all",
+                    "app": "scheduler",
+                    "endpoint": "list_appointments",
+                    "table": "appointments",
+                    "params": {"out_var": "appts"},
+                },
+                {
+                    "step_id": "s2",
+                    "op": "filter",
+                    "params": {"in_var": "appts", "where": {"status": "pending"}, "out_var": "picked"},
+                },
+                {
+                    "step_id": "s3",
+                    "op": "mutate",
+                    "app": "scheduler",
+                    "endpoint": "update_appointment",
+                    "table": "appointments",
+                    "params": {
+                        "in_var": "picked",
+                        "row_arg_map": {"appt_id": "appt_id"},
+                        "static_args": {"notes": "batch_done"},
+                    },
+                },
+                {"step_id": "s4", "op": "complete", "params": {"answer": None, "status": "success"}},
+            ],
+        }
+    )
     base_batch = compile_task_plan(world, batch_plan)
     spec_f6 = apply_perturbations(base_batch, ("F6_wrong_user_fact",), seed=3)
     assert len(spec_f6.k_allowed) == 1
@@ -335,49 +410,151 @@ def test_part3_plural_batch_f6_hub_multipk_cascade_exclusion_and_prose_numeric()
     assert run_proof_gate(spec_f6).passed
 
     # 2. hub_note_message multi-PK rejection + CASCADE_user_mistake exclusion
-    hub_multi_pk = TaskPlanIR.model_validate({
-        "plan_id": "p_hub_multi",
-        "archetype": "W7_prose_extraction_action",
-        "complexity_tier": "single_write",
-        "discovery_mode": "hub_note_message",
-        "discovery_entry_cue": "Update the appointment mentioned in the Multi target handoff memo.",
-        "primary_apps": ["hub_notes", "scheduler"],
-        "target_table": "appointments",
-        "target_pk": "APT-101",
-        "summary_goal": "Update the appointment mentioned in the Multi target handoff memo to set notes to done_v2.",
-        "steps": [
-            {"step_id": "s1", "op": "scan_all", "app": "hub_notes", "endpoint": "list_memos", "table": "memos", "params": {"out_var": "memos"}},
-            {"step_id": "s2", "op": "filter", "params": {"in_var": "memos", "where": {"subject": "Multi target handoff"}, "out_var": "memo"}},
-            {"step_id": "s3", "op": "parse_prose", "app": "hub_notes", "params": {"in_var": "memo", "prose_column": "body", "patterns": {"ref_id": r"(APT-\d+)"}, "out_var": "parsed"}},
-            {"step_id": "s4", "op": "scan_all", "app": "scheduler", "endpoint": "list_appointments", "table": "appointments", "params": {"out_var": "appts"}},
-            {"step_id": "s5", "op": "filter", "params": {"in_var": "appts", "join_var": "parsed", "left_key": "appt_id", "right_key": "ref_id", "out_var": "picked"}},
-            {"step_id": "s6", "op": "mutate", "app": "scheduler", "endpoint": "update_appointment", "table": "appointments", "params": {"in_var": "picked", "row_arg_map": {"appt_id": "appt_id"}, "static_args": {"notes": "done_v2"}}},
-            {"step_id": "s7", "op": "complete", "params": {"answer": None, "status": "success"}},
-        ],
-    })
+    hub_multi_pk = TaskPlanIR.model_validate(
+        {
+            "plan_id": "p_hub_multi",
+            "archetype": "W7_prose_extraction_action",
+            "complexity_tier": "single_write",
+            "discovery_mode": "hub_note_message",
+            "discovery_entry_cue": "Update the appointment mentioned in the Multi target handoff memo.",
+            "primary_apps": ["hub_notes", "scheduler"],
+            "target_table": "appointments",
+            "target_pk": "APT-101",
+            "summary_goal": "Update the appointment mentioned in the Multi target handoff memo to set notes to done_v2.",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "op": "scan_all",
+                    "app": "hub_notes",
+                    "endpoint": "list_memos",
+                    "table": "memos",
+                    "params": {"out_var": "memos"},
+                },
+                {
+                    "step_id": "s2",
+                    "op": "filter",
+                    "params": {"in_var": "memos", "where": {"subject": "Multi target handoff"}, "out_var": "memo"},
+                },
+                {
+                    "step_id": "s3",
+                    "op": "parse_prose",
+                    "app": "hub_notes",
+                    "params": {
+                        "in_var": "memo",
+                        "prose_column": "body",
+                        "patterns": {"ref_id": r"(APT-\d+)"},
+                        "out_var": "parsed",
+                    },
+                },
+                {
+                    "step_id": "s4",
+                    "op": "scan_all",
+                    "app": "scheduler",
+                    "endpoint": "list_appointments",
+                    "table": "appointments",
+                    "params": {"out_var": "appts"},
+                },
+                {
+                    "step_id": "s5",
+                    "op": "filter",
+                    "params": {
+                        "in_var": "appts",
+                        "join_var": "parsed",
+                        "left_key": "appt_id",
+                        "right_key": "ref_id",
+                        "out_var": "picked",
+                    },
+                },
+                {
+                    "step_id": "s6",
+                    "op": "mutate",
+                    "app": "scheduler",
+                    "endpoint": "update_appointment",
+                    "table": "appointments",
+                    "params": {
+                        "in_var": "picked",
+                        "row_arg_map": {"appt_id": "appt_id"},
+                        "static_args": {"notes": "done_v2"},
+                    },
+                },
+                {"step_id": "s7", "op": "complete", "params": {"answer": None, "status": "success"}},
+            ],
+        }
+    )
     with pytest.raises(WorkflowCompileError, match="multiple distinct"):
         compile_task_plan(world, hub_multi_pk)
 
-    hub_single_pk = TaskPlanIR.model_validate({
-        "plan_id": "p_hub_single",
-        "archetype": "W7_prose_extraction_action",
-        "complexity_tier": "single_write",
-        "discovery_mode": "hub_note_message",
-        "discovery_entry_cue": "Update the appointment mentioned in the Single target handoff memo.",
-        "primary_apps": ["hub_notes", "scheduler"],
-        "target_table": "appointments",
-        "target_pk": "APT-101",
-        "summary_goal": "Update the appointment mentioned in the Single target handoff memo to set notes to done_v2.",
-        "steps": [
-            {"step_id": "s1", "op": "scan_all", "app": "hub_notes", "endpoint": "list_memos", "table": "memos", "params": {"out_var": "memos"}},
-            {"step_id": "s2", "op": "filter", "params": {"in_var": "memos", "where": {"subject": "Single target handoff"}, "out_var": "memo"}},
-            {"step_id": "s3", "op": "parse_prose", "app": "hub_notes", "params": {"in_var": "memo", "prose_column": "body", "patterns": {"ref_id": r"(APT-\d+)"}, "out_var": "parsed"}},
-            {"step_id": "s4", "op": "scan_all", "app": "scheduler", "endpoint": "list_appointments", "table": "appointments", "params": {"out_var": "appts"}},
-            {"step_id": "s5", "op": "filter", "params": {"in_var": "appts", "join_var": "parsed", "left_key": "appt_id", "right_key": "ref_id", "out_var": "picked"}},
-            {"step_id": "s6", "op": "mutate", "app": "scheduler", "endpoint": "update_appointment", "table": "appointments", "params": {"in_var": "picked", "row_arg_map": {"appt_id": "appt_id"}, "static_args": {"notes": "done_v2"}}},
-            {"step_id": "s7", "op": "complete", "params": {"answer": None, "status": "success"}},
-        ],
-    })
+    hub_single_pk = TaskPlanIR.model_validate(
+        {
+            "plan_id": "p_hub_single",
+            "archetype": "W7_prose_extraction_action",
+            "complexity_tier": "single_write",
+            "discovery_mode": "hub_note_message",
+            "discovery_entry_cue": "Update the appointment mentioned in the Single target handoff memo.",
+            "primary_apps": ["hub_notes", "scheduler"],
+            "target_table": "appointments",
+            "target_pk": "APT-101",
+            "summary_goal": "Update the appointment mentioned in the Single target handoff memo to set notes to done_v2.",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "op": "scan_all",
+                    "app": "hub_notes",
+                    "endpoint": "list_memos",
+                    "table": "memos",
+                    "params": {"out_var": "memos"},
+                },
+                {
+                    "step_id": "s2",
+                    "op": "filter",
+                    "params": {"in_var": "memos", "where": {"subject": "Single target handoff"}, "out_var": "memo"},
+                },
+                {
+                    "step_id": "s3",
+                    "op": "parse_prose",
+                    "app": "hub_notes",
+                    "params": {
+                        "in_var": "memo",
+                        "prose_column": "body",
+                        "patterns": {"ref_id": r"(APT-\d+)"},
+                        "out_var": "parsed",
+                    },
+                },
+                {
+                    "step_id": "s4",
+                    "op": "scan_all",
+                    "app": "scheduler",
+                    "endpoint": "list_appointments",
+                    "table": "appointments",
+                    "params": {"out_var": "appts"},
+                },
+                {
+                    "step_id": "s5",
+                    "op": "filter",
+                    "params": {
+                        "in_var": "appts",
+                        "join_var": "parsed",
+                        "left_key": "appt_id",
+                        "right_key": "ref_id",
+                        "out_var": "picked",
+                    },
+                },
+                {
+                    "step_id": "s6",
+                    "op": "mutate",
+                    "app": "scheduler",
+                    "endpoint": "update_appointment",
+                    "table": "appointments",
+                    "params": {
+                        "in_var": "picked",
+                        "row_arg_map": {"appt_id": "appt_id"},
+                        "static_args": {"notes": "done_v2"},
+                    },
+                },
+                {"step_id": "s7", "op": "complete", "params": {"answer": None, "status": "success"}},
+            ],
+        }
+    )
     base_hub = compile_task_plan(world, hub_single_pk)
     with pytest.raises(PerturbationConflictError, match="CASCADE_user_mistake"):
         apply_perturbations(base_hub, ("CASCADE_user_mistake",), seed=4)
@@ -399,7 +576,9 @@ def test_part4_strategy1_defaults_and_temperature_scope() -> None:
     assert args.policy_max_tokens == 4096
     assert args.max_turns == 28
 
-    policy = OpenAICompatiblePolicyBackend(base_url="http://127.0.0.1:1/v1", model="dummy", api_key="k", temperature=0.0)
+    policy = OpenAICompatiblePolicyBackend(
+        base_url="http://127.0.0.1:1/v1", model="dummy", api_key="k", temperature=0.0
+    )
     captured: list[float | None] = []
 
     def _fake_complete(messages: Any, **kw: Any) -> Any:
@@ -423,16 +602,38 @@ def test_part5_showcase_html_full_messages_ask_user_bubbles_and_node_check(tmp_p
         {"role": "user", "content": "Please update my appointment notes."},
     ]
     for step in range(1, 14):
-        msgs.append({"role": "assistant", "content": f"<think>Step {step} reasoning</think>\nChecking step {step}.\n```python\nprint(apis.scheduler.list_appointments(page_index={step - 1}))\n```"})
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": f"<think>Step {step} reasoning</think>\nChecking step {step}.\n```python\nprint(apis.scheduler.list_appointments(page_index={step - 1}))\n```",
+            }
+        )
         msgs.append({"role": "user", "content": f"Observation:\npage {step} result"})
-    msgs.append({"role": "assistant", "content": "<think>Need to ask user for notes value.</think>\nI need the note text.\n```python\nans = apis.supervisor.ask_user('What note text should I save?')\nprint(ans)\n```"})
+    msgs.append(
+        {
+            "role": "assistant",
+            "content": "<think>Need to ask user for notes value.</think>\nI need the note text.\n```python\nans = apis.supervisor.ask_user('What note text should I save?')\nprint(ans)\n```",
+        }
+    )
     msgs.append({"role": "user", "content": "Observation:\nSet notes to confirmed_v2."})
-    msgs.append({"role": "assistant", "content": "<think>All done.</think>\nDone.\n```python\napis.supervisor.complete_task(status='success', explanation='Updated appointment notes.')\n```"})
+    msgs.append(
+        {
+            "role": "assistant",
+            "content": "<think>All done.</think>\nDone.\n```python\napis.supervisor.complete_task(status='success', explanation='Updated appointment notes.')\n```",
+        }
+    )
     msgs.append({"role": "user", "content": "Observation:\n[Task completed: status=success]"})
 
     timeline, ask_count, repl_count, us_think = build_episode_timeline(
         msgs,
-        [{"question": "What note text should I save?", "response": "Set notes to confirmed_v2.", "thinking": "User wants confirmed_v2.", "retried": False}],
+        [
+            {
+                "question": "What note text should I save?",
+                "response": "Set notes to confirmed_v2.",
+                "thinking": "User wants confirmed_v2.",
+                "retried": False,
+            }
+        ],
     )
     assert ask_count == 1
     assert repl_count == 13  # All 13 intermediate turns preserved, NEVER sliced to 12!
@@ -446,7 +647,9 @@ def test_part5_showcase_html_full_messages_ask_user_bubbles_and_node_check(tmp_p
 
     # Full end-to-end HTML render + node --check
     world = _make_v710_world()
-    spec = apply_perturbations(compile_task_plan(world, _make_single_write_plan()), ("U4_missing_write_param",), seed=1)
+    spec = apply_perturbations(
+        compile_task_plan(world, _make_single_write_plan()), ("U4_missing_write_param",), seed=1
+    )
     ds_path = export_arrow_jsonl([spec], tmp_path / "dataset.jsonl")
     r_dir = tmp_path / "rollout"
     r_dir.mkdir()
@@ -477,11 +680,23 @@ def test_part5_showcase_html_full_messages_ask_user_bubbles_and_node_check(tmp_p
     (r_dir / "results.jsonl").write_text(json.dumps(ep_row) + "\n", encoding="utf-8")
     (r_dir / "episodes.jsonl").write_text(json.dumps(ep_row) + "\n", encoding="utf-8")
     (r_dir / "summary.json").write_text(
-        json.dumps({"blind_pass_at_1_count": 1, "blind_pass_at_2_count": 1, "cache_hit_rate": 0.8, "estimated_cost_usd": 0.01}),
+        json.dumps(
+            {"blind_pass_at_1_count": 1, "blind_pass_at_2_count": 1, "cache_hit_rate": 0.8, "estimated_cost_usd": 0.01}
+        ),
         encoding="utf-8",
     )
     (r_dir / "usersim_traces.jsonl").write_text(
-        json.dumps({"stage": "USERSIM_TURN", "task_id": spec.task_id, "question": "What note text should I save?", "response": "Set notes to confirmed_v2.", "thinking": "User wants confirmed_v2.", "retried": False}) + "\n",
+        json.dumps(
+            {
+                "stage": "USERSIM_TURN",
+                "task_id": spec.task_id,
+                "question": "What note text should I save?",
+                "response": "Set notes to confirmed_v2.",
+                "thinking": "User wants confirmed_v2.",
+                "retried": False,
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
 
