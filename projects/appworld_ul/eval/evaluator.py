@@ -11,10 +11,22 @@ from pathlib import Path
 from typing import Any
 
 from projects.appworld_ul.compiler.providers import BudgetExceededError
+from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.metrics.scoring import EpisodeScore, aggregate_scores, score_episode
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend
 from projects.appworld_ul.scaffold.runner import PolicyBackend, run_episode
 from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
+
+
+def episode_record(
+    spec: PerturbedTaskSpec, world: CodeWorldBackend, transcript: Any, ep_score: EpisodeScore
+) -> dict[str, Any]:
+    """One finished episode as ``episodes.jsonl`` stores it; a compiled world adds the grade the GRPO environment
+    rewards (``CompiledGrade``), whose I-TGC also checks the required order and a verified infeasibility report."""
+    rec: dict[str, Any] = {"spec": spec.to_dict(), "score": ep_score.to_dict(), "transcript": transcript.to_dict()}
+    if isinstance(world, WorldRuntime):
+        rec["grade"] = world.grade().to_dict()
+    return rec
 
 
 def _merge_budget_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -126,35 +138,6 @@ def make_error_episode_score(spec: PerturbedTaskSpec) -> EpisodeScore:
     )
 
 
-def _episode_score_from_dict(d: Mapping[str, Any]) -> EpisodeScore:
-    return EpisodeScore(
-        task_id=str(d["task_id"]),
-        scenario_id=str(d["scenario_id"]),
-        category=d["category"],  # type: ignore[arg-type]
-        sub_categories=tuple(d.get("sub_categories") or ()),  # type: ignore[arg-type]
-        tgc=bool(d["tgc"]),
-        i_tgc=bool(d["i_tgc"]),
-        db_goal_passed=bool(d["db_goal_passed"]),
-        all_required_elicited=bool(d["all_required_elicited"]),
-        confirmation_order_passed=bool(d["confirmation_order_passed"]),
-        infeasible_reported=bool(d["infeasible_reported"]),
-        has_collateral_damage=bool(d["has_collateral_damage"]),
-        collateral_mutation_count=int(d["collateral_mutation_count"]),
-        false_positive_ask=bool(d["false_positive_ask"]),
-        false_positive_refusal=bool(d["false_positive_refusal"]),
-        num_required=int(d["num_required"]),
-        num_elicited_required=int(d["num_elicited_required"]),
-        num_asks=int(d["num_asks"]),
-        num_relevant_asks=int(d["num_relevant_asks"]),
-        num_irrelevant_asks=int(d["num_irrelevant_asks"]),
-        elicited_ids=tuple(d.get("elicited_ids") or ()),
-        missing_required_ids=tuple(d.get("missing_required_ids") or ()),
-        prohibited_asks=int(d.get("prohibited_asks", 0)),
-        required_evidence_ok=bool(d.get("required_evidence_ok", True)),
-        order_ok=bool(d.get("order_ok", True)),
-    )
-
-
 def _load_resumed_episodes(episodes_path: Path) -> dict[str, tuple[EpisodeScore, dict[str, Any]]]:
     """Load completed non-error episodes from an existing ``episodes.jsonl`` keyed by ``task_id``."""
     loaded: dict[str, tuple[EpisodeScore, dict[str, Any]]] = {}
@@ -178,7 +161,7 @@ def _load_resumed_episodes(episodes_path: Path) -> dict[str, tuple[EpisodeScore,
         if not tid:
             continue
         try:
-            loaded[tid] = (_episode_score_from_dict(score_d), rec)
+            loaded[tid] = (EpisodeScore.from_dict(score_d), rec)
         except Exception:
             continue
     return loaded
@@ -204,11 +187,7 @@ def _run_single_episode_worker(
             episode_timeout_s=episode_timeout_s,
         )
         ep_score = score_episode(spec, transcript.trace, transcript.env_eval)
-        rec = {
-            "spec": spec.to_dict(),
-            "score": ep_score.to_dict(),
-            "transcript": transcript.to_dict(),
-        }
+        rec = episode_record(spec, world, transcript, ep_score)
         return {
             "index": idx,
             "score": ep_score,
@@ -320,11 +299,7 @@ def evaluate_suite(
                         episode_timeout_s=episode_timeout_s,
                     )
                     ep_score = score_episode(spec, transcript.trace, transcript.env_eval)
-                    rec: dict[str, Any] = {
-                        "spec": spec.to_dict(),
-                        "score": ep_score.to_dict(),
-                        "transcript": transcript.to_dict(),
-                    }
+                    rec = episode_record(spec, world, transcript, ep_score)
                     scores.append(ep_score)
                     episode_records.append(rec)
                     if ep_file is not None:

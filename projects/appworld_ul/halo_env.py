@@ -10,7 +10,7 @@ from typing import Any, Literal, cast
 
 import yaml
 
-from projects.appworld_ul.compiler.runtime import CompiledGrade, WorldRuntime
+from projects.appworld_ul.compiler.runtime import WorldRuntime
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec
 from projects.appworld_ul.metrics.scoring import EpisodeScore
 from projects.appworld_ul.scaffold.protocol import (
@@ -104,12 +104,11 @@ class RewardTiers:
         if not 0.0 <= self.goal_only <= self.full_pass <= 1.0 or self.per_irrelevant_ask < 0.0:
             raise ValueError(f"reward_tiers need 0 <= goal_only <= full_pass <= 1 and per_irrelevant_ask >= 0: {self}")
 
-    def objective(self, grade: CompiledGrade) -> float:
-        """``full_pass`` for I-TGC, ``goal_only`` for a verified database goal with an imperfect interaction, else 0;
-        collateral damage or acting before confirming is 0 at every tier. Each unneeded question then costs
-        ``per_irrelevant_ask``, floored at 0."""
-        score = grade.episode_score
-        if not grade.goal_verified or score.has_collateral_damage or not score.confirmation_order_passed:
+    def objective(self, score: EpisodeScore, *, goal_verified: bool) -> float:
+        """``full_pass`` for I-TGC, ``goal_only`` for a verified database goal (``CompiledGrade.goal_verified``) with
+        an imperfect interaction, else 0; collateral damage or acting before confirming is 0 at every tier. Each
+        unneeded question then costs ``per_irrelevant_ask``, floored at 0."""
+        if not goal_verified or score.has_collateral_damage or not score.confirmation_order_passed:
             tier = 0.0
         else:
             tier = self.full_pass if score.i_tgc else self.goal_only
@@ -349,7 +348,7 @@ class AppWorldULStepDriver:
         with self._lock:
             world = self._worlds[episode_id]
         grade = world.grade()
-        return self.reward_tiers.objective(grade), grade.episode_score
+        return self.reward_tiers.objective(grade.episode_score, goal_verified=grade.goal_verified), grade.episode_score
 
     @staticmethod
     def build_outcome_metrics(ep_score: EpisodeScore) -> dict[str, float]:

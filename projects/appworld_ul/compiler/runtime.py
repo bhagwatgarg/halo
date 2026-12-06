@@ -123,6 +123,7 @@ class CompiledGrade:
             "shaping": dict(self.shaping),
             "objective": self.objective,
             "goal_verified": self.goal_verified,
+            "episode_score": self.episode_score.to_dict(),
         }
 
 

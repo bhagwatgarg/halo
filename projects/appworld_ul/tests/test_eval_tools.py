@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from projects.appworld_ul.metrics.scoring import EpisodeScore
 from projects.appworld_ul.scripts import gpu_guard, sort_grpo_tasks, summarize_pass4
 
 _SOLVES = {"a": [True, True, True, True], "b": [True, False, False, True], "c": [False] * 4}
@@ -38,8 +39,54 @@ def test_summary_refuses_reports_that_disagree_on_tasks(tmp_path: Path) -> None:
         summarize_pass4.solve_counts(tmp_path, "ep2")
 
 
-def test_grpo_filter_keeps_tasks_solved_on_some_attempts(tmp_path: Path) -> None:
-    _write_reports(tmp_path / "evals", "pol", _SOLVES)
+def _graded_episodes(root: Path, model: str, solves: dict[str, list[bool]]) -> None:
+    score = EpisodeScore.from_dict(
+        {
+            "task_id": "t",
+            "scenario_id": "s",
+            "category": "normal",
+            "tgc": True,
+            "i_tgc": True,
+            "db_goal_passed": True,
+            "all_required_elicited": True,
+            "confirmation_order_passed": True,
+            "infeasible_reported": False,
+            "has_collateral_damage": False,
+            "collateral_mutation_count": 0,
+            "false_positive_ask": False,
+            "false_positive_refusal": False,
+            "num_required": 0,
+            "num_elicited_required": 0,
+            "num_asks": 0,
+            "num_relevant_asks": 0,
+            "num_irrelevant_asks": 0,
+        }
+    )
+    for seed in range(len(next(iter(solves.values())))):
+        out = root / f"seed_{seed}" / f"eval_v2_{model}"
+        out.mkdir(parents=True)
+        (out / "eval_report.json").write_text("{}")
+        recs = []
+        for task, verdicts in solves.items():
+            solved = verdicts[seed]
+            grade = {
+                "i_tgc": float(solved),
+                "goal_verified": solved,
+                "episode_score": {**score.to_dict(), "task_id": task, "i_tgc": solved, "tgc": solved},
+            }
+            recs.append(
+                {
+                    "spec": {"task_id": task},
+                    "score": {"category": "normal"},
+                    "transcript": {"messages": [{"role": "user", "content": task}]},
+                    "grade": grade,
+                }
+            )
+        (out / "episodes.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+
+
+def test_grpo_filter_keeps_tasks_solved_on_some_attempts_and_keeps_every_rollout(tmp_path: Path) -> None:
+    _graded_episodes(tmp_path / "evals", "pol", _SOLVES)
     tasks = tmp_path / "tasks.jsonl"
     tasks.write_text("".join(json.dumps({"task_id": t, "category": "normal"}) + "\n" for t in _SOLVES))
     out = tmp_path / "kept.jsonl"
@@ -47,9 +94,16 @@ def test_grpo_filter_keeps_tasks_solved_on_some_attempts(tmp_path: Path) -> None
         [
             *("--tasks", str(tasks), "--output", str(out), "--eval-root", str(tmp_path / "evals")),
             *("--policy-base-url", "http://unused", "--policy-model", "pol", "--user-sim-provider", "nebius"),
+            *("--budget-cap-usd", "1"),
         ]
     )
     assert [json.loads(line)["task_id"] for line in out.read_text().splitlines()] == ["b"]
+    rollouts = [json.loads(line) for line in out.with_suffix(".rollouts.jsonl").read_text().splitlines()]
+    assert len(rollouts) == 12 and {r["attempt"] for r in rollouts} == {0, 1, 2, 3}
+    assert {(r["task_id"], r["attempt"]): r["reward"] for r in rollouts}[("b", 0)] == 1.0
+    assert {(r["task_id"], r["attempt"]): r["reward"] for r in rollouts}[("b", 1)] == 0.0
+    summary = json.loads(out.with_suffix(".summary.json").read_text())
+    assert summary["reward_histogram"] == {"0.0": 6, "1.0": 6} and summary["kept_tasks"] == 1
 
 
 def test_gpu_guard_runs_a_stage_and_refuses_past_its_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

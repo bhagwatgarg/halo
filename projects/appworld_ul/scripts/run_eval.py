@@ -42,7 +42,11 @@ from projects.appworld_ul.compiler.runtime import (  # noqa: E402
     load_arrow_jsonl,
 )
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
-from projects.appworld_ul.eval.evaluator import evaluate_suite, make_error_episode_score  # noqa: E402
+from projects.appworld_ul.eval.evaluator import (  # noqa: E402
+    episode_record,
+    evaluate_suite,
+    make_error_episode_score,
+)
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 from projects.appworld_ul.metrics.scoring import score_episode  # noqa: E402
 from projects.appworld_ul.scaffold.repl import CodeWorldBackend  # noqa: E402
@@ -607,7 +611,9 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
     out_dir = Path(payload.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     provider_cfg_path = Path(payload.provider_config) if payload.provider_config else None
-    worker_budget = CallBudgetTracker(max_cost_usd=payload.budget_cap_usd) if payload.budget_cap_usd is not None else None
+    worker_budget = (
+        CallBudgetTracker(max_cost_usd=payload.budget_cap_usd) if payload.budget_cap_usd is not None else None
+    )
 
     decision_gate: DecisionGate | None = None
     if payload.user_provider is not None and payload.decision_gate_turns:
@@ -685,11 +691,7 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
             episode_timeout_s=payload.episode_timeout_s,
         )
         ep_score = score_episode(payload.spec, transcript.trace, transcript.env_eval)
-        rec = {
-            "spec": payload.spec.to_dict(),
-            "score": ep_score.to_dict(),
-            "transcript": transcript.to_dict(),
-        }
+        rec = episode_record(payload.spec, world, transcript, ep_score)
         gate_info = (
             {
                 "enabled": decision_gate is not None and decision_gate.available,

@@ -33,6 +33,7 @@ USER_SIM_PROVIDER="nebius"
 MAX_CANARY_ERRORS="1"
 MAX_CANARY_LOOP_ABORTS="2"
 MODE="dev"
+TASKS_JSONL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -51,16 +52,18 @@ while [[ $# -gt 0 ]]; do
     --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
     --user-sim-provider) USER_SIM_PROVIDER="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
+    --tasks-jsonl) TASKS_JSONL="$2"; shift 2 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ -z "${LORA_MODULES}" || -z "${MODELS}" ]] || [[ "${MODE}" == "dev" && -z "${OVERLAY_JSONL}" ]]; then
-  echo "ERROR: --lora-modules and --models are required, and --overlay-jsonl for --mode dev" >&2
+if [[ -z "${LORA_MODULES}" || -z "${MODELS}" ]] || [[ "${MODE}" == "dev" && -z "${OVERLAY_JSONL}" ]] \
+  || [[ "${MODE}" == "grpo_sort" && -z "${TASKS_JSONL}" ]]; then
+  echo "ERROR: --lora-modules and --models are required, --overlay-jsonl for --mode dev, --tasks-jsonl for grpo_sort" >&2
   exit 2
 fi
-if [[ "${MODE}" != "dev" && "${MODE}" != "general" ]]; then
-  echo "ERROR: --mode is dev (AppWorld-UL eval) or general (general-abilities check)" >&2
+if [[ "${MODE}" != "dev" && "${MODE}" != "general" && "${MODE}" != "grpo_sort" ]]; then
+  echo "ERROR: --mode is dev (AppWorld-UL eval), general (general-abilities check) or grpo_sort (sort_grpo_tasks.py)" >&2
   exit 2
 fi
 
@@ -194,6 +197,21 @@ print(f"Canary gate: TGC={m.get('tgc'):.3f} I-TGC={m.get('i_tgc'):.3f} errors={e
 if errs > int(sys.argv[2]) or aborts > int(sys.argv[3]):
     raise SystemExit(f"Canary gate FAILED (errors={errs}, loop_aborts={aborts})")
 PY
+fi
+
+if [[ "${MODE}" == "grpo_sort" ]]; then
+  echo ""
+  echo "=== 5. Sorting ${TASKS_JSONL} by ${FIRST_MODEL}'s solves -> ${OUTPUT_ROOT} ==="
+  SORT_CMD=(
+    "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/sort_grpo_tasks.py"
+    --tasks "${TASKS_JSONL}" --output "${OUTPUT_ROOT}/kept_tasks.jsonl" --eval-root "${OUTPUT_ROOT}"
+    --policy-base-url "${VLLM_V1_URL}" --policy-model "${FIRST_MODEL}" --user-sim-provider "${USER_SIM_PROVIDER}"
+    --max-workers "${MAX_WORKERS}" --budget-cap-usd "${BUDGET_CAP_USD}" --secrets-dir "${SECRETS_DIR}"
+  )
+  if [[ -n "${DATA_ROOT}" ]]; then SORT_CMD+=(--data-root "${DATA_ROOT}"); fi
+  "${SORT_CMD[@]}"
+  echo "=== Sweep completed cleanly ==="
+  exit 0
 fi
 
 if [[ "${MODE}" == "general" ]]; then
