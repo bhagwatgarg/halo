@@ -1,5 +1,9 @@
-#!/usr/bin/env python3
-"""Aggregate four eval reports into pass@1, pass@4, and category histograms."""
+#!/usr/bin/env python
+"""Pass@1, pass@k and per-category solve histograms over the k seed reports of one model.
+
+Reads ``<root>/seed_<n>/eval_v2_<model>/eval_report.json``, the layout ``run_modal_eval_sweep.sh --seeds`` writes.
+Usage: summarize_pass4.py ROOT --model NAME.
+"""
 
 from __future__ import annotations
 
@@ -10,37 +14,46 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("root", type=Path)
-    parser.add_argument("--model", default="ep2")
-    args = parser.parse_args()
+def solve_counts(root: Path, model: str) -> tuple[dict[str, list[bool]], dict[str, str]]:
+    """Each task's I-TGC verdict per seed report, and its category; raises when a report lacks a task another has."""
+    reports = sorted(root.glob(f"seed_*/eval_v2_{model}/eval_report.json"))
+    if not reports:
+        raise SystemExit(f"no seed_*/eval_v2_{model}/eval_report.json under {root}")
     attempts: dict[str, list[bool]] = defaultdict(list)
     categories: dict[str, str] = {}
-    for report_path in sorted(args.root.glob(f"seed_*/eval_v2_{args.model}/eval_report.json")):
-        report = json.loads(report_path.read_text())
-        for episode in report["episodes"]:
-            task_id = str(episode["task_id"])
-            attempts[task_id].append(bool(episode.get("i_tgc")))
-            categories[task_id] = str(episode.get("category", "unknown"))
-    if len({len(values) for values in attempts.values()}) != 1 or not attempts:
-        raise SystemExit("expected four reports containing one result per task")
-    width = len(next(iter(attempts.values())))
-    solved_counts = Counter(sum(values) for values in attempts.values())
-    category_counts: dict[str, Counter[int]] = defaultdict(Counter)
-    for task_id, values in attempts.items():
-        category_counts[categories[task_id]][sum(values)] += 1
-    result = {
+    for path in reports:
+        for episode in json.loads(path.read_text(encoding="utf-8"))["episodes"]:
+            attempts[episode["task_id"]].append(bool(episode["i_tgc"]))
+            categories[episode["task_id"]] = episode["category"]
+    partial = sorted(task for task, verdicts in attempts.items() if len(verdicts) != len(reports))
+    if partial:
+        raise SystemExit(f"{len(partial)} tasks miss a result in some of the {len(reports)} reports: {partial[:5]}")
+    return dict(attempts), categories
+
+
+def summarize(attempts: dict[str, list[bool]], categories: dict[str, str]) -> dict:
+    k = len(next(iter(attempts.values())))
+    by_category: dict[str, Counter[int]] = defaultdict(Counter)
+    for task, verdicts in attempts.items():
+        by_category[categories[task]][sum(verdicts)] += 1
+    return {
         "tasks": len(attempts),
-        "attempts": width,
-        "pass_at_1": sum(sum(values) / width for values in attempts.values()) / len(attempts),
-        "pass_at_4": sum(any(values) for values in attempts.values()) / len(attempts),
-        "solved_count_histogram": dict(sorted(solved_counts.items())),
-        "by_category": {category: dict(sorted(counts.items())) for category, counts in sorted(category_counts.items())},
+        "attempts": k,
+        "pass_at_1": round(sum(sum(v) / k for v in attempts.values()) / len(attempts), 4),
+        f"pass_at_{k}": round(sum(any(v) for v in attempts.values()) / len(attempts), 4),
+        "solved_count_histogram": dict(sorted(Counter(sum(v) for v in attempts.values()).items())),
+        "by_category": {c: dict(sorted(n.items())) for c, n in sorted(by_category.items())},
     }
-    sys.stdout.write(json.dumps(result, indent=2) + "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--model", required=True, help="The served model name the sweep evaluated.")
+    args = parser.parse_args(argv)
+    sys.stdout.write(json.dumps(summarize(*solve_counts(args.root, args.model)), indent=2) + "\n")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

@@ -16,45 +16,50 @@ Secrets are resolved in portable precedence order (never committed or logged):
 
 ## Building the datasets
 
-The whole SFT training set, the dataset on the Hub, comes from one command:
+Each SFT training set is a named mix in `configs/sft_runs.yaml`, and one command rebuilds it:
 
 ```bash
-PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/build_dataset_all.sh --dry-run  # plan and cost
-PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/build_dataset_all.sh
+PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/build_dataset_all.sh --mix v3 --dry-run  # plan and cost
+PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/build_dataset_all.sh --mix v3
 ```
 
-## Teammate dataset access
+The config lists every build run with its folder, commit, seed, worlds and cost cap, the replay sources at pinned revisions, and the length settings. Each mix names its runs and its row shares, so a published revision rebuilds byte for byte:
 
-Check out the `work` branch, then load a pinned private-dataset revision:
+| Mix | Hub revision of `livingweights/appworld-ul-train` | Synthetic runs | UltraChat | Function calling |
+|---|---|---|---|---|
+| `hub_a785c784` | `a785c7844a941b68fa8f864590c3ab01bdffbb7f` | `sft_final_7b969fe4`, `batch4` | 25% | none |
+| `hub_28550d17` | `28550d1778cc96989e68e2261c64c1ffb25723f3` | the answer-format reruns of both | 25% | none |
+| `v3` (default) | not published | the answer-format reruns of both | 20% | 15% |
+
+The answer-format runs rerun the teacher on the worlds and tasks of the two first runs under exact answer grading (commit `9ab75e09`), keeping the tasks whose answer key today's generator accepts (`build_sft_data.sh --from-tasks`). The `grpo` config of revision `28550d17` holds 282 tasks from fresh worlds with seeds 900000+, generated without a teacher and graded by the deterministic checker.
+
+The command runs three steps:
+- It runs `build_sft_data.sh` for each run the mix holds whose folder holds no rollout yet, and for the runs those rerun; a built run is kept and costs nothing.
+- It runs `build_train_mix.sh --mix NAME` over the mix's runs.
+- It runs `review_dataset.py`, which writes a review page beside the mix.
+
+Nothing is merged or edited by hand. Loading the private dataset needs Hugging Face access to it:
 
 ```python
 from datasets import load_dataset
-sft = load_dataset("livingweights/appworld-ul-train", "sft", revision="<revision>")
-grpo = load_dataset("livingweights/appworld-ul-train", "grpo", revision="<revision>")
+sft = load_dataset("livingweights/appworld-ul-train", "sft", revision="28550d1778cc96989e68e2261c64c1ffb25723f3")
 ```
-
-The answer-format SFT revision regrades answers exactly as AppWorld does (commit `9ab75e09`) and reruns teacher conversations on the same worlds and tasks. The GRPO revision has 282 tasks from fresh worlds with seeds 900000+, generated without a teacher and graded by the deterministic checker. Rebuilding requires each teammate's own Hugging Face token plus `nebius.key` and `openrouter.key` in `~/.config/secrets/halo`; loading the private dataset also requires Hugging Face access.
-
-It reads `configs/sft_runs.yaml`, which lists every build run with its folder, commit, seed, worlds and cost cap, plus the replay and length settings. It runs three steps:
-- It runs `build_sft_data.sh` for each listed run whose folder holds no rollout yet; a built run is kept and costs nothing.
-- It runs `build_train_mix.sh` once over all the runs.
-- It runs `review_dataset.py`, which writes a review page beside the mix.
-
-Nothing is merged or edited by hand.
 
 | Command | What it does | Output |
 |---|---|---|
-| `scripts/build_sft_data.sh` | Generates worlds and tasks, runs the blind teacher with thinking on (two tries per task), keeps the clean episodes, exports Halo SFT rows. | `sft_exports/ministral3_sft_ul.jsonl` |
-| `scripts/build_train_mix.sh` | Takes each run's clean episodes under today's pass and hygiene rules, never a review-flagged row, and refuses runs that share a world or seed. It drops rows longer than training's `max_length` (`--max-tokens`, 20480), counted with the model's own tokenizer and chat template. It adds UltraChat and pinned Hermes native function-calling replay at fixed seeds, with default row shares of 65% synthetic, 20% UltraChat and 15% function-calling, and fails if any row shares an id or an 8-word run with the dev or test eval sets. | `.cache/train_mix/`: `data/sft/train.jsonl`, `data/sft/manifest.json`, `README.md` |
-| `scripts/review_dataset.py` | One HTML page of the mix's distributions and 23 seeded sample conversations. | `.cache/train_mix.review.html` |
+| `scripts/build_sft_data.sh` | Generates worlds and tasks, runs the blind teacher with thinking on (two tries per task), keeps the clean episodes, exports Halo SFT rows. With `--from-tasks RUN_DIR` it skips generation and reruns the teacher on that run's tasks. | `sft_exports/ministral3_sft_ul.jsonl` |
+| `scripts/build_train_mix.sh` | Takes each run's clean episodes under today's pass and hygiene rules, never a review-flagged row, and refuses runs that share a world or seed. It drops rows longer than training's `max_length` (`--max-tokens`, 20480), counted with the model's own tokenizer and chat template. It adds the mix's shares of pinned UltraChat and Hermes function-calling replay at fixed seeds, and fails if any row shares an id or an 8-word run with the dev or test eval sets. | `.cache/mixes/<mix>/`: `data/sft/train.jsonl`, `data/sft/manifest.json`, `README.md` |
+| `scripts/review_dataset.py` | One HTML page of the mix's distributions and seeded sample conversations from each source. | `.cache/mixes/<mix>.review.html` |
 | `scripts/build_grpo_tasks.sh` | Generates fresh worlds and tasks, with no teacher. The GRPO run grades them with the database-state checker. | `grpo_tasks.jsonl` |
 
 **The mix folder is the training-data Hub repo.** Its `sft` config, `load_dataset(repo, "sft")`, is the SFT mix; a `grpo` config will sit beside it.
-- Each row has `messages`, `source`, `task_id`, `world_id` and `category`. Native function-calling rows also have `tools`, assistant `tool_calls` and `tool_call_id` on tool messages. `source` is `appworld_ul`, `HuggingFaceH4/ultrachat_200k` or `NousResearch/hermes-function-calling-v1`.
-- `README.md` is the dataset card: how the rows were made, each run's generator commit and hash, the models, the task types, the UltraChat credit with its MIT license and revision, the Hermes Function-Calling V1 credit with its Apache-2.0 license and revision, and the rebuild command.
+- Each row has `messages`, `source`, `task_id`, `world_id` and `category`. `source` is `appworld_ul`, `HuggingFaceH4/ultrachat_200k` or `NousResearch/hermes-function-calling-v1`.
+- A function-calling row also has `tools`, the declarations as a JSON string, assistant `tool_calls`, and one `tool` message per result. The Hermes system prompt, which teaches its own XML call format, is dropped, so Ministral's template renders the calls natively. Train it with `tools_field: tools`, as the SFT recipe sets. Rows without `tools` render as before.
+- `README.md` is the dataset card: how the rows were made, each run's generator commit and hash, the models, the task types, each replay source's credit with its license and revision, and the rebuild command.
 - `data/sft/manifest.json` records:
   - each run's commit, generator hash and seed;
-  - the row count at every stage: episodes, passing, clean, within the length, deduplicated, after caps, replay, final;
+  - the mix's name and shares;
+  - the row count at every stage: episodes, passing, clean, within the length, deduplicated, after caps, replay, function calling, final;
   - the rows the length rule dropped, and how many clean rows exceed 16k, 20k, 24k and 32k tokens;
   - each row's token count and the replay's share of the tokens;
   - every output file's sha256.
@@ -111,10 +116,16 @@ bash projects/appworld_ul/scripts/train_sft_modal.sh \
 The local step downloads the file and its manifest at that revision, refuses a file whose sha256 differs from the manifest's, and uploads both the data and the recipe before training. It needs Modal credentials (`MODAL_TOML`, by default `~/.config/secrets/halo/modal.toml`) and `HF_TOKEN` for a private repo.
 
 `run_modal_eval_sweep.sh` serves the checkpoints as LoRA adapters on one B200 and scores them:
-- `--mode dev` runs the judge-style dev_ul_45 eval.
+- `--mode dev` runs the judge-style dev_ul_45 eval into `<output-root>/eval_v2_<model>`. `--seeds 0,1,2,3` repeats it once per seed into `<output-root>/seed_<n>/eval_v2_<model>`, and `summarize_pass4.py <output-root> --model <model>` reports pass@1 and pass@k from those.
 - `--mode general` runs the general-abilities check, and then `chat_loss_eval.py`, which measures assistant-token loss on 200 held-out UltraChat test rows at the replay's pinned revision.
 
-Each call stops its Modal app on exit.
+Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-hour RATE PHASE COMMAND...` runs any of these Modal stages under one cumulative GPU budget, one container at a time, and stops the app when the stage ends.
+
+## GRPO
+
+`configs/grpo_ministral3_14b_env.yaml` trains from the answer-format SFT checkpoint merged into the base, since dense Ministral takes a full-weight sync and the trainer and vLLM must start from one full model; its header gives the merge, serve and launch commands. Its `environment_kwargs.reward_tiers` set the episode reward: `full_pass` (1.0) for I-TGC, `goal_only` (0.3) for a verified database goal with a missed or unneeded question, 0 for a wrong goal, collateral damage or acting before confirming, less `per_irrelevant_ask` (0.02) per unneeded question, floored at 0. A blind infeasibility report scores 0: the goal counts only after the agent inspected the apps or asked what it needed. Per-step penalties (-0.02 per failed cell, -0.05 per turn without code) add on top as turn shaping.
+
+`sort_grpo_tasks.py` keeps the tasks a served policy solves on some but not all of k attempts, sampled with the recipe's settings and the run's user simulator, since a group that always or never solves carries no advantage.
 
 ## Common Workflows
 

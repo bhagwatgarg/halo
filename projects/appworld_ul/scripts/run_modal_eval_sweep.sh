@@ -8,6 +8,8 @@
 #     --models "armA_ep1,armA_ep2" \
 #     --overlay-jsonl /path/to/dev_ul_45.jsonl \
 #     --output-root /path/to/out_root
+# --seed N (default 42) writes <out_root>/eval_v2_<model>; --seeds a,b,c repeats the dev eval once per seed into
+# <out_root>/seed_<n>/eval_v2_<model>, the layout summarize_pass4.py reads.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +23,7 @@ DATA_ROOT="${APPWORLD_ROOT:-}"
 SECRETS_DIR="${SECRETS_DIR:-${HOME}/.config/secrets/halo}"
 APP_NAME="halo-appworld-ul-ministral3-14b"
 SEED="42"
-SEEDS="42"
+SEEDS=""
 MAX_WORKERS="45"
 CANARY_LIMIT="5"
 BUDGET_CAP_USD="0.25"
@@ -40,7 +42,7 @@ while [[ $# -gt 0 ]]; do
     --secrets-dir) SECRETS_DIR="$2"; shift 2 ;;
     --modal-toml) MODAL_TOML="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
-    --seeds) SEEDS="$2"; shift 2 ;;
+    --seeds) SEEDS="${2//,/ }"; shift 2 ;;
     --max-workers) MAX_WORKERS="$2"; shift 2 ;;
     --canary-limit) CANARY_LIMIT="$2"; shift 2 ;;
     --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
@@ -54,7 +56,6 @@ if [[ -z "${LORA_MODULES}" || -z "${MODELS}" ]] || [[ "${MODE}" == "dev" && -z "
   echo "ERROR: --lora-modules and --models are required, and --overlay-jsonl for --mode dev" >&2
   exit 2
 fi
-if [[ "${SEEDS}" == "42" && "${SEED}" != "42" ]]; then SEEDS="${SEED}"; fi
 if [[ "${MODE}" != "dev" && "${MODE}" != "general" ]]; then
   echo "ERROR: --mode is dev (AppWorld-UL eval) or general (general-abilities check)" >&2
   exit 2
@@ -211,9 +212,9 @@ if [[ "${MODE}" == "general" ]]; then
   exit 0
 fi
 
-for RUN_SEED in ${SEEDS//,/ }; do
+for RUN_SEED in ${SEEDS:-${SEED}}; do
   for MODEL_NAME in "${MODEL_ARR[@]}"; do
-    OUT_DIR="${OUTPUT_ROOT}/seed_${RUN_SEED}/eval_v2_${MODEL_NAME}"
+    OUT_DIR="${OUTPUT_ROOT}${SEEDS:+/seed_${RUN_SEED}}/eval_v2_${MODEL_NAME}"
     echo ""
     echo "=== 5. Running full dev_ul_45 eval seed=${RUN_SEED} model=${MODEL_NAME} -> ${OUT_DIR} ==="
     T0=$(date +%s)
