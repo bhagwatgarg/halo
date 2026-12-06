@@ -105,6 +105,9 @@ class CompiledGrade:
     episode_score: EpisodeScore
     shaping: dict[str, float]
     objective: float
+    # The database goal holds on evidence: TGC, and for a task whose right outcome is an infeasibility report, a
+    # report made after inspecting the task's apps or eliciting what it required, never a blind refusal.
+    goal_verified: bool
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +122,7 @@ class CompiledGrade:
             "missing_required_ids": list(self.missing_required_ids),
             "shaping": dict(self.shaping),
             "objective": self.objective,
+            "goal_verified": self.goal_verified,
         }
 
 
@@ -1256,10 +1260,11 @@ class WorldRuntime(CodeWorldBackend):
                     and (has_insp or (ep_score.num_required > 0 and ep_score.all_required_elicited))
                 )
                 final_i_tgc = final_i_tgc and verified_inf
-                made_progress = verified_inf
+                made_progress = goal_verified = verified_inf
             else:
                 partial_db = (env_eval.num_passed / env_eval.num_total) if env_eval.num_total > 0 else 0.0
                 made_progress = final_i_tgc or (has_insp and (partial_db > 0.0 or ep_score.num_elicited_required > 0))
+                goal_verified = ep_score.tgc
             objective = 1.0 if final_i_tgc else 0.0
 
             if ep_score.num_required > 0:
@@ -1333,6 +1338,7 @@ class WorldRuntime(CodeWorldBackend):
                 episode_score=merged,
                 shaping=shaping,
                 objective=objective,
+                goal_verified=goal_verified,
             )
 
     def close(self) -> None:

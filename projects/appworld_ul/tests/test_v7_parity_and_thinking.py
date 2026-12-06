@@ -59,7 +59,7 @@ from projects.appworld_ul.datagen.world_gen import (
     AppPool,
     expand_world_rows,
 )
-from projects.appworld_ul.halo_env import AppWorldULStepDriver
+from projects.appworld_ul.halo_env import AppWorldULStepDriver, load_reward_tiers
 from projects.appworld_ul.llm.client import ChatClient, ChatResult
 from projects.appworld_ul.llm.decision import _STAGE1_QUESTIONS, DecisionGate
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene, has_steering_meta_leak
@@ -183,7 +183,7 @@ def test_v7_search_api_docs_supervisor_parity_and_frozen_datetime() -> None:
 
     # 4. Observation cap & system prompt parity
     assert DEFAULT_MAX_OBSERVATION_CHARS == 14000
-    assert AppWorldULStepDriver().max_observation_chars == 14000
+    assert AppWorldULStepDriver(reward_tiers=load_reward_tiers()).max_observation_chars == 14000
     for marker in ("search_api_docs", "show_addresses", "show_payment_cards", "show_active_task"):
         assert marker in SYSTEM_PROMPT_TEMPLATE
 

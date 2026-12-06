@@ -269,12 +269,22 @@ def test_grpo_ministral3_14b_env_config_schema_and_invariants() -> None:
     assert cfg["bf16"] is True
     assert cfg["use_liger_kernel"] is False
     assert cfg["environment_type"] == "appworld_ul_synthetic"
-    assert cfg["max_turns"] == 25
+    assert cfg["max_turns"] == 30
     assert cfg["rollout_adapter_sync"] is False  # dense mistral3 refuses adapter sync
-    assert cfg["loss_type"] == "cispo"
+    assert cfg["loss_type"] == "dapo"
     assert cfg["epsilon"] == pytest.approx(0.20)
     assert cfg["epsilon_high"] == pytest.approx(0.28)
-    assert cfg["beta"] == pytest.approx(0.04)
+    assert cfg["beta"] == pytest.approx(0.01)
+    # TRL refuses a global batch (3 trainer GPUs) that does not divide by num_generations.
+    trainer_gpus = 3
+    for per_device in (
+        cfg["per_device_train_batch_size"] * cfg["gradient_accumulation_steps"],
+        cfg["per_device_eval_batch_size"],
+    ):
+        assert per_device * trainer_gpus % cfg["num_generations"] == 0
+    # Trainer and server start from one full checkpoint: a LoRA adapter folder can be neither.
+    assert "/runs/" not in cfg["model_name_or_path"] and "checkpoint-" not in cfg["model_name_or_path"]
+    assert set(cfg["environment_kwargs"]["reward_tiers"]) == {"full_pass", "goal_only", "per_irrelevant_ask"}
     assert cfg["balance_token_mass"] is True
     assert cfg["use_chunked_grpo_logprobs"] is True
     assert cfg["learning_rate"] == pytest.approx(1.5e-6)

@@ -17,7 +17,7 @@ from projects.appworld_ul.appworld_ul.runtime import load_held_out_task_ids, res
 from projects.appworld_ul.compiler.runtime import WorldRuntime, export_arrow_jsonl, load_arrow_jsonl
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec
 from projects.appworld_ul.datagen.diversity import verify_compiled_zero_appworld_overlap
-from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment
+from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment, load_reward_tiers
 from projects.appworld_ul.scaffold.runner import ScriptedPolicyBackend, run_episode
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 
@@ -87,14 +87,14 @@ def test_halo_env_class_ast_conforms_to_environment_base_hooks() -> None:
     for required_method in ("_reset_single", "_step_single", "_grade_episode", "_release_episode", "rollout_metrics"):
         assert required_method in method_names
     assert "_compute_reward" not in method_names
-    for required_attr in ("LENGTH_CUTOFF_NUDGE", "EMPTY_TURN_NUDGE", "SHAPING_COMPONENTS"):
+    for required_attr in ("LENGTH_CUTOFF_NUDGE", "EMPTY_TURN_NUDGE"):
         assert required_attr in assign_names
 
 
 def test_bug01_sqlite_cross_thread_step_and_release_crash() -> None:
     """World opened in executor thread must step and release cleanly on another thread."""
     tasks = compile_reference_suite(seed=42, split="train_synth")
-    driver = AppWorldULStepDriver(max_turns=8)
+    driver = AppWorldULStepDriver(reward_tiers=load_reward_tiers(), max_turns=8)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         ep_id, _world, _spec, _sys = pool.submit(
             driver.open_episode, {"spec_json": tasks[0].model_dump_json()}
@@ -187,12 +187,12 @@ def test_bug04_train_grpo_wrapper_import_without_pythonpath(tmp_path: Path) -> N
     assert proc.returncode == 0, proc.stderr
 
 
-def test_bug11_do_nothing_agent_earns_high_shaping_reward() -> None:
-    """Do-nothing completion on feasible normal task must not collect +0.85 shaping reward, and FP asks must be penalized."""
+def test_bug11_do_nothing_agent_earns_no_reward_and_unneeded_asks_cost() -> None:
+    """Do-nothing completion on a feasible normal task earns nothing, and unneeded questions lower the reward."""
     tasks = compile_reference_suite(seed=42, split="train_synth")
     normal_task = next(t for t in tasks if t.category == "normal" and not t.perturbation.ops)
 
-    env = AppWorldULSyntheticEnvironment(max_turns=8)
+    env = AppWorldULSyntheticEnvironment(reward_tiers=load_reward_tiers(), max_turns=8)
     ids1, _ = env.reset([normal_task.prompt], [{"spec_json": normal_task.model_dump_json()}])
     step1 = env.step(ids1, ["```python\napis.supervisor.complete_task(status='success')\n```"], [{}])[0]
     do_nothing_reward = step1.trajectory.total_reward
@@ -214,7 +214,7 @@ def test_bug11_do_nothing_agent_earns_high_shaping_reward() -> None:
     env.cleanup(ids2)
 
     assert do_nothing_reward <= 0.0, f"Do-nothing agent earned {do_nothing_reward:.2f} total reward on failed task"
-    assert metrics2["reward/elicitation"] < 0.0, f"3 FP asks received {metrics2['reward/elicitation']:.2f} shaping"
+    assert metrics2["reward/objective"] == 0.0, f"3 FP asks with no work earned {metrics2['reward/objective']:.2f}"
 
 
 def test_bug12_whitecircle_missing_final_answer_and_context_leak() -> None:
@@ -250,7 +250,7 @@ def test_blind_infeasible_refusal_earns_nonpositive_reward() -> None:
     """A 1-turn blind infeasible refusal without inspecting domain APIs must earn <= 0.0 total reward."""
     tasks = compile_reference_suite(seed=42, split="train_synth")
     inf_task = next(t for t in tasks if t.verifier.expect_infeasible_report)
-    env = AppWorldULSyntheticEnvironment(max_turns=8)
+    env = AppWorldULSyntheticEnvironment(reward_tiers=load_reward_tiers(), max_turns=8)
     ids, _ = env.reset([inf_task.prompt], [{"spec_json": inf_task.model_dump_json()}])
     step = env.step(
         ids,
@@ -324,7 +324,7 @@ def test_whitecircle_final_answer_and_context_cleanup() -> None:
     """Host fallback mirrors _final_answer, system_prompt, and context spec_json scrubbing."""
     tasks = compile_reference_suite(seed=42, split="train_synth")
     task = tasks[0]
-    env = AppWorldULSyntheticEnvironment(max_turns=8)
+    env = AppWorldULSyntheticEnvironment(reward_tiers=load_reward_tiers(), max_turns=8)
     assert isinstance(env.system_prompt, str) and len(env.system_prompt) > 200
     ids, _ = env.reset([task.prompt], [{"spec_json": task.model_dump_json()}])
     step = None

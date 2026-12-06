@@ -18,7 +18,7 @@ from projects.appworld_ul.compiler.runtime import (
     export_arrow_jsonl,
 )
 from projects.appworld_ul.eval.evaluator import evaluate_suite
-from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment
+from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment, load_reward_tiers
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend, ScriptedPolicyBackend, run_episode
 from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
@@ -177,9 +177,8 @@ def test_halo_environment_contract_and_recovery() -> None:
     tasks = compile_reference_suite(seed=42, split="train_synth")
     normal_task = next(t for t in tasks if t.category == "normal" and not t.perturbation.ops)
 
-    env = AppWorldULSyntheticEnvironment(max_turns=8)
+    env = AppWorldULSyntheticEnvironment(reward_tiers=load_reward_tiers(), max_turns=8)
     assert not hasattr(type(env), "_compute_reward")
-    assert set(env.SHAPING_COMPONENTS) == {"elicitation", "confirmation_order", "no_collateral", "format"}
 
     ep_ids, steps = env.reset(
         [normal_task.prompt],

@@ -36,7 +36,7 @@ from projects.appworld_ul.datagen.world_gen import (  # noqa: E402
     get_domains,
     load_cached_world,
 )
-from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment  # noqa: E402
+from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment, load_reward_tiers  # noqa: E402
 from projects.appworld_ul.llm.client import ChatClient  # noqa: E402
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 from projects.appworld_ul.scripts._cli_common import (  # noqa: E402
@@ -225,7 +225,7 @@ def _generate_one_world(
 def _verify_halo_env_rows(rows: list[ArrowTaskRow]) -> dict[str, Any]:
     if not rows:
         return {"checked": 0, "passed": 0}
-    env = AppWorldULSyntheticEnvironment(max_turns=6)
+    env = AppWorldULSyntheticEnvironment(reward_tiers=load_reward_tiers(), max_turns=6)
     passed = 0
     for row in rows[:4]:
         ep_ids, steps = env.reset([row.prompt], [row.model_dump()])

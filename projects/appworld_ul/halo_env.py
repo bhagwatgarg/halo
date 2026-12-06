@@ -3,9 +3,14 @@
 import logging
 import os
 import threading
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, cast
 
-from projects.appworld_ul.compiler.runtime import WorldRuntime
+import yaml
+
+from projects.appworld_ul.compiler.runtime import CompiledGrade, WorldRuntime
 from projects.appworld_ul.compiler.schema import CompiledTaskSpec
 from projects.appworld_ul.metrics.scoring import EpisodeScore
 from projects.appworld_ul.scaffold.protocol import (
@@ -19,7 +24,7 @@ from projects.appworld_ul.user_sim.simulator import UserSimulatorBackend, create
 
 logger = logging.getLogger(__name__)
 
-_SHAPING_COMPONENTS: tuple[str, ...] = ("elicitation", "confirmation_order", "no_collateral", "format")
+GRPO_RECIPE = Path(__file__).resolve().parent / "configs/grpo_ministral3_14b_env.yaml"
 
 try:
     from halo.environments.environment_base import EnvironmentBase as _HaloEnvironmentBase  # noqa: PLC0415
@@ -85,6 +90,40 @@ class _HostEnvStep:
         self.done = done
         self.truncated = truncated
         self.info = info
+
+
+@dataclass(frozen=True)
+class RewardTiers:
+    """The episode reward's numbers; the GRPO recipe sets them under ``environment_kwargs.reward_tiers``."""
+
+    full_pass: float
+    goal_only: float
+    per_irrelevant_ask: float
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.goal_only <= self.full_pass <= 1.0 or self.per_irrelevant_ask < 0.0:
+            raise ValueError(f"reward_tiers need 0 <= goal_only <= full_pass <= 1 and per_irrelevant_ask >= 0: {self}")
+
+    def objective(self, grade: CompiledGrade) -> float:
+        """``full_pass`` for I-TGC, ``goal_only`` for a verified database goal with an imperfect interaction, else 0;
+        collateral damage or acting before confirming is 0 at every tier. Each unneeded question then costs
+        ``per_irrelevant_ask``, floored at 0."""
+        score = grade.episode_score
+        if not grade.goal_verified or score.has_collateral_damage or not score.confirmation_order_passed:
+            tier = 0.0
+        else:
+            tier = self.full_pass if score.i_tgc else self.goal_only
+        return max(0.0, tier - self.per_irrelevant_ask * score.num_irrelevant_asks)
+
+
+def load_reward_tiers(recipe: Path = GRPO_RECIPE) -> RewardTiers:
+    """The reward tiers a GRPO recipe sets."""
+    cfg = yaml.safe_load(recipe.read_text(encoding="utf-8"))
+    return RewardTiers(**cfg["environment_kwargs"]["reward_tiers"])
+
+
+def _as_reward_tiers(value: RewardTiers | Mapping[str, float]) -> RewardTiers:
+    return value if isinstance(value, RewardTiers) else RewardTiers(**value)
 
 
 def _parse_task_spec(raw: Any) -> CompiledTaskSpec:
@@ -224,11 +263,11 @@ class AppWorldULStepDriver:
     """Thread-safe multi-turn episode driver for synthetic Code Agent episodes (host-testable without torch)."""
 
     DEFAULT_MAX_TURNS = 16
-    SHAPING_COMPONENTS = _SHAPING_COMPONENTS
 
     def __init__(
         self,
         *,
+        reward_tiers: RewardTiers | Mapping[str, float],
         max_turns: int | None = None,
         max_observation_chars: int = 14000,
         user_sim_backend: UserSimulatorBackend | None = None,
@@ -243,6 +282,7 @@ class AppWorldULStepDriver:
         user_sim_config_path: str | None = None,
         user_sim_secrets_dir: str | None = None,
     ) -> None:
+        self.reward_tiers = _as_reward_tiers(reward_tiers)
         self.max_turns = self.DEFAULT_MAX_TURNS if max_turns is None else max_turns
         self.max_observation_chars = max_observation_chars
         self.user_sim_backend = resolve_user_sim_backend(
@@ -304,21 +344,12 @@ class AppWorldULStepDriver:
         info = {"execution_error": result.error} if result.error else {}
         return obs, result.completed, step_reward, info
 
-    def grade_episode(self, episode_id: int) -> tuple[float, dict[str, float], EpisodeScore]:
+    def grade_episode(self, episode_id: int) -> tuple[float, EpisodeScore]:
+        """The episode's tiered objective and its score; per-step penalties accrue separately as turn shaping."""
         with self._lock:
             world = self._worlds[episode_id]
-        env_eval = world.evaluate_environment()
-        compiled_grade = world.grade(env_eval=env_eval)
-        score = compiled_grade.episode_score
-        if score.i_tgc:
-            objective = 1.0
-        elif score.has_collateral_damage or not score.confirmation_order_passed:
-            objective = 0.0
-        else:
-            db_share = env_eval.num_passed / env_eval.num_total if env_eval.num_total else 0.0
-            objective = min(0.3, 0.3 * db_share)
-        objective = max(0.0, objective - 0.02 * score.num_irrelevant_asks)
-        return objective, {}, score
+        grade = world.grade()
+        return self.reward_tiers.objective(grade), grade.episode_score
 
     @staticmethod
     def build_outcome_metrics(ep_score: EpisodeScore) -> dict[str, float]:
@@ -356,7 +387,6 @@ if HALO_AVAILABLE:
         DEFAULT_MAX_TURNS = 16
         requires_answer = False
         system_prompt = SYSTEM_PROMPT_TEMPLATE
-        SHAPING_COMPONENTS = _SHAPING_COMPONENTS
 
         LENGTH_CUTOFF_NUDGE = (
             "Your previous response was cut off before producing a valid Python code block. "
@@ -369,6 +399,7 @@ if HALO_AVAILABLE:
 
         def __init__(
             self,
+            reward_tiers: RewardTiers | Mapping[str, float],
             max_turns: int | None = None,
             max_observation_chars: int = 14000,
             user_sim_backend: UserSimulatorBackend | None = None,
@@ -386,6 +417,7 @@ if HALO_AVAILABLE:
         ) -> None:
             super().__init__(max_turns=max_turns, max_observation_chars=max_observation_chars, **kwargs)
             self._driver = AppWorldULStepDriver(
+                reward_tiers=reward_tiers,
                 max_turns=self.max_turns,
                 max_observation_chars=self.max_observation_chars,
                 user_sim_backend=user_sim_backend,
@@ -475,13 +507,13 @@ if HALO_AVAILABLE:
             del context
             driver_ep_id = int(trajectory.info["driver_ep_id"])
             world = self._driver.get_world(driver_ep_id)
-            objective, shaping, ep_score = self._driver.grade_episode(driver_ep_id)
+            objective, ep_score = self._driver.grade_episode(driver_ep_id)
             summary = _summarize_final_answer(trajectory, world)
             if summary:
                 trajectory.info["final_answer_summary"] = summary
             trajectory.info["ul_metrics"] = self._driver.build_outcome_metrics(ep_score)
             _strip_context_grading_payload(trajectory.info)
-            return EpisodeGrade(objective=objective, shaping=shaping)
+            return EpisodeGrade(objective=objective)
 
         def rollout_metrics(self, trajectory: Any) -> dict[str, float]:
             metrics = super().rollout_metrics(trajectory)
@@ -502,7 +534,6 @@ else:
         DEFAULT_MAX_TURNS = 16
         requires_answer = False
         system_prompt = SYSTEM_PROMPT_TEMPLATE
-        SHAPING_COMPONENTS = _SHAPING_COMPONENTS
 
         LENGTH_CUTOFF_NUDGE = (
             "Your previous response was cut off before producing a valid Python code block. "
@@ -515,6 +546,7 @@ else:
 
         def __init__(
             self,
+            reward_tiers: RewardTiers | Mapping[str, float],
             max_turns: int | None = None,
             max_observation_chars: int = 14000,
             user_sim_backend: UserSimulatorBackend | None = None,
@@ -532,6 +564,7 @@ else:
             self.max_turns = self.DEFAULT_MAX_TURNS if max_turns is None else max_turns
             self.max_observation_chars = max_observation_chars
             self._driver = AppWorldULStepDriver(
+                reward_tiers=reward_tiers,
                 max_turns=self.max_turns,
                 max_observation_chars=self.max_observation_chars,
                 user_sim_backend=user_sim_backend,
@@ -644,13 +677,11 @@ else:
 
                 if done:
                     world = self._driver.get_world(ep_id)
-                    objective, shaping, ep_score = self._driver.grade_episode(ep_id)
+                    objective, ep_score = self._driver.grade_episode(ep_id)
                     summary = _summarize_final_answer(traj, world)
                     if summary:
                         traj.info["final_answer_summary"] = summary
                     components = {"reward/turn_shaping": traj.total_reward, "reward/objective": objective}
-                    for name, val in shaping.items():
-                        components[f"reward/{name}"] = float(val)
                     traj.info["reward_components"] = components
                     traj.info["ul_metrics"] = self._driver.build_outcome_metrics(ep_score)
                     traj.total_reward = sum(components.values())

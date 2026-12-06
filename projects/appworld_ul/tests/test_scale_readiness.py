@@ -15,7 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from projects.appworld_ul.compiler.runtime import compiled_spec_to_perturbed_task_spec
-from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment, resolve_user_sim_backend
+from projects.appworld_ul.halo_env import AppWorldULSyntheticEnvironment, load_reward_tiers, resolve_user_sim_backend
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene
 from projects.appworld_ul.metrics.scoring import EpisodeScore
 from projects.appworld_ul.scripts import format_sft, rollout
@@ -600,6 +600,7 @@ def test_halo_env_live_http_usersim_via_kwargs_and_env_vars(monkeypatch: pytest.
 
         # (a) Instantiation via environment_kwargs (mode inferred as local_vllm from base_url)
         env_kwargs = AppWorldULSyntheticEnvironment(
+            reward_tiers=load_reward_tiers(),
             max_turns=4,
             user_sim_base_url=base_url,
             user_sim_model="mock-local-usersim",
@@ -617,7 +618,7 @@ def test_halo_env_live_http_usersim_via_kwargs_and_env_vars(monkeypatch: pytest.
         monkeypatch.setenv("APPWORLD_UL_USER_SIM_URL", base_url)
         monkeypatch.setenv("APPWORLD_UL_USER_SIM_MODEL", "mock-env-usersim")
         monkeypatch.setenv("APPWORLD_UL_USER_SIM_API_KEY", "EMPTY")
-        env_from_vars = AppWorldULSyntheticEnvironment(max_turns=4)
+        env_from_vars = AppWorldULSyntheticEnvironment(reward_tiers=load_reward_tiers(), max_turns=4)
         assert isinstance(env_from_vars._driver.user_sim_backend, OpenAICompatibleUserBackend)
         ids_b, _ = env_from_vars.reset([u_task.prompt], [{"spec_json": u_task.model_dump_json()}])
         step_b = env_from_vars.step(ids_b, [q_code], [{}])[0]

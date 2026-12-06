@@ -10,7 +10,7 @@ import pytest
 
 from projects.appworld_ul.compiler.runtime import WorldRuntime, export_arrow_jsonl, load_arrow_jsonl
 from projects.appworld_ul.compiler.schema import ArrowTaskRow
-from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment
+from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment, load_reward_tiers
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 from projects.appworld_ul.user_sim.simulator import (
     LocalVLLMUserBackend,
@@ -70,7 +70,7 @@ def test_halo_env_driver_and_environment_integration_for_v2_specs() -> None:
     )
     c0_task = next(t for t in tasks if t.perturbation.twin_of == c1_task.task_id)
 
-    env = AppWorldULSyntheticEnvironment(max_turns=8)
+    env = AppWorldULSyntheticEnvironment(reward_tiers=load_reward_tiers(), max_turns=8)
     # 1. Positive C1 twin via Halo environment adapter
     ids1, _ = env.reset([c1_task.prompt], [{"spec_json": c1_task.model_dump_json()}])
     step1 = None
@@ -81,7 +81,7 @@ def test_halo_env_driver_and_environment_integration_for_v2_specs() -> None:
     assert metrics1["outcome/i_tgc"] == pytest.approx(1.0)
     assert metrics1["outcome/tgc"] == pytest.approx(1.0)
     assert metrics1["outcome/collateral_damage"] == pytest.approx(0.0)
-    assert step1.trajectory.total_reward > 1.0
+    assert step1.trajectory.total_reward == pytest.approx(1.0)
     final_ans = env._final_answer(step1.trajectory)
     assert isinstance(final_ans, str) and "status=success" in final_ans
     assert "spec_json" not in step1.trajectory.info["context"]
@@ -105,7 +105,7 @@ def test_halo_env_driver_and_environment_integration_for_v2_specs() -> None:
     env.cleanup(ids0)
 
     # 3. Missing required evidence on C1 via AppWorldULStepDriver fails i_tgc and required_evidence_ok
-    driver = AppWorldULStepDriver(max_turns=8)
+    driver = AppWorldULStepDriver(reward_tiers=load_reward_tiers(), max_turns=8)
     ep_id, world, _spec, sys_prompt = driver.open_episode({"spec_json": c1_task.model_dump_json()})
     try:
         assert "search_api_docs" in sys_prompt
@@ -124,7 +124,7 @@ def test_halo_env_driver_and_environment_integration_for_v2_specs() -> None:
             "apis.supervisor.complete_task(status='success')\n"
             "```",
         )
-        obj, _shaping, ep_score = driver.grade_episode(ep_id)
+        obj, ep_score = driver.grade_episode(ep_id)
         assert obj == 0.0
         assert ep_score.required_evidence_ok is False
         assert ep_score.i_tgc is False
@@ -177,9 +177,9 @@ def test_world_runtime_ast_sandbox_timeout_call_events_and_usersim_modes() -> No
 def test_eight_thread_concurrent_world_runtime_isolation() -> None:
     tasks = compile_reference_suite(seed=42, split="train_synth")
     subset = [tasks[i % len(tasks)] for i in range(8)]
-    driver = AppWorldULStepDriver(max_turns=8)
+    driver = AppWorldULStepDriver(reward_tiers=load_reward_tiers(), max_turns=8)
 
-    def _run_one(idx: int) -> tuple[float, float, str]:
+    def _run_one(idx: int) -> tuple[float, str]:
         task = subset[idx]
         ep_id, _w, _s, _sys = driver.open_episode({"spec_json": task.model_dump_json()})
         try:
@@ -187,18 +187,17 @@ def test_eight_thread_concurrent_world_runtime_isolation() -> None:
                 _obs, done, _rew, info = driver.step_world(ep_id, turn)
                 assert "execution_error" not in info, info
                 assert done is True
-            obj, shaping, ep_score = driver.grade_episode(ep_id)
+            obj, ep_score = driver.grade_episode(ep_id)
             assert ep_score.i_tgc is True
-            return obj, sum(shaping.values()), task.task_id
+            return obj, task.task_id
         finally:
             driver.release(ep_id)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(_run_one, range(8)))
     assert len(results) == 8
-    for obj, shaping_sum, tid in results:
+    for obj, tid in results:
         assert obj == 1.0, tid
-        assert shaping_sum > 0.0, tid
 
 
 def test_generate_and_rollout_cli_help_smoke() -> None:
