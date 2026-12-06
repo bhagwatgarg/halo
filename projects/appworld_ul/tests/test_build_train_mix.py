@@ -156,6 +156,49 @@ def test_replay_sampling_is_fixed_by_its_seed() -> None:
     assert first != build_train_mix.sample_replay_indices(10_000, 50, seed=43)
 
 
+def test_function_call_rows_use_native_tool_schema_and_reject_unknown_calls() -> None:
+    raw = {
+        "id": "native-1",
+        "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+        "conversations": [
+            {"from": "system", "value": "Use tools when needed."},
+            {"from": "human", "value": "Weather?"},
+            {"from": "gpt", "value": '<tool_call>{"name":"weather","arguments":{"city":"Seoul"}}</tool_call>'},
+            {"from": "tool", "value": '{"temperature": 12}'},
+            {"from": "gpt", "value": "It is cool."},
+        ],
+    }
+    row = build_train_mix._tool_call_messages(raw)
+    assert row is not None
+    assert row["messages"][2]["tool_calls"][0]["function"]["name"] == "weather"
+    assert row["messages"][3]["tool_call_id"] == "call_native-1_0"
+    raw["conversations"][2]["value"] = '<tool_call>{"name":"missing","arguments":{}}</tool_call>'
+    assert build_train_mix._tool_call_messages(raw) is None
+
+
+def test_function_replay_rows_use_the_same_eval_overlap_guard() -> None:
+    row = {
+        "id": "function-1",
+        "messages": [{"role": "user", "content": _EVAL_PROMPT}, {"role": "assistant", "content": "No call."}],
+        "tools": [],
+    }
+    assert build_train_mix.find_eval_overlap([row], set(), build_train_mix._ngrams(_EVAL_PROMPT)) == ["function-1"]
+
+
+def test_function_calling_metadata_records_license_and_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = yaml.safe_load(_config(tmp_path, [("run_a", 100, [_row("t1", "home_w100", clean=True, passing=True)])]).read_text())
+    cfg["function_calling"] = {
+        "dataset": "org/functions", "url": "https://example.org/functions", "config": "default",
+        "split": "train", "revision": "deadbeef", "license": "apache-2.0", "fraction": 0.0, "seed": 11,
+    }
+    path = tmp_path / "runs.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    build_train_mix.main(["--config", str(path), "--out", str(tmp_path / "mix")])
+    manifest = json.loads((tmp_path / "mix" / build_train_mix.MANIFEST_FILE).read_text())
+    assert manifest["function_calling"]["license"] == "apache-2.0"
+    assert manifest["function_calling"]["revision"] == "deadbeef"
+
+
 def test_the_mix_is_byte_identical_across_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pool = [
         {

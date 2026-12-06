@@ -24,8 +24,18 @@ replay:
   split: train_sft
   revision: 8049631c405ae6576f93f445c6b8166f76f5505a
   license: mit
-  fraction: 0.25
+  fraction: 0.20
   seed: 42
+
+function_calling:
+  dataset: NousResearch/hermes-function-calling-v1
+  url: https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1
+  config: func_calling
+  split: train
+  revision: dae3e1d28cfbcf4b915c04ea1e072030529b4bda
+  license: apache-2.0
+  fraction: 0.15
+  seed: 314159
 
 # Measured on sft_final_7b969fe4 ($16.34 for 50 worlds); build_dataset_all.sh --dry-run estimates with it.
 estimated_usd_per_world: 0.33

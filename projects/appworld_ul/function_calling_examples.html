@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Native function-calling replay examples</title>
+<h1>Native function-calling replay examples</h1>
+<p>These rows use the Ministral chat-template input contract: a <code>tools</code> column, assistant
+<code>tool_calls</code>, and <code>tool</code> messages. The build validates each row with the pinned tokenizer.</p>
+<h2>Single call</h2>
+<pre>{
+  "tools": [{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}],
+  "messages": [
+    {"role":"user","content":"What is the weather in Seoul?"},
+    {"role":"assistant","content":"","tool_calls":[{"id":"call_single_0","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Seoul\"}"}}]},
+    {"role":"tool","tool_call_id":"call_single_0","content":"{\"temperature\":12}"},
+    {"role":"assistant","content":"It is 12°C in Seoul."}
+  ]
+}</pre>
+<h2>Parallel calls</h2>
+<pre>{
+  "messages": [
+    {"role":"assistant","content":"","tool_calls":[{"id":"call_parallel_0","type":"function","function":{"name":"get_stock","arguments":"{\"symbol\":\"HALO\"}"}},{"id":"call_parallel_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Seoul\"}"}}]},
+    {"role":"tool","tool_call_id":"call_parallel_0","content":"{\"price\":10}"},
+    {"role":"tool","tool_call_id":"call_parallel_1","content":"{\"temperature\":12}"},
+    {"role":"assistant","content":"The quote is $10 and Seoul is 12°C."}
+  ]
+}</pre>
+<h2>No call</h2>
+<pre>{
+  "tools": [{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}],
+  "messages": [
+    {"role":"user","content":"Tell me a short joke."},
+    {"role":"assistant","content":"Why did the model cross the road? To reach the other prompt."}
+  ]
+}</pre>

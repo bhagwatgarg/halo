@@ -20,6 +20,7 @@ use_liger_kernel: false
 dataset:
   - /mnt/halo/datasets/appworld_ul/sft_train.jsonl
 conversation_field: messages
+tools_field: tools
 test_size: 0.05
 
 # --- Assistant-Only Completion Loss ---

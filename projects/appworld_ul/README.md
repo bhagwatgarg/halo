@@ -45,13 +45,13 @@ Nothing is merged or edited by hand.
 | Command | What it does | Output |
 |---|---|---|
 | `scripts/build_sft_data.sh` | Generates worlds and tasks, runs the blind teacher with thinking on (two tries per task), keeps the clean episodes, exports Halo SFT rows. | `sft_exports/ministral3_sft_ul.jsonl` |
-| `scripts/build_train_mix.sh` | Takes each run's clean episodes under today's pass and hygiene rules, never a review-flagged row, and refuses runs that share a world or seed. It drops rows longer than training's `max_length` (`--max-tokens`, 20480), counted with the model's own tokenizer and chat template. It adds UltraChat replay at a pinned revision with a fixed seed, 25% of rows by default (`--replay-frac`), and fails if any row shares an id or an 8-word run with the dev or test eval sets. | `.cache/train_mix/`: `data/sft/train.jsonl`, `data/sft/manifest.json`, `README.md` |
+| `scripts/build_train_mix.sh` | Takes each run's clean episodes under today's pass and hygiene rules, never a review-flagged row, and refuses runs that share a world or seed. It drops rows longer than training's `max_length` (`--max-tokens`, 20480), counted with the model's own tokenizer and chat template. It adds UltraChat and pinned Hermes native function-calling replay at fixed seeds, with default row shares of 65% synthetic, 20% UltraChat and 15% function-calling, and fails if any row shares an id or an 8-word run with the dev or test eval sets. | `.cache/train_mix/`: `data/sft/train.jsonl`, `data/sft/manifest.json`, `README.md` |
 | `scripts/review_dataset.py` | One HTML page of the mix's distributions and 23 seeded sample conversations. | `.cache/train_mix.review.html` |
 | `scripts/build_grpo_tasks.sh` | Generates fresh worlds and tasks, with no teacher. The GRPO run grades them with the database-state checker. | `grpo_tasks.jsonl` |
 
 **The mix folder is the training-data Hub repo.** Its `sft` config, `load_dataset(repo, "sft")`, is the SFT mix; a `grpo` config will sit beside it.
-- Each row has `messages`, `source`, `task_id`, `world_id` and `category`. `source` is `appworld_ul` or `HuggingFaceH4/ultrachat_200k`.
-- `README.md` is the dataset card: how the rows were made, each run's generator commit and hash, the models, the task types, the UltraChat credit with its MIT license and revision, and the rebuild command.
+- Each row has `messages`, `source`, `task_id`, `world_id` and `category`. Native function-calling rows also have `tools`, assistant `tool_calls` and `tool_call_id` on tool messages. `source` is `appworld_ul`, `HuggingFaceH4/ultrachat_200k` or `NousResearch/hermes-function-calling-v1`.
+- `README.md` is the dataset card: how the rows were made, each run's generator commit and hash, the models, the task types, the UltraChat credit with its MIT license and revision, the Hermes Function-Calling V1 credit with its Apache-2.0 license and revision, and the rebuild command.
 - `data/sft/manifest.json` records:
   - each run's commit, generator hash and seed;
   - the row count at every stage: episodes, passing, clean, within the length, deduplicated, after caps, replay, final;

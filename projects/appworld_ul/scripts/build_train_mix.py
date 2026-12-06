@@ -39,6 +39,7 @@ _EVAL_MANIFESTS = _PROJECT / "configs/eval_manifests.json"
 _EVAL_SPLITS = ("dev_ul_45", "test_ul_60")
 # Words in a row the eval prompts may not share: long enough that ordinary phrasing never collides.
 _OVERLAP_NGRAM = 8
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _WORLD_SEED_RE = re.compile(r"_w(\d+)$")
 _THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL)
 _FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
@@ -178,9 +179,88 @@ def fetch_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
             "The replay step needs `datasets` (in the Halo image, and pinned in requirements-appworld.txt): "
             "run inside the image, or `uv pip install -r projects/appworld_ul/requirements-appworld.txt`."
         ) from exc
-    ds = load_dataset(replay["dataset"], split=replay["split"], revision=replay["revision"])
+    kwargs = {"split": replay["split"], "revision": replay["revision"]}
+    if replay.get("config"):
+        kwargs["name"] = replay["config"]
+    ds = load_dataset(replay["dataset"], **kwargs)
     picked = ds.select(sample_replay_indices(len(ds), count, int(replay["seed"])))
     return [{"id": str(r["prompt_id"]), "messages": r["messages"]} for r in picked]
+
+
+def _tool_call_messages(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Convert one Hermes row to the OpenAI-native tool message schema, or reject it."""
+    tools = row.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return None
+    names = {
+        str(t.get("function", {}).get("name"))
+        for t in tools
+        if isinstance(t, Mapping) and isinstance(t.get("function"), Mapping)
+    }
+    if len(names) != len(tools) or not all(isinstance(t, Mapping) for t in tools):
+        return None
+    messages: list[dict[str, Any]] = []
+    pending: list[str] = []
+    for raw in row.get("conversations", []):
+        if not isinstance(raw, Mapping):
+            return None
+        role = {"human": "user", "gpt": "assistant", "system": "system", "tool": "tool"}.get(str(raw.get("from")))
+        value = raw.get("value")
+        if role is None or not isinstance(value, str) or not value.strip():
+            return None
+        if role == "assistant":
+            calls = []
+            spans = list(_TOOL_CALL_RE.finditer(value))
+            visible = _TOOL_CALL_RE.sub("", value).strip()
+            for index, match in enumerate(spans):
+                try:
+                    payload = json.loads(match.group(1))
+                    name = str(payload["name"])
+                    arguments = payload["arguments"]
+                    if name not in names or not isinstance(arguments, Mapping):
+                        return None
+                    json.dumps(arguments, allow_nan=False)
+                except (KeyError, TypeError, ValueError):
+                    return None
+                call_id = f"call_{row.get('id', 'row')}_{len(pending) + index}"
+                pending.append(call_id)
+                calls.append(
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments, separators=(",", ":"))},
+                    }
+                )
+            message: dict[str, Any] = {"role": role, "content": visible}
+            if calls:
+                message["tool_calls"] = calls
+            messages.append(message)
+        elif role == "tool":
+            if not pending:
+                return None
+            messages.append({"role": role, "tool_call_id": pending.pop(0), "content": value})
+        else:
+            messages.append({"role": role, "content": value})
+    return {"id": str(row.get("id", "")), "messages": messages, "tools": tools}
+
+
+def fetch_function_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
+    """Fetch and validate native function-calling rows from a pinned dataset revision."""
+    if count <= 0:
+        return []
+    try:
+        from datasets import load_dataset  # noqa: PLC0415
+    except ImportError as exc:
+        raise SystemExit("The function-calling replay step needs `datasets`.") from exc
+    ds = load_dataset(replay["dataset"], name=replay["config"], split=replay["split"], revision=replay["revision"])
+    rows = []
+    for index in sample_replay_indices(len(ds), min(len(ds), count * 2 + 10), int(replay["seed"])):
+        converted = _tool_call_messages(ds[index])
+        if converted is not None:
+            rows.append(converted)
+        if len(rows) >= count:
+            break
+    return rows
 
 
 def load_chat_tokenizer(limit: dict[str, Any]) -> Any:
@@ -202,14 +282,24 @@ def count_chat_tokens(tokenizer: Any, messages: list[dict[str, str]]) -> int:
     return len(enc["input_ids"] if isinstance(enc, Mapping) else enc)
 
 
+def count_row_tokens(tokenizer: Any, row: Mapping[str, Any]) -> int:
+    """Count a row through the model template, passing native tool declarations when present."""
+    kwargs = {"tools": row["tools"]} if row.get("tools") else {}
+    enc = tokenizer.apply_chat_template(row["messages"], tokenize=True, **kwargs)
+    return len(enc["input_ids"] if isinstance(enc, Mapping) else enc)
+
+
 def split_by_length(
     rows: list[dict[str, Any]], tokenizer: Any, max_tokens: int, *, id_field: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
     """Keep the rows whose rendered conversation fits ``max_tokens``; return kept, dropped and every row's count."""
     kept, dropped, counts = [], [], {}
     for row in rows:
-        msgs, _ = format_sft.normalize_conversation(row["messages"], max_code_blocks_per_turn=None)
-        n = count_chat_tokens(tokenizer, msgs or row["messages"])
+        if row.get("tools"):
+            n = count_row_tokens(tokenizer, row)
+        else:
+            msgs, _ = format_sft.normalize_conversation(row["messages"], max_code_blocks_per_turn=None)
+            n = count_chat_tokens(tokenizer, msgs or row["messages"])
         counts[str(row[id_field])] = n
         if n <= max_tokens:
             kept.append(row)
@@ -300,7 +390,8 @@ def _sha256(path: Path) -> str:
 
 
 def _dataset_card(manifest: dict[str, Any]) -> str:
-    replay, fin, rule = manifest["replay"], manifest["final"], manifest["length_rule"]
+    replay, function_replay = manifest["replay"], manifest["function_calling"]
+    fin, rule = manifest["final"], manifest["length_rule"]
     runs = "\n".join(
         f"| `{r['name']}` | `{r['commit'][:12]}` | `{r['generator_hash'][:12]}` | {r['seed']} | {len(r['worlds'])} | "
         f"{r['counts']['clean']} |"
@@ -313,8 +404,11 @@ def _dataset_card(manifest: dict[str, Any]) -> str:
         f"---\nconfigs:\n- config_name: sft\n  data_files:\n  - split: train\n    path: {TRAIN_FILE}\n---\n\n"
         "# AppWorld-UL training data\n\n"
         f"The `sft` config holds {manifest['stages']['final']} chats for supervised fine-tuning. "
-        f"{fin['synthetic_rows']} are synthetic AppWorld-UL episodes and {fin['replay_rows']} are general chat from "
-        f"UltraChat, {fin['replay_token_share']:.1%} of the tokens. Each row has `messages` and a `source` column, "
+        f"{fin['synthetic_rows']} are synthetic AppWorld-UL episodes, {fin['replay_rows']} are general chat from "
+        f"UltraChat, and {fin['function_calling_rows']} are native function-calling conversations. UltraChat holds "
+        f"{fin['replay_token_share']:.1%} and function-calling holds "
+        f"{fin['function_calling_token_share']:.1%} of the tokens. "
+        "Each row has `messages` and a `source` column, "
         "plus `task_id`, `world_id` and `category`.\n\n"
         "## How the synthetic rows were made\n\n"
         "A language model invents small personal-app worlds (apps, their API and a database) and writes tasks in "
@@ -333,6 +427,15 @@ def _dataset_card(manifest: dict[str, Any]) -> str:
         f"{fin['replay_rows']} rows of [{replay['dataset']}]({replay['url']}) ({replay['split']}, revision "
         f"`{replay['revision']}`), sampled with seed {replay['seed']}. UltraChat is released under the "
         f"{replay['license'].upper()} license by its authors; credit to them.\n\n"
+        "## Native function calling\n\n"
+        f"{manifest['final']['function_calling_rows']} rows from "
+        f"[{function_replay['dataset']}]({function_replay['url']}) "
+        f"({function_replay['config']}, revision `{function_replay['revision']}`), sampled with seed "
+        f"{function_replay['seed']}. The source is released under Apache-2.0. Rows carry `tools`, assistant "
+        "`tool_calls`, "
+        "and `tool` messages so the model's own chat template renders native calls. Malformed calls and calls to "
+        "undefined "
+        "tools are dropped.\n\n"
         "## Evaluation overlap\n\n"
         "No row shares a task or world id, or any run of eight words, with the dev_ul_45 and test_ul_60 evaluation "
         "sets; the build fails if one does. The worlds, apps and tasks are synthetic: no AppWorld task, app, API "
@@ -351,6 +454,22 @@ def main(argv: list[str] | None = None) -> int:
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     replay = dict(cfg["replay"])
     frac = float(replay["fraction"] if args.replay_frac is None else args.replay_frac)
+    function_replay = dict(
+        cfg.get(
+            "function_calling",
+            {
+                "dataset": "function_calling",
+                "url": "https://example.org/function-calling",
+                "config": "default",
+                "split": "train",
+                "revision": "",
+                "license": "apache-2.0",
+                "fraction": 0.0,
+                "seed": 314159,
+            },
+        )
+    )
+    function_frac = float(function_replay["fraction"])
     if not 0.0 <= frac < 1.0:
         raise SystemExit("--replay-frac must be in [0, 1).")
     out: Path = args.out.resolve()
@@ -372,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
     replay_too_long: list[dict[str, Any]] = []
     if frac > 0:
         # Draw a margin over the rows the mix takes, so replay rows that are too long cannot shrink its share.
-        need = int(round(frac / (1.0 - frac) * len(fitting)))
+        need = int(round(frac / (1.0 - frac - function_frac) * len(fitting)))
         pool, replay_too_long, _ = split_by_length(
             fetch_replay(replay, need + need // 10 + 5), tokenizer, max_tokens, id_field="id"
         )
@@ -382,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
             "--general-replay-jsonl",
             str(pool_path),
             "--replay-ratio",
-            str(frac),
+            str(frac / (1.0 - function_frac)),
             "--replay-conversation-field",
             "messages",
             "--replay-source",
@@ -412,27 +531,47 @@ def main(argv: list[str] | None = None) -> int:
     fmt = json.loads(summary_path.read_text(encoding="utf-8"))
 
     final_rows = _read_jsonl(train_path)
+    synthetic_count = sum(r["source"] == "appworld_ul" for r in final_rows)
+    function_need = int(round(function_frac / (1.0 - frac - function_frac) * synthetic_count))
+    function_pool = fetch_function_replay(function_replay, function_need)
+    function_fit, function_too_long, _ = split_by_length(function_pool, tokenizer, max_tokens, id_field="id")
+    function_rows = function_fit[:function_need]
+    for row in function_rows:
+        row.update(
+            {
+                "task_id": f"function_calling_{row['id']}",
+                "world_id": "function_calling",
+                "source": function_replay["dataset"],
+                "category": "function_calling",
+            }
+        )
+    with train_path.open("a", encoding="utf-8") as handle:
+        for row in function_rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    final_rows.extend(function_rows)
     eval_ids, eval_ngrams = _eval_ids_and_ngrams([_REPO_ROOT / p for p in cfg["eval_jsonl"]])
     overlap = find_eval_overlap(final_rows, eval_ids, eval_ngrams)
     if overlap:
         train_path.unlink()
         raise SystemExit(f"{len(overlap)} training rows overlap the eval sets (ids or 8-word runs): {overlap[:10]}")
 
-    row_tokens = {row["task_id"]: count_chat_tokens(tokenizer, row["messages"]) for row in final_rows}
+    row_tokens = {str(row.get("task_id") or row.get("id")): count_row_tokens(tokenizer, row) for row in final_rows}
     tokens = Counter()
     for row in final_rows:
-        tokens[row["source"]] += row_tokens[row["task_id"]]
+        tokens[row["source"]] += row_tokens[str(row.get("task_id") or row.get("id"))]
     replay_tokens = tokens.get(replay["dataset"], 0)
     by_source = Counter(row["source"] for row in final_rows)
     manifest: dict[str, Any] = {
         "built_at_commit": _git_head(),
         "runs": [{k: v for k, v in r.items() if k not in ("clean_rows", "tasks")} for r in runs],
         "replay": {**replay, "fraction": frac},
+        "function_calling": {**function_replay, "fraction": function_frac},
         "length_rule": {
             **limit,
             "max_tokens": max_tokens,
             "dropped_synthetic": too_long,
             "dropped_replay_candidates": replay_too_long,
+            "dropped_function_candidates": function_too_long,
             "clean_rows_over": {str(n): sum(t > n for t in synth_tokens.values()) for n in _REPORTED_LENGTHS},
         },
         "stages": {
@@ -444,14 +583,19 @@ def main(argv: list[str] | None = None) -> int:
             "after_caps": fmt["train_ul_rows"],
             "dropped": fmt["dropped_reasons"],
             "replay": fmt["train_replay_rows"],
+            "function_calling": len(function_rows),
             "final": len(final_rows),
         },
         "final": {
             "synthetic_rows": by_source.get("appworld_ul", 0),
             "replay_rows": by_source.get(replay["dataset"], 0),
+            "function_calling_rows": by_source.get(function_replay["dataset"], 0),
             "by_category": dict(Counter(row["category"] for row in final_rows).most_common()),
             "tokens": dict(tokens),
             "replay_token_share": round(replay_tokens / max(1, sum(tokens.values())), 4),
+            "function_calling_token_share": round(
+                tokens.get(function_replay["dataset"], 0) / max(1, sum(tokens.values())), 4
+            ),
         },
         "token_weights": token_weight_report(final_rows, tokenizer),
         "row_tokens": row_tokens,
