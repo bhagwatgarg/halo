@@ -133,6 +133,30 @@ datagen:
     cross_app_read_act: 0.25
     two_app_write: 0.30
     three_app_chain: 0.25
+  # Slot types (what the user withholds or gets wrong). Multi-round chains get a small share: their openers rarely
+  # pass verification; multi_gap carries most multi-question tasks.
+  slot_weights:
+    clean_control: 0.16
+    missing_user_detail: 0.18
+    wrong_user_assumption: 0.12
+    task_relevant_confirmation_approve: 0.12
+    task_relevant_confirmation_negative: 0.03
+    decline_abort: 0.05
+    multi_gap: 0.20
+    causal_two_round: 0.10
+    causal_three_round: 0.04
+  # Workflow shapes, after AppWorld's train split: about a quarter of tasks only answer a question, and most writing
+  # tasks change several rows.
+  workflow_shape_weights:
+    multi_app_chain: 0.14
+    three_app_chain: 0.08
+    batch_multi_row: 0.22
+    paginated_batch: 0.22
+    single_write_or_transition_or_delete: 0.12
+    analytical_qa: 0.22
+  page_target_weights:
+    page_2_plus: 0.40
+    page_1_or_any: 0.60
   prompt_discovery_weights:
     hub_note_message: 0.35
     relational_ranked: 0.35

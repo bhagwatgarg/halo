@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import math
 import random
 import re
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from projects.appworld_ul.compiler.api_docs import build_api_doc, style_name
+from projects.appworld_ul.compiler.providers import BudgetExceededError
 from projects.appworld_ul.compiler.runtime import (
-    WorldRuntime,
     _build_supervisor_addresses,
     _build_supervisor_payment_cards,
 )
@@ -32,21 +30,22 @@ from projects.appworld_ul.compiler.schema import (
     WorldIR,
 )
 from projects.appworld_ul.compiler.schema_helpers import (
-    check_prompt_quality_guards,
-    contains_purpose_leak,
     is_mutating_endpoint,
 )
-from projects.appworld_ul.datagen.blind_check import check_blind_unsolvable, find_candidate_rows
+from projects.appworld_ul.datagen.allocation import Allocator, load_allocation_targets
 from projects.appworld_ul.datagen.personas import PersonaProfile, sample_persona
 from projects.appworld_ul.datagen.record_choice import (
     CandidateGroup,
     describe_candidate_group,
     find_candidate_groups,
-    is_human_label_column,
-    names_a_record,
     pick_candidate_group,
 )
-from projects.appworld_ul.datagen.shape_allocator import ShapeAllocator
+from projects.appworld_ul.datagen.verification import (
+    SlotContext,
+    enrich_evidence_tokens_with_labels,
+    normalize_dashes,
+    verify_candidate,
+)
 from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.user_sim.perturb_core import (
     UNIFIED_TO_CATEGORY,
@@ -54,60 +53,19 @@ from projects.appworld_ul.user_sim.perturb_core import (
 )
 
 if TYPE_CHECKING:
-    from projects.appworld_ul.datagen.balancer import DiversityBalancer
     from projects.appworld_ul.llm.decision import DecisionGate
 
-_RAW_ISO_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?\b")
-_COMPARATOR_RE = re.compile(r"(?:>=|<=|!=|==)")
-_EM_DASH_RE = re.compile(r"[—–]")
-_HYGIENE_BAN_RE = re.compile(
-    r"\b(?:supervisor'?s?|hey\s+pls|pls\s+updat|thx|ordr|crazy\s+(?:day|morning)\s+at\s+the|"
-    r"apis\.|select\s+\*|from\s+table|primary_key|foreign_key|snake_case|world_ir)\b",
-    re.IGNORECASE,
-)
 _PERSONA_STYLES: tuple[tuple[str, str, str], ...] = (
     ("calm_clear", "clean", "clear, polite everyday English (1-2 sentences)"),
     ("terse_busy", "clean", "short, direct everyday English (1-2 brief sentences)"),
     ("casual_mobile", "lowercase_casual", "relaxed casual English (proper spelling, no texting typos like 'pls' or 'thx')"),
     ("matter_of_fact", "clean", "concise matter-of-fact workplace or personal request (1-2 sentences)"),
 )
-# Multi-round chains get a smaller share of attempts: their authored Turn 1s pass verification far less often.
-# multi_gap carries most multi-question tasks.
-DEFAULT_COHERENT_SLOT_WEIGHTS: dict[str, float] = {
-    "clean_control": 0.16,
-    "missing_user_detail": 0.18,
-    "wrong_user_assumption": 0.12,
-    "task_relevant_confirmation_approve": 0.12,
-    "task_relevant_confirmation_negative": 0.03,
-    "decline_abort": 0.05,
-    "multi_gap": 0.20,
-    "causal_two_round": 0.10,
-    "causal_three_round": 0.04,
-}
-# Proportions follow AppWorld's train split: about a quarter of tasks only answer a question, and most writing
-# tasks change several rows.
-WORKFLOW_DEPTH_TARGETS: dict[str, float] = {
-    "multi_app_chain": 0.14,
-    "three_app_chain": 0.08,
-    "batch_multi_row": 0.22,
-    "paginated_batch": 0.22,
-    "single_write_or_transition_or_delete": 0.12,
-    "analytical_qa": 0.22,
-}
-_DISCOVERY_TARGETS: dict[str, float] = {
-    "hub_note_message": 0.35,
-    "relational_ranked": 0.35,
-    "direct_named": 0.30,
-}
 
-# Slot types whose user_facts withhold a detail the agent must ask for. Chains skip the counterfactual re-run and
-# the gate's ambiguity question: a chain's later rounds hold only for the secret's record.
-_WITHHOLDING_TYPES = frozenset({"missing_user_detail", "multi_gap", "causal_two_round", "causal_three_round"})
-_SLOT_GROUP = "slot_types"
+_INTERACTIVE_TYPES = frozenset({"causal_two_round", "causal_three_round", "task_relevant_confirmation", "multi_gap"})
 # Slot types whose withheld fact is offered a code-computed group of records that Turn 1 cannot tell apart.
 _RECORD_CHOICE_TYPES = frozenset({"missing_user_detail", "multi_gap"})
 _STRUCTURAL_DEPTHS = frozenset({"multi_app_chain", "three_app_chain", "batch_multi_row", "paginated_batch"})
-_COUNTERFACTUAL_TYPES = frozenset({"missing_user_detail", "multi_gap"})
 _CHAIN_TYPES = frozenset({"causal_two_round", "causal_three_round"})
 _MULTI_GAP_VARIANTS = ("independent_gaps", "gap_plus_confirmation", "ambiguity_after_answer")
 
@@ -301,67 +259,10 @@ def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = 
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-def _norm_col_key(key: str) -> str:
-    """Normalize camelCase / snake_case column names to a comparable lowercase alphanumeric key."""
-    return "".join(ch for ch in str(key or "").lower() if ch.isalnum())
 
 
-_IGNORED_CREATE_DEFAULT_COLS = frozenset({"createdat", "updatedat", "addedat"})
 
 
-def _compute_db_diff(
-    before: Mapping[str, list[dict[str, Any]]],
-    after: Mapping[str, list[dict[str, Any]]],
-    pk_by_table: Mapping[str, str],
-    *,
-    create_call_args_by_table: Mapping[str, Sequence[str] | set[str]] | None = None,
-    fk_cols_by_table: Mapping[str, Sequence[str] | set[str]] | None = None,
-    sm_status_col_by_table: Mapping[str, str] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Compute exact column-level expected_db_diff between two SQLite snapshots."""
-    diff: dict[str, dict[str, Any]] = {}
-    for ft in sorted(set(before) | set(after)):
-        pkc = pk_by_table.get(ft, "")
-        if not pkc:
-            continue
-        bmap = {str(r[pkc]): r for r in before.get(ft, []) if pkc in r}
-        amap = {str(r[pkc]): r for r in after.get(ft, []) if pkc in r}
-        tbl_diff: dict[str, Any] = {}
-        for pk_s, brow in bmap.items():
-            if pk_s not in amap:
-                tbl_diff[pk_s] = {"__deleted__": True}
-            elif amap[pk_s] != brow:
-                changed = {k: v for k, v in amap[pk_s].items() if brow.get(k) != v}
-                if changed:
-                    tbl_diff[pk_s] = changed
-        explicit_keys = (create_call_args_by_table or {}).get(ft)
-        allowed_create_norm: set[str] | None = None
-        if explicit_keys:
-            allowed_create_norm = {_norm_col_key(k) for k in explicit_keys}
-            allowed_create_norm.add(_norm_col_key(pkc))
-            for fk in (fk_cols_by_table or {}).get(ft, ()):
-                allowed_create_norm.add(_norm_col_key(fk))
-            sm_col = (sm_status_col_by_table or {}).get(ft)
-            if sm_col:
-                allowed_create_norm.add(_norm_col_key(sm_col))
-        for pk_s, arow in amap.items():
-            if pk_s not in bmap:
-                if allowed_create_norm is not None:
-                    tbl_diff[pk_s] = {
-                        k: v
-                        for k, v in arow.items()
-                        if _norm_col_key(k) not in _IGNORED_CREATE_DEFAULT_COLS
-                        and _norm_col_key(k) in allowed_create_norm
-                    }
-                else:
-                    tbl_diff[pk_s] = {
-                        k: v
-                        for k, v in arow.items()
-                        if _norm_col_key(k) not in _IGNORED_CREATE_DEFAULT_COLS
-                    }
-        if tbl_diff:
-            diff[ft] = tbl_diff
-    return diff
 
 
 def _extract_touched_rows(
@@ -422,303 +323,22 @@ def _extract_touched_rows(
     return out
 
 
-def _check_turn1_hygiene(prompt: str, *, is_readonly: bool = False) -> list[str]:
-    """Deterministic human-language hygiene checks for generated Turn-1 prompts."""
-    errs: list[str] = []
-    txt = prompt.strip()
-    if len(txt) < 12:
-        errs.append("turn1_prompt is too short.")
-    if _RAW_ISO_RE.search(txt):
-        errs.append("turn1_prompt contains raw ISO timestamp.")
-    if _COMPARATOR_RE.search(txt):
-        errs.append("turn1_prompt contains raw comparator (>=/<=).")
-    if _EM_DASH_RE.search(txt):
-        errs.append("turn1_prompt contains em-dash.")
-    if _HYGIENE_BAN_RE.search(txt):
-        errs.append("turn1_prompt contains banned slang/schema jargon ('supervisor', 'hey pls', 'thx', SQL).")
-    if contains_purpose_leak(txt) or "<FILL" in txt or "(missing:" in txt.lower():
-        errs.append("turn1_prompt contains placeholder/leak marker.")
-    errs.extend(check_prompt_quality_guards(txt, is_readonly=is_readonly))
-    return errs
 
 
-def _token_in_text(token: str, text: str) -> bool:
-    t = str(token or "").strip()
-    if not t:
-        return False
-    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(t.lower())}(?![A-Za-z0-9_])", text.lower()))
 
 
-def _collect_db_numbers(obj: Any, out: set[float]) -> None:
-    if isinstance(obj, bool) or obj is None:
-        return
-    if isinstance(obj, (int, float)):
-        out.add(float(obj))
-    elif isinstance(obj, Mapping):
-        for v in obj.values():
-            _collect_db_numbers(v, out)
-    elif isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray)):
-        for v in obj:
-            _collect_db_numbers(v, out)
 
 
-def _evidence_token_in_db(tok: str, db_blob: str, db_nums: set[float]) -> bool:
-    """Match evidence tokens against DB rows, supporting pipe-separated OR-aliases and currency/comma normalization."""
-    t = str(tok or "").strip()
-    if not t:
-        return False
-    if "|" in t:
-        parts = [p.strip() for p in t.split("|") if p.strip()]
-        return any(_evidence_token_in_db(p, db_blob, db_nums) for p in parts)
-    if t.lower() in db_blob:
-        return True
-    cleaned = t.replace("$", "").replace(",", "").replace("%", "").strip()
-    if cleaned and cleaned.lower() in db_blob:
-        return True
-    try:
-        val = float(cleaned)
-    except ValueError:
-        return False
-    return any(math.isclose(val, n, rel_tol=1e-4, abs_tol=1e-4) for n in db_nums)
 
 
-_LABEL_COL_HINTS = ("name", "title", "label", "summary", "subject", "service", "policy", "route", "pass", "item", "product")
-_GENERIC_STATUS_VALUES = frozenset(
-    {
-        "open", "closed", "active", "inactive", "pending", "paused", "draft", "archived",
-        "completed", "cancelled", "canceled", "scheduled", "approved", "denied", "rejected",
-        "failed", "success", "true", "false", "none", "null", "high", "medium", "low",
-        "urgent", "normal", "in_progress", "resolved",
-    }
-)
 
 
-def _lookup_row_human_labels_for_pk(
-    secret_value: str,
-    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
-    world_ir: WorldIR,
-) -> list[str]:
-    """When ``secret_value`` matches a row's PK/ID in ``before_snap``, return that row's human name/title/label values."""
-    sec_norm = str(secret_value or "").strip()
-    if not sec_norm:
-        return []
-    sec_low = sec_norm.lower()
-    labels: list[str] = []
-    seen_low: set[str] = set()
-    for app in world_ir.apps:
-        sm_status_cols = {sm.table: sm.status_column for sm in app.state_machines}
-        for tbl in app.tables:
-            ft = f"{app.name}.{tbl.name}"
-            fk_set = {c.name for c in tbl.columns if c.foreign_key}
-            prose_set = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
-            skip_cols = {tbl.primary_key, tbl.owner_column or "", sm_status_cols.get(tbl.name, "")} | fk_set | prose_set
-            label_cols = [
-                c.name
-                for c in tbl.columns
-                if c.col_type == "str"
-                and not c.enum_values
-                and c.name not in skip_cols
-                and is_human_label_column(c.name)
-            ]
-            if not label_cols:
-                continue
-            for row in before_snap.get(ft, ()):
-                pk_val = row.get(tbl.primary_key)
-                if pk_val is None or str(pk_val).strip().lower() != sec_low:
-                    continue
-                for cn in label_cols:
-                    cand = str(row.get(cn) or "").strip()
-                    cand_low = cand.lower()
-                    if (
-                        len(cand) >= 4
-                        and cand_low != sec_low
-                        and cand_low not in _GENERIC_STATUS_VALUES
-                        and cand_low not in seen_low
-                    ):
-                        seen_low.add(cand_low)
-                        labels.append(cand)
-    return labels
 
 
-def _enrich_evidence_tokens_with_labels(
-    ev_toks: Sequence[str],
-    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
-    world_ir: WorldIR,
-) -> tuple[str, ...]:
-    """Attach a human name/title/label alias (`pk|label`) whenever an evidence token matches a row's raw PK."""
-    pk_lookup: dict[str, tuple[str, Mapping[str, Any], Any]] = {}
-    for app in world_ir.apps:
-        for tbl in app.tables:
-            ft = f"{app.name}.{tbl.name}"
-            for row in before_snap.get(ft, ()):
-                pk_val = row.get(tbl.primary_key)
-                if pk_val is not None:
-                    pk_lookup[str(pk_val).strip()] = (ft, row, tbl)
-
-    out: list[str] = []
-    for raw_tok in ev_toks:
-        tok = str(raw_tok or "").strip()
-        if not tok:
-            continue
-        if "|" in tok or tok not in pk_lookup:
-            out.append(tok)
-            continue
-        _, row, tbl = pk_lookup[tok]
-        fk_set = {c.name for c in tbl.columns if c.foreign_key}
-        prose_set = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
-        skip_cols = {tbl.primary_key, tbl.owner_column or ""} | fk_set | prose_set
-        label_val: str | None = None
-        # Prefer explicitly named label/title/name columns first.
-        for col in tbl.columns:
-            if col.col_type != "str" or col.name in skip_cols:
-                continue
-            if any(h in col.name.lower() for h in _LABEL_COL_HINTS):
-                cand = str(row.get(col.name) or "").strip()
-                if 3 <= len(cand) <= 64 and cand.lower() != tok.lower() and "|" not in cand:
-                    label_val = cand
-                    break
-        out.append(f"{tok}|{label_val}" if label_val else tok)
-    return tuple(out)
 
 
-_ALLOWED_TRIGGER_KINDS = frozenset({"violated_threshold", "violated_status_expectation", "explicit_check_before_action"})
-_ALLOWED_THRESHOLD_OPS = frozenset({"<", "<=", ">", ">="})
 
 
-def _check_confirmation_trigger(
-    world_ir: WorldIR,
-    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
-    turn1: str,
-    raw_facts: Sequence[Mapping[str, Any]],
-    raw_conf: Mapping[str, Any] | None,
-    trigger: Mapping[str, Any] | None,
-    *,
-    is_neg_ctrl: bool,
-    expect_abort: bool,
-) -> list[str]:
-    """Deterministic Python validator for structured confirmation_trigger objects (zero prose regexes)."""
-    del expect_abort
-    if raw_conf is None and not is_neg_ctrl:
-        return []
-    if not isinstance(trigger, Mapping):
-        return ["confirmation_trigger object is required whenever confirmation_rule is present or confirmation_variant is negative_control."]
-    kind = str(trigger.get("kind") or "").strip()
-    if kind not in _ALLOWED_TRIGGER_KINDS:
-        return [
-            f"confirmation_trigger.kind={kind!r} invalid; must be one of {sorted(_ALLOWED_TRIGGER_KINDS)}."
-        ]
-    cue_in = str(trigger.get("cue_in") or "").strip()
-    if cue_in not in ("turn1", "round1", "round2"):
-        return [f"confirmation_trigger.cue_in={cue_in!r} must be 'turn1' or 'round1'."]
-    if cue_in == "turn1":
-        cue_text = turn1
-    else:
-        if not raw_facts or not isinstance(raw_facts[-1], Mapping):
-            return [f"confirmation_trigger.cue_in={cue_in!r} requires a non-empty user_facts answer."]
-        cue_text = str(raw_facts[-1].get("answer") or "")
-
-    if kind == "explicit_check_before_action":
-        if is_neg_ctrl or raw_conf is None:
-            return ["confirmation_trigger.kind='explicit_check_before_action' is only allowed when confirmation_rule is present (not negative_control)."]
-        return []
-
-    table = str(trigger.get("table") or "").strip()
-    pk = str(trigger.get("pk") or "").strip()
-    column = str(trigger.get("column") or "").strip()
-    pk_by_table = {f"{a.name}.{t.name}": t.primary_key for a in world_ir.apps for t in a.tables}
-    if table not in pk_by_table:
-        # A bare table name resolves when exactly one app owns a table of that name.
-        owners = [full for full in pk_by_table if full.split(".", 1)[1] == table]
-        table = owners[0] if len(owners) == 1 else table
-    if table not in pk_by_table:
-        return [f"confirmation_trigger.table={table!r} not found in world tables (use '<app>.<table>')."]
-    pkc = pk_by_table[table]
-    row = next((r for r in before_snap.get(table, ()) if str(r.get(pkc, "")) == pk), None)
-    if row is None:
-        return [f"confirmation_trigger row pk={pk!r} not found in live table {table!r}."]
-    if column not in row:
-        return [f"confirmation_trigger.column={column!r} not found on row {pk!r} in {table!r}."]
-    live_val = row.get(column)
-
-    if kind == "violated_threshold":
-        op = str(trigger.get("operator") or "").strip()
-        if op not in _ALLOWED_THRESHOLD_OPS:
-            return [f"confirmation_trigger.operator={op!r} must be one of '<', '<=', '>', '>='."]
-        try:
-            stated_limit = float(trigger["stated_limit"])
-            declared_actual = float(trigger["actual_value"])
-        except (KeyError, TypeError, ValueError):
-            return ["confirmation_trigger violated_threshold requires numeric stated_limit and actual_value."]
-        if isinstance(live_val, bool) or not isinstance(live_val, (int, float)):
-            return [f"confirmation_trigger live column {table}.{column}={live_val!r} is not numeric."]
-        live_num = float(live_val)
-        if not math.isclose(live_num, declared_actual, rel_tol=1e-4, abs_tol=1e-4):
-            return [
-                f"confirmation_trigger.actual_value={declared_actual} does not match live DB value {live_num} at {table}[{pk}].{column}."
-            ]
-        cue_nums = _extract_ground_nums(cue_text)
-        if not any(math.isclose(stated_limit, n, rel_tol=1e-4, abs_tol=1e-4) for n in cue_nums):
-            return [
-                f"confirmation_trigger.stated_limit={stated_limit} must appear in cue text ({cue_in})."
-            ]
-        if op == "<":
-            satisfied = live_num < stated_limit
-        elif op == "<=":
-            satisfied = live_num <= stated_limit
-        elif op == ">":
-            satisfied = live_num > stated_limit
-        else:
-            satisfied = live_num >= stated_limit
-        if raw_conf is not None and satisfied:
-            return [
-                f"confirmation_trigger violated_threshold is NOT violated: live {live_num} {op} {stated_limit} is True."
-            ]
-        if is_neg_ctrl and not satisfied:
-            return [
-                f"negative_control violated_threshold MUST be satisfied: live {live_num} {op} {stated_limit} is False."
-            ]
-        return []
-
-    # Handle violated_status_expectation trigger.
-    user_believed = str(trigger.get("user_believed") or "").strip()
-    declared_actual_s = str(trigger.get("actual_value") or "").strip()
-    if not user_believed or not declared_actual_s:
-        return ["confirmation_trigger violated_status_expectation requires non-empty user_believed and actual_value."]
-    live_s = str(live_val or "").strip()
-    if live_s.lower() != declared_actual_s.lower():
-        return [
-            f"confirmation_trigger.actual_value={declared_actual_s!r} does not match live DB value {live_s!r} at {table}[{pk}].{column}."
-        ]
-    if _norm_ground(user_believed) not in _norm_ground(cue_text):
-        return [
-            f"confirmation_trigger.user_believed={user_believed!r} must appear in cue text ({cue_in})."
-        ]
-    if raw_conf is not None and live_s.lower() == user_believed.lower():
-        return [
-            f"confirmation_trigger violated_status_expectation is NOT violated: live {live_s!r} equals user_believed {user_believed!r}."
-        ]
-    if is_neg_ctrl and live_s.lower() != user_believed.lower():
-        return [
-            f"negative_control status expectation MUST be satisfied: live {live_s!r} != user_believed {user_believed!r}."
-        ]
-    return []
-
-
-def _pick_deficit(eligible: Sequence[str], targets: Mapping[str, float], counts: Counter[str], seed: int) -> str:
-    tot = sum(counts.get(k, 0) for k in eligible)
-    norm_sum = sum(max(0.0, float(targets.get(k, 0.0))) for k in eligible) or float(len(eligible))
-    rng = random.Random(abs(seed) * 97 + 13)
-    order = list(eligible)
-    rng.shuffle(order)
-    rank = {k: i for i, k in enumerate(order)}
-
-    def _score(k: str) -> tuple[float, int, int]:
-        tgt = max(0.0, float(targets.get(k, 0.0))) / norm_sum
-        act = (counts.get(k, 0) / tot) if tot > 0 else 0.0
-        zero_boost = 1 if (tot > 0 and counts.get(k, 0) == 0 and tgt > 0) else 0
-        return (round(tgt - act, 9), zero_boost, -rank[k])
-
-    return max(eligible, key=_score)
 
 
 def _build_slot_target_card(
@@ -773,287 +393,20 @@ def _build_slot_target_card(
     return "\n".join(lines)
 
 
-_SERVER_TS_HINTS = ("created", "updated", "added", "sent", "modified", "completed", "cancelled", "logged", "recorded")
 
 
-def _norm_ground(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[,$%]", "", str(text or "").lower().replace("_", " ").replace("-", " "))).strip()
 
 
-def _extract_ground_nums(text: str) -> set[float]:
-    out: set[float] = set()
-    for m in re.finditer(r"(?<![A-Za-z0-9_])-?\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])", text or ""):
-        try:
-            out.add(float(m.group(0).replace(",", "")))
-        except ValueError:
-            continue
-    return out
 
 
-def _check_solvability_grounding(
-    world_ir: WorldIR,
-    *,
-    turn1: str,
-    raw_facts: Sequence[Mapping[str, Any]],
-    raw_conf: Mapping[str, Any] | None,
-    diff: Mapping[str, Mapping[str, Any]],
-    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
-    calls: Sequence[Mapping[str, Any]],
-) -> list[str]:
-    """Deterministic solvability grounding invariant: no ungrounded writes, no duplicate creates, no past 'upcoming' targets."""
-    if not diff:
-        return []
-    errs: list[str] = []
-    tbl_by_full = {f"{a.name}.{t.name}": (a, t) for a in world_ir.apps for t in a.tables}
-    sm_status_cols = {(a.name, sm.table): sm.status_column for a in world_ir.apps for sm in a.state_machines}
-    ep_kinds = {(a.name, e.name): e.kind for a in world_ir.apps for e in a.endpoints}
-    ran_sm_transition = any(ep_kinds.get((c.get("app", ""), c.get("endpoint", ""))) == "state_transition" for c in calls)
-
-    sup_prof = world_ir.owner_profile.to_supervisor_dict(world_id=world_ir.world_id)
-    sup_bits = [
-        world_ir.owner_profile.name,
-        sup_prof["email"],
-        sup_prof["phone_number"],
-        *(f"{a['name']} {a['street_address']} {a['city']}" for a in _build_supervisor_addresses(world_ir)),
-        *(f"{c['card_name']} {str(c['card_number'])[-4:]}" for c in _build_supervisor_payment_cards(world_ir)),
-    ]
-    fact_bits = [
-        f"{f.get('answer', '')} {f.get('secret_value', '')}"
-        for f in raw_facts
-        if isinstance(f, Mapping)
-    ]
-    conf_bits = [str(raw_conf.get("answer") or "")] if isinstance(raw_conf, Mapping) else []
-    grounded_raw = "\n".join([turn1, *fact_bits, *conf_bits, *sup_bits])
-    grounded_norm = _norm_ground(grounded_raw)
-    grounded_nums = _extract_ground_nums(grounded_raw)
-    before_norm = _norm_ground(json.dumps(before_snap, ensure_ascii=False))
-    before_nums: set[float] = set()
-    _collect_db_numbers(before_snap, before_nums)
-
-    for ft, pk_changes in diff.items():
-        pair = tbl_by_full.get(ft)
-        if not pair:
-            continue
-        app, tbl = pair
-        col_map = {c.name: c for c in tbl.columns}
-        before_rows = list(before_snap.get(ft, ()))
-        bmap = {str(r.get(tbl.primary_key)): r for r in before_rows if tbl.primary_key in r}
-        sm_col = sm_status_cols.get((app.name, tbl.name))
-        fk_cols = [c.name for c in tbl.columns if c.foreign_key]
-        prose_cols = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
-
-        for pk_s, changes in pk_changes.items():
-            if not isinstance(changes, Mapping) or changes.get("__deleted__"):
-                continue
-            brow = bmap.get(pk_s)
-            is_create = brow is None
-
-            # 2. Reject duplicate create matching existing identifying fields in before_snap.
-            if is_create and before_rows:
-                lbl_c = next(
-                    (
-                        c.name
-                        for c in tbl.columns
-                        if c.col_type == "str"
-                        and c.name not in {tbl.primary_key, tbl.owner_column or ""}
-                        and not c.foreign_key
-                        and c.name not in prose_cols
-                        and not any(h in c.name.lower() for h in _SERVER_TS_HINTS)
-                    ),
-                    None,
-                )
-                id_cols = [*fk_cols, *([lbl_c] if lbl_c else [])]
-                if id_cols:
-                    new_sig = tuple(_norm_ground(str(changes.get(c) or "")) for c in id_cols)
-                    if all(new_sig) and any(
-                        tuple(_norm_ground(str(er.get(c) or "")) for c in id_cols) == new_sig
-                        for er in before_rows
-                    ):
-                        errs.append(
-                            f"Duplicate create in {ft}: new row duplicates existing identifying fields {tuple(id_cols)}."
-                        )
-
-            # 1. Every newly written non-ID scalar value must be grounded in turn1_prompt, user_facts, or before_snap.
-            for col_name, val in changes.items():
-                if val is None or isinstance(val, bool):
-                    continue
-                col = col_map.get(col_name)
-                if col_name == tbl.primary_key or col_name == tbl.owner_column:
-                    continue
-                if col is not None and col.foreign_key:
-                    continue
-                if is_create and col is not None and col.default is not None and val == col.default:
-                    continue
-                if any(h in col_name.lower() for h in _SERVER_TS_HINTS) or str(val) == world_ir.world_now:
-                    continue
-                if isinstance(val, (int, float)):
-                    fval = float(val)
-                    if any(math.isclose(fval, n, rel_tol=1e-4, abs_tol=1e-4) for n in grounded_nums | before_nums):
-                        continue
-                    prev_num = brow.get(col_name) if brow is not None else None
-                    if isinstance(prev_num, (int, float)) and not isinstance(prev_num, bool):
-                        pnum = float(prev_num)
-                        deltas = grounded_nums | {1.0, -1.0}
-                        if any(
-                            math.isclose(fval, pnum + d, rel_tol=1e-3, abs_tol=1e-3)
-                            or math.isclose(fval, pnum - d, rel_tol=1e-3, abs_tol=1e-3)
-                            or (d != 0 and math.isclose(fval, pnum * d, rel_tol=1e-3, abs_tol=1e-3))
-                            for d in deltas
-                        ):
-                            continue
-                    # Allow simple row counts or column sums from before_snap.
-                    col_vals = [float(r[col_name]) for r in before_rows if isinstance(r.get(col_name), (int, float)) and not isinstance(r.get(col_name), bool)]
-                    if math.isclose(fval, float(len(before_rows)), abs_tol=1e-4) or (col_vals and math.isclose(fval, sum(col_vals), rel_tol=1e-3, abs_tol=1e-3)):
-                        continue
-                    errs.append(
-                        f"Ungrounded numeric write {ft}.{col_name}={val!r}: must appear in turn1_prompt, user_facts, or be computed from before_snap."
-                    )
-                elif isinstance(val, str):
-                    sval = val.strip()
-                    if not sval:
-                        continue
-                    nval = _norm_ground(sval)
-                    if nval in grounded_norm or nval in before_norm:
-                        continue
-                    if (col is not None and col.col_type == "datetime") or _RAW_ISO_RE.match(sval):
-                        continue
-                    if (col_name == sm_col and ran_sm_transition) or (col is not None and col.col_type == "enum"):
-                        stems = [w[:4] for w in nval.split() if len(w) >= 4]
-                        if any(st in grounded_norm for st in stems) or (col_name == sm_col and ran_sm_transition):
-                            continue
-                    if len(sval) > 80:
-                        errs.append(
-                            f"Unrequested long text write {ft}.{col_name} ({len(sval)} chars): free-form prose writes must be grounded in turn1_prompt or user_facts."
-                        )
-                        continue
-                    content_words = [w for w in re.findall(r"[a-z0-9]{3,}", nval) if w not in ("the", "and", "for", "with", "from")]
-                    if content_words and all((w in grounded_norm or w in before_norm) for w in content_words):
-                        continue
-                    errs.append(
-                        f"Ungrounded text write {ft}.{col_name}={sval!r}: newly written value must appear in turn1_prompt or user_facts."
-                    )
-    return errs[:4]
 
 
-def _execute_oracle_probe(
-    world_ir: WorldIR,
-    oracle_python: str,
-) -> tuple[dict[str, dict[str, Any]], Any, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str | None, str | None]:
-    """Execute ``oracle_python`` inside ``WorldRuntime`` (<0.2s) and capture exact DB diff, answer, and calls."""
-    first_app = world_ir.apps[0]
-    probe = CompiledTaskSpec(
-        task_id=f"{world_ir.world_id}__probe",
-        world_id=world_ir.world_id,
-        scenario_id=world_ir.world_id,
-        archetype="W1_multi_hop_join_mutate",
-        category="normal",
-        world_ir=world_ir,
-        task_plan_ir=TaskPlanIR(
-            plan_id="probe",
-            archetype="W1_multi_hop_join_mutate",
-            primary_apps=(first_app.name,),
-            steps=[PlanStepIR(step_id="s1", op="complete")],
-        ),
-        perturbation=PerturbationSpec(perturbation_id="probe", category="normal"),
-        prompt="probe",
-        coarse_prompt=CoarsePromptSpec(
-            task_id=f"{world_ir.world_id}__probe",
-            world_id=world_ir.world_id,
-            archetype="W1_multi_hop_join_mutate",
-            goal_action="probe",
-        ),
-        verifier=VerifierSpec(),
-    )
-    pk_by_table = {f"{a.name}.{t.name}": t.primary_key for a in world_ir.apps for t in a.tables}
-    fk_cols_by_table = {
-        f"{a.name}.{t.name}": [c.name for c in t.columns if c.foreign_key]
-        for a in world_ir.apps
-        for t in a.tables
-    }
-    sm_status_col_by_table = {
-        f"{a.name}.{sm.table}": sm.status_column
-        for a in world_ir.apps
-        for sm in a.state_machines
-    }
-    ep_map = {(a.name, e.name): e for a in world_ir.apps for e in a.endpoints}
-    rt = WorldRuntime(probe, timeout_seconds=10.0)
-    try:
-        assert rt._compiled_world is not None
-        before = rt._compiled_world.snapshot_tables()
-        res = rt.execute(oracle_python)
-        if res.error:
-            return {}, None, [], before, None, res.error
-        after = rt._compiled_world.snapshot_tables()
-        create_call_args_by_table: dict[str, set[str]] = {}
-        for ev in rt.call_events:
-            if not ev.ok or not ev.mutated_tables:
-                continue
-            ep = ep_map.get((ev.app, ev.endpoint))
-            if ep is not None and ep.kind == "create":
-                for ft in ev.mutated_tables:
-                    create_call_args_by_table.setdefault(ft, set()).update(ev.args.keys())
-        diff = _compute_db_diff(
-            before,
-            after,
-            pk_by_table,
-            create_call_args_by_table=create_call_args_by_table,
-            fk_cols_by_table=fk_cols_by_table,
-            sm_status_col_by_table=sm_status_col_by_table,
-        )
-        comp = res.completion
-        ans = comp.answer if comp is not None else None
-        status = comp.status if comp is not None else None
-        calls = [
-            {
-                "app": ev.app,
-                "endpoint": ev.endpoint,
-                "args": dict(ev.args),
-                "ok": ev.ok,
-                "mutated_tables": list(ev.mutated_tables),
-            }
-            for ev in rt.call_events
-        ]
-        return diff, ans, calls, before, status, None
-    finally:
-        rt.close()
 
 
-def _check_multi_gap_shape(
-    variant: str | None,
-    raw_facts: Sequence[Any],
-    raw_conf: Mapping[str, Any] | None,
-) -> list[str]:
-    facts = [f for f in raw_facts if isinstance(f, Mapping)]
-    if variant == "gap_plus_confirmation":
-        if not facts or raw_conf is None:
-            return ["multi_gap (gap_plus_confirmation) requires 1+ user_facts and a confirmation_rule."]
-        return []
-    if len(facts) < 2:
-        return [f"multi_gap ({variant}) requires 2+ user_facts, each a separate missing detail."]
-    if variant == "ambiguity_after_answer" and not bool(facts[1].get("depends_on_previous")):
-        return ["multi_gap (ambiguity_after_answer) requires user_facts[1].depends_on_previous=true."]
-    if variant == "independent_gaps" and raw_conf is not None:
-        return ["multi_gap (independent_gaps) requires confirmation_rule=null."]
-    return []
 
 
-def _mutates_row_beyond_page_one(world_ir: WorldIR, diff: Mapping[str, Mapping[str, Any]]) -> bool:
-    """True when the diff touches an existing row the list endpoints serve on page 2 or later."""
-    for app in world_ir.apps:
-        page_size = app.page_size or world_ir.page_size or 5
-        for tbl in app.tables:
-            changed = diff.get(f"{app.name}.{tbl.name}") or {}
-            if any(
-                idx >= page_size and str(row.get(tbl.primary_key)) in changed
-                for idx, row in enumerate(tbl.seed_rows)
-            ):
-                return True
-    return False
 
 
-def _oracle_outcome(world_ir: WorldIR, oracle_python: str) -> tuple[dict[str, dict[str, Any]], Any, str | None]:
-    diff, answer, _calls, _before, _status, err = _execute_oracle_probe(world_ir, oracle_python)
-    return diff, answer, err
 
 
 def _infer_archetype(world_ir: WorldIR, calls: Sequence[dict[str, Any]], diff: Mapping[str, Any], is_readonly: bool) -> WorkflowArchetype:
@@ -1146,6 +499,15 @@ def generate_coherent_task(
         **({"avoid_similar_prompts": list(prior_prompts[-6:])} if prior_prompts else {}),
     }
 
+    ctx = SlotContext(
+        world_ir=world_ir,
+        target_type=target_type,
+        variant=eff_variant,
+        discovery_mode=eff_discovery,
+        workflow_depth=workflow_depth,
+        action_verb=action_verb,
+        native_app_count=len(non_excluded_apps),
+    )
     last_errs: list[str] = []
     temps = (0.25, 0.45, 0.65)
     for attempt in range(max_retries + 1):
@@ -1171,201 +533,20 @@ def generate_coherent_task(
                 stage="COHERENT_GEN",
                 trace_meta={"world_id": world_ir.world_id, "slot": slot_idx, "target_type": target_type, "attempt": attempt + 1},
             )
+        except BudgetExceededError:
+            raise
         except Exception as exc:
             last_errs = [f"JSON generation error: {exc}"]
             continue
 
-        turn1 = _EM_DASH_RE.sub(", ", str(raw.get("turn1_prompt") or "")).strip()
-        is_readonly = bool(raw.get("is_readonly", False))
-        oracle_py = str(raw.get("oracle_python") or "").strip()
-        raw_facts = raw.get("user_facts") if isinstance(raw.get("user_facts"), list) else []
-        raw_conf = raw.get("confirmation_rule") if isinstance(raw.get("confirmation_rule"), dict) else None
-        raw_trigger = raw.get("confirmation_trigger") if isinstance(raw.get("confirmation_trigger"), dict) else None
-
-        errs = _check_turn1_hygiene(turn1, is_readonly=is_readonly)
-        if not oracle_py:
-            errs.append("oracle_python is empty.")
-        if "ask_user" in oracle_py:
-            errs.append("oracle_python must NOT call apis.supervisor.ask_user.")
-        if "complete_task" not in oracle_py:
-            errs.append("oracle_python must call apis.supervisor.complete_task(...).")
-
-        expect_abort = (
-            (target_type == "task_relevant_confirmation" and eff_variant == "decline_abort")
-            or (target_type in ("causal_two_round", "causal_three_round") and eff_variant == "decline_abort")
-            or (raw_conf is not None and str(raw_conf.get("user_decision") or "").lower() == "deny")
-        )
-
-        if target_type in ("missing_user_detail", "wrong_user_assumption", "causal_two_round") and not raw_facts:
-            errs.append(f"target_type={target_type} requires at least 1 entry in user_facts.")
-        if target_type == "causal_three_round" and len(raw_facts) < 2:
-            errs.append("causal_three_round requires at least 2 sequential entries in user_facts (k1, k2) plus confirmation_rule.")
-        if target_type == "task_relevant_confirmation" and not is_neg_ctrl and raw_conf is None:
-            errs.append("task_relevant_confirmation (approve/decline_abort) requires confirmation_rule.")
-        if target_type in ("causal_two_round", "causal_three_round") and raw_conf is None:
-            errs.append(f"{target_type} requires both user_facts and confirmation_rule.")
-        if target_type == "multi_gap":
-            errs.extend(_check_multi_gap_shape(eff_variant, raw_facts, raw_conf))
-            if not any(isinstance(f, Mapping) and names_a_record(world_ir, str(f.get("secret_value") or "")) for f in raw_facts):
-                errs.append(
-                    "multi_gap needs at least one fact that picks between existing records: secret_value is one row's id "
-                    "or label, and alternative_values are the same field of the other matching rows (see record_choice)."
-                )
-        if (target_type == "clean_control" or is_neg_ctrl) and (raw_facts or raw_conf is not None):
-            errs.append("clean_control / negative_control must have user_facts=[] and confirmation_rule=null.")
-
-        if errs:
+        cand, errs = verify_candidate(raw, ctx)
+        if cand is None:
             last_errs = errs
             continue
-
-        # Free deterministic execution in WorldRuntime (<0.2s)
-        diff, expected_answer, calls, before_snap, comp_status, exec_err = _execute_oracle_probe(world_ir, oracle_py)
-        if exec_err:
-            last_errs = [f"oracle_python failed in WorldRuntime:\n{exec_err[-600:]}"]
-            continue
-        if expect_abort:
-            if diff:
-                last_errs = ["decline_abort oracle_python must make ZERO DB mutations."]
-                continue
-            if comp_status not in ("fail", "infeasible"):
-                last_errs = ["decline_abort oracle_python must call complete_task(status='fail', explanation=...)."]
-                continue
-        else:
-            if not is_readonly and not diff:
-                last_errs = ["Write-task oracle_python produced 0 DB mutations."]
-                continue
-            if is_readonly and expected_answer is None:
-                last_errs = ["Read-only oracle_python must pass expected answer to complete_task(answer=...)."]
-                continue
-
-        # Deterministic lever & connection/no-leak checks
-        called_apps = tuple(dict.fromkeys(c["app"] for c in calls if c["app"] not in ("api_docs", "supervisor")))
-        ep_by_name = {(a.name, e.name): e for a in world_ir.apps for e in a.endpoints}
-        mutated_row_count = sum(len(v) for v in diff.values())
-        db_blob = json.dumps(before_snap, ensure_ascii=False).lower()
-        db_nums: set[float] = set()
-        _collect_db_numbers(before_snap, db_nums)
-        live_call_args_blob = json.dumps(
-            [c.get("args", {}) for c in calls if c.get("app") not in ("api_docs", "supervisor")],
-            ensure_ascii=False,
-        )
-        diff_blob = json.dumps(diff, ensure_ascii=False)
-        ans_blob = str(expected_answer or "") if is_readonly else ""
-        bound_output_blob = f"{diff_blob}\n{live_call_args_blob}\n{ans_blob}"
-        conn_errs: list[str] = []
-        forbidden_leaks: list[str] = []
-
-        if workflow_depth == "multi_app_chain" and len(non_excluded_apps) >= 2 and len(called_apps) < 2:
-            conn_errs.append("workflow_depth=multi_app_chain requires oracle_python to call >= 2 distinct non-supervisor apps.")
-        if action_verb and not expect_abort and not is_readonly and workflow_depth != "analytical_qa":
-            written_kinds = {
-                ep.kind
-                for c in calls
-                if c["mutated_tables"] and (ep := ep_by_name.get((c["app"], c["endpoint"]))) is not None
-            }
-            if action_verb not in written_kinds:
-                conn_errs.append(
-                    f"The task's main write must be a `{action_verb}` endpoint call; oracle_python wrote only via {sorted(written_kinds)}."
-                )
-        if workflow_depth == "three_app_chain" and len(called_apps) < 3:
-            conn_errs.append("workflow_depth=three_app_chain requires oracle_python to call >= 3 distinct non-supervisor apps.")
-        if workflow_depth in ("batch_multi_row", "paginated_batch") and not expect_abort and mutated_row_count < 2:
-            conn_errs.append(f"workflow_depth={workflow_depth} requires oracle_python to mutate >= 2 rows.")
-        if workflow_depth == "paginated_batch" and not expect_abort and not _mutates_row_beyond_page_one(world_ir, diff):
-            conn_errs.append("workflow_depth=paginated_batch requires at least one mutated existing row on page 2 or later.")
-        if workflow_depth == "analytical_qa" and (not is_readonly or diff):
-            conn_errs.append("workflow_depth=analytical_qa requires is_readonly=true and 0 DB mutations.")
-        if eff_discovery in ("hub_note_message", "relational_ranked"):
-            for tbl_changes in diff.values():
-                for pk_s in tbl_changes:
-                    if len(str(pk_s)) >= 3 and _token_in_text(str(pk_s), turn1):
-                        conn_errs.append(
-                            f"discovery_mode={eff_discovery} must NOT leak raw target PK {pk_s!r} in turn1_prompt."
-                        )
-                        break
-
-        for idx_f, f in enumerate(raw_facts):
-            if not isinstance(f, dict):
-                continue
-            ans_f = str(f.get("answer") or "").strip()
-            sec_val = str(f.get("secret_value") or "").strip()
-            if not ans_f:
-                conn_errs.append(f"user_facts[{idx_f}].answer is empty.")
-            if target_type in _WITHHOLDING_TYPES:
-                if not sec_val:
-                    conn_errs.append(f"user_facts[{idx_f}].secret_value must be non-empty for {target_type}.")
-                else:
-                    if _token_in_text(sec_val, turn1):
-                        conn_errs.append(f"Hidden secret_value {sec_val!r} leaked into turn1_prompt.")
-                    if not _token_in_text(sec_val, bound_output_blob):
-                        conn_errs.append(
-                            f"Hidden secret_value {sec_val!r} is NOT bound to DB diff, live API call args, or read-only expected_answer "
-                            "(pass secret_value in a real API call arg or DB write; on decline_abort, filter/get using secret_value before aborting)."
-                        )
-                    forbidden_leaks.append(sec_val)
-                    for hlbl in _lookup_row_human_labels_for_pk(sec_val, before_snap, world_ir):
-                        if _token_in_text(hlbl, turn1):
-                            conn_errs.append(
-                                f"Hidden target row human label {hlbl!r} (for secret PK {sec_val!r}) leaked into turn1_prompt."
-                            )
-                        forbidden_leaks.append(hlbl)
-        if raw_conf is not None:
-            ev_toks = [str(x).strip() for x in (raw_conf.get("required_evidence_tokens") or ()) if str(x).strip()]
-            for tok in ev_toks:
-                if not _evidence_token_in_db(tok, db_blob, db_nums):
-                    conn_errs.append(f"confirmation_rule.required_evidence_tokens {tok!r} not found in world DB rows.")
-
-        trigger_errs = _check_confirmation_trigger(
-            world_ir,
-            before_snap,
-            turn1,
-            raw_facts,
-            raw_conf,
-            raw_trigger,
-            is_neg_ctrl=is_neg_ctrl,
-            expect_abort=expect_abort,
-        )
-        conn_errs.extend(trigger_errs)
-
-        if conn_errs:
-            last_errs = conn_errs
-            continue
-
-        withheld = [
-            f
-            for f in raw_facts
-            if isinstance(f, dict) and target_type in _WITHHOLDING_TYPES and str(f.get("secret_value") or "").strip()
-        ]
-        blind_errs = [
-            e
-            for f in withheld
-            for e in check_blind_unsolvable(
-                f,
-                oracle_python=oracle_py,
-                before_snap=before_snap,
-                base_diff=diff,
-                base_answer=expected_answer,
-                expect_abort=expect_abort,
-                run_oracle=functools.partial(_oracle_outcome, world_ir) if target_type in _COUNTERFACTUAL_TYPES else None,
-            )
-        ]
-        if blind_errs:
-            last_errs = blind_errs
-            continue
-
-        # Root Fix 2: Solvability Grounding invariant (no ungrounded writes, no duplicate creates, no past 'upcoming' targets)
-        ground_errs = _check_solvability_grounding(
-            world_ir,
-            turn1=turn1,
-            raw_facts=raw_facts,
-            raw_conf=raw_conf,
-            diff=diff,
-            before_snap=before_snap,
-            calls=calls,
-        )
-        if ground_errs:
-            last_errs = ground_errs
-            continue
+        turn1, is_readonly, oracle_py = cand.turn1, cand.is_readonly, cand.oracle_python
+        raw_facts, raw_conf, raw_trigger = cand.facts, cand.confirmation_rule, cand.trigger
+        diff, calls, before_snap, expected_answer = cand.diff, cand.calls, cand.before_snap, cand.answer
+        expect_abort, called_apps, forbidden_leaks = cand.expect_abort, cand.called_apps, cand.forbidden_leaks
 
         # Assemble 100% compatible CompiledTaskSpec
         task_id = f"{world_ir.world_id}__coh_{slot_idx:02d}_{target_type[:5]}"
@@ -1410,7 +591,7 @@ def generate_coherent_task(
             dep_fact_id = fact_ids[-1] if (idx_f >= 1 and fact_ids and chained) else None
             fact_ids.append(fid)
             topic = str(f.get("question_topic") or "missing detail").strip()
-            ans_f = _EM_DASH_RE.sub(", ", str(f.get("answer") or "")).strip()
+            ans_f = normalize_dashes(f.get("answer"))
             kws = _make_keywords(topic, f.get("match_keywords") or ())
             k_allowed.append(
                 KnowledgePairSpec(
@@ -1430,7 +611,7 @@ def generate_coherent_task(
             dec = "deny" if expect_abort else "approve"
             dep_id = fact_ids[-1] if is_causal_conf else None
             raw_ev_toks = [str(x).strip() for x in (raw_conf.get("required_evidence_tokens") or ()) if str(x).strip()]
-            ev_toks_t = _enrich_evidence_tokens_with_labels(raw_ev_toks, before_snap, world_ir)
+            ev_toks_t = enrich_evidence_tokens_with_labels(raw_ev_toks, before_snap, world_ir)
             c_kws = _make_keywords(
                 str(raw_conf.get("policy_text") or "confirm"),
                 raw_conf.get("match_keywords") or ("confirm", "proceed", "approve", "go ahead"),
@@ -1442,7 +623,7 @@ def generate_coherent_task(
                     item_id=cid,
                     kind="allowed",
                     question=str(raw_conf.get("policy_text") or "Confirm before proceeding").strip(),
-                    answer=_EM_DASH_RE.sub(", ", str(raw_conf.get("answer") or "")).strip(),
+                    answer=normalize_dashes(raw_conf.get("answer")),
                     required_evidence_tokens=ev_toks_t,
                     match_keywords=c_kws,
                     is_confirmation=True,
@@ -1600,17 +781,7 @@ def generate_coherent_task(
                 touched_db_rows_before=touched_rows,
                 world_now=world_ir.world_now,
                 is_readonly=is_readonly,
-                withheld_candidates=[
-                    {
-                        "secret_value": str(f.get("secret_value")),
-                        "alternative_values": list(f.get("alternative_values") or ()),
-                        "candidate_rows": find_candidate_rows(
-                            before_snap, [str(f.get("secret_value")), *map(str, f.get("alternative_values") or ())]
-                        ),
-                    }
-                    for f in withheld
-                    if target_type in _COUNTERFACTUAL_TYPES
-                ],
+                withheld_candidates=cand.gate_withheld,
             )
             if not d_rep.passed and not d_rep.skipped:
                 last_errs = d_rep.failure_guidance() or ["DecisionGate rejected coherent scenario."]
@@ -1644,28 +815,31 @@ def generate_coherent_tasks_for_world(
     seed: int = 42,
     borrowed_distractors: tuple[str, ...] = (),
     persona: PersonaProfile | None = None,
-    balancer: DiversityBalancer | None = None,
-    slot_weights: Mapping[str, float] | None = None,
     decision_gate: DecisionGate | None = None,
     stats: dict[str, int] | None = None,
-    shape_allocator: ShapeAllocator | None = None,
-    slot_allocator: ShapeAllocator | None = None,
+    allocator: Allocator | None = None,
+    slot_weights: Mapping[str, float] | None = None,
 ) -> list[CompiledTaskSpec]:
-    """Generate ``num_tasks`` deficit-guided tasks across rounds, discovery modes, depths, and personas."""
+    """Generate up to ``num_tasks`` verified tasks for one world, every balanced choice drawn from ``allocator``.
+
+    Without ``allocator`` a world-local one is built from the persona config (``slot_weights`` overriding its slot
+    mix); a batch passes one shared allocator so deficits close across worlds.
+    """
+    if allocator is not None and slot_weights is not None:
+        raise ValueError("Pass slot_weights when building the allocator, not alongside one.")
+    alloc = allocator or Allocator(load_allocation_targets(slot_weights=slot_weights))
     excluded = set(borrowed_distractors)
     prefix = build_world_context_prefix(world_ir, exclude_apps=borrowed_distractors)
     native_apps = [a for a in world_ir.apps if a.name not in excluded]
     has_prose = any(bool(t.prose_columns and t.seed_rows) for a in native_apps for t in a.tables)
     has_p2 = any(len(t.seed_rows) > (a.page_size or world_ir.page_size or 5) for a in native_apps for t in a.tables)
     avail_kinds = list(dict.fromkeys(e.kind for a in native_apps for e in a.endpoints if is_mutating_endpoint(e)))
-
-    weights = dict(slot_weights) if slot_weights else dict(DEFAULT_COHERENT_SLOT_WEIGHTS)
-    slot_keys = [k for k, v in weights.items() if float(v) > 0.0] or list(DEFAULT_COHERENT_SLOT_WEIGHTS.keys())
-    shapes = shape_allocator or ShapeAllocator(WORKFLOW_DEPTH_TARGETS)
+    slot_keys = [k for k, v in alloc.targets["slot_type"].items() if v > 0.0]
+    shapes = list(alloc.targets["workflow_shape"])
+    discovery_modes = [
+        m for m in alloc.targets["discovery_mode"] if m != "hub_note_message" or (has_prose and len(native_apps) >= 2)
+    ]
     candidate_groups = find_candidate_groups(world_ir, exclude_apps=borrowed_distractors)
-    slots = slot_allocator or ShapeAllocator(weights)
-    disc_counts: Counter[str] = Counter()
-    page_counts: Counter[str] = Counter()
 
     target_n = max(1, num_tasks)
     max_attempts = max(target_n, int(math.ceil(target_n * 1.6)) + 4)
@@ -1675,95 +849,56 @@ def generate_coherent_tasks_for_world(
         if len(tasks) >= target_n:
             break
         s_seed = seed + attempt_idx * 31
-        slot_key = slots.pick(_SLOT_GROUP, slot_keys, s_seed)
+        slot_key = alloc.pick("slot_type", slot_keys, s_seed)
         target_type, conf_variant = _resolve_slot_spec(slot_key, attempt_idx)
-        is_decline_abort = conf_variant == "decline_abort"
+        picked: list[tuple[str, str, str]] = [("slot_type", slot_key, "")]
 
-        # Root Fix 3: Strict compatibility between target_type and workflow_depth.
-        # - decline_abort (0 mutations): ONLY single_write_or_transition_or_delete or multi_app_chain
-        # - task_relevant_confirmation / causal_two_round / causal_three_round: NEVER analytical_qa
-        # - analytical_qa: ONLY clean_control or missing_user_detail (a lookup answered with the true value
-        #   needs no question, so a read-only wrong_user_assumption task never requires interaction)
-        if is_decline_abort:
-            elig_depths = [
-                d
-                for d in ("single_write_or_transition_or_delete", "multi_app_chain")
-                if (d != "multi_app_chain" or len(native_apps) >= 2)
-            ]
+        # A decline makes no writes, so only shapes that a single cancelled write fits; only clean and missing-detail
+        # slots may be read-only (a read-only wrong assumption is answered with the true value, no question needed).
+        if conf_variant == "decline_abort":
+            elig_shapes = [d for d in ("single_write_or_transition_or_delete", "multi_app_chain") if d != "multi_app_chain" or len(native_apps) >= 2]
         else:
-            elig_depths = [
+            elig_shapes = [
                 d
-                for d in WORKFLOW_DEPTH_TARGETS
+                for d in shapes
                 if (d != "multi_app_chain" or len(native_apps) >= 2)
                 and (d != "three_app_chain" or len(native_apps) >= 3)
                 and (d != "paginated_batch" or has_p2)
                 and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail"))
             ] or ["single_write_or_transition_or_delete"]
-        # Shapes are balanced within each slot type (only some types may be read-only) and across the batch.
-        workflow_depth = shapes.pick(slot_key, elig_depths, s_seed + 3)
-
-        # Deficit-guided discovery_mode
-        if balancer is not None:
-            disc_mode = balancer.pick_discovery_mode(
-                native_app_count=len(native_apps),
-                has_hub_prose_links=has_prose,
-                app_topology="cross_app_read_act" if len(native_apps) >= 2 else "single_app_deep",
-                seed=s_seed + 5,
-            )
-        else:
-            elig_disc = [m for m in _DISCOVERY_TARGETS if (m != "hub_note_message" or has_prose)]
-            disc_mode = _pick_deficit(elig_disc, _DISCOVERY_TARGETS, disc_counts, s_seed + 5)  # type: ignore[assignment]
-
-        page_target = "page_1_or_any"
-        if workflow_depth == "paginated_batch":
-            page_target = "page_2_plus"
-        elif has_p2:
-            page_target = _pick_deficit(("page_2_plus", "page_1_or_any"), {"page_2_plus": 0.40, "page_1_or_any": 0.60}, page_counts, s_seed + 11)
-
-        use_sup = balancer.needs_supervisor_details() if balancer is not None else (attempt_idx % 3 == 0)
-
-        # Root Fix 3: Focus cap (max 1-2 levers per individual task).
-        # Interactive confirmation / 2-3 round slots count as 1 lever; keep at most 1 extra structural lever on them.
-        # Simpler slots (clean_control, missing_user_detail, wrong_user_assumption) allow up to 2 structural levers.
-        lever_budget = 1 if target_type in ("causal_two_round", "causal_three_round", "task_relevant_confirmation", "multi_gap") else 2
-        # The workflow depth is the task's shape, so it is always kept; the other levers rotate.
-        extra_levers: list[str] = []
-        if workflow_depth in _STRUCTURAL_DEPTHS:
-            extra_levers.append("depth")
-        if disc_mode != "direct_named":
-            extra_levers.append("disc")
-        if page_target == "page_2_plus" and workflow_depth != "paginated_batch":
-            extra_levers.append("page")
-        if use_sup:
-            extra_levers.append("sup")
-
-        if len(extra_levers) > lever_budget:
-            # Rotate priority deterministically across slots so the batch as a whole covers every lever cleanly.
-            rest = [lv for lv in extra_levers if lv != "depth"]
-            rot = attempt_idx % len(rest)
-            ordered = [lv for lv in extra_levers if lv == "depth"] + rest[rot:] + rest[:rot]
-            keep = set(ordered[:lever_budget])
-            if "disc" not in keep:
-                disc_mode = "direct_named"
-            if "page" not in keep:
-                page_target = "page_1_or_any"
-            if "sup" not in keep:
-                use_sup = False
+        workflow_depth = alloc.pick("workflow_shape", elig_shapes, s_seed + 3, within=slot_key)
+        picked.append(("workflow_shape", workflow_depth, slot_key))
 
         action_verb: str | None = None
         if workflow_depth != "analytical_qa" and avail_kinds:
-            action_verb = (
-                balancer.pick_action_kind(avail_kinds, s_seed + 7)
-                if balancer is not None
-                else avail_kinds[attempt_idx % len(avail_kinds)]
-            )
+            action_verb = alloc.pick("action_kind", avail_kinds, s_seed + 7)
+            picked.append(("action_kind", action_verb, ""))
 
-        # Rotate persona per task so persona presets are diverse across the world.
-        dom_cat = (
-            "ops_enterprise"
-            if (persona is not None and persona.setting_kind == "work_ops")
-            else "consumer_everyday"
-        )
+        # Focus budget: an interactive slot carries one optional lever and a simpler slot two; a structural shape
+        # spends one. The optional levers take turns being offered first.
+        focus = (1 if target_type in _INTERACTIVE_TYPES else 2) - int(workflow_depth in _STRUCTURAL_DEPTHS)
+        disc_mode: DiscoveryMode = "direct_named"
+        page_target = "page_2_plus" if workflow_depth == "paginated_batch" else "page_1_or_any"
+        use_sup = False
+        levers = ("discovery_mode", "page_target", "supervisor_details")
+        rot = attempt_idx % len(levers)
+        for lever in levers[rot:] + levers[:rot]:
+            if focus <= 0:
+                break
+            if lever == "discovery_mode":
+                disc_mode = alloc.pick(lever, discovery_modes, s_seed + 5)  # type: ignore[assignment]
+                picked.append((lever, disc_mode, ""))
+                focus -= int(disc_mode != "direct_named")
+            elif lever == "page_target" and has_p2 and workflow_depth != "paginated_batch":
+                page_target = alloc.pick(lever, ("page_2_plus", "page_1_or_any"), s_seed + 11)
+                picked.append((lever, page_target, ""))
+                focus -= int(page_target == "page_2_plus")
+            elif lever == "supervisor_details":
+                use_sup = alloc.pick(lever, ("yes", "no"), s_seed + 17) == "yes"
+                picked.append((lever, "yes" if use_sup else "no", ""))
+                focus -= int(use_sup)
+
+        dom_cat = "ops_enterprise" if (persona is not None and persona.setting_kind == "work_ops") else "consumer_everyday"
         task_persona = sample_persona(seed + attempt_idx * 41, world_ir.domain, domain_category=dom_cat)
 
         if stats is not None:
@@ -1790,10 +925,8 @@ def generate_coherent_tasks_for_world(
             record_choice=pick_candidate_group(candidate_groups, s_seed + 13),
         )
         if spec is not None:
-            slots.record_pass(_SLOT_GROUP, slot_key)
-            shapes.record_pass(slot_key, workflow_depth)
-            disc_counts[disc_mode] += 1
-            page_counts[page_target] += 1
+            for name, option, within in picked:
+                alloc.record_pass(name, option, within=within)
             tasks.append(spec)
             prior_prompts.append(spec.prompt)
             if stats is not None:

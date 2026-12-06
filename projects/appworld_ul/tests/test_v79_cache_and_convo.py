@@ -26,7 +26,7 @@ from projects.appworld_ul.compiler.schema import (
     WorldPersonaCard,
 )
 from projects.appworld_ul.datagen.authoring import build_db_candidate_snapshot, check_discoverable_withholding
-from projects.appworld_ul.datagen.balancer import DEFAULT_INTERACTION_ROUNDS_TARGETS, extract_interaction_rounds
+from projects.appworld_ul.datagen.balancer import extract_interaction_rounds
 from projects.appworld_ul.datagen.personas import load_persona_config, sample_persona
 from projects.appworld_ul.datagen.perturb import (
     _INDIRECT_INCOMPATIBLE_OPS,
@@ -311,7 +311,6 @@ def test_part2_rounds_weights_indirect_multiround_u4_multi_and_persona_rotation(
     cfg = load_persona_config()
     rw = cfg["datagen"]["interaction_rounds_weights"]
     assert rw == {"rounds_0": 0.10, "rounds_1": 0.25, "rounds_2": 0.45, "rounds_3": 0.20}
-    assert rw == DEFAULT_INTERACTION_ROUNDS_TARGETS
 
     # _INDIRECT_INCOMPATIBLE_OPS strictly limited to the 4 target-naming/collision ops
     expected_incompat = frozenset({

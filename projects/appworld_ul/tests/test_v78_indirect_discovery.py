@@ -33,7 +33,6 @@ from projects.appworld_ul.datagen.authoring import (
     run_prompt_gate,
 )
 from projects.appworld_ul.datagen.balancer import (
-    DiversityBalancer,
     extract_discovery_mode,
     load_prompt_discovery_weights,
     normalize_discovery_weights,
@@ -369,49 +368,8 @@ def test_yaml_config_and_weight_normalization() -> None:
         normalize_discovery_weights({"hub_note_message": 0.0, "relational_ranked": 0.0, "direct_named": 0.0})
 
 
-def test_balancer_deficit_lifting_and_diversity_audit() -> None:
-    """Verify deficit-lifting across all 3 modes, single_app_deep fallback, and diversity audit reporting."""
-    bal = DiversityBalancer()
-    picks_multi = [
-        bal.pick_discovery_mode(
-            native_app_count=3,
-            has_hub_prose_links=True,
-            app_topology="cross_app_read_act",
-            archetype="W1_multi_hop_join_mutate",
-            seed=s,
-        )
-        for s in range(40)
-    ]
-    assert set(picks_multi) == {"hub_note_message", "relational_ranked", "direct_named"}
-    assert abs(picks_multi.count("hub_note_message") / 40 - 0.35) <= 0.10
-    assert abs(picks_multi.count("relational_ranked") / 40 - 0.35) <= 0.10
-    assert abs(picks_multi.count("direct_named") / 40 - 0.30) <= 0.10
-
-    # single_app_deep or worlds without hub prose links must fall back cleanly to relational_ranked / direct_named
-    bal_single = DiversityBalancer()
-    single_picks = [
-        bal_single.pick_discovery_mode(
-            native_app_count=1,
-            has_hub_prose_links=True,
-            app_topology="single_app_deep",
-            seed=s,
-        )
-        for s in range(20)
-    ]
-    assert "hub_note_message" not in single_picks
-    assert set(single_picks) == {"relational_ranked", "direct_named"}
-
-    no_hub_picks = [
-        bal_single.pick_discovery_mode(
-            native_app_count=3,
-            has_hub_prose_links=False,
-            app_topology="cross_app_read_act",
-            seed=s,
-        )
-        for s in range(20)
-    ]
-    assert "hub_note_message" not in no_hub_picks
-
+def test_discovery_mode_diversity_audit() -> None:
+    """Diversity audit reports discovery modes for compiled tasks and tolerates lightweight task mocks."""
     # Audit reporting on compiled tasks + SimpleNamespace resilience
     world = _make_world()
     hub_task = apply_perturbations(compile_task_plan(world, _make_hub_plan(world)), (), seed=1)

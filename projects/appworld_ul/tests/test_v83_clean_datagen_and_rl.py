@@ -31,19 +31,20 @@ from projects.appworld_ul.compiler.schema import (
     VerifierSpec,
     WorldIR,
 )
+from projects.appworld_ul.datagen.allocation import load_allocation_targets
 from projects.appworld_ul.datagen.coherent_gen import (
     _UNIFIED_TO_OP,
-    DEFAULT_COHERENT_SLOT_WEIGHTS,
-    WORKFLOW_DEPTH_TARGETS,
-    _check_confirmation_trigger,
-    _compute_db_diff,
-    _enrich_evidence_tokens_with_labels,
-    _evidence_token_in_db,
-    _execute_oracle_probe,
-    _lookup_row_human_labels_for_pk,
     _resolve_slot_spec,
     generate_coherent_task,
     generate_coherent_tasks_for_world,
+)
+from projects.appworld_ul.datagen.verification import (
+    _check_confirmation_trigger,
+    _compute_db_diff,
+    _evidence_token_in_db,
+    _lookup_row_human_labels_for_pk,
+    enrich_evidence_tokens_with_labels,
+    execute_oracle_probe,
 )
 from projects.appworld_ul.eval.evaluator import _merge_budget_summaries, evaluate_suite
 from projects.appworld_ul.llm.client import ChatClient
@@ -136,12 +137,12 @@ def _build_world() -> WorldIR:
 def test_part1_structural_diff_args_readonly_and_secret_binding() -> None:
     w = _build_world()
 
-    # 1. _execute_oracle_probe captures ev.args AND _compute_db_diff omits unmodified SQLite schema defaults on create.
+    # 1. execute_oracle_probe captures ev.args AND _compute_db_diff omits unmodified SQLite schema defaults on create.
     oracle_create = (
         "apis.transit.create_pass(pass_name='Airport Rail Pass', balance_usd=50.0)\n"
         "apis.supervisor.complete_task(status='success', answer='Created Airport Rail Pass')\n"
     )
-    diff, ans, calls, before, status, err = _execute_oracle_probe(w, oracle_create)
+    diff, ans, calls, before, status, err = execute_oracle_probe(w, oracle_create)
     assert err is None
     assert status == "success"
     assert ans == "Created Airport Rail Pass"
@@ -336,11 +337,10 @@ def test_part2_confirmation_trigger_validator_and_decision_questions() -> None:
 
 
 def test_part3_balanced_weights_three_round_backfill_persona_and_causal_lock() -> None:
-    assert abs(sum(DEFAULT_COHERENT_SLOT_WEIGHTS.values()) - 1.0) < 1e-6
-    assert DEFAULT_COHERENT_SLOT_WEIGHTS["causal_two_round"] > 0.0
-    assert DEFAULT_COHERENT_SLOT_WEIGHTS["causal_three_round"] > 0.0
-    assert abs(sum(WORKFLOW_DEPTH_TARGETS.values()) - 1.0) < 1e-6
-    assert WORKFLOW_DEPTH_TARGETS["analytical_qa"] > 0.0
+    targets = load_allocation_targets()
+    assert abs(sum(targets["slot_type"].values()) - 1.0) < 1e-6
+    assert targets["slot_type"]["causal_two_round"] > 0.0 and targets["slot_type"]["causal_three_round"] > 0.0
+    assert abs(sum(targets["workflow_shape"].values()) - 1.0) < 1e-6
     assert UNIFIED_TO_CATEGORY["causal_three_round"] == "compositional"
     assert _UNIFIED_TO_OP["causal_three_round"] == "CASCADE_invalid_param"
     assert _resolve_slot_spec("causal_two_round", 2) == ("causal_two_round", "decline_abort")
@@ -492,14 +492,14 @@ def test_part3_balanced_weights_three_round_backfill_persona_and_causal_lock() -
 
 
 def test_part4_aliases_turn_cap_smooth_reward_and_520_retry() -> None:
-    # 1. Pipe-separated OR-aliases in find_missing_evidence_tokens & _enrich_evidence_tokens_with_labels
+    # 1. Pipe-separated OR-aliases in find_missing_evidence_tokens & enrich_evidence_tokens_with_labels
     assert find_missing_evidence_tokens("Can I update Harbor Ferry Flex ($140)?", ["PASS-102|Harbor Ferry Flex", "140"]) == ()
     assert find_missing_evidence_tokens("Can I update PASS-102 ($140)?", ["PASS-102|Harbor Ferry Flex", "140"]) == ()
     assert find_missing_evidence_tokens("Can I update it ($140)?", ["PASS-102|Harbor Ferry Flex", "140"]) == ("PASS-102|Harbor Ferry Flex",)
     assert _evidence_token_in_db("PASS-102|Harbor Ferry Flex", "pass-102", set())
 
     w = _build_world()
-    enriched = _enrich_evidence_tokens_with_labels(["PASS-101", "85.0"], {"transit.passes": w.apps[0].tables[0].seed_rows}, w)
+    enriched = enrich_evidence_tokens_with_labels(["PASS-101", "85.0"], {"transit.passes": w.apps[0].tables[0].seed_rows}, w)
     assert enriched == ("PASS-101|Metro Express Monthly", "85.0")
 
     # 2. Round-scaled SFT turn cap (14 / 18 / 22 / 26) with explicit override preserved

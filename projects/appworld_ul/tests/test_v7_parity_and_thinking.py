@@ -40,9 +40,8 @@ from projects.appworld_ul.datagen.authoring import (
     author_turn1_prompt,
     check_prose_clean,
 )
-from projects.appworld_ul.datagen.balancer import DiversityBalancer, filter_action_kinds_for_archetype
+from projects.appworld_ul.datagen.balancer import DiversityBalancer
 from projects.appworld_ul.datagen.diversity import audit_dataset_diversity
-from projects.appworld_ul.datagen.personas import PERSONAL_DOMAIN_CATS
 from projects.appworld_ul.datagen.perturb import (
     PerturbationConflictError,
     apply_perturbations,
@@ -59,7 +58,6 @@ from projects.appworld_ul.datagen.world_gen import (
     DEFAULT_DOMAINS_PATH,
     AppPool,
     expand_world_rows,
-    get_domains,
 )
 from projects.appworld_ul.halo_env import AppWorldULStepDriver
 from projects.appworld_ul.llm.client import ChatClient, ChatResult
@@ -843,25 +841,11 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
     """v7.3: DiversityBalancer, W6 container_fk forwarding, create/delete/state_transition, F4/U2 fixes, and agent-turn silent-skip gate."""
     # 1. DiversityBalancer deficit picking, personal multi-app world share, and distribution_coverage
     bal = DiversityBalancer()
-    domains = get_domains("train")
-    picked_settings = [bal.pick_setting_kind(i + 1) for i in range(10)]
-    assert set(picked_settings) == {"personal"}
-    d1 = bal.pick_domain(domains, 11, setting_kind="personal")
-    assert d1["category"] in PERSONAL_DOMAIN_CATS
     # Personal worlds start at 0% multi-app -> pick_native_app_count guarantees >= 2
     assert bal.pick_native_app_count(11, setting_kind="personal") >= 2
-    bal.record_world(d1["category"], "personal", 2)
+    bal.record_world("personal", 2)
     arches = bal.pick_archetypes(list(ALL_WORKFLOW_ARCHETYPES), 4, seed=7)
     assert len(arches) == 4 and len(set(arches)) == 4
-    act1 = bal.pick_action_kind(["update", "create", "delete", "state_transition"], seed=3)
-    act2 = bal.pick_action_kind(["update", "create", "delete", "state_transition"], seed=4)
-    assert act1 in {"update", "create", "delete", "state_transition"}
-    assert act2 in {"update", "create", "delete", "state_transition"}
-    assert act1 != act2
-    cat1 = bal.pick_category(1, readonly=False)
-    cat2 = bal.pick_category(2, readonly=False)
-    assert cat1 != cat2
-
     # 2. Build a synthetic world with collection_membership (W6), create, delete, state_transition, and negative missing_capabilities
     owner = OwnerProfileIR(name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="shopper", timezone="UTC")
     world = WorldIR(
@@ -1342,25 +1326,11 @@ def test_v74_domains_recategorized_out_of_consumer_everyday() -> None:
 
 
 def test_v74_plan_prompt_examples_and_smart_action_pairing() -> None:
-    """Fix 5: _PLAN_SYSTEM_PROMPT includes create & collection_membership examples; balancer pairs action kinds cleanly."""
+    """Fix 5: _PLAN_SYSTEM_PROMPT includes create & collection_membership examples."""
     assert "Canonical create example:" in _PLAN_SYSTEM_PROMPT
     assert "in_var:null" in _PLAN_SYSTEM_PROMPT
     assert "Canonical collection_membership example:" in _PLAN_SYSTEM_PROMPT
     assert "container_fk" in _PLAN_SYSTEM_PROMPT
-
-    all_kinds = ["update", "state_transition", "create", "delete", "collection_membership", "blob_store"]
-    assert filter_action_kinds_for_archetype("W6_container_lifecycle", all_kinds) == ["collection_membership", "blob_store"]
-    assert "collection_membership" not in filter_action_kinds_for_archetype("W4_cross_app_reconcile", all_kinds)
-    assert "collection_membership" not in filter_action_kinds_for_archetype("W3_set_difference_gap", all_kinds)
-    assert "create" not in filter_action_kinds_for_archetype("W3_set_difference_gap", all_kinds)
-    assert "create" in filter_action_kinds_for_archetype("W1_multi_hop_join_mutate", all_kinds)
-    assert "create" in filter_action_kinds_for_archetype("W4_cross_app_reconcile", all_kinds)
-
-    bal = DiversityBalancer()
-    for s in range(10):
-        assert bal.pick_action_kind(all_kinds, s, archetype="W4_cross_app_reconcile") != "collection_membership"
-        assert bal.pick_action_kind(all_kinds, s, archetype="W3_set_difference_gap") not in ("collection_membership", "create")
-        assert bal.pick_action_kind(all_kinds, s, archetype="W6_container_lifecycle") in ("collection_membership", "blob_store")
 
 
 def test_v74_f2_excludes_state_machine_status_on_state_transition() -> None:

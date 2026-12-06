@@ -324,24 +324,10 @@ def test_yaml_control_panel_and_balancer_axes() -> None:
     assert set(dg["action_kind_weights"]) == {"update", "state_transition", "create", "delete", "collection_membership", "blob_store"}
     assert 0.15 <= float(dg["supervisor_details_target"]) <= 0.35
 
-    bal = DiversityBalancer()
-    # Single-app world must never be forced into multi-app or three_app_chain.
-    for s in range(10):
-        assert bal.pick_app_topology(1, False, "W2_paginated_scan_batch", s) == "single_app_deep"
-    # Fresh balancer on a 3-app world should exercise all 4 topologies under deficit balancing.
-    bal3 = DiversityBalancer()
-    picked_3 = {bal3.pick_app_topology(3, True, "W1_multi_hop_join_mutate", s) for s in range(20)}
-    assert picked_3 == {"single_app_deep", "cross_app_read_act", "two_app_write", "three_app_chain"}
-    assert bal3.needs_supervisor_details() is True
     # Fresh balancer needing three_app_chain must reliably build >= 3-native-app worlds.
     bal_worlds = DiversityBalancer()
     world_counts = [bal_worlds.pick_native_app_count(s, setting_kind="personal" if s % 2 == 0 else "work") for s in range(5)]
     assert sum(c >= 3 for c in world_counts) >= 3, f"Expected >=3 worlds with >=3 native apps, got {world_counts}"
-
-    world = _build_three_app_world()
-    base = _single_order_base(world)
-    picked_r = {bal.pick_interaction_rounds(base, s) for s in range(25)}
-    assert {0, 1, 2, 3}.issubset(picked_r)
 
 
 def test_read_supervisor_and_var_arg_map() -> None:

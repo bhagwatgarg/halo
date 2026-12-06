@@ -19,14 +19,16 @@ from projects.appworld_ul.compiler.schema import (
     WorldLexiconIR,
     WorldPersonaCard,
 )
-from projects.appworld_ul.datagen.balancer import DiversityBalancer, extract_discovery_mode, extract_task_action_kind
+from projects.appworld_ul.datagen.balancer import extract_discovery_mode, extract_task_action_kind
 from projects.appworld_ul.datagen.coherent_gen import (
     _COHERENT_SYSTEM_TEMPLATE,
-    _check_solvability_grounding,
-    _evidence_token_in_db,
     build_world_context_prefix,
     generate_coherent_task,
     generate_coherent_tasks_for_world,
+)
+from projects.appworld_ul.datagen.verification import (
+    _check_solvability_grounding,
+    _evidence_token_in_db,
 )
 from projects.appworld_ul.datagen.world_gen import _NATURAL_QUALIFIERS, expand_world_rows
 from projects.appworld_ul.scripts.render_showcase_html import build_showcase_data
@@ -291,7 +293,6 @@ def test_part3_venmo_like_and_reminder_fixes() -> None:
 
 def test_part4_showcase_computes_full_lever_distribution_without_audit_json(tmp_path: Path) -> None:
     w = _two_app_world()
-    bal = DiversityBalancer()
     stats: dict[str, int] = {}
 
     class _SimpleClient:
@@ -335,7 +336,6 @@ def test_part4_showcase_computes_full_lever_distribution_without_audit_json(tmp_
         w,
         num_tasks=2,
         seed=5,
-        balancer=bal,
         slot_weights={"clean_control": 1.0},
         stats=stats,
     )

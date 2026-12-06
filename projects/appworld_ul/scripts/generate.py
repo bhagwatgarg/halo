@@ -20,12 +20,9 @@ if str(_REPO_ROOT) not in sys.path:
 from projects.appworld_ul.compiler.providers import BudgetExceededError, CallBudgetTracker  # noqa: E402
 from projects.appworld_ul.compiler.runtime import export_arrow_jsonl, load_arrow_jsonl  # noqa: E402
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec  # noqa: E402
+from projects.appworld_ul.datagen.allocation import Allocator, load_allocation_targets, pick_domain  # noqa: E402
 from projects.appworld_ul.datagen.balancer import DiversityBalancer  # noqa: E402
-from projects.appworld_ul.datagen.coherent_gen import (  # noqa: E402
-    DEFAULT_COHERENT_SLOT_WEIGHTS,
-    WORKFLOW_DEPTH_TARGETS,
-    generate_coherent_tasks_for_world,
-)
+from projects.appworld_ul.datagen.coherent_gen import generate_coherent_tasks_for_world  # noqa: E402
 from projects.appworld_ul.datagen.diversity import (  # noqa: E402
     audit_dataset_diversity,
     format_diversity_markdown,
@@ -33,7 +30,6 @@ from projects.appworld_ul.datagen.diversity import (  # noqa: E402
 )
 from projects.appworld_ul.datagen.firecrawl import load_domain_blueprints, pick_blueprint  # noqa: E402
 from projects.appworld_ul.datagen.personas import sample_domain_entry, sample_persona  # noqa: E402
-from projects.appworld_ul.datagen.shape_allocator import ShapeAllocator  # noqa: E402
 from projects.appworld_ul.datagen.world_gen import (  # noqa: E402
     AppPool,
     generate_world,
@@ -137,8 +133,7 @@ def _generate_one_world(
     funnel: _FunnelStats | None = None,
     balancer: DiversityBalancer | None = None,
     decision_gate: DecisionGate | None = None,
-    shape_allocator: ShapeAllocator | None = None,
-    slot_allocator: ShapeAllocator | None = None,
+    allocator: Allocator | None = None,
 ) -> list[CompiledTaskSpec]:
     def _inc(k: str, d: int = 1) -> None:
         if funnel is not None:
@@ -146,11 +141,7 @@ def _generate_one_world(
 
     _inc("worlds_attempted")
     w_seed = args.seed + world_idx * 101
-    if balancer is not None:
-        target_setting = balancer.pick_setting_kind(w_seed)
-        dom = balancer.pick_domain(domains, w_seed, setting_kind=target_setting)
-    else:
-        dom = sample_domain_entry(domains, w_seed)
+    dom = pick_domain(allocator, domains, w_seed) if allocator is not None else sample_domain_entry(domains, w_seed)
     dom_cat = str(dom.get("category") or "")
     persona = sample_persona(w_seed, str(dom.get("domain_hint", "")), domain_category=dom_cat or None)
     target_n_apps = balancer.pick_native_app_count(w_seed, setting_kind=persona.setting_kind) if balancer is not None else 2
@@ -181,11 +172,14 @@ def _generate_one_world(
     if funnel is not None:
         funnel.add_time("world_compile_s", time.monotonic() - t_w0)
     _inc("worlds_compiled")
+    if allocator is not None:
+        allocator.record_pass("domain_category", dom_cat)
+        allocator.record_pass("domain", str(dom["domain_id"]), within=dom_cat)
     if was_cached:
         _inc("worlds_cache_hits")
     native_apps = [a for a in world_ir.apps if a.name not in set(borrowed)] or list(world_ir.apps)
     if balancer is not None:
-        balancer.record_world(dom_cat, persona.setting_kind, len(native_apps))
+        balancer.record_world(persona.setting_kind, len(native_apps))
 
     coh_stats: dict[str, int] = {}
     slot_weights = json.loads(args.slot_weights) if getattr(args, "slot_weights", None) else None
@@ -197,12 +191,10 @@ def _generate_one_world(
         seed=w_seed,
         borrowed_distractors=borrowed,
         persona=persona,
-        balancer=balancer,
-        slot_weights=slot_weights,
+        slot_weights=None if allocator is not None else slot_weights,
         decision_gate=decision_gate,
         stats=coh_stats,
-        shape_allocator=shape_allocator,
-        slot_allocator=slot_allocator,
+        allocator=allocator,
     )
     if funnel is not None:
         funnel.add_time("coherent_gen_s", time.monotonic() - t_c0)
@@ -286,8 +278,9 @@ def main(argv: list[str] | None = None) -> int:
     funnel = _FunnelStats()
     t_gen_start = time.monotonic()
     balancer = DiversityBalancer()
-    shape_allocator = ShapeAllocator(WORKFLOW_DEPTH_TARGETS)
-    slot_allocator = ShapeAllocator(json.loads(args.slot_weights) if args.slot_weights else DEFAULT_COHERENT_SLOT_WEIGHTS)
+    allocator = Allocator(
+        load_allocation_targets(slot_weights=json.loads(args.slot_weights) if args.slot_weights else None)
+    )
     if all_tasks:
         balancer.seed_from_tasks(all_tasks)
     try:
@@ -320,8 +313,7 @@ def main(argv: list[str] | None = None) -> int:
                     funnel=funnel,
                     balancer=balancer,
                     decision_gate=d_gate,
-                    shape_allocator=shape_allocator,
-                    slot_allocator=slot_allocator,
+                    allocator=allocator,
                 ): idx
                 for idx in todo
             }
@@ -342,8 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         audit = audit_dataset_diversity(all_tasks)
         audit["distribution_coverage"] = balancer.coverage_report(all_tasks)
         audit["halo_env_dry_run"] = halo_dry
-        audit["workflow_shape_allocation"] = shape_allocator.report()
-        audit["slot_type_allocation"] = slot_allocator.report()
+        audit["allocation"] = allocator.report()
         stage_timings = {**funnel.timings_snapshot(), "total_wall_s": round(time.monotonic() - t_gen_start, 3)}
         audit["acceptance_funnel"] = funnel.snapshot()
         audit["stage_timings"] = stage_timings
