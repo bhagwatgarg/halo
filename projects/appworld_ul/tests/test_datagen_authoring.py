@@ -47,10 +47,10 @@ def test_request_carries_the_slot_rules() -> None:
 
 
 def test_retry_feedback_keeps_every_attempt() -> None:
-    text = _retry_feedback([["leaked secret"], ["oracle crashed", "unbound secret"]])
+    text = _retry_feedback([["leaked secret"], ["oracle crashed", "unbound secret"]], None)
     assert "Attempt 1 failed verification:\n- leaked secret" in text
     assert "Attempt 2 failed verification:\n- oracle crashed\n- unbound secret" in text
-    assert "keep earlier fixes" in text
+    assert "earlier fix" in text
 
 
 def test_verification_reports_errors_from_every_stage_that_can_run() -> None:
@@ -85,3 +85,8 @@ def test_gate_feedback_says_what_the_reviewer_saw() -> None:
     (line,) = report.failure_guidance()
     assert "rejected because: Phrases a write or interactive task as a read-only question" in line
     assert "reviewer confidence 80%" in line and "Fix:" in line
+
+
+def test_retry_repairs_the_last_output() -> None:
+    text = _retry_feedback([["leaked secret"]], {"turn1_prompt": "Fix my pass", "oracle_python": "x = 1"})
+    assert '"turn1_prompt": "Fix my pass"' in text and "change only the fields these errors concern" in text

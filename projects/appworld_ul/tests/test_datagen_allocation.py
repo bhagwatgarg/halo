@@ -174,3 +174,27 @@ def test_allocator_and_slot_weights_are_exclusive() -> None:
     except ValueError:
         return
     raise AssertionError("expected ValueError")
+
+
+def test_tasks_carry_at_most_two_hard_requirements() -> None:
+    picks: list[dict[str, Any]] = []
+
+    def _record(*_: Any, **kw: Any) -> tuple[Any, list[str]]:
+        picks.append(kw)
+        return _fake_spec()
+
+    world = _build_world().model_copy(update={"page_size": 1})
+    with patch.object(coherent_gen, "generate_coherent_task", side_effect=_record):
+        coherent_gen.generate_coherent_tasks_for_world(None, world, num_tasks=40)  # type: ignore[arg-type]
+    for kw in picks:
+        depth = kw["workflow_depth"]
+        hard = (
+            int(depth in ("multi_app_chain", "three_app_chain", "batch_multi_row", "paginated_batch"))
+            + int(kw["action_verb"] is not None)
+            + int(kw["discovery_mode"] != "direct_named")
+            + int(kw["page_target"] == "page_2_plus" and depth not in ("paginated_batch", "analytical_qa"))
+            + int(kw["use_supervisor_details"])
+        )
+        assert hard <= 2, kw
+    assert any(kw["action_verb"] is not None for kw in picks)
+    assert any(kw["workflow_depth"] == "paginated_batch" for kw in picks)

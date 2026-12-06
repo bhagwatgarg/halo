@@ -22,6 +22,7 @@ from projects.appworld_ul.compiler.schema import (
 from projects.appworld_ul.datagen.balancer import extract_discovery_mode, extract_task_action_kind
 from projects.appworld_ul.datagen.coherent_gen import (
     _COHERENT_SYSTEM_TEMPLATE,
+    _HARD_REQUIREMENTS,
     build_world_context_prefix,
     generate_coherent_task,
     generate_coherent_tasks_for_world,
@@ -567,14 +568,14 @@ def test_root_fix3_compatible_1_2_lever_cards_and_usersim_fidelity_prompt() -> N
     for card in seen_cards:
         assert "batch_multi_row" not in card
         assert "analytical_qa" not in card
-        # Interactive decline_abort slot counts as 1 lever -> at most 1 extra structural lever
+        # Beyond its slot type a card carries at most _HARD_REQUIREMENTS structural demands.
         extras = sum([
             "multi_app_chain" in card,
             "direct_named" not in card,
             "page_2_plus" in card,
             "show_addresses()" in card,
         ])
-        assert extras <= 1, f"Too many stacked levers on decline_abort card:\n{card}"
+        assert extras <= _HARD_REQUIREMENTS, f"Too many stacked levers on decline_abort card:\n{card}"
 
     # Non-abort & approve fidelity instructions present in UserSim system prompt
     spec_approve = PerturbedTaskSpec(

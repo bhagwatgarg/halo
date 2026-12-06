@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from projects.appworld_ul.compiler.oracle_helpers import with_oracle_helpers
 from projects.appworld_ul.compiler.runtime import (
     WorldRuntime,
     _build_supervisor_addresses,
@@ -766,6 +767,32 @@ def _outcome_errors(ctx: SlotContext, is_readonly: bool, expect_abort: bool, dif
     return []
 
 
+def _first_page_world(world_ir: WorldIR) -> WorldIR | None:
+    """The world with every table cut to its first page, or None when no table spans more than one page."""
+    changed = False
+    apps = []
+    for app in world_ir.apps:
+        page_size = app.page_size or world_ir.page_size or 5
+        tables = []
+        for tbl in app.tables:
+            if len(tbl.seed_rows) > page_size:
+                tables.append(tbl.model_copy(update={"seed_rows": list(tbl.seed_rows[:page_size])}))
+                changed = True
+            else:
+                tables.append(tbl)
+        apps.append(app.model_copy(update={"tables": tables}))
+    return world_ir.model_copy(update={"apps": apps}) if changed else None
+
+
+def _answer_ignores_later_pages(world_ir: WorldIR, oracle_py: str, answer: Any) -> bool:
+    """True when the read-only answer comes out the same on the first-page-only world (later pages never matter)."""
+    small = _first_page_world(world_ir)
+    if small is None:
+        return False
+    _diff, small_answer, _calls, _before, _status, err = execute_oracle_probe(small, oracle_py)
+    return err is None and str(small_answer).strip().lower() == str(answer).strip().lower()
+
+
 def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
     """Shape, operation, discovery, fact-binding, evidence and trigger checks; also records the tokens Turn 1 must not leak."""
     world_ir, depth = ctx.world_ir, ctx.workflow_depth
@@ -803,6 +830,11 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
         errs.append("workflow_depth=paginated_batch requires at least one mutated existing row on page 2 or later.")
     if depth == "analytical_qa" and (not cand.is_readonly or diff):
         errs.append("workflow_depth=analytical_qa requires is_readonly=true and 0 DB mutations.")
+    elif depth == "analytical_qa" and _answer_ignores_later_pages(world_ir, cand.oracle_python, cand.answer):
+        errs.append(
+            "workflow_depth=analytical_qa: the answer is the same when only the first page of every list exists; ask "
+            "something whose answer needs records beyond page 1 (e.g. a count, total, average or extreme over all of them)."
+        )
     if ctx.discovery_mode in ("hub_note_message", "relational_ranked"):
         for tbl_changes in diff.values():
             for pk_s in tbl_changes:
@@ -873,6 +905,7 @@ def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidat
         or (conf is not None and str(conf.get("user_decision") or "").lower() == "deny")
     )
     world_ir = ctx.world_ir
+    oracle_py = with_oracle_helpers(world_ir, oracle_py)
     diff, answer, calls, before_snap, status, exec_err = execute_oracle_probe(world_ir, oracle_py)
     if exec_err:
         return None, [*errs, f"oracle_python failed in WorldRuntime:\n{exec_err[-600:]}"]

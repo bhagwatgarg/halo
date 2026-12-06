@@ -44,6 +44,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--holdout-world-fraction", type=float, default=0.0)
     parser.add_argument("--holdout-out", type=Path, default=None)
     parser.add_argument("--max-normal-ratio", type=float, default=0.20)
+    parser.add_argument(
+        "--max-domain-ratio",
+        type=float,
+        default=1.0,
+        help="Largest share of rows one domain may hold (domain = world_id without its _w<seed> suffix); 1.0 keeps all.",
+    )
     parser.add_argument("--general-replay-jsonl", type=Path, default=None)
     parser.add_argument("--replay-ratio", type=float, default=0.0)
     parser.add_argument("--replay-conversation-field", default=None)
@@ -237,6 +243,43 @@ def _cap_normal_ratio(
     return non_normal_recs + kept_normal, dropped
 
 
+def _domain_of(world_id: str) -> str:
+    """The domain a world was generated for: world ids are ``<domain_id>_w<seed>``."""
+    head, sep, tail = world_id.rpartition("_w")
+    return head if sep and tail.isdigit() else world_id
+
+
+def _cap_domain_ratio(
+    records: Sequence[dict[str, Any]],
+    *,
+    max_domain_ratio: float,
+    seed: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Drop rows from the largest domain until every domain holds at most ``max_domain_ratio`` of the rows.
+
+    Within an over-cap domain, ``normal`` rows go first, then the rest in a seeded order.
+    """
+    if max_domain_ratio >= 1.0 or not records:
+        return list(records), 0
+    rng = random.Random(seed)
+    by_domain: dict[str, list[dict[str, Any]]] = {}
+    for r in sorted(records, key=lambda r: str(r["task_id"])):
+        by_domain.setdefault(_domain_of(str(r["world_id"])), []).append(r)
+    for rows in by_domain.values():
+        rng.shuffle(rows)
+        rows.sort(key=lambda r: r["category"] != "normal")
+    dropped = 0
+    while True:
+        total = sum(len(rows) for rows in by_domain.values())
+        domain, rows = max(by_domain.items(), key=lambda kv: (len(kv[1]), kv[0]))
+        if len(rows) <= max_domain_ratio * total or len(rows) <= 1:
+            break
+        rows.pop(0)
+        dropped += 1
+    kept_ids = {id(r) for rows in by_domain.values() for r in rows}
+    return [r for r in records if id(r) in kept_ids], dropped
+
+
 def _load_replay_records(
     path: Path | None,
     *,
@@ -386,6 +429,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     if normal_dropped:
         dropped_reasons["normal_ratio_cap"] += normal_dropped
+    train_ul_capped, domain_dropped = _cap_domain_ratio(
+        train_ul_capped, max_domain_ratio=args.max_domain_ratio, seed=args.seed
+    )
+    if domain_dropped:
+        dropped_reasons["domain_ratio_cap"] += domain_dropped
+        # Trimming domains can raise the normal share again, so the normal cap is re-applied.
+        train_ul_capped, renormal_dropped = _cap_normal_ratio(
+            train_ul_capped, max_normal_ratio=args.max_normal_ratio, seed=args.seed
+        )
+        normal_dropped += renormal_dropped
+        dropped_reasons["normal_ratio_cap"] += renormal_dropped
 
     replay_pool, replay_dropped = _load_replay_records(
         args.general_replay_jsonl,

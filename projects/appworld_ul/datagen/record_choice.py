@@ -76,6 +76,35 @@ def find_candidate_groups(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -
     return groups
 
 
+def find_container_groups(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -> list[tuple[CandidateGroup, ...]]:
+    """Return, per foreign-key column, the groups of 2-4 rows that share a container, when 2+ containers have one.
+
+    These back a two-step choice: which container (the other containers are the alternatives), then which row in it.
+    """
+    by_column: dict[tuple[str, str], list[CandidateGroup]] = defaultdict(list)
+    fk_columns = {
+        (f"{a.name}.{t.name}", c.name) for a in world_ir.apps if a.name not in set(exclude_apps) for t in a.tables for c in t.columns if c.foreign_key
+    }
+    for group in find_candidate_groups(world_ir, exclude_apps):
+        if (group.table, group.column) in fk_columns:
+            by_column[(group.table, group.column)].append(group)
+    return [tuple(groups) for _, groups in sorted(by_column.items()) if len(groups) >= 2]
+
+
+def describe_container_choice(groups: Sequence[CandidateGroup], seed: int) -> str:
+    """Slot-card instruction for a two-step choice: the container first, then one row inside it."""
+    chosen = random.Random(abs(seed) * 4099 + 5).choice(list(groups))
+    others = [g.value for g in groups if g is not chosen]
+    rows = ", ".join(f"{pk} ({label!r})" for pk, label in zip(chosen.primary_keys, chosen.labels, strict=True))
+    return (
+        f"record_choice (two steps): in {chosen.table}, {chosen.column}={chosen.value!r} holds rows {rows}; other "
+        f"{chosen.column} values with several rows: {others}. Turn 1 names neither the {chosen.column} nor the row. "
+        f"user_facts[0] is which {chosen.column} (secret_value={chosen.value!r}, alternative_values = the other values "
+        "listed); user_facts[1] (depends_on_previous=true) is which of its rows (secret_value = one row's id or label "
+        "exactly as oracle_python uses it, alternative_values = the same field of the other rows in it)."
+    )
+
+
 def pick_candidate_group(groups: Sequence[CandidateGroup], seed: int) -> CandidateGroup | None:
     return random.Random(abs(seed) * 6007 + 11).choice(list(groups)) if groups else None
 

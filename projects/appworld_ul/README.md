@@ -17,8 +17,9 @@ Secrets are resolved in portable precedence order (never committed or logged):
 ## Common Workflows
 
 ```bash
-# 1. Offline pytest suite (requires zero external API keys)
-pytest -q projects/appworld_ul/tests
+# 1. Offline pytest suite (requires zero external API keys). pytest-xdist runs it in about 1.5 minutes instead of 5;
+#    --dist loadfile keeps each file's real-AppWorld tests in one worker.
+pytest -q -n auto --dist loadfile projects/appworld_ul/tests
 
 # 2. Ground enterprise domain blueprints with Firecrawl (cached locally under .cache/firecrawl/)
 python projects/appworld_ul/scripts/crawl_domain_blueprints.py \

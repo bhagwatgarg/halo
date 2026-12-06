@@ -10,10 +10,19 @@ from typing import Any
 from unittest.mock import patch
 
 from projects.appworld_ul.compiler.api_docs import build_allowed_params, build_api_doc, build_endpoint_aliases
+from projects.appworld_ul.compiler.oracle_helpers import oracle_helper_lines
+from projects.appworld_ul.compiler.schema import ColumnIR, TableIR
 from projects.appworld_ul.compiler.schema_helpers import is_mutating_endpoint
 from projects.appworld_ul.datagen.blind_check import check_blind_unsolvable
 from projects.appworld_ul.datagen.coherent_gen import build_world_context_prefix, generate_coherent_task
-from projects.appworld_ul.datagen.record_choice import describe_candidate_group, find_candidate_groups, names_a_record
+from projects.appworld_ul.datagen.record_choice import (
+    describe_candidate_group,
+    describe_container_choice,
+    find_candidate_groups,
+    find_container_groups,
+    names_a_record,
+)
+from projects.appworld_ul.datagen.task_plan import _repl_preamble
 from projects.appworld_ul.datagen.verification import (
     _check_confirmation_trigger,
     _check_multi_gap_shape,
@@ -330,3 +339,66 @@ def test_confirmation_trigger_accepts_a_unique_bare_table_name() -> None:
     bad = {**trig, "table": "cards"}
     assert _check_confirmation_trigger(world, snap, turn1, [], {"x": 1}, bad, is_neg_ctrl=False, expect_abort=False)
 
+
+
+def test_oracle_helpers_are_predefined() -> None:
+    oracle = (
+        "rows = _scan_all('transit', 'list_passes', status='active')\n"
+        "apis.transit.update_pass(**_ak('transit'), pass_id=rows[0]['pass_id'], note='Night bus')\n"
+        "apis.supervisor.complete_task(status='success')\n"
+    )
+    spec, errs = generate_coherent_task(
+        _StaticClient({"turn1_prompt": "Change the note on my active pass to Night bus.", "is_readonly": False, "user_facts": [], "oracle_python": oracle}),  # type: ignore[arg-type]
+        _build_world(),
+        target_type="clean_control",
+        max_retries=0,
+    )
+    assert errs == [] and spec is not None
+    assert spec.oracle_code_turns[0].startswith("prof = apis.supervisor.show_profile()")
+
+
+def test_legacy_planner_preamble_still_starts_with_the_shared_helpers() -> None:
+    world = _build_world()
+    assert _repl_preamble(world, ["transit"]).startswith("\n".join(oracle_helper_lines(world, ["transit"])))
+
+
+def _readonly_payload(oracle: str) -> dict[str, Any]:
+    return {"turn1_prompt": "How many transit passes do I have in total?", "is_readonly": True, "user_facts": [], "oracle_python": oracle}
+
+
+def test_read_only_answer_must_need_records_beyond_page_one() -> None:
+    world = _build_world().model_copy(update={"page_size": 1})
+    count_all = "rows = _scan_all('transit', 'list_passes')\napis.supervisor.complete_task(status='success', answer=str(len(rows)))\n"
+    first_only = "p = apis.transit.get_pass(pass_id='PASS-101')\napis.supervisor.complete_task(status='success', answer=p['pass_name'])\n"
+    ok, errs = generate_coherent_task(_StaticClient(_readonly_payload(count_all)), world, target_type="clean_control", workflow_depth="analytical_qa", max_retries=0)  # type: ignore[arg-type]
+    assert errs == [] and ok is not None
+    bad, errs = generate_coherent_task(_StaticClient(_readonly_payload(first_only)), world, target_type="clean_control", workflow_depth="analytical_qa", max_retries=0)  # type: ignore[arg-type]
+    assert bad is None and any("beyond page 1" in e for e in errs)
+
+
+def _playlist_world() -> Any:
+    world = _build_world()
+    songs = TableIR(
+        name="songs",
+        primary_key="song_id",
+        columns=[
+            ColumnIR(name="song_id", col_type="str", nullable=False),
+            ColumnIR(name="song_title", col_type="str", nullable=False),
+            ColumnIR(name="pass_id", col_type="str", nullable=False, foreign_key="passes.pass_id"),
+        ],
+        seed_rows=[
+            {"song_id": "S1", "song_title": "Blue Train", "pass_id": "PASS-101"},
+            {"song_id": "S2", "song_title": "Red Line", "pass_id": "PASS-101"},
+            {"song_id": "S3", "song_title": "Ferry Song", "pass_id": "PASS-102"},
+            {"song_id": "S4", "song_title": "Harbor Waltz", "pass_id": "PASS-102"},
+        ],
+    )
+    app = world.apps[0].model_copy(update={"tables": [*world.apps[0].tables, songs]})
+    return world.model_copy(update={"apps": [app]})
+
+
+def test_container_choice_offers_a_second_choice_inside_the_first() -> None:
+    (groups,) = find_container_groups(_playlist_world())
+    assert {g.value for g in groups} == {"PASS-101", "PASS-102"}
+    text = describe_container_choice(groups, 0)
+    assert "depends_on_previous=true" in text and "user_facts[0] is which pass_id" in text

@@ -37,7 +37,9 @@ from projects.appworld_ul.datagen.personas import PersonaProfile, sample_persona
 from projects.appworld_ul.datagen.record_choice import (
     CandidateGroup,
     describe_candidate_group,
+    describe_container_choice,
     find_candidate_groups,
+    find_container_groups,
     pick_candidate_group,
 )
 from projects.appworld_ul.datagen.verification import (
@@ -62,12 +64,14 @@ _PERSONA_STYLES: tuple[tuple[str, str, str], ...] = (
     ("matter_of_fact", "clean", "concise matter-of-fact workplace or personal request (1-2 sentences)"),
 )
 
+# Demands a task carries beyond its slot type (structural shape, checked operation, indirect discovery, page-2
+# target, supervisor detail).
+_HARD_REQUIREMENTS = 2
 # Errors per earlier attempt shown in a retry message.
 _FEEDBACK_ERRORS_PER_ATTEMPT = 8
 # Slot types whose rules build on the missing_user_detail rules, and those that may carry a confirmation.
 _WITHHOLDING_SLOT_TYPES = frozenset({"multi_gap", "causal_two_round", "causal_three_round"})
 _CONFIRMATION_SLOT_TYPES = frozenset({"task_relevant_confirmation", "causal_two_round", "causal_three_round", "multi_gap"})
-_INTERACTIVE_TYPES = frozenset({"causal_two_round", "causal_three_round", "task_relevant_confirmation", "multi_gap"})
 # Slot types whose withheld fact is offered a code-computed group of records that Turn 1 cannot tell apart.
 _RECORD_CHOICE_TYPES = frozenset({"missing_user_detail", "multi_gap"})
 _STRUCTURAL_DEPTHS = frozenset({"multi_app_chain", "three_app_chain", "batch_multi_row", "paginated_batch"})
@@ -116,8 +120,7 @@ NEVER phrase Turn 1 as a pre-decided auto-skip command ("if it's in the future, 
 PYTHON ORACLE RULES:
 - Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.show_addresses()`, `apis.supervisor.show_payment_cards()`, `apis.supervisor.complete_task(...)`.
 - Each endpoint in WORLD CONTEXT lists its exact keyword `params` (`*` marks required). Pass ONLY those names, spelled exactly as listed (never invent extra kwargs such as `action`, `q` or `page`). Check `requires_login` before calling a token-guarded endpoint.
-- Pagination & unwrapping: `list_paginated`/`search` endpoints take 0-based `page_index` (or `pageIndex` if `camelCase`) and `page_limit` (or `pageLimit`). IMPORTANT: `bare_list_dict` endpoints return a plain Python `list` directly (NEVER call `res.get(...)` without `isinstance(res, dict)`!). Always unwrap safely: `d = res.get("data", res) if isinstance(res, dict) else res; rows = d if isinstance(d, list) else (d.get("items") or d.get("results") or d.get("records") or next((v for v in d.values() if isinstance(v, list)), []))`. Always cap pagination loops (`for page_index in range(6): ... if not rows: break`).
-- When logging in (handles all response_dialects including status_data_envelope): `pw = {c["account_name"]: c["password"] for c in apis.supervisor.show_account_passwords()}; res = apis.<app>.login(email=apis.supervisor.show_profile()["email"], password=pw["<app>"]); tok = (res.get("data") if isinstance(res.get("data"), dict) else res).get("access_token") or (res.get("data") if isinstance(res.get("data"), dict) else res).get("accessToken")`
+- PRE-DEFINED HELPERS (already run before your oracle_python; never redefine them and never log in yourself): `prof` (the user profile), `tokens` (every app already logged in), `_ak(app)` (the auth keyword argument for that app, e.g. `apis.x.update_y(**_ak("x"), y_id=...)`), `_scan_all(app, endpoint, **filters)` (every row of a list/search endpoint across ALL pages, already unwrapped), `_unwrap_obj(res)` (the record inside a single-record response). Use `_scan_all` for every list or search read.
 - NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
 - Grounding & chronology: every newly written non-ID scalar value in `oracle_python` MUST come from `turn1_prompt`, `user_facts`, or existing DB rows (never invent unstated numbers or unrequested long prose rewrites). Never create a duplicate row matching an existing row's identifying fields. If `turn1_prompt` refers to an upcoming/future/next event or dated record, target ONLY a row whose scheduled/event timestamp is >= `world_now`.
 - Confirmation & threshold math: every confirmation must match its structured `confirmation_trigger` (violated_threshold, violated_status_expectation, or explicit_check_before_action); double-check inequality math against the exact live row value; NEVER phrase a write or multi-round task as a read-only question ("tell me its name, then I'll decide").
@@ -369,7 +372,7 @@ def _build_slot_target_card(
     use_supervisor_details: bool,
     persona_style: str,
     app_names: Sequence[str] = (),
-    record_choice: CandidateGroup | None = None,
+    record_choice: str | None = None,
 ) -> str:
     """Assemble a compact 5-line Slot Target Card for the user message (leaving static world prefix untouched)."""
     var_part = f" ({eff_variant})" if eff_variant else ""
@@ -385,7 +388,7 @@ def _build_slot_target_card(
         "batch_multi_row": "batch_multi_row (oracle_python MUST mutate >= 2 rows)",
         "paginated_batch": "paginated_batch (oracle_python MUST page through a list endpoint with page_index and mutate >= 2 rows, at least one of them on page >= 2 in WORLD CONTEXT)",
         "single_write_or_transition_or_delete": "single_write (one record)",
-        "analytical_qa": "analytical_qa (is_readonly=true, multi-row lookup/aggregation, 0 mutations, pass exact answer to complete_task)",
+        "analytical_qa": "analytical_qa (is_readonly=true, 0 mutations; the answer aggregates many rows (a count, total, average, extreme or list) and must depend on records beyond page 1, so reading only the first page gives a wrong answer; pass the exact answer to complete_task)",
     }
     depth_txt = depth_map.get(workflow_depth or "", workflow_depth or "natural workflow")
     if action_verb and workflow_depth != "analytical_qa":
@@ -405,7 +408,7 @@ def _build_slot_target_card(
         f"5. persona_style={persona_style}",
     ]
     if record_choice is not None:
-        lines.append(f"6. {describe_candidate_group(record_choice)}")
+        lines.append(f"6. {record_choice}")
     return "\n".join(lines)
 
 
@@ -446,6 +449,19 @@ def _make_keywords(topic: str, extra: Sequence[str] = ()) -> tuple[str, ...]:
     return tuple(dict.fromkeys([*(str(x).strip().lower() for x in extra if str(x).strip()), *words[:5]])) or ("detail", "clarify")
 
 
+def _record_choice_hint(
+    variant: str | None,
+    groups: Sequence[CandidateGroup],
+    container_groups: Sequence[Sequence[CandidateGroup]],
+    seed: int,
+) -> str | None:
+    """Slot-card line offering a code-computed choice between records; a two-step one for ambiguity after an answer."""
+    if variant == "ambiguity_after_answer" and container_groups:
+        return describe_container_choice(random.Random(seed).choice(list(container_groups)), seed)
+    group = pick_candidate_group(groups, seed)
+    return describe_candidate_group(group) if group is not None else None
+
+
 def _rules_for(target_type: UnifiedPerturbationType, variant: str | None) -> str:
     """The authoring rules one slot needs: its own, the withheld-detail rules it builds on, and the trigger schema."""
     parts = [_TYPE_RULES[target_type]]
@@ -456,13 +472,21 @@ def _rules_for(target_type: UnifiedPerturbationType, variant: str | None) -> str
     return "\n".join(parts)
 
 
-def _retry_feedback(history: Sequence[Sequence[str]]) -> str:
-    """Retry message listing every earlier attempt's errors, so a fix for one error does not bring back another."""
+def _retry_feedback(history: Sequence[Sequence[str]], last_output: Mapping[str, Any] | None) -> str:
+    """Repair request: the last output plus every earlier attempt's errors, asking to change only what they concern."""
     blocks = [
         f"Attempt {i} failed verification:\n" + "\n".join(f"- {e}" for e in errs[:_FEEDBACK_ERRORS_PER_ATTEMPT])
         for i, errs in enumerate(history, start=1)
     ]
-    return "\n\n".join(blocks) + "\n\nFix every listed error, keep earlier fixes, and return ONE valid JSON object."
+    previous = (
+        "Your last output was:\n" + json.dumps(last_output, ensure_ascii=False) + "\n\n" if last_output is not None else ""
+    )
+    return (
+        previous
+        + "\n\n".join(blocks)
+        + "\n\nRepair that output: change only the fields these errors concern, keep every other field and earlier fix "
+        "as it is, and return the full corrected JSON object."
+    )
 
 
 def generate_coherent_task(
@@ -484,7 +508,7 @@ def generate_coherent_task(
     use_supervisor_details: bool = False,
     decision_gate: DecisionGate | None = None,
     max_retries: int = 2,
-    record_choice: CandidateGroup | None = None,
+    record_choice: str | None = None,
 ) -> tuple[CompiledTaskSpec | None, list[str]]:
     """Generate and deterministically verify ONE coherent synthetic task in a single LLM call (+<=2 retries)."""
     rng = random.Random(abs(seed) * 131 + slot_idx * 17)
@@ -545,6 +569,7 @@ def generate_coherent_task(
         native_app_count=len(non_excluded_apps),
     )
     history: list[list[str]] = []
+    last_output: dict[str, Any] | None = None
     temps = (0.25, 0.45, 0.65)
     for attempt in range(max_retries + 1):
         msgs: list[dict[str, str]] = [
@@ -552,7 +577,7 @@ def generate_coherent_task(
             {"role": "user", "content": json.dumps(user_req, ensure_ascii=False)},
         ]
         if history:
-            msgs.append({"role": "user", "content": _retry_feedback(history)})
+            msgs.append({"role": "user", "content": _retry_feedback(history, last_output)})
         try:
             raw, _ = client.complete_json(
                 msgs,
@@ -565,6 +590,7 @@ def generate_coherent_task(
         except Exception as exc:
             history.append([f"JSON generation error: {exc}"])
             continue
+        last_output = raw
 
         cand, errs = verify_candidate(raw, ctx)
         if cand is None:
@@ -867,6 +893,7 @@ def generate_coherent_tasks_for_world(
         m for m in alloc.targets["discovery_mode"] if m != "hub_note_message" or (has_prose and len(native_apps) >= 2)
     ]
     candidate_groups = find_candidate_groups(world_ir, exclude_apps=borrowed_distractors)
+    container_groups = find_container_groups(world_ir, exclude_apps=borrowed_distractors)
 
     target_n = max(1, num_tasks)
     max_attempts = max(target_n, int(math.ceil(target_n * 1.6)) + 4)
@@ -896,34 +923,34 @@ def generate_coherent_tasks_for_world(
         workflow_depth = alloc.pick("workflow_shape", elig_shapes, s_seed + 3, within=slot_key)
         picked.append(("workflow_shape", workflow_depth, slot_key))
 
+        # Every task carries at most _HARD_REQUIREMENTS demands beyond its slot type: a structural shape spends
+        # one, and the checked operation and the optional levers take turns for the rest.
+        budget = _HARD_REQUIREMENTS - int(workflow_depth in _STRUCTURAL_DEPTHS)
         action_verb: str | None = None
-        if workflow_depth != "analytical_qa" and avail_kinds:
-            action_verb = alloc.pick("action_kind", avail_kinds, s_seed + 7)
-            picked.append(("action_kind", action_verb, ""))
-
-        # Focus budget: an interactive slot carries one optional lever and a simpler slot two; a structural shape
-        # spends one. The optional levers take turns being offered first.
-        focus = (1 if target_type in _INTERACTIVE_TYPES else 2) - int(workflow_depth in _STRUCTURAL_DEPTHS)
         disc_mode: DiscoveryMode = "direct_named"
-        page_target = "page_2_plus" if workflow_depth == "paginated_batch" else "page_1_or_any"
+        page_target = "page_2_plus" if workflow_depth in ("paginated_batch", "analytical_qa") and has_p2 else "page_1_or_any"
         use_sup = False
-        levers = ("discovery_mode", "page_target", "supervisor_details")
+        levers = ("action_kind", "discovery_mode", "page_target", "supervisor_details")
         rot = attempt_idx % len(levers)
         for lever in levers[rot:] + levers[:rot]:
-            if focus <= 0:
+            if budget <= 0:
                 break
-            if lever == "discovery_mode":
+            if lever == "action_kind" and workflow_depth != "analytical_qa" and avail_kinds:
+                action_verb = alloc.pick(lever, avail_kinds, s_seed + 7)
+                picked.append((lever, action_verb, ""))
+                budget -= 1
+            elif lever == "discovery_mode":
                 disc_mode = alloc.pick(lever, discovery_modes, s_seed + 5)  # type: ignore[assignment]
                 picked.append((lever, disc_mode, ""))
-                focus -= int(disc_mode != "direct_named")
-            elif lever == "page_target" and has_p2 and workflow_depth != "paginated_batch":
+                budget -= int(disc_mode != "direct_named")
+            elif lever == "page_target" and has_p2 and page_target != "page_2_plus":
                 page_target = alloc.pick(lever, ("page_2_plus", "page_1_or_any"), s_seed + 11)
                 picked.append((lever, page_target, ""))
-                focus -= int(page_target == "page_2_plus")
+                budget -= int(page_target == "page_2_plus")
             elif lever == "supervisor_details":
                 use_sup = alloc.pick(lever, ("yes", "no"), s_seed + 17) == "yes"
                 picked.append((lever, "yes" if use_sup else "no", ""))
-                focus -= int(use_sup)
+                budget -= int(use_sup)
 
         dom_cat = "ops_enterprise" if (persona is not None and persona.setting_kind == "work_ops") else "consumer_everyday"
         task_persona = sample_persona(seed + attempt_idx * 41, world_ir.domain, domain_category=dom_cat)
@@ -949,7 +976,7 @@ def generate_coherent_tasks_for_world(
             page_target=page_target,
             use_supervisor_details=use_sup,
             decision_gate=decision_gate,
-            record_choice=pick_candidate_group(candidate_groups, s_seed + 13),
+            record_choice=_record_choice_hint(conf_variant, candidate_groups, container_groups, s_seed + 13),
         )
         if spec is not None:
             for name, option, within in picked:
