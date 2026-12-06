@@ -120,6 +120,7 @@ NEVER phrase Turn 1 as a pre-decided auto-skip command ("if it's in the future, 
 PYTHON ORACLE RULES:
 - Use ONLY `apis.<app>.<endpoint>(...)` with keyword arguments, `apis.supervisor.show_account_passwords()`, `apis.supervisor.show_profile()`, `apis.supervisor.show_addresses()`, `apis.supervisor.show_payment_cards()`, `apis.supervisor.complete_task(...)`.
 - Each endpoint in WORLD CONTEXT lists its exact keyword `params` (`*` marks required). Pass ONLY those names, spelled exactly as listed (never invent extra kwargs such as `action`, `q` or `page`). Check `requires_login` before calling a token-guarded endpoint.
+- A table's `not_in_api_responses` fields are left out of every API response: their values are written only inside the row's prose text. oracle_python never reads them from a response (that raises KeyError); it uses the value shown in WORLD CONTEXT as a literal.
 - PRE-DEFINED HELPERS (already run before your oracle_python; never redefine them and never log in yourself): `prof` (the user profile), `tokens` (every app already logged in), `_ak(app)` (the auth keyword argument for that app, e.g. `apis.x.update_y(**_ak("x"), y_id=...)`), `_scan_all(app, endpoint, **filters)` (every row of a list/search endpoint across ALL pages, already unwrapped), `_unwrap_obj(res)` (the record inside a single-record response). Use `_scan_all` for every list or search read.
 - NEVER call `apis.supervisor.ask_user(...)` inside `oracle_python` — `oracle_python` runs standalone to compute the exact expected DB diff and answer.
 - Grounding & chronology: every newly written non-ID scalar value in `oracle_python` MUST come from `turn1_prompt`, `user_facts`, or existing DB rows (never invent unstated numbers or unrequested long prose rewrites). Never create a duplicate row matching an existing row's identifying fields. If `turn1_prompt` refers to an upcoming/future/next event or dated record, target ONLY a row whose scheduled/event timestamp is >= `world_now`.
@@ -241,6 +242,12 @@ def build_world_context_prefix(world_ir: WorldIR, exclude_apps: Sequence[str] = 
             }
             if tbl.prose_columns:
                 tbl_d["prose_columns"] = list(tbl.prose_columns)
+            hidden = [
+                f for f in tbl.prose_embedded_fields
+                if any(e.hide_prose_embedded and e.table == tbl.name for e in app.endpoints)
+            ]
+            if hidden:
+                tbl_d["not_in_api_responses"] = hidden
             tbls.append(tbl_d)
         apps_summary.append(
             {

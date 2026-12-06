@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 from projects.appworld_ul.compiler.api_docs import build_allowed_params, build_api_doc, build_endpoint_aliases
-from projects.appworld_ul.compiler.oracle_helpers import oracle_helper_lines
+from projects.appworld_ul.compiler.oracle_helpers import oracle_helper_lines, with_oracle_helpers
 from projects.appworld_ul.compiler.schema import ColumnIR, TableIR
 from projects.appworld_ul.compiler.schema_helpers import is_mutating_endpoint
 from projects.appworld_ul.datagen.blind_check import check_blind_unsolvable
@@ -31,6 +31,7 @@ from projects.appworld_ul.datagen.verification import (
     _check_confirmation_trigger,
     _check_multi_gap_shape,
     _writes_beyond_page_one,
+    execute_oracle_probe,
 )
 from projects.appworld_ul.llm.decision import DecisionGate
 from projects.appworld_ul.tests.test_v83_clean_datagen_and_rl import _build_world
@@ -386,6 +387,19 @@ def test_oracle_helpers_are_predefined() -> None:
     )
     assert errs == [] and spec is not None
     assert spec.oracle_code_turns[0].startswith("prof = apis.supervisor.show_profile()")
+
+
+def test_prefix_marks_exactly_the_fields_list_responses_leave_out() -> None:
+    world = _build_world()
+    passes = world.apps[0].tables[0]
+    hidden_tbl = TableIR.model_validate({**passes.model_dump(), "prose_columns": ("note",), "prose_embedded_fields": ("balance_usd",)})
+    app = world.apps[0].model_copy(update={"tables": [hidden_tbl, *world.apps[0].tables[1:]]})
+    world = world.model_copy(update={"apps": [app]})
+    (tbl,) = [t for t in json.loads(build_world_context_prefix(world))["apps"][0]["tables"] if t["name"] == "passes"]
+    assert tbl["not_in_api_responses"] == ["balance_usd"]
+    probe = "rows = _scan_all('transit', 'list_passes')\napis.supervisor.complete_task(status='success', answer=str('balance_usd' in rows[0]))\n"
+    _diff, answer, *_rest, err = execute_oracle_probe(world, with_oracle_helpers(world, probe))
+    assert err is None and answer == "False"
 
 
 def test_scan_all_reads_an_endpoint_without_pages_in_one_call() -> None:
