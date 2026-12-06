@@ -24,6 +24,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from projects.appworld_ul.compiler.providers import resolve_provider_config  # noqa: E402
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
+from projects.appworld_ul.scripts._cli_common import load_budget_ledger  # noqa: E402
 
 _SCRIPTS = Path(__file__).resolve().parent
 _PROJECT = _SCRIPTS.parent
@@ -153,23 +154,25 @@ def _run_stage(name: str, cmd: list[str], *, watch: Path, log: Path, stall_s: fl
     with log.open("a", encoding="utf-8") as fh:
         proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=_REPO_ROOT, start_new_session=True)
         last_change, last_seen = time.time(), 0.0
-        while proc.poll() is None:
-            time.sleep(min(15.0, stall_s / 4))
-            seen = _newest_mtime([watch, log])
-            if seen > last_seen:
-                last_seen, last_change = seen, time.time()
-            reason = ""
-            if time.time() - last_change > stall_s:
-                reason = f"no new output for {stall_s / 60:.0f} min"
-            elif time.monotonic() - t0 > timeout_s:
-                reason = f"ran past {timeout_s / 3600:.1f} h"
-            if reason:
+        try:
+            while proc.poll() is None:
+                time.sleep(min(15.0, stall_s / 4))
+                seen = _newest_mtime([watch, log])
+                if seen > last_seen:
+                    last_seen, last_change = seen, time.time()
+                if time.time() - last_change > stall_s:
+                    raise StageStopped(f"[{name}] stopped: no new output for {stall_s / 60:.0f} min. Rerun to resume.")
+                if time.monotonic() - t0 > timeout_s:
+                    raise StageStopped(f"[{name}] stopped: ran past {timeout_s / 3600:.1f} h. Rerun to resume.")
+        except BaseException:
+            # A stopped stage, or a driver that is itself stopped, takes the stage's whole process group with it.
+            if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGTERM)
                 try:
                     proc.wait(30)
                 except subprocess.TimeoutExpired:
                     os.killpg(proc.pid, signal.SIGKILL)
-                raise StageStopped(f"[{name}] stopped: {reason}. Rerun the same command to resume.")
+            raise
     if proc.returncode != 0:
         raise SystemExit(f"[{name}] failed with exit code {proc.returncode}; see {log}")
     wall = time.monotonic() - t0
@@ -178,10 +181,7 @@ def _run_stage(name: str, cmd: list[str], *, watch: Path, log: Path, stall_s: fl
 
 
 def _spent_usd(stage_dir: Path) -> float:
-    ledger = stage_dir / "budget_ledger.json"
-    if not ledger.is_file():
-        return 0.0
-    return float(json.loads(ledger.read_text(encoding="utf-8")).get("estimated_cost_usd") or 0.0)
+    return float(load_budget_ledger(stage_dir / "budget_ledger.json")["cumulative"]["estimated_cost_usd"])
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -235,6 +235,8 @@ def _summary(out: Path, mode: str, walls: dict[str, float], excluded_from: list[
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # A TERM (a scheduler, a closed terminal) unwinds like Ctrl-C, so the running stage is stopped with the driver.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     out: Path = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     prov = _provenance(args)
@@ -377,5 +379,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except StageStopped as exc:
-        _say(exc, file=sys.stderr)
+        sys.stderr.write(f"{exc}\n")
         sys.exit(3)

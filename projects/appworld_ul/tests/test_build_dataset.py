@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -82,3 +83,71 @@ def test_the_build_script_imports_in_a_fresh_interpreter() -> None:
         check=False,
     )
     assert run.returncode == 0, run.stderr
+
+
+def test_the_rollout_gets_only_what_generation_left(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    cmds: dict[str, list[str]] = {}
+
+    def _fake_stage(name: str, cmd: list[str], **_: object) -> float:
+        cmds[name] = cmd
+        if name == "generate":
+            (out / "gen").mkdir(parents=True, exist_ok=True)
+            ledger = {"cumulative": {"estimated_cost_usd": 0.064}}
+            (out / "gen/budget_ledger.json").write_text(json.dumps(ledger))
+        return 1.0
+
+    monkeypatch.setattr(
+        build_dataset,
+        "_provenance",
+        lambda args: {
+            "mode": args.mode,
+            "git_commit": "c",
+            "generator_hash": "h",
+            "models": {},
+            "uncommitted_changes": False,
+        },
+    )
+    monkeypatch.setattr(build_dataset, "_run_stage", _fake_stage)
+    build_dataset.main(
+        [
+            "sft",
+            "--out",
+            str(out),
+            "--num-worlds",
+            "1",
+            "--seed",
+            "1",
+            "--max-cost-usd",
+            "0.10",
+            "--exclude-worlds-from",
+        ]
+    )
+    gen_cap = cmds["generate"][cmds["generate"].index("--max-cost-usd") + 1]
+    ro_cap = cmds["rollout"][cmds["rollout"].index("--max-cost-usd") + 1]
+    assert (float(gen_cap), float(ro_cap)) == (0.06, pytest.approx(0.036))
+
+
+def test_an_interrupted_driver_stops_its_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pid_file = tmp_path / "pid"
+    child = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    real_sleep = time.sleep
+
+    def _interrupt(seconds: float) -> None:
+        real_sleep(0.5)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(build_dataset.time, "sleep", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        build_dataset._run_stage(
+            "child",
+            [sys.executable, "-c", child],
+            watch=tmp_path,
+            log=tmp_path / "c.log",
+            stall_s=60.0,
+            timeout_s=60.0,
+        )
+    pid = int(pid_file.read_text())
+    real_sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
