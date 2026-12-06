@@ -29,9 +29,11 @@ The config lists every build run with its folder, commit, seed, worlds and cost 
 |---|---|---|---|---|
 | `hub_a785c784` | `a785c7844a941b68fa8f864590c3ab01bdffbb7f` | `sft_final_7b969fe4`, `batch4` | 25% | none |
 | `hub_28550d17` | `28550d1778cc96989e68e2261c64c1ffb25723f3` | the answer-format reruns of both | 25% | none |
-| `v3` (default) | not published | the answer-format reruns of both | 20% | 15% |
+| `v3` (default) | `2130d5885bf9ba2109ab660ed5b9ac5719321674` | the answer-format reruns of both, plus `sft_question_60000` | 20% | 15% |
 
 The answer-format runs rerun the teacher on the worlds and tasks of the two first runs under exact answer grading (commit `9ab75e09`), keeping the tasks whose answer key today's generator accepts (`build_sft_data.sh --from-tasks`). The `grpo` config of revision `28550d17` holds 282 tasks from fresh worlds with seeds 900000+, generated without a teacher and graded by the deterministic checker.
+
+The v3 mix adds 324 clean episodes from seed 60000 at generator commit `db775d44`; one exceeds 20480 tokens. Its 979 rows comprise 636 synthetic episodes, 196 UltraChat chats and 147 Hermes function-calling chats. UltraChat contributes 7.05% of rendered tokens and Hermes 6.03%. The old named mixes retain their published training-file bytes.
 
 The command runs three steps:
 - It runs `build_sft_data.sh` for each run the mix holds whose folder holds no rollout yet, and for the runs those rerun; a built run is kept and costs nothing.

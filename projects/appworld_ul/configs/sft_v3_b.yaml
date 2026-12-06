@@ -1,0 +1,73 @@
+# Halo 1.3.0 SFT rsLoRA — Ministral-3-14B-Instruct-2512-BF16 on AppWorld-UL (1x B200, 180 GB)
+#
+# Notes:
+# - Pure BF16 with use_liger_kernel: false (Liger has no applier for mistral3).
+# - rsLoRA (alpha/sqrt(r)) targets ONLY the 40 language-model decoder layers' attention & MLP
+#   projections via regex — leaves Pixtral vision tower, projector, and tied embed_tokens/lm_head untouched.
+# - Arm B: one epoch, learning rate 5e-5, effective batch 8.
+#
+# Launch on Modal 1x B200, training on the uploaded Hub dataset at a pinned revision:
+#   bash projects/appworld_ul/scripts/train_sft_modal.sh --dataset hf://<org>/<repo>@<revision>/data/sft/train.jsonl
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-14B-Instruct-2512-BF16
+bf16: true
+use_liger_kernel: false
+
+# --- Dataset (train_sft_modal.sh replaces this with the downloaded Hub file) ---
+dataset:
+  - /mnt/halo/datasets/appworld_ul/sft_train.jsonl
+conversation_field: messages
+tools_field: tools
+test_size: 0.05
+
+# --- Assistant-Only Completion Loss ---
+# [/INST] immediately precedes assistant content (preserving <think>...</think> inside assistant turns).
+train_on_completions_only: true
+train_on_last_assistant_only: false
+assistant_message_template: "[/INST]"
+
+# --- rsLoRA Adapter (Language Model Projections Only — No Vision Tower / Tied Head) ---
+# r=32, alpha=32 -> rsLoRA scaling alpha/sqrt(r) = 5.66.
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Optimization & Decay ---
+learning_rate: 5.0e-05
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+warmup_steps: 0.05
+weight_decay: 0.01
+adam_beta2: 0.95
+max_grad_norm: 1.0
+
+# --- Sequence Length, Packing & Utilization (1x B200 180 GB) ---
+max_length: 20480
+packing: false
+eval_packing: false
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+dataloader_num_workers: 4
+
+# --- Epochs & Checkpoints ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+
+# --- Output & Logging ---
+output_dir: /mnt/halo/checkpoints/sft-ministral3-14b-rslora
+logging_steps: 1
+logging_first_step: true
+report_to: none
+seed: 42
