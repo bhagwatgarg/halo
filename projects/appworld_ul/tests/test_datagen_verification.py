@@ -341,6 +341,27 @@ def test_confirmation_trigger_accepts_a_unique_bare_table_name() -> None:
 
 
 
+def test_secret_used_only_to_pick_a_row_client_side_passes_through_the_rerun() -> None:
+    by_name = (
+        "rows = _scan_all('transit', 'list_passes')\n"
+        "p = next(r for r in rows if r['pass_name'] == 'Metro Express Monthly')\n"
+        "apis.supervisor.complete_task(status='success', answer=str(p['balance_usd']))\n"
+    )
+    spec, errs = _gen_missing(_missing_readonly(["Harbor Ferry Flex"], oracle=by_name))
+    assert errs == [] and spec is not None
+
+
+def test_a_write_that_changes_nothing_is_named() -> None:
+    same_note = "apis.transit.update_pass(**_ak('transit'), pass_id='PASS-101', note='Weekday commute')\napis.supervisor.complete_task(status='success')\n"
+    spec, errs = generate_coherent_task(
+        _StaticClient({"turn1_prompt": "Set the note on my monthly pass to Weekday commute.", "is_readonly": False, "user_facts": [], "oracle_python": same_note}),  # type: ignore[arg-type]
+        _build_world(),
+        target_type="clean_control",
+        max_retries=0,
+    )
+    assert spec is None and any("0 DB mutations" in e and "transit.update_pass" in e for e in errs)
+
+
 def test_oracle_helpers_are_predefined() -> None:
     oracle = (
         "rows = _scan_all('transit', 'list_passes', status='active')\n"

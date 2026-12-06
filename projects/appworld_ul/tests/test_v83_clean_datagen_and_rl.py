@@ -229,6 +229,7 @@ def test_part1_structural_diff_args_readonly_and_secret_binding() -> None:
                         "question_topic": "which zone",
                         "answer": "Zone B please.",
                         "secret_value": "Zone B",
+                        "alternative_values": ["Zone A"],
                         "match_keywords": ["zone"],
                     }
                 ],
@@ -246,7 +247,7 @@ def test_part1_structural_diff_args_readonly_and_secret_binding() -> None:
         max_retries=0,
     )
     assert disconnected_spec is None
-    assert any("NOT bound to DB diff, live API call args" in e for e in disc_errs)
+    assert any("must use withheld secret_value 'Zone B' as a literal" in e for e in disc_errs)
 
 
 def test_part2_confirmation_trigger_validator_and_decision_questions() -> None:

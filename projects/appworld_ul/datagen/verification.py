@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from projects.appworld_ul.compiler.api_docs import UNGUARDED_READ_KINDS
 from projects.appworld_ul.compiler.oracle_helpers import with_oracle_helpers
 from projects.appworld_ul.compiler.runtime import (
     WorldRuntime,
@@ -753,7 +754,15 @@ def _shape_errors(ctx: SlotContext, turn1: str, is_readonly: bool, oracle_py: st
     return errs
 
 
-def _outcome_errors(ctx: SlotContext, is_readonly: bool, expect_abort: bool, diff: Mapping[str, Any], answer: Any, status: str | None) -> list[str]:
+def _outcome_errors(
+    ctx: SlotContext,
+    is_readonly: bool,
+    expect_abort: bool,
+    diff: Mapping[str, Any],
+    answer: Any,
+    status: str | None,
+    calls: Sequence[Mapping[str, Any]],
+) -> list[str]:
     if expect_abort:
         if diff:
             return ["decline_abort oracle_python must make ZERO DB mutations."]
@@ -761,7 +770,17 @@ def _outcome_errors(ctx: SlotContext, is_readonly: bool, expect_abort: bool, dif
             return ["decline_abort oracle_python must call complete_task(status='fail', explanation=...)."]
         return []
     if not is_readonly and not diff:
-        return ["Write-task oracle_python produced 0 DB mutations."]
+        kinds = {(a.name, e.name): e.kind for a in ctx.world_ir.apps for e in a.endpoints}
+        no_ops = sorted(
+            {f"{c['app']}.{c['endpoint']}" for c in calls if kinds.get((c["app"], c["endpoint"])) not in (*UNGUARDED_READ_KINDS, "login", None)}
+        )
+        why = (
+            f" These write calls changed nothing, so the requested state already holds: {no_ops}; pick a target the "
+            "write actually changes."
+            if no_ops
+            else ""
+        )
+        return [f"Write-task oracle_python produced 0 DB mutations.{why}"]
     if is_readonly and answer is None:
         return ["Read-only oracle_python must pass expected answer to complete_task(answer=...)."]
     return []
@@ -855,7 +874,9 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
             continue
         if _token_in_text(sec_val, turn1):
             errs.append(f"Hidden secret_value {sec_val!r} leaked into turn1_prompt.")
-        if not _token_in_text(sec_val, bound_output_blob):
+        # Outside an abort, the counterfactual re-run proves the outcome depends on the secret however the oracle uses it.
+        proven_by_rerun = ctx.target_type in COUNTERFACTUAL_TYPES and not cand.expect_abort
+        if not proven_by_rerun and not _token_in_text(sec_val, bound_output_blob):
             errs.append(
                 f"Hidden secret_value {sec_val!r} is NOT bound to DB diff, live API call args, or read-only expected_answer "
                 "(pass secret_value in a real API call arg or DB write; on decline_abort, filter/get using secret_value before aborting)."
@@ -909,7 +930,7 @@ def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidat
     diff, answer, calls, before_snap, status, exec_err = execute_oracle_probe(world_ir, oracle_py)
     if exec_err:
         return None, [*errs, f"oracle_python failed in WorldRuntime:\n{exec_err[-600:]}"]
-    outcome_errs = _outcome_errors(ctx, is_readonly, expect_abort, diff, answer, status)
+    outcome_errs = _outcome_errors(ctx, is_readonly, expect_abort, diff, answer, status, calls)
     if outcome_errs:
         return None, [*errs, *outcome_errs]
 
