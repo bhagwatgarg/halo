@@ -26,7 +26,12 @@ from projects.appworld_ul.compiler.schema import (
     VerifierSpec,
     WorldIR,
 )
-from projects.appworld_ul.compiler.schema_helpers import check_prompt_quality_guards, contains_purpose_leak
+from projects.appworld_ul.compiler.schema_helpers import (
+    build_table_map,
+    check_prompt_quality_guards,
+    contains_purpose_leak,
+    resolve_membership_target_ref,
+)
 from projects.appworld_ul.datagen.blind_check import check_blind_unsolvable, find_candidate_rows
 from projects.appworld_ul.datagen.record_choice import is_human_label_column, names_a_record
 
@@ -662,17 +667,33 @@ def _check_multi_gap_shape(
     return []
 
 
-def _mutates_row_beyond_page_one(world_ir: WorldIR, diff: Mapping[str, Mapping[str, Any]]) -> bool:
-    """True when the diff touches an existing row the list endpoints serve on page 2 or later."""
+def _writes_beyond_page_one(world_ir: WorldIR, diff: Mapping[str, Mapping[str, Any]]) -> bool:
+    """True when the diff changes a row the list endpoints serve on page 2 or later, or writes a reference to one.
+
+    A reference counts (a new membership, a created child row) because the agent still has to find that record
+    beyond page 1.
+    """
+    tmap = build_table_map(world_ir)
+    beyond: dict[tuple[str, str, str], set[str]] = {}
     for app in world_ir.apps:
         page_size = app.page_size or world_ir.page_size or 5
         for tbl in app.tables:
+            for col in tbl.columns:
+                beyond[(app.name, tbl.name, col.name)] = {str(r.get(col.name)) for r in tbl.seed_rows[page_size:]}
+    for app in world_ir.apps:
+        for tbl in app.tables:
             changed = diff.get(f"{app.name}.{tbl.name}") or {}
-            if any(
-                idx >= page_size and str(row.get(tbl.primary_key)) in changed
-                for idx, row in enumerate(tbl.seed_rows)
-            ):
+            if not changed:
+                continue
+            if set(changed) & beyond[(app.name, tbl.name, tbl.primary_key)]:
                 return True
+            for col in tbl.columns:
+                target = col.foreign_key and resolve_membership_target_ref(world_ir, app.name, col.foreign_key, table_map=tmap)
+                if target and any(
+                    isinstance(fields, Mapping) and col.name in fields and str(fields[col.name]) in beyond.get(target, ())
+                    for fields in changed.values()
+                ):
+                    return True
     return False
 
 
@@ -845,8 +866,10 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
         errs.append("workflow_depth=three_app_chain requires oracle_python to call >= 3 distinct non-supervisor apps.")
     if depth in ("batch_multi_row", "paginated_batch") and not cand.expect_abort and mutated_row_count < 2:
         errs.append(f"workflow_depth={depth} requires oracle_python to mutate >= 2 rows.")
-    if depth == "paginated_batch" and not cand.expect_abort and not _mutates_row_beyond_page_one(world_ir, diff):
-        errs.append("workflow_depth=paginated_batch requires at least one mutated existing row on page 2 or later.")
+    if depth == "paginated_batch" and not cand.expect_abort and not _writes_beyond_page_one(world_ir, diff):
+        errs.append(
+            "workflow_depth=paginated_batch requires a write to a row on page 2 or later, or a write that references one."
+        )
     if depth == "analytical_qa" and (not cand.is_readonly or diff):
         errs.append("workflow_depth=analytical_qa requires is_readonly=true and 0 DB mutations.")
     elif depth == "analytical_qa" and _answer_ignores_later_pages(world_ir, cand.oracle_python, cand.answer):

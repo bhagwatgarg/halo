@@ -14,7 +14,11 @@ from projects.appworld_ul.compiler.oracle_helpers import oracle_helper_lines
 from projects.appworld_ul.compiler.schema import ColumnIR, TableIR
 from projects.appworld_ul.compiler.schema_helpers import is_mutating_endpoint
 from projects.appworld_ul.datagen.blind_check import check_blind_unsolvable
-from projects.appworld_ul.datagen.coherent_gen import build_world_context_prefix, generate_coherent_task
+from projects.appworld_ul.datagen.coherent_gen import (
+    _record_choice_hint,
+    build_world_context_prefix,
+    generate_coherent_task,
+)
 from projects.appworld_ul.datagen.record_choice import (
     describe_candidate_group,
     describe_container_choice,
@@ -26,7 +30,7 @@ from projects.appworld_ul.datagen.task_plan import _repl_preamble
 from projects.appworld_ul.datagen.verification import (
     _check_confirmation_trigger,
     _check_multi_gap_shape,
-    _mutates_row_beyond_page_one,
+    _writes_beyond_page_one,
 )
 from projects.appworld_ul.llm.decision import DecisionGate
 from projects.appworld_ul.tests.test_v83_clean_datagen_and_rl import _build_world
@@ -308,9 +312,15 @@ def test_candidate_groups_are_rows_that_share_a_value() -> None:
 
 def test_paginated_batch_needs_a_row_beyond_page_one() -> None:
     world = _build_world().model_copy(update={"page_size": 1})
-    assert _mutates_row_beyond_page_one(world, {"transit.passes": {"PASS-102": {"note": "x"}}})
-    assert not _mutates_row_beyond_page_one(world, {"transit.passes": {"PASS-101": {"note": "x"}}})
-    assert not _mutates_row_beyond_page_one(world, {"transit.passes": {"PASS-999": {"note": "new row"}}})
+    assert _writes_beyond_page_one(world, {"transit.passes": {"PASS-102": {"note": "x"}}})
+    assert not _writes_beyond_page_one(world, {"transit.passes": {"PASS-101": {"note": "x"}}})
+    assert not _writes_beyond_page_one(world, {"transit.passes": {"PASS-999": {"note": "new row"}}})
+
+
+def test_a_write_that_points_to_a_page_two_record_counts_as_paginated() -> None:
+    world = _playlist_world().model_copy(update={"page_size": 1})
+    assert _writes_beyond_page_one(world, {"transit.songs": {"S9": {"song_id": "S9", "pass_id": "PASS-102"}}})
+    assert not _writes_beyond_page_one(world, {"transit.songs": {"S9": {"song_id": "S9", "pass_id": "PASS-101"}}})
 
 
 
@@ -423,3 +433,12 @@ def test_container_choice_offers_a_second_choice_inside_the_first() -> None:
     assert {g.value for g in groups} == {"PASS-101", "PASS-102"}
     text = describe_container_choice(groups, 0)
     assert "depends_on_previous=true" in text and "user_facts[0] is which pass_id" in text
+
+
+def test_page_two_slots_get_a_record_choice_that_includes_a_page_two_row() -> None:
+    world = _playlist_world().model_copy(update={"page_size": 2})
+    songs = [g for g in find_candidate_groups(world) if g.table == "transit.songs" and g.column == "pass_id"]
+    assert {g.value: g.pages for g in songs} == {"PASS-101": (1, 1), "PASS-102": (2, 2)}
+    hints = {_record_choice_hint(None, songs, [], seed, page_two=True) for seed in range(20)}
+    assert all("PASS-102" in h and "page 2" in h for h in hints)
+    assert any("PASS-101" in str(_record_choice_hint(None, songs, [], seed, page_two=False)) for seed in range(20))

@@ -386,7 +386,7 @@ def _build_slot_target_card(
         "multi_app_chain": f"multi_app_chain (oracle_python MUST call >= 2 distinct non-supervisor apps{apps_hint})",
         "three_app_chain": f"three_app_chain (oracle_python MUST call >= 3 distinct non-supervisor apps{apps_hint}: read in one or two apps, act in another)",
         "batch_multi_row": "batch_multi_row (oracle_python MUST mutate >= 2 rows)",
-        "paginated_batch": "paginated_batch (oracle_python MUST page through a list endpoint with page_index and mutate >= 2 rows, at least one of them on page >= 2 in WORLD CONTEXT)",
+        "paginated_batch": "paginated_batch (oracle_python finds its targets with _scan_all and makes >= 2 row writes; at least one write changes, or points to, a record on page >= 2 in WORLD CONTEXT)",
         "single_write_or_transition_or_delete": "single_write (one record)",
         "analytical_qa": "analytical_qa (is_readonly=true, 0 mutations; the answer aggregates many rows (a count, total, average, extreme or list) and must depend on records beyond page 1, so reading only the first page gives a wrong answer; pass the exact answer to complete_task)",
     }
@@ -454,8 +454,16 @@ def _record_choice_hint(
     groups: Sequence[CandidateGroup],
     container_groups: Sequence[Sequence[CandidateGroup]],
     seed: int,
+    *,
+    page_two: bool,
 ) -> str | None:
-    """Slot-card line offering a code-computed choice between records; a two-step one for ambiguity after an answer."""
+    """Slot-card line offering a code-computed choice between records; a two-step one for ambiguity after an answer.
+
+    With ``page_two`` the choice includes a record beyond page 1 when the world has one, so it fits a page-2 target.
+    """
+    if page_two:
+        groups = [g for g in groups if max(g.pages) >= 2] or groups
+        container_groups = [c for c in container_groups if any(max(g.pages) >= 2 for g in c)] or container_groups
     if variant == "ambiguity_after_answer" and container_groups:
         return describe_container_choice(random.Random(seed).choice(list(container_groups)), seed)
     group = pick_candidate_group(groups, seed)
@@ -976,7 +984,9 @@ def generate_coherent_tasks_for_world(
             page_target=page_target,
             use_supervisor_details=use_sup,
             decision_gate=decision_gate,
-            record_choice=_record_choice_hint(conf_variant, candidate_groups, container_groups, s_seed + 13),
+            record_choice=_record_choice_hint(
+                conf_variant, candidate_groups, container_groups, s_seed + 13, page_two=page_target == "page_2_plus"
+            ),
         )
         if spec is not None:
             for name, option, within in picked:

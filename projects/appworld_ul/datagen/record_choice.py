@@ -32,6 +32,7 @@ class CandidateGroup:
     value: str
     primary_keys: tuple[str, ...]
     labels: tuple[str, ...]
+    pages: tuple[int, ...]
 
 
 def _label_column(tbl: TableIR) -> str | None:
@@ -48,10 +49,12 @@ def find_candidate_groups(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -
     for app in world_ir.apps:
         if app.name in excluded:
             continue
+        page_size = app.page_size or world_ir.page_size or 5
         for tbl in app.tables:
             label_col = _label_column(tbl)
             if label_col is None or len(tbl.seed_rows) < 2:
                 continue
+            page_of = {id(r): i // page_size + 1 for i, r in enumerate(tbl.seed_rows)}
             prose = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
             for col in tbl.columns:
                 shareable = col.foreign_key or col.enum_values or col.col_type in ("str", "bool")
@@ -71,6 +74,7 @@ def find_candidate_groups(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -
                                 value=value,
                                 primary_keys=tuple(str(r[tbl.primary_key]) for r in rows),
                                 labels=tuple(labels),
+                                pages=tuple(page_of[id(r)] for r in rows),
                             )
                         )
     return groups
@@ -91,11 +95,17 @@ def find_container_groups(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -
     return [tuple(groups) for _, groups in sorted(by_column.items()) if len(groups) >= 2]
 
 
+def _row_list(group: CandidateGroup) -> str:
+    return ", ".join(
+        f"{pk} ({label!r}, page {page})" for pk, label, page in zip(group.primary_keys, group.labels, group.pages, strict=True)
+    )
+
+
 def describe_container_choice(groups: Sequence[CandidateGroup], seed: int) -> str:
     """Slot-card instruction for a two-step choice: the container first, then one row inside it."""
     chosen = random.Random(abs(seed) * 4099 + 5).choice(list(groups))
     others = [g.value for g in groups if g is not chosen]
-    rows = ", ".join(f"{pk} ({label!r})" for pk, label in zip(chosen.primary_keys, chosen.labels, strict=True))
+    rows = _row_list(chosen)
     return (
         f"record_choice (two steps): in {chosen.table}, {chosen.column}={chosen.value!r} holds rows {rows}; other "
         f"{chosen.column} values with several rows: {others}. Turn 1 names neither the {chosen.column} nor the row. "
@@ -127,7 +137,7 @@ def names_a_record(world_ir: WorldIR, value: str) -> bool:
 
 def describe_candidate_group(group: CandidateGroup) -> str:
     """Slot-card instruction for withholding which row of ``group`` the user means."""
-    rows = ", ".join(f"{pk} ({label!r})" for pk, label in zip(group.primary_keys, group.labels, strict=True))
+    rows = _row_list(group)
     return (
         f"record_choice: in {group.table}, rows {rows} all have {group.column}={group.value!r}. "
         "Withhold WHICH of them the user means: Turn 1 may describe only what they share, in natural words, and must "
