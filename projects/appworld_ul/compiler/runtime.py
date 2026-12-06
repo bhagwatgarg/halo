@@ -539,7 +539,7 @@ def compiled_spec_to_perturbed_task_spec(spec: CompiledTaskSpec) -> PerturbedTas
     )
 
 
-def _values_equal(actual: Any, expected: Any, *, local_tz: tzinfo | None = None) -> bool:
+def values_equal(actual: Any, expected: Any, *, local_tz: tzinfo | None = None) -> bool:
     """Compare one DB cell with its expected value; two timestamps match when they name the same moment.
 
     A timestamp without an offset is read as ``local_tz`` (the world's own clock), which is what the sandbox's
@@ -963,7 +963,7 @@ class WorldRuntime(CodeWorldBackend):
                     for cn, ev in exp_cols.items():
                         num_total += 1
                         av = row.get(cn) if row is not None else None
-                        ok = row is not None and _values_equal(av, ev, local_tz=world_tz)
+                        ok = row is not None and values_equal(av, ev, local_tz=world_tz)
                         num_passed += int(ok)
                         details.append({"table": ft, "pk": pk_s, "column": cn, "expected": ev, "actual": av, "passed": ok})
 

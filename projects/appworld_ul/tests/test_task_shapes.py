@@ -7,7 +7,7 @@ from datetime import timedelta, timezone
 import pytest
 
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
-from projects.appworld_ul.compiler.runtime import _answers_equal, _values_equal
+from projects.appworld_ul.compiler.runtime import _answers_equal, values_equal
 from projects.appworld_ul.compiler.schema import PlanStepIR, TaskPlanIR, WorldIR
 from projects.appworld_ul.datagen.authoring import check_prose_clean
 from projects.appworld_ul.datagen.perturb import (
@@ -470,21 +470,21 @@ def test_bug4_c2_prevents_pk_leak_and_adds_confirmation_intent() -> None:
 def test_timestamps_match_when_they_name_the_same_moment() -> None:
     plus8 = timezone(timedelta(hours=8))
     # A naive timestamp is the world's local clock, as the sandbox's datetime.now() returns it.
-    assert _values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+08:00", local_tz=plus8) is True
-    assert _values_equal("2024-11-20T05:34:00Z", "2024-11-20T13:34:00+08:00", local_tz=plus8) is True
+    assert values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+08:00", local_tz=plus8) is True
+    assert values_equal("2024-11-20T05:34:00Z", "2024-11-20T13:34:00+08:00", local_tz=plus8) is True
     # A different moment, or a naive timestamp with no world clock to read it by, still fails.
-    assert _values_equal("2024-11-20T13:35:00", "2024-11-20T13:34:00+08:00", local_tz=plus8) is False
-    assert _values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+01:00", local_tz=plus8) is False
-    assert _values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+08:00") is False
-    assert _values_equal("20241120", "2024-11-20T00:00:00+08:00", local_tz=plus8) is False
+    assert values_equal("2024-11-20T13:35:00", "2024-11-20T13:34:00+08:00", local_tz=plus8) is False
+    assert values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+01:00", local_tz=plus8) is False
+    assert values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+08:00") is False
+    assert values_equal("20241120", "2024-11-20T00:00:00+08:00", local_tz=plus8) is False
 
 
 def test_bug5_f3_enforces_real_api_validator_and_iso_date_only_diff() -> None:
     # ISO date-only vs midnight datetime matching.
-    assert _values_equal("2026-02-25", "2026-02-25T00:00:00+01:00") is True
-    assert _values_equal("2026-02-25T00:00:00Z", "2026-02-25") is True
-    assert _values_equal("2026-02-25", "2026-02-26T00:00:00+01:00") is False
-    assert _values_equal("2026-02-25", "2026-02-25T14:30:00+01:00") is False
+    assert values_equal("2026-02-25", "2026-02-25T00:00:00+01:00") is True
+    assert values_equal("2026-02-25T00:00:00Z", "2026-02-25") is True
+    assert values_equal("2026-02-25", "2026-02-26T00:00:00+01:00") is False
+    assert values_equal("2026-02-25", "2026-02-25T14:30:00+01:00") is False
 
     # F3 temporal validator actually rejects past date on compiled API.
     world = build_deskops_studio_world()

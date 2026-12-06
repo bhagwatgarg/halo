@@ -54,7 +54,7 @@ def _ngrams(tokens: Sequence[str], n: int) -> list[tuple[str, ...]]:
     return [tuple(tokens[i : i + n]) for i in range(max(0, len(tokens) - n + 1))]
 
 
-def _target_page_bucket(task: CompiledTaskSpec) -> str:
+def target_page_bucket(task: CompiledTaskSpec) -> str:
     """Return ``page_2_plus`` if primary target row index >= effective ``app.page_size``, else ``page_1``."""
     pk = task.task_plan_ir.target_pk
     if not pk:
@@ -133,7 +133,7 @@ def audit_dataset_diversity(
             or task.category == "compositional"
         ):
             multi_app_comp += 1
-        pages[_target_page_bucket(task)] += 1
+        pages[target_page_bucket(task)] += 1
 
         pctx = task.coarse_prompt.persona_context or {}
         pc = task.world_ir.persona_card

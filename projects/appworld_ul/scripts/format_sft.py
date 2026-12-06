@@ -53,6 +53,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--general-replay-jsonl", type=Path, default=None)
     parser.add_argument("--replay-ratio", type=float, default=0.0)
     parser.add_argument("--replay-conversation-field", default=None)
+    parser.add_argument("--replay-source", default="general_replay", help="Source name written on replay rows.")
+    parser.add_argument(
+        "--source-columns",
+        action="store_true",
+        help="Also write source, task_id, world_id and category on every row (a Hub dataset that credits its sources).",
+    )
     parser.add_argument("--warn-max-tokens", type=int, default=16384)
     parser.add_argument("--max-code-blocks-per-turn", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
@@ -175,7 +181,7 @@ def _episode_quality_key(row: Mapping[str, Any]) -> tuple[int, float, int, float
     return (int(hygiene_clean), reward, -turns_used, interaction_f1)
 
 
-def _estimate_tokens(messages: Sequence[Mapping[str, str]]) -> tuple[int, int]:
+def estimate_tokens(messages: Sequence[Mapping[str, str]]) -> tuple[int, int]:
     chars = sum(len(m["content"]) for m in messages)
     return chars, int(math.ceil(chars / _CHARS_PER_TOKEN_EST))
 
@@ -284,6 +290,7 @@ def _load_replay_records(
     path: Path | None,
     *,
     preferred_field: str | None,
+    source: str = "general_replay",
 ) -> tuple[list[dict[str, Any]], Counter[str]]:
     dropped: Counter[str] = Counter()
     if path is None:
@@ -295,14 +302,14 @@ def _load_replay_records(
         if norm_msgs is None:
             dropped[f"replay:{err}"] += 1
             continue
-        chars, tok_est = _estimate_tokens(norm_msgs)
+        chars, tok_est = estimate_tokens(norm_msgs)
         valid.append(
             {
                 "task_id": str(row.get("id") or row.get("task_id") or f"replay_{idx}"),
                 "world_id": "",
                 "category": "general_replay",
                 "archetype": "general_replay",
-                "source_type": "general_replay",
+                "source_type": source,
                 "messages": norm_msgs,
                 "approx_chars": chars,
                 "approx_tokens_est": tok_est,
@@ -335,9 +342,18 @@ def _mix_general_replay(
     return combined, len(chosen)
 
 
-def _write_halo_jsonl(path: Path, records: Sequence[dict[str, Any]], conversation_field: str) -> None:
+def _write_halo_jsonl(
+    path: Path, records: Sequence[dict[str, Any]], conversation_field: str, *, source_columns: bool = False
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [json.dumps({conversation_field: r["messages"]}, ensure_ascii=False) for r in records]
+    meta = ("source_type", "task_id", "world_id", "category") if source_columns else ()
+    lines = [
+        json.dumps(
+            {conversation_field: r["messages"], **{("source" if k == "source_type" else k): r[k] for k in meta}},
+            ensure_ascii=False,
+        )
+        for r in records
+    ]
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
@@ -403,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
         if norm_msgs is None:
             dropped_reasons[f"ul:{err}"] += 1
             continue
-        chars, tok_est = _estimate_tokens(norm_msgs)
+        chars, tok_est = estimate_tokens(norm_msgs)
         valid_ul.append(
             {
                 "task_id": str(row.get("task_id") or ""),
@@ -444,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
     replay_pool, replay_dropped = _load_replay_records(
         args.general_replay_jsonl,
         preferred_field=args.replay_conversation_field,
+        source=args.replay_source,
     )
     dropped_reasons.update(replay_dropped)
 
@@ -454,9 +471,9 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
     )
 
-    _write_halo_jsonl(args.output_jsonl, train_final, args.conversation_field)
+    _write_halo_jsonl(args.output_jsonl, train_final, args.conversation_field, source_columns=args.source_columns)
     if args.holdout_out is not None:
-        _write_halo_jsonl(args.holdout_out, holdout_ul, args.conversation_field)
+        _write_halo_jsonl(args.holdout_out, holdout_ul, args.conversation_field, source_columns=args.source_columns)
     if args.metadata_out is not None:
         _write_metadata_jsonl(args.metadata_out, train_final, holdout_ul, warn_max_tokens=args.warn_max_tokens)
 

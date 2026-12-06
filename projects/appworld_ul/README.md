@@ -16,12 +16,38 @@ Secrets are resolved in portable precedence order (never committed or logged):
 
 ## Building the datasets
 
-Each dataset comes from one command. Every number in the training data is produced by these two scripts, run once on the final code; nothing is merged or edited by hand.
+The whole SFT training set, the dataset on the Hub, comes from one command:
+
+```bash
+PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/build_dataset_all.sh --dry-run  # plan and cost
+PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/build_dataset_all.sh
+```
+
+It reads `configs/sft_runs.yaml`, which lists every build run with its folder, commit, seed, worlds and cost cap, plus the replay and length settings. It runs three steps:
+- It runs `build_sft_data.sh` for each listed run whose folder holds no rollout yet; a built run is kept and costs nothing.
+- It runs `build_train_mix.sh` once over all the runs.
+- It runs `review_dataset.py`, which writes a review page beside the mix.
+
+Nothing is merged or edited by hand.
 
 | Command | What it does | Output |
 |---|---|---|
 | `scripts/build_sft_data.sh` | Generates worlds and tasks, runs the blind teacher with thinking on (two tries per task), keeps the clean episodes, exports Halo SFT rows. | `sft_exports/ministral3_sft_ul.jsonl` |
+| `scripts/build_train_mix.sh` | Takes each run's clean episodes under today's pass and hygiene rules, never a review-flagged row, and refuses runs that share a world or seed. It drops rows longer than training's `max_length` (`--max-tokens`, 20480), counted with the model's own tokenizer and chat template. It adds UltraChat replay at a pinned revision with a fixed seed, 25% of rows by default (`--replay-frac`), and fails if any row shares an id or an 8-word run with the dev or test eval sets. | `.cache/train_mix/`: `data/sft/train.jsonl`, `data/sft/manifest.json`, `README.md` |
+| `scripts/review_dataset.py` | One HTML page of the mix's distributions and 23 seeded sample conversations. | `.cache/train_mix.review.html` |
 | `scripts/build_grpo_tasks.sh` | Generates fresh worlds and tasks, with no teacher. The GRPO run grades them with the database-state checker. | `grpo_tasks.jsonl` |
+
+**The mix folder is the training-data Hub repo.** Its `sft` config, `load_dataset(repo, "sft")`, is the SFT mix; a `grpo` config will sit beside it.
+- Each row has `messages`, `source`, `task_id`, `world_id` and `category`. `source` is `appworld_ul` or `HuggingFaceH4/ultrachat_200k`.
+- `README.md` is the dataset card: how the rows were made, each run's generator commit and hash, the models, the task types, the UltraChat credit with its MIT license and revision, and the rebuild command.
+- `data/sft/manifest.json` records:
+  - each run's commit, generator hash and seed;
+  - the row count at every stage: episodes, passing, clean, within the length, deduplicated, after caps, replay, final;
+  - the rows the length rule dropped, and how many clean rows exceed 16k, 20k, 24k and 32k tokens;
+  - each row's token count and the replay's share of the tokens;
+  - every output file's sha256.
+- The mix step costs $0. It needs `datasets`, `transformers` and `jinja2`, which are in the Halo image and pinned in `requirements-appworld.txt`.
+- Train with the same `max_length` as `--max-tokens`. The Modal driver keeps the recipe's 16384 unless the data's p99 is longer, and would then truncate rows between 16384 and 20480 tokens.
 
 **Setup.** Run `bash projects/appworld_ul/setup_appworld.sh` once. It creates `projects/appworld_ul/.venv` and fetches the AppWorld data. Point `PYTHON` at that interpreter.
 

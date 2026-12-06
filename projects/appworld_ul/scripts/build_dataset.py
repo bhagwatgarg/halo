@@ -15,7 +15,7 @@ import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -85,14 +85,27 @@ def _git(*args: str) -> str:
         return ""
 
 
-def _generator_hash() -> str:
+def generator_hash(commit: str | None = None) -> str:
+    """Hash the generator's code and config: the working tree's, or ``commit``'s as git stores it."""
     digest = hashlib.sha256()
+    prefix = _PROJECT.relative_to(_REPO_ROOT).as_posix()
     for sub in _GENERATOR_SOURCES:
-        for path in sorted((_PROJECT / sub).rglob("*")):
-            if path.is_file() and path.suffix in (".py", ".yaml", ".yml", ".json") and "__pycache__" not in path.parts:
-                digest.update(str(path.relative_to(_PROJECT)).encode())
-                digest.update(path.read_bytes())
+        if commit is None:
+            rels = [p.relative_to(_PROJECT).as_posix() for p in (_PROJECT / sub).rglob("*") if p.is_file()]
+        else:
+            listed = _git("ls-tree", "-r", "--name-only", commit, "--", f"{prefix}/{sub}")
+            if not listed:
+                raise SystemExit(f"git has no {prefix}/{sub} at {commit}; fetch the commit first.")
+            rels = [line[len(prefix) + 1 :] for line in listed.splitlines()]
+        for rel in sorted(rels, key=lambda r: PurePosixPath(r).parts):
+            if PurePosixPath(rel).suffix in (".py", ".yaml", ".yml", ".json") and "__pycache__" not in rel:
+                digest.update(rel.encode())
+                digest.update(_PROJECT.joinpath(rel).read_bytes() if commit is None else _git_bytes(commit, f"{prefix}/{rel}"))
     return digest.hexdigest()
+
+
+def _git_bytes(commit: str, path: str) -> bytes:
+    return subprocess.run(["git", "show", f"{commit}:{path}"], cwd=_REPO_ROOT, capture_output=True, check=True).stdout
 
 
 def _provenance(args: argparse.Namespace) -> dict[str, Any]:
@@ -112,7 +125,7 @@ def _provenance(args: argparse.Namespace) -> dict[str, Any]:
         "mode": args.mode,
         "git_commit": _git("rev-parse", "HEAD"),
         "uncommitted_changes": bool(_git("status", "--porcelain", "--", str(_PROJECT.relative_to(_REPO_ROOT)))),
-        "generator_hash": _generator_hash(),
+        "generator_hash": generator_hash(),
         "models": {**models, "decision_gate": decision},
         "num_worlds": args.num_worlds,
         "seed": args.seed,

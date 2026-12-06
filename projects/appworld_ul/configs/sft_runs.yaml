@@ -1,0 +1,43 @@
+# The SFT training set: each run is one build_sft_data.sh output whose clean episodes enter the mix, plus the
+# general-chat replay mixed in by build_train_mix.sh. build_dataset_all.sh rebuilds every run listed here.
+runs:
+  - name: sft_final_7b969fe4
+    out: projects/appworld_ul/.cache/sft_final_7b969fe4
+    commit: 7b969fe4201b1d0cb1e62cb3b50a15c205479d39
+    seed: 40000
+    num_worlds: 50
+    tasks_per_world: 10
+    max_cost_usd: 20.0
+  # Built before build_sft_data.sh existed, by its predecessor at 2a4c5676; its generator content is identical to
+  # 7b969fe4 (the later commits change scheduling, retries and the build driver), so a rebuild uses the current one.
+  - name: batch4
+    out: projects/appworld_ul/.cache/datagen_v85/batch4
+    commit: 2a4c5676259d704d1971138df912107293190da4
+    seed: 20000
+    num_worlds: 11
+    tasks_per_world: 10
+    max_cost_usd: 4.5
+
+replay:
+  dataset: HuggingFaceH4/ultrachat_200k
+  url: https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k
+  split: train_sft
+  revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+  license: mit
+  fraction: 0.25
+  seed: 42
+
+# Measured on sft_final_7b969fe4 ($16.34 for 50 worlds); build_dataset_all.sh --dry-run estimates with it.
+estimated_usd_per_world: 0.33
+# Rows longer than training's max_length would be truncated, so the mix drops them, counted with the model's own
+# tokenizer and chat template as Halo SFT renders a row. 20480 is the pilot's max_length; the recipe file says 16384
+# and the Modal driver raises it when the data's p99 is longer, so pass the same length to the training run.
+length_limit:
+  sft_recipe: projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml
+  tokenizer_revision: e4cc03482199411cf0051723b3303e2c6a93c8b6
+  max_tokens: 20480
+# The same caps build_sft_data.sh applies to one run's export.
+max_normal_ratio: 0.30
+eval_jsonl:
+  - projects/appworld_ul/.cache/eval_frozen_v82/dev_ul_45.jsonl
+  - projects/appworld_ul/.cache/eval_frozen_v82/test_ul_60.jsonl

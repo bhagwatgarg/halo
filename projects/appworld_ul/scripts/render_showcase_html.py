@@ -120,7 +120,7 @@ def _plain_english(text: str) -> str:
     return out
 
 
-def _extract_think_and_prose(content: str) -> tuple[str, str, str]:
+def extract_think_and_prose(content: str) -> tuple[str, str, str]:
     """Return ``(thinking, prose, code)`` from a raw assistant message."""
     raw = str(content or "")
     thinks = [m.group(1).strip() for m in _THINK_RE.finditer(raw) if m.group(1).strip()]
@@ -272,7 +272,7 @@ def build_episode_timeline(
         if role != "assistant":
             i += 1
             continue
-        think, prose, code = _extract_think_and_prose(str(msg.get("content", "")))
+        think, prose, code = extract_think_and_prose(str(msg.get("content", "")))
         obs_raw = ""
         if i + 1 < len(body) and str(body[i + 1].get("role", "")) == "user":
             obs_raw = _clean_observation(str(body[i + 1].get("content", "")))

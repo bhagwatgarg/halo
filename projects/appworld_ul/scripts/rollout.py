@@ -313,7 +313,7 @@ def _run_attempt(
         world.close()
 
 
-def _is_passing_episode(rec: dict[str, Any]) -> bool:
+def is_passing_episode(rec: dict[str, Any]) -> bool:
     return (
         rec["i_tgc"] == 1.0
         and rec["collateral"] == 0
@@ -322,8 +322,8 @@ def _is_passing_episode(rec: dict[str, Any]) -> bool:
     )
 
 
-def _is_clean_pass(rec: dict[str, Any]) -> bool:
-    return _is_passing_episode(rec) and bool((rec.get("hygiene") or {}).get("hygiene_clean", False))
+def is_clean_pass(rec: dict[str, Any]) -> bool:
+    return is_passing_episode(rec) and bool((rec.get("hygiene") or {}).get("hygiene_clean", False))
 
 
 def _pick_best(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -560,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _run_primary_for_spec(spec: CompiledTaskSpec) -> None:
         recs = attempts_by_task[spec.task_id]
-        if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in recs):
+        if any(str(r.get("arm")) == "primary" and is_clean_pass(r) for r in recs):
             return
         seen_keys = {(str(r.get("arm")), int(r.get("attempt") or 0)) for r in recs}
         for k_idx in range(1, pass_k + 1):
@@ -589,18 +589,18 @@ def main(argv: list[str] | None = None) -> int:
                 with errors_lock:
                     errors.append(str(exc))
                 return
-            if k_idx >= 2 and _is_passing_episode(rec):
+            if k_idx >= 2 and is_passing_episode(rec):
                 rec["recovered_on_attempt_2"] = True
             recs.append(rec)
             _append_checkpoint(checkpoint_path, rec, checkpoint_lock)
-            if _is_clean_pass(rec):
+            if is_clean_pass(rec):
                 return
 
     def _run_escalate_for_spec(spec: CompiledTaskSpec) -> None:
         if stop_event.is_set() or esc_policy is None:
             return
         recs = attempts_by_task[spec.task_id]
-        if not recs or _is_clean_pass(_pick_best(recs)):
+        if not recs or is_clean_pass(_pick_best(recs)):
             return
         if any(str(r.get("arm")) == "escalate" and int(r.get("attempt") or 0) == 1 for r in recs):
             return
@@ -645,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
                     spec
                     for spec in specs
                     if attempts_by_task[spec.task_id]
-                    and not _is_clean_pass(_pick_best(attempts_by_task[spec.task_id]))
+                    and not is_clean_pass(_pick_best(attempts_by_task[spec.task_id]))
                     and not any(
                         str(r.get("arm")) == "escalate" and int(r.get("attempt") or 0) == 1
                         for r in attempts_by_task[spec.task_id]
@@ -665,11 +665,11 @@ def main(argv: list[str] | None = None) -> int:
             "\n".join(json.dumps(_serializable(r), ensure_ascii=False) for r in all_eps) + ("\n" if all_eps else ""),
             encoding="utf-8",
         )
-        sft_rows = [_serializable(r) for r in best_rows if _is_clean_pass(r)]
+        sft_rows = [_serializable(r) for r in best_rows if is_clean_pass(r)]
         sft_review_rows = [
             _serializable(r)
             for r in best_rows
-            if _is_passing_episode(r) and not bool((r.get("hygiene") or {}).get("hygiene_clean", False))
+            if is_passing_episode(r) and not bool((r.get("hygiene") or {}).get("hygiene_clean", False))
         ]
         (out_dir / "sft_filtered.jsonl").write_text(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in sft_rows) + ("\n" if sft_rows else ""),
@@ -702,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
         agent_turn_gate_checked = sum(int(r.get("agent_turn_gate_checked", 0)) for r in all_eps)
         agent_turn_gate_rewinds = sum(int(r.get("agent_turn_gate_rewinds", 0)) for r in all_eps)
         primary_clean_passes = sum(
-            1 for s in specs if any(str(r.get("arm")) == "primary" and _is_clean_pass(r) for r in attempts_by_task[s.task_id])
+            1 for s in specs if any(str(r.get("arm")) == "primary" and is_clean_pass(r) for r in attempts_by_task[s.task_id])
         )
         eval_n = len(best_rows)
         blind_p1_i_tgc = sum(
@@ -725,7 +725,7 @@ def main(argv: list[str] | None = None) -> int:
             1
             for s in specs
             if any(
-                str(r.get("arm")) == "primary" and int(r.get("attempt") or 0) == 1 and _is_clean_pass(r)
+                str(r.get("arm")) == "primary" and int(r.get("attempt") or 0) == 1 and is_clean_pass(r)
                 for r in attempts_by_task[s.task_id]
             )
         )
@@ -733,7 +733,7 @@ def main(argv: list[str] | None = None) -> int:
             1
             for s in specs
             if any(
-                str(r.get("arm")) == "primary" and int(r.get("attempt") or 0) <= 2 and _is_clean_pass(r)
+                str(r.get("arm")) == "primary" and int(r.get("attempt") or 0) <= 2 and is_clean_pass(r)
                 for r in attempts_by_task[s.task_id]
             )
         )
