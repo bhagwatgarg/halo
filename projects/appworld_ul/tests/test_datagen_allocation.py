@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections import Counter
 from types import SimpleNamespace
 from typing import Any
@@ -198,3 +200,34 @@ def test_tasks_carry_at_most_two_hard_requirements() -> None:
         assert hard <= 2, kw
     assert any(kw["action_verb"] is not None for kw in picks)
     assert any(kw["workflow_depth"] == "paginated_batch" for kw in picks)
+
+
+def test_parallel_slots_overlap_and_never_write_more_than_the_world_needs() -> None:
+    lock, running, peak = threading.Lock(), [0], [0]
+
+    def _slow_pass(*_: Any, **kw: Any) -> tuple[Any, list[str]]:
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.05)
+        with lock:
+            running[0] -= 1
+        return (SimpleNamespace(prompt=f"p{kw['slot_idx']}"), []) if kw["slot_idx"] % 3 else (None, ["fail"])
+
+    stats: dict[str, int] = {}
+    outcomes: list[dict[str, Any]] = []
+    with patch.object(coherent_gen, "generate_coherent_task", side_effect=_slow_pass):
+        tasks = coherent_gen.generate_coherent_tasks_for_world(
+            None,  # type: ignore[arg-type]
+            _build_world(),
+            num_tasks=6,
+            stats=stats,
+            outcomes=outcomes,
+            slot_workers=4,
+        )
+    assert peak[0] > 1
+    # Every launched slot that passed was kept: no slot ran beyond what the world still needed.
+    launched = [o["slot"] for o in outcomes]
+    assert launched == sorted(launched) == list(range(stats["coherent_slots_attempted"]))
+    assert [t.prompt for t in tasks] == [f"p{i}" for i in launched if i % 3][:6] == [f"p{i}" for i in launched if i % 3]
+    assert stats["coherent_slots_passed"] == len(tasks) == 6

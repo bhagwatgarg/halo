@@ -80,7 +80,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-sft-code-blocks-per-turn", type=int, default=1)
     parser.add_argument("--min-sft-f1", type=float, default=0.80)
     parser.add_argument("--require-stage3-pass", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument(
+        "--workers", type=int, default=24, help="Episodes run at once (24 stays under Nebius's 2M tokens/min)."
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("/tmp/appworld_ul_rollout"))
     return parser.parse_args(argv)

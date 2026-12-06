@@ -15,7 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from projects.appworld_ul.compiler.providers import CallBudgetTracker, resolve_provider_config, should_failover_http
+from projects.appworld_ul.compiler.providers import (
+    CallBudgetTracker,
+    estimate_cost_usd,
+    resolve_provider_config,
+    should_failover_http,
+)
 from projects.appworld_ul.compiler.secrets import SecretNotFoundError, redact_secrets
 from projects.appworld_ul.scaffold.protocol import strip_think_blocks
 
@@ -274,13 +279,43 @@ class ChatClient:
         trace_meta: dict[str, Any] | None = None,
         session_affinity: str | None = None,
     ) -> ChatResult:
-        """Send chat messages to the configured endpoint and return a ``ChatResult``."""
+        """Send chat messages to the configured endpoint and return a ``ChatResult``.
+
+        With a budget, the call holds its worst-case cost (every prompt character a token, the full output limit)
+        until it returns, so parallel calls stay under the USD cap.
+        """
+        kwargs: dict[str, Any] = {
+            "json_mode": json_mode, "temperature": temperature, "top_p": top_p, "seed": seed, "max_tokens": max_tokens,
+            "stage": stage, "raise_on_truncation": raise_on_truncation, "trace_meta": trace_meta,
+            "session_affinity": session_affinity,
+        }
+        if self.budget is None:
+            return self._complete(messages, **kwargs)
+        _, _, model, _, _, _, pricing, _ = self._snapshot()
+        prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
+        out_limit = self.max_tokens if max_tokens is None else int(max_tokens)
+        worst = estimate_cost_usd(prompt_chars, out_limit, pricing) if pricing is not None else 0.0
+        with self.budget.reserve_call(stage=stage or self.stage_name, model=model, worst_case_usd=worst):
+            return self._complete(messages, **kwargs)
+
+    def _complete(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        json_mode: bool,
+        temperature: float | None,
+        top_p: float | None,
+        seed: int | None,
+        max_tokens: int | None,
+        stage: str | None,
+        raise_on_truncation: bool,
+        trace_meta: dict[str, Any] | None,
+        session_affinity: str | None,
+    ) -> ChatResult:
         provider, base_url, model, api_key_env, api_key, keyless, pricing, req_extra = self._snapshot()
         eff_stage = stage or self.stage_name
         if not keyless and not api_key:
             raise SecretNotFoundError(f"Missing credential for {self.role} provider {provider!r} ({api_key_env or 'API key'}).")
-        if self.budget is not None:
-            self.budget.check_before_call(stage=eff_stage, model=model)
 
         extra = dict(req_extra)
         use_comp = bool(extra.pop("_use_max_completion_tokens", False))

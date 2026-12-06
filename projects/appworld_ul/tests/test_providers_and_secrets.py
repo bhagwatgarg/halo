@@ -4,6 +4,8 @@ import io
 import json
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -16,6 +18,7 @@ from projects.appworld_ul.appworld_ul.runtime import resolve_appworld_data_root
 from projects.appworld_ul.compiler.providers import (
     BudgetExceededError,
     CallBudgetTracker,
+    ModelPricing,
     load_provider_registry,
     resolve_provider_config,
 )
@@ -451,3 +454,35 @@ def test_multi_dir_secrets_search_and_nebius_to_jarvislabs_failover(
     assert any("models.jarvislabs.net/v1/chat/completions" in u for u in recorded_urls)
     assert "Bearer jl-secret-token-5678" in recorded_auth
     assert "deepseek-v4.1-flash-1017" in recorded_models
+
+
+def test_reserved_calls_cannot_together_overshoot_the_usd_cap() -> None:
+    tracker = CallBudgetTracker(max_cost_usd=0.10)
+    pricing = ModelPricing(input_usd_per_1m=0.0, output_usd_per_1m=1_000_000.0)
+    started: list[int] = []
+    release = threading.Event()
+
+    def _call(i: int) -> None:
+        with tracker.reserve_call(worst_case_usd=0.04):
+            started.append(i)
+            release.wait(5)
+            tracker.record_usage(stage="s", model="m", completion_tokens=0, pricing=pricing)
+
+    threads = [threading.Thread(target=_call, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    time.sleep(0.2)
+    # Two worst cases (0.08) fit under 0.10; the third (0.12) waits for a running call instead of failing.
+    assert len(started) == 2
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert sorted(started) == [0, 1, 2]
+
+
+def test_a_lone_call_starts_while_budget_is_left_and_none_after_it_is_spent() -> None:
+    tracker = CallBudgetTracker(max_cost_usd=0.10)
+    with tracker.reserve_call(worst_case_usd=0.50):
+        tracker.record_usage(stage="s", model="m", completion_tokens=1, pricing=ModelPricing(input_usd_per_1m=0.0, output_usd_per_1m=150_000.0))
+    with pytest.raises(BudgetExceededError), tracker.reserve_call(worst_case_usd=0.0):
+        pass

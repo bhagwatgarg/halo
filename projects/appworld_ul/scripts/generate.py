@@ -56,8 +56,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--num-worlds", type=int, default=5)
     parser.add_argument("--tasks-per-world", type=int, default=8)
-    parser.add_argument("--world-workers", type=int, default=2)
-    parser.add_argument("--slot-workers", type=int, default=2)
+    parser.add_argument("--world-workers", type=int, default=8)
+    parser.add_argument(
+        "--slot-workers", type=int, default=8, help="Task slots of one world written at once (Nebius allows 1000 requests/min)."
+    )
     parser.add_argument("--model", default=None, help="Optional LLM model override across generation roles.")
     parser.add_argument("--decision-gate", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--firecrawl-ratio", type=float, default=0.4)
@@ -197,6 +199,7 @@ def _generate_one_world(
         stats=coh_stats,
         allocator=allocator,
         outcomes=slot_outcomes,
+        slot_workers=args.slot_workers,
     )
     _write_json_atomic(
         ckpt_dir.parent / "slot_outcomes" / f"world_{world_idx:03d}_{world_ir.world_id}.json",

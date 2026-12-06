@@ -7,6 +7,7 @@ import math
 import random
 import re
 from collections.abc import Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING, Any
 
 from projects.appworld_ul.compiler.api_docs import build_api_doc, style_name
@@ -888,8 +889,9 @@ def generate_coherent_tasks_for_world(
     allocator: Allocator | None = None,
     slot_weights: Mapping[str, float] | None = None,
     outcomes: list[dict[str, Any]] | None = None,
+    slot_workers: int = 1,
 ) -> list[CompiledTaskSpec]:
-    """Generate up to ``num_tasks`` verified tasks for one world, every balanced choice drawn from ``allocator``.
+    """Generate up to ``num_tasks`` verified tasks for one world, ``slot_workers`` slots at a time, every balanced choice drawn from ``allocator``.
 
     Without ``allocator`` a world-local one is built from the persona config (``slot_weights`` overriding its slot
     mix); a batch passes one shared allocator so deficits close across worlds. ``outcomes`` receives one record per
@@ -914,11 +916,12 @@ def generate_coherent_tasks_for_world(
 
     target_n = max(1, num_tasks)
     max_attempts = max(target_n, int(math.ceil(target_n * 1.6)) + 4)
-    tasks: list[CompiledTaskSpec] = []
+    accepted: list[tuple[int, CompiledTaskSpec]] = []
     prior_prompts: list[str] = []
-    for attempt_idx in range(max_attempts):
-        if len(tasks) >= target_n:
-            break
+    slot_records: list[dict[str, Any]] = []
+    dom_cat = "ops_enterprise" if (persona is not None and persona.setting_kind == "work_ops") else "consumer_everyday"
+
+    def _plan_slot(attempt_idx: int) -> tuple[dict[str, Any], list[tuple[str, str, str]], str]:
         s_seed = seed + attempt_idx * 31
         slot_key = alloc.pick("slot_type", slot_keys, s_seed)
         target_type, conf_variant = _resolve_slot_spec(slot_key, attempt_idx)
@@ -969,56 +972,71 @@ def generate_coherent_tasks_for_world(
                 picked.append((lever, "yes" if use_sup else "no", ""))
                 budget -= int(use_sup)
 
-        dom_cat = "ops_enterprise" if (persona is not None and persona.setting_kind == "work_ops") else "consumer_everyday"
-        task_persona = sample_persona(seed + attempt_idx * 41, world_ir.domain, domain_category=dom_cat)
+        kwargs: dict[str, Any] = {
+            "target_type": target_type,
+            "slot_idx": attempt_idx,
+            "seed": seed,
+            "borrowed_distractors": borrowed_distractors,
+            "persona": sample_persona(seed + attempt_idx * 41, world_ir.domain, domain_category=dom_cat),
+            "prior_prompts": list(prior_prompts),
+            "world_prefix": prefix,
+            "confirmation_variant": conf_variant,
+            "discovery_mode": disc_mode,
+            "workflow_depth": workflow_depth,
+            "action_verb": action_verb,
+            "page_target": page_target,
+            "use_supervisor_details": use_sup,
+            "decision_gate": decision_gate,
+            "record_choice": _record_choice_hint(
+                conf_variant, candidate_groups, container_groups, s_seed + 13, page_two=page_target == "page_2_plus"
+            ),
+        }
+        return kwargs, picked, target_type
 
-        if stats is not None:
-            stats["coherent_slots_attempted"] = stats.get("coherent_slots_attempted", 0) + 1
-            stats[f"coherent_type_{target_type}_attempted"] = stats.get(f"coherent_type_{target_type}_attempted", 0) + 1
-
-        # A spent budget ends this world's slots but keeps the tasks it already accepted; every later call
-        # raises again, so the run still stops.
-        try:
-            spec, last_errors = generate_coherent_task(
-                client,
-                world_ir,
-                target_type=target_type,
-                slot_idx=attempt_idx,
-                seed=seed,
-                borrowed_distractors=borrowed_distractors,
-                persona=task_persona,
-                prior_prompts=prior_prompts,
-                world_prefix=prefix,
-                confirmation_variant=conf_variant,
-                discovery_mode=disc_mode,
-                workflow_depth=workflow_depth,
-                action_verb=action_verb,
-                page_target=page_target,
-                use_supervisor_details=use_sup,
-                decision_gate=decision_gate,
-                record_choice=_record_choice_hint(
-                    conf_variant, candidate_groups, container_groups, s_seed + 13, page_two=page_target == "page_2_plus"
-                ),
-            )
-        except BudgetExceededError:
-            if stats is not None:
-                stats["stopped_by_budget"] = 1
-            break
-        if outcomes is not None:
-            outcomes.append(
-                {
-                    "slot": attempt_idx,
-                    "picks": {name: option for name, option, _ in picked},
-                    "accepted": spec is not None,
-                    "last_errors": [] if spec is not None else list(last_errors),
-                }
-            )
-        if spec is not None:
-            for name, option, within in picked:
-                alloc.record_pass(name, option, within=within)
-            tasks.append(spec)
-            prior_prompts.append(spec.prompt)
-            if stats is not None:
-                stats["coherent_slots_passed"] = stats.get("coherent_slots_passed", 0) + 1
-                stats[f"coherent_type_{target_type}_passed"] = stats.get(f"coherent_type_{target_type}_passed", 0) + 1
-    return tasks
+    # Up to slot_workers slots run at once, never more than the world still needs, so running them in parallel
+    # spends no more than running them in turn; a slot avoids the prompts accepted before it started.
+    workers = max(1, slot_workers)
+    next_idx, stopped = 0, False
+    in_flight: dict[Future[tuple[CompiledTaskSpec | None, list[str]]], tuple[int, list[tuple[str, str, str]], str]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while not stopped and next_idx < max_attempts and len(in_flight) < workers and len(accepted) + len(in_flight) < target_n:
+                kwargs, picked, target_type = _plan_slot(next_idx)
+                if stats is not None:
+                    stats["coherent_slots_attempted"] = stats.get("coherent_slots_attempted", 0) + 1
+                    stats[f"coherent_type_{target_type}_attempted"] = stats.get(f"coherent_type_{target_type}_attempted", 0) + 1
+                in_flight[pool.submit(generate_coherent_task, client, world_ir, **kwargs)] = (next_idx, picked, target_type)
+                next_idx += 1
+            if not in_flight:
+                break
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in sorted(done, key=lambda f: in_flight[f][0]):
+                attempt_idx, picked, target_type = in_flight.pop(fut)
+                # A spent budget ends this world's slots but keeps the tasks it already accepted; every later call
+                # raises again, so the run still stops.
+                try:
+                    spec, last_errors = fut.result()
+                except BudgetExceededError:
+                    if stats is not None:
+                        stats["stopped_by_budget"] = 1
+                    stopped = True
+                    continue
+                slot_records.append(
+                    {
+                        "slot": attempt_idx,
+                        "picks": {name: option for name, option, _ in picked},
+                        "accepted": spec is not None,
+                        "last_errors": [] if spec is not None else list(last_errors),
+                    }
+                )
+                if spec is not None:
+                    for name, option, within in picked:
+                        alloc.record_pass(name, option, within=within)
+                    accepted.append((attempt_idx, spec))
+                    prior_prompts.append(spec.prompt)
+                    if stats is not None:
+                        stats["coherent_slots_passed"] = stats.get("coherent_slots_passed", 0) + 1
+                        stats[f"coherent_type_{target_type}_passed"] = stats.get(f"coherent_type_{target_type}_passed", 0) + 1
+    if outcomes is not None:
+        outcomes.extend(sorted(slot_records, key=lambda r: r["slot"]))
+    return [spec for _, spec in sorted(accepted, key=lambda a: a[0])]

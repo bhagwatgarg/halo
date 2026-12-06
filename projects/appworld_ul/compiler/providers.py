@@ -1,8 +1,9 @@
 """Config-driven provider registry, role model resolution, and hard budget/telemetry tracker."""
 
+import contextlib
 import os
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -290,6 +291,8 @@ class CallBudgetTracker:
         self.max_total_tokens = max_total_tokens
         self.max_cost_usd = max_cost_usd
         self._lock = threading.RLock()
+        self._slot_freed = threading.Condition(self._lock)
+        self._reserved_usd, self._in_flight = 0.0, 0
         self.calls = int(initial_calls)
         self.prompt_tokens = int(initial_prompt_tokens)
         self.cached_tokens = min(self.prompt_tokens, max(0, int(initial_cached_tokens)))
@@ -307,6 +310,35 @@ class CallBudgetTracker:
 
     def check_before_call(self, *, stage: str = "", model: str = "") -> None:
         """Raise ``BudgetExceededError`` if another call would violate any configured cap."""
+        with self._lock:
+            self._raise_if_exhausted(stage=stage, model=model)
+
+    @contextlib.contextmanager
+    def reserve_call(self, *, stage: str = "", model: str = "", worst_case_usd: float = 0.0) -> Iterator[None]:
+        """Hold one call's worst-case cost while it runs; raise ``BudgetExceededError`` once the budget is spent.
+
+        A call starts only when its worst case fits under the USD cap beside the calls still running, and waits for
+        them otherwise, so parallel calls cannot together overshoot the cap; a call with nothing else running starts
+        whenever any budget is left.
+        """
+        with self._slot_freed:
+            while True:
+                self._raise_if_exhausted(stage=stage, model=model)
+                committed = self.estimated_cost_usd + self._reserved_usd + worst_case_usd
+                if self.max_cost_usd is None or self._in_flight == 0 or committed <= self.max_cost_usd:
+                    break
+                self._slot_freed.wait()
+            self._reserved_usd += worst_case_usd
+            self._in_flight += 1
+        try:
+            yield
+        finally:
+            with self._slot_freed:
+                self._reserved_usd -= worst_case_usd
+                self._in_flight -= 1
+                self._slot_freed.notify_all()
+
+    def _raise_if_exhausted(self, *, stage: str, model: str) -> None:
         with self._lock:
             if self.max_calls is not None and self.calls >= self.max_calls:
                 raise BudgetExceededError(

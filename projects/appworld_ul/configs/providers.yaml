@@ -15,8 +15,8 @@ role_defaults:
     max_retries: 2
   task_codegen:
     temperature: 0.0
-    max_tokens: 16384
-    timeout_s: 300.0
+    max_tokens: 24576  # thinking plus the task JSON; 16384 cut 8% of calls off
+    timeout_s: 420.0
     max_retries: 4
     enable_thinking: true
   prose_gen:
