@@ -31,6 +31,7 @@ from projects.appworld_ul.datagen.world_gen import (
 )
 from projects.appworld_ul.scaffold.protocol import SYSTEM_PROMPT_TEMPLATE
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend
+from projects.appworld_ul.tests.fixtures.reference_worlds import build_logistics_dispatch_world
 from projects.appworld_ul.user_sim.knowledge import ConfirmationRule, KnowledgeItem, PerturbedTaskSpec
 from projects.appworld_ul.user_sim.perturb_core import audit_overlay_hygiene, is_metric_task_relevant
 from projects.appworld_ul.user_sim.simulator import OUT_OF_SCOPE_RESPONSE, OpenAICompatibleUserBackend
@@ -139,6 +140,29 @@ def test_part1_no_cross_column_leak_everyday_domains_and_world_cache(tmp_path: P
         cache_dir=tmp_path,
     )
     assert w_cached.world_id == "everyday_shop_w1" and b_cached == ("distractor_a",)
+
+
+def test_null_blob_column_names_take_the_schema_default() -> None:
+    raw = json.loads(build_logistics_dispatch_world().model_dump_json())
+    blob_endpoints = [e for a in raw["apps"] for e in a["endpoints"] if e.get("blob_spec")]
+    assert blob_endpoints
+    for e in blob_endpoints:
+        e["blob_spec"]["content_column"] = None
+        e["blob_spec"]["path_column"] = None
+
+    class _Client:
+        def complete_json(self, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], None]:
+            return json.loads(json.dumps(raw)), None
+
+    world, _ = generate_world(
+        _Client(),  # type: ignore[arg-type]
+        seed=3,
+        domain_entry={"domain_id": "logistics", "domain_hint": "logistics dispatch"},
+        max_attempts=1,
+    )
+    specs = [e.blob_spec for a in world.apps for e in a.endpoints if e.blob_spec is not None]
+    assert len(specs) == len(blob_endpoints)
+    assert {(s.path_column, s.content_column) for s in specs} == {("path", "content")}
 
 
 def test_part2_coherent_gen_static_prefix_and_runtime_verification() -> None:

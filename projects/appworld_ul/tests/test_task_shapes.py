@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta, timezone
+
 import pytest
 
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
@@ -463,6 +465,18 @@ def test_bug4_c2_prevents_pk_leak_and_adds_confirmation_intent() -> None:
     assert "PO-401" in c2.forbidden_leak_tokens
     assert "PO-401" not in c2.coarse_prompt.goal_action
     assert any(i.get("kind") == "confirm_before_selective_action" for i in c2.coarse_prompt.constraint_intents)
+
+
+def test_timestamps_match_when_they_name_the_same_moment() -> None:
+    plus8 = timezone(timedelta(hours=8))
+    # A naive timestamp is the world's local clock, as the sandbox's datetime.now() returns it.
+    assert _values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+08:00", local_tz=plus8) is True
+    assert _values_equal("2024-11-20T05:34:00Z", "2024-11-20T13:34:00+08:00", local_tz=plus8) is True
+    # A different moment, or a naive timestamp with no world clock to read it by, still fails.
+    assert _values_equal("2024-11-20T13:35:00", "2024-11-20T13:34:00+08:00", local_tz=plus8) is False
+    assert _values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+01:00", local_tz=plus8) is False
+    assert _values_equal("2024-11-20T13:34:00", "2024-11-20T13:34:00+08:00") is False
+    assert _values_equal("20241120", "2024-11-20T00:00:00+08:00", local_tz=plus8) is False
 
 
 def test_bug5_f3_enforces_real_api_validator_and_iso_date_only_diff() -> None:

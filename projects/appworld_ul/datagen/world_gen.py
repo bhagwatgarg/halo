@@ -19,6 +19,7 @@ from projects.appworld_ul.compiler.schema import (
     ALL_ERROR_DIALECTS,
     ALL_RESPONSE_DIALECTS,
     AppIR,
+    BlobStoreSpec,
     OwnerProfileIR,
     StateMachineIR,
     TableIR,
@@ -1083,6 +1084,10 @@ def generate_world(
                 # Make auxiliary non-filled columns nullable on blob_store / collection_membership tables (especially camelCase timestamps).
                 bs = ep_obj.get("blob_spec")
                 if isinstance(bs, dict) and bs.get("table"):
+                    # A null column name means the schema default, not a missing column.
+                    for col_key in ("path_column", "content_column"):
+                        if bs.get(col_key) is None:
+                            bs[col_key] = BlobStoreSpec.model_fields[col_key].default
                     keep = {bs.get("path_column"), bs.get("content_column")}
                     for tbl_obj in app_obj.get("tables") or ():
                         if isinstance(tbl_obj, dict) and tbl_obj.get("name") == bs.get("table"):

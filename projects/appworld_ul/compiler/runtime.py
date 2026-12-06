@@ -20,6 +20,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import tzinfo
 from functools import reduce
 from pathlib import Path
 from typing import Any, Literal
@@ -37,6 +38,7 @@ from projects.appworld_ul.compiler.sandbox import (
     _validate_synthetic_ast,
 )
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec, WorldIR
+from projects.appworld_ul.compiler.schema_helpers import parse_iso_datetime
 from projects.appworld_ul.metrics.scoring import EpisodeScore, score_episode
 from projects.appworld_ul.scaffold.protocol import normalize_completion_status
 from projects.appworld_ul.scaffold.repl import (
@@ -537,7 +539,12 @@ def compiled_spec_to_perturbed_task_spec(spec: CompiledTaskSpec) -> PerturbedTas
     )
 
 
-def _values_equal(actual: Any, expected: Any) -> bool:
+def _values_equal(actual: Any, expected: Any, *, local_tz: tzinfo | None = None) -> bool:
+    """Compare one DB cell with its expected value; two timestamps match when they name the same moment.
+
+    A timestamp without an offset is read as ``local_tz`` (the world's own clock), which is what the sandbox's
+    ``datetime.now()`` returns.
+    """
     if isinstance(actual, (int, float)) and isinstance(expected, (int, float)) and not isinstance(actual, bool):
         return math.isclose(float(actual), float(expected), rel_tol=1e-5, abs_tol=1e-5)
     if isinstance(actual, str) and isinstance(expected, str):
@@ -545,7 +552,12 @@ def _values_equal(actual: Any, expected: Any) -> bool:
         if a_s == e_s:
             return True
         a_m, e_m = _ISO_MIDNIGHT_OR_DATE_RE.match(a_s), _ISO_MIDNIGHT_OR_DATE_RE.match(e_s)
-        return bool(a_m and e_m and a_m.group(1) == e_m.group(1))
+        if a_m and e_m:
+            return a_m.group(1) == e_m.group(1)
+        if "T" not in a_s or "T" not in e_s:
+            return False
+        a_dt, e_dt = parse_iso_datetime(a_s, default_tz=local_tz), parse_iso_datetime(e_s, default_tz=local_tz)
+        return bool(a_dt and e_dt and a_dt.tzinfo and e_dt.tzinfo and a_dt == e_dt)
     return (actual is expected) if (actual is None or expected is None) else (actual == expected)
 
 
@@ -903,6 +915,8 @@ class WorldRuntime(CodeWorldBackend):
             cur_snap, v = self._compiled_world.snapshot_tables(), self._spec.verifier
             collateral, details, num_passed, num_total = [], [], 0, 0
             pk_by_tbl = {f"{a.name}.{t.name}": t.primary_key for a in self._spec.world_ir.apps for t in a.tables}
+            world_now = parse_iso_datetime(self._spec.world_ir.world_now)
+            world_tz = world_now.tzinfo if world_now is not None else None
 
             unchanged_rows: dict[str, set[str]] = {}
             for item in v.unchanged_tables_or_rows:
@@ -949,7 +963,7 @@ class WorldRuntime(CodeWorldBackend):
                     for cn, ev in exp_cols.items():
                         num_total += 1
                         av = row.get(cn) if row is not None else None
-                        ok = row is not None and _values_equal(av, ev)
+                        ok = row is not None and _values_equal(av, ev, local_tz=world_tz)
                         num_passed += int(ok)
                         details.append({"table": ft, "pk": pk_s, "column": cn, "expected": ev, "actual": av, "passed": ok})
 
