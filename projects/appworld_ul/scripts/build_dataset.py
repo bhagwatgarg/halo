@@ -1,6 +1,9 @@
 #!/usr/bin/env python
 """One command per dataset: SFT data (generate, teacher rollout, Halo SFT export) or GRPO tasks (generate, export).
 
+``sft --from-tasks RUN`` reruns the teacher on an earlier run's worlds and tasks instead of generating, keeping the
+tasks today's generator would still accept.
+
 Every stage runs as a child process under a USD cap, a stall watchdog and a wall-clock limit; a rerun with the same
 ``--out`` resumes, and refuses to mix in output from a different generator.
 """
@@ -23,6 +26,8 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from projects.appworld_ul.compiler.providers import resolve_provider_config  # noqa: E402
+from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
+from projects.appworld_ul.datagen.verification import expects_single_value  # noqa: E402
 from projects.appworld_ul.llm.decision import DecisionGate  # noqa: E402
 from projects.appworld_ul.scripts._cli_common import load_budget_ledger  # noqa: E402
 
@@ -56,6 +61,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--max-cost-usd", type=float, required=True, help="Hard USD cap for the whole build.")
     parser.add_argument("--tasks-per-world", type=int, default=10)
+    parser.add_argument(
+        "--from-tasks",
+        type=Path,
+        default=None,
+        help="sft: an earlier run's folder; rerun the teacher on its gen/train.jsonl instead of generating.",
+    )
     parser.add_argument(
         "--gen-share", type=float, default=0.6, help="sft: share of the cap for generation; the rollout gets the rest."
     )
@@ -131,14 +142,35 @@ def _provenance(args: argparse.Namespace) -> dict[str, Any]:
         "seed": args.seed,
         "tasks_per_world": args.tasks_per_world,
         "max_cost_usd": args.max_cost_usd,
+        **({"from_tasks": _from_tasks_record(args.from_tasks)} if args.from_tasks else {}),
     }
+
+
+def _from_tasks_record(run: Path) -> dict[str, Any]:
+    tasks = run.resolve() / "gen/train.jsonl"
+    if not tasks.is_file():
+        raise SystemExit(f"--from-tasks {run}: {tasks} is missing.")
+    return {"path": str(tasks), "sha256": hashlib.sha256(tasks.read_bytes()).hexdigest()}
+
+
+def select_rerun_tasks(source: Path) -> tuple[bytes, list[str]]:
+    """The lines of ``source`` whose expected answer today's generator still accepts (one value an exact check can
+    grade, as ``expects_single_value`` rules), byte for byte, and the task ids it leaves out."""
+    kept, dropped = [], []
+    for line in source.read_bytes().splitlines(keepends=True):
+        spec = CompiledTaskSpec.model_validate_json(json.loads(line)["spec_json"])
+        if expects_single_value(spec.verifier.expected_answer, spec.world_ir):
+            kept.append(line)
+        else:
+            dropped.append(spec.task_id)
+    return b"".join(kept), dropped
 
 
 def _record_provenance(out: Path, prov: dict[str, Any]) -> None:
     path = out / "provenance.json"
     if path.is_file():
         old = json.loads(path.read_text(encoding="utf-8"))
-        keys = ("mode", "generator_hash", "num_worlds", "seed", "tasks_per_world")
+        keys = ("mode", "generator_hash", "num_worlds", "seed", "tasks_per_world", "from_tasks")
         changed = [k for k in keys if old.get(k) != prov.get(k)]
         if changed:
             raise SystemExit(
@@ -248,6 +280,8 @@ def _summary(out: Path, mode: str, walls: dict[str, float], excluded_from: list[
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.from_tasks is not None and args.mode != "sft":
+        raise SystemExit("--from-tasks reruns the SFT teacher; GRPO tasks have no teacher to rerun.")
     # A TERM (a scheduler, a closed terminal) unwinds like Ctrl-C, so the running stage is stopped with the driver.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     out: Path = args.out.resolve()
@@ -275,32 +309,42 @@ def main(argv: list[str] | None = None) -> int:
     common = ["--secrets-dir", args.secrets_dir, "--resume"]
     gen_cap = args.max_cost_usd * (args.gen_share if args.mode == "sft" else 1.0)
     walls: dict[str, float] = {}
-    walls["generate"] = _run_stage(
-        "generate",
-        [
-            py,
-            str(_SCRIPTS / "generate.py"),
-            "--num-worlds",
-            str(args.num_worlds),
-            "--tasks-per-world",
-            str(args.tasks_per_world),
-            "--seed",
-            str(args.seed),
-            "--max-cost-usd",
-            f"{gen_cap:.4f}",
-            "--max-calls",
-            "1000000",
-            "--max-total-tokens",
-            "10000000000",
-            "--output-dir",
-            str(out / "gen"),
-            *common,
-        ],
-        watch=out / "gen",
-        log=out / "generate.log",
-        stall_s=stall_s,
-        timeout_s=timeout_s,
-    )
+    if args.from_tasks is None:
+        walls["generate"] = _run_stage(
+            "generate",
+            [
+                py,
+                str(_SCRIPTS / "generate.py"),
+                "--num-worlds",
+                str(args.num_worlds),
+                "--tasks-per-world",
+                str(args.tasks_per_world),
+                "--seed",
+                str(args.seed),
+                "--max-cost-usd",
+                f"{gen_cap:.4f}",
+                "--max-calls",
+                "1000000",
+                "--max-total-tokens",
+                "10000000000",
+                "--output-dir",
+                str(out / "gen"),
+                *common,
+            ],
+            watch=out / "gen",
+            log=out / "generate.log",
+            stall_s=stall_s,
+            timeout_s=timeout_s,
+        )
+    else:
+        selected, dropped = select_rerun_tasks(Path(prov["from_tasks"]["path"]))
+        gen_tasks = out / "gen/train.jsonl"
+        if gen_tasks.is_file() and gen_tasks.read_bytes() != selected:
+            raise SystemExit(f"{gen_tasks} differs from the tasks --from-tasks selects; use a new --out.")
+        gen_tasks.parent.mkdir(exist_ok=True)
+        gen_tasks.write_bytes(selected)
+        kept = selected.count(b"\n")
+        _say(f"[select] {kept} tasks from {args.from_tasks}; answer keys today's generator refuses: {dropped}")
     tasks_jsonl = out / "gen/train.jsonl"
     if args.mode == "sft":
         ro_cap = args.max_cost_usd - _spent_usd(out / "gen")

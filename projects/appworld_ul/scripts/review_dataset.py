@@ -13,8 +13,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -61,7 +59,6 @@ details summary{cursor:pointer;color:var(--muted);font-size:12px}
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mix", type=Path, required=True, help="The training-data folder build_train_mix.sh wrote.")
-    parser.add_argument("--config", type=Path, required=True, help="The runs config the mix was built from.")
     parser.add_argument("--output", type=Path, default=None, help="Default: <mix>.review.html beside the mix folder.")
     parser.add_argument("--seed", type=int, default=7)
     return parser.parse_args(argv)
@@ -78,7 +75,7 @@ def describe_row(
     msgs = row["messages"]
     agent = [m["content"] for m in msgs if m["role"] == "assistant"]
     info: dict[str, Any] = {
-        "source": "synthetic" if row["source"] == _SYNTHETIC else "UltraChat",
+        "source": "synthetic" if row["source"] == _SYNTHETIC else row["source"].rsplit("/", 1)[-1],
         "category": row["category"],
         "agent_turns": len(agent),
         "user_sim_turns": sum(len(_ASK_RE.findall(a)) for a in agent),
@@ -121,8 +118,9 @@ def pick_samples(infos: list[dict[str, Any]], seed: int) -> list[int]:
         # Spread each type's picks over its turn-length range: one from each quantile band.
         bands = [pool[k * len(pool) // _PER_TYPE : (k + 1) * len(pool) // _PER_TYPE] for k in range(_PER_TYPE)]
         picked += [rng.choice(b) for b in bands if b]
-    replay = [i for i, r in enumerate(infos) if r["source"] == "UltraChat"]
-    picked += rng.sample(replay, min(_REPLAY, len(replay)))
+    for source in sorted({r["source"] for r in infos} - {"synthetic"}):
+        replay = [i for i, r in enumerate(infos) if r["source"] == source]
+        picked += rng.sample(replay, min(_REPLAY, len(replay)))
     return list(dict.fromkeys(picked))
 
 
@@ -181,9 +179,12 @@ def _render_conversation(row: dict[str, Any], info: dict[str, Any]) -> str:
             think, prose, code = extract_think_and_prose(text)
             if think:
                 parts.append(f'<div class="msg think"><b>Thinking</b>\n{html.escape(think)}</div>')
-            body = html.escape(prose) + (f"<pre>{html.escape(code)}</pre>" if code else "")
+            calls = "\n".join(
+                f"{c['function']['name']}({c['function']['arguments']})" for c in m.get("tool_calls") or ()
+            )
+            body = html.escape(prose) + "".join(f"<pre>{html.escape(c)}</pre>" for c in (code, calls) if c)
             parts.append(f'<div class="msg agent"><b>Agent</b>\n{body}</div>')
-        elif info["source"] == "synthetic" and text.startswith("Observation"):
+        elif m["role"] == "tool" or (info["source"] == "synthetic" and text.startswith("Observation")):
             parts.append(
                 f'<details class="msg obs"><summary>Tool output ({len(text):,} chars)</summary>{html.escape(text)}</details>'
             )
@@ -194,14 +195,13 @@ def _render_conversation(row: dict[str, Any], info: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     rows = _read_jsonl(args.mix / TRAIN_FILE)
     manifest = json.loads((args.mix / MANIFEST_FILE).read_text(encoding="utf-8"))
     specs: dict[str, CompiledTaskSpec] = {}
     results: dict[str, dict[str, Any]] = {}
     run_of: dict[str, str] = {}
-    for run in cfg["runs"]:
-        root = _REPO_ROOT / run["out"]
+    for run in manifest["runs"]:
+        root = _REPO_ROOT / run["path"]
         for t in _read_jsonl(root / "gen/train.jsonl"):
             specs[t["task_id"]] = CompiledTaskSpec.model_validate_json(t["spec_json"])
             run_of[t["task_id"]] = run["name"]

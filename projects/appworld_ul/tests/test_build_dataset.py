@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from projects.appworld_ul.scripts import build_dataset
+from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 
 
 def test_a_stage_that_stops_writing_is_stopped(tmp_path: Path) -> None:
@@ -151,3 +152,39 @@ def test_an_interrupted_driver_stops_its_stage(tmp_path: Path, monkeypatch: pyte
     real_sleep(0.2)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_a_rerun_takes_the_source_tasks_today_s_generator_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = compile_reference_suite(seed=42, split="train_synth")[0]
+    bundled = task.model_copy(
+        update={
+            "task_id": "bundled",
+            "verifier": task.verifier.model_copy(update={"expected_answer": {"status": "open", "total": 3}}),
+        }
+    )
+    source = tmp_path / "source"
+    (source / "gen").mkdir(parents=True)
+    lines = [json.dumps({"task_id": t.task_id, "spec_json": t.model_dump_json()}) + "\n" for t in (task, bundled)]
+    (source / "gen/train.jsonl").write_text("".join(lines))
+    out, stages = tmp_path / "out", {}
+
+    def _fake_stage(name: str, cmd: list[str], **_: object) -> float:
+        stages[name] = cmd
+        return 1.0
+
+    monkeypatch.setattr(
+        build_dataset,
+        "_provenance",
+        lambda args: {"git_commit": "c", "generator_hash": "h", "models": {}, "uncommitted_changes": False}
+        | {"from_tasks": build_dataset._from_tasks_record(args.from_tasks)},
+    )
+    monkeypatch.setattr(build_dataset, "_run_stage", _fake_stage)
+    argv = ["sft", "--out", str(out), "--num-worlds", "1", "--seed", "1", "--max-cost-usd", "0.10"]
+    build_dataset.main([*argv, "--from-tasks", str(source), "--exclude-worlds-from"])
+    assert "generate" not in stages
+    assert (out / "gen/train.jsonl").read_text() == lines[0]
+    assert float(stages["rollout"][stages["rollout"].index("--max-cost-usd") + 1]) == pytest.approx(0.10)
+    with pytest.raises(SystemExit, match="no teacher"):
+        build_dataset.main(["grpo", *argv[1:], "--from-tasks", str(source)])

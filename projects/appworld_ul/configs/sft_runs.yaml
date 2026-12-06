@@ -1,5 +1,5 @@
-# The SFT training set: each run is one build_sft_data.sh output whose clean episodes enter the mix, plus the
-# general-chat replay mixed in by build_train_mix.sh. build_dataset_all.sh rebuilds every run listed here.
+# The SFT training sets: each run is one build_sft_data.sh output whose clean episodes enter a mix, and each mix below
+# names its runs and its replay shares. build_dataset_all.sh --mix NAME rebuilds that mix and the runs it holds.
 runs:
   - name: sft_final_7b969fe4
     out: projects/appworld_ul/.cache/sft_final_7b969fe4
@@ -17,6 +17,49 @@ runs:
     num_worlds: 11
     tasks_per_world: 10
     max_cost_usd: 4.5
+  # The teacher rerun on the worlds and tasks of a run above, under exact answer grading (9ab75e09), keeping the tasks
+  # whose answer key today's generator accepts: build_sft_data.sh --from-tasks <that run>. These two were built by the
+  # same selection and rollout before the flag existed; their provenance is the source run's.
+  - name: sft_final_7b969fe4_answer_format
+    out: projects/appworld_ul/.cache/answer_format_reroll/mix_inputs/sft_final_7b969fe4
+    from_tasks: sft_final_7b969fe4
+    commit: 7b969fe4201b1d0cb1e62cb3b50a15c205479d39
+    seed: 40000
+    num_worlds: 50
+    tasks_per_world: 10
+    max_cost_usd: 7.0
+  - name: batch4_answer_format
+    out: projects/appworld_ul/.cache/answer_format_reroll/mix_inputs/batch4
+    from_tasks: batch4
+    commit: 2a4c5676259d704d1971138df912107293190da4
+    seed: 20000
+    num_worlds: 11
+    tasks_per_world: 10
+    max_cost_usd: 2.0
+  # Slot for the exact-grading question run; uncomment with its commit once built, and add it to the v3 mix.
+  # - name: sft_question_60000
+  #   out: projects/appworld_ul/.cache/sft_question_60000
+  #   commit: <commit>
+  #   seed: 60000
+  #   num_worlds: <n>
+  #   tasks_per_world: 10
+  #   max_cost_usd: <cap>
+
+# One entry per built mix. Shares are of the final rows; the synthetic rows hold the rest.
+default_mix: v3
+mixes:
+  # livingweights/appworld-ul-train sft revision a785c7844a941b68fa8f864590c3ab01bdffbb7f.
+  hub_a785c784:
+    runs: [sft_final_7b969fe4, batch4]
+    replay_fraction: 0.25
+  # Revision 28550d1778cc96989e68e2261c64c1ffb25723f3: the answer-format reruns.
+  hub_28550d17:
+    runs: [sft_final_7b969fe4_answer_format, batch4_answer_format]
+    replay_fraction: 0.25
+  v3:
+    runs: [sft_final_7b969fe4_answer_format, batch4_answer_format]
+    replay_fraction: 0.20
+    function_calling_fraction: 0.15
 
 replay:
   dataset: HuggingFaceH4/ultrachat_200k
@@ -24,7 +67,6 @@ replay:
   split: train_sft
   revision: 8049631c405ae6576f93f445c6b8166f76f5505a
   license: mit
-  fraction: 0.20
   seed: 42
 
 function_calling:
@@ -34,7 +76,6 @@ function_calling:
   split: train
   revision: dae3e1d28cfbcf4b915c04ea1e072030529b4bda
   license: apache-2.0
-  fraction: 0.15
   seed: 314159
 
 # Measured on sft_final_7b969fe4 ($16.34 for 50 worlds); build_dataset_all.sh --dry-run estimates with it.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""Build the SFT training set: the clean episodes of every run in the runs config plus seeded general-chat replay.
+"""Build one named SFT mix: the clean episodes of its runs plus seeded general-chat and function-calling replay.
 
-The output folder is the training-data Hub repo's ``sft`` config (``data/sft/train.jsonl``, ``README.md``) with a
+Each mix in the runs config pins its runs and row shares, so a published revision rebuilds byte for byte. The output
+folder is the training-data Hub repo's ``sft`` config (``data/sft/train.jsonl``, ``README.md``) with a
 ``manifest.json`` beside the data that records each input run, every stage's row count and each file's sha256.
 """
 
@@ -39,7 +40,6 @@ _EVAL_MANIFESTS = _PROJECT / "configs/eval_manifests.json"
 _EVAL_SPLITS = ("dev_ul_45", "test_ul_60")
 # Words in a row the eval prompts may not share: long enough that ordinary phrasing never collides.
 _OVERLAP_NGRAM = 8
-_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _WORLD_SEED_RE = re.compile(r"_w(\d+)$")
 _THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL)
 _FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
@@ -53,9 +53,9 @@ MANIFEST_FILE = "data/sft/manifest.json"
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path, default=_DEFAULT_CONFIG)
-    parser.add_argument("--out", type=Path, default=_PROJECT / ".cache/train_mix", help="Hub dataset folder to write.")
+    parser.add_argument("--mix", default=None, help="A mix named in the config (its default_mix when unset).")
     parser.add_argument(
-        "--replay-frac", type=float, default=None, help="Share of rows that are replay (config default)."
+        "--out", type=Path, default=None, help="Hub dataset folder to write (default .cache/mixes/<mix>)."
     )
     parser.add_argument(
         "--max-tokens", type=int, default=None, help="Drop rows longer than this many tokens (config default)."
@@ -170,8 +170,8 @@ def sample_replay_indices(total: int, count: int, seed: int) -> list[int]:
     return sorted(random.Random(seed).sample(range(total), min(count, total)))
 
 
-def fetch_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
-    """Download the pinned replay split and return ``count`` seeded rows as ``{id, messages}``."""
+def _load_pinned(source: dict[str, Any]) -> Any:
+    """The pinned split of a replay source: dataset, optional config name, split and revision."""
     try:
         from datasets import load_dataset  # noqa: PLC0415
     except ImportError as exc:
@@ -179,93 +179,126 @@ def fetch_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
             "The replay step needs `datasets` (in the Halo image, and pinned in requirements-appworld.txt): "
             "run inside the image, or `uv pip install -r projects/appworld_ul/requirements-appworld.txt`."
         ) from exc
-    kwargs = {"split": replay["split"], "revision": replay["revision"]}
-    if replay.get("config"):
-        kwargs["name"] = replay["config"]
-    ds = load_dataset(replay["dataset"], **kwargs)
+    return load_dataset(source["dataset"], source.get("config"), split=source["split"], revision=source["revision"])
+
+
+def fetch_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
+    """Download the pinned replay split and return ``count`` seeded rows as ``{id, messages}``."""
+    ds = _load_pinned(replay)
     picked = ds.select(sample_replay_indices(len(ds), count, int(replay["seed"])))
     return [{"id": str(r["prompt_id"]), "messages": r["messages"]} for r in picked]
 
 
-def _tool_call_messages(row: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Convert one Hermes row to the OpenAI-native tool message schema, or reject it."""
-    tools = row.get("tools")
-    if isinstance(tools, str):
-        try:
-            tools = json.loads(tools)
-        except json.JSONDecodeError:
+def _tagged_blocks(text: str, tag: str) -> tuple[str, list[str]] | None:
+    """The text outside ``<tag>...</tag>`` blocks and each block's inner text; ``None`` when a tag is unbalanced."""
+    opener, closer = f"<{tag}>", f"</{tag}>"
+    outside, blocks, rest = [], [], text
+    while True:
+        before, found, after = rest.partition(opener)
+        outside.append(before)
+        if not found:
+            break
+        inner, found, rest = after.partition(closer)
+        if not found:
             return None
-    if not isinstance(tools, list) or not tools:
+        blocks.append(inner.strip())
+    visible = "".join(outside).strip()
+    return None if closer in visible else (visible, blocks)
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(text)
+    except ValueError:
         return None
-    names = {
-        str(t.get("function", {}).get("name"))
-        for t in tools
-        if isinstance(t, Mapping) and isinstance(t.get("function"), Mapping)
-    }
-    if len(names) != len(tools) or not all(isinstance(t, Mapping) for t in tools):
-        return None
+    return value if isinstance(value, dict) else None
+
+
+def hermes_to_native(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """One Hermes function-calling row as native chat: assistant ``tool_calls``, one ``tool`` message per result and
+    ``tools`` as a JSON string, or ``None`` when a call or result is malformed, names an undeclared tool, or is left
+    unanswered. The Hermes system prompt is dropped: it teaches its own XML call format, which the native template
+    replaces with the declared tools."""
+    tools = json.loads(row["tools"]) if isinstance(row["tools"], str) else row["tools"]
+    declared = {t["function"]["name"] for t in tools}
+    roles = {"human": "user", "gpt": "assistant", "tool": "tool"}
     messages: list[dict[str, Any]] = []
-    pending: list[str] = []
-    for raw in row.get("conversations", []):
-        if not isinstance(raw, Mapping):
-            return None
-        role = {"human": "user", "gpt": "assistant", "system": "system", "tool": "tool"}.get(str(raw.get("from")))
-        value = raw.get("value")
-        if role is None or not isinstance(value, str) or not value.strip():
-            return None
-        if role == "assistant":
-            calls = []
-            spans = list(_TOOL_CALL_RE.finditer(value))
-            visible = _TOOL_CALL_RE.sub("", value).strip()
-            for index, match in enumerate(spans):
-                try:
-                    payload = json.loads(match.group(1))
-                    name = str(payload["name"])
-                    arguments = payload["arguments"]
-                    if name not in names or not isinstance(arguments, Mapping):
-                        return None
-                    json.dumps(arguments, allow_nan=False)
-                except (KeyError, TypeError, ValueError):
+    pending: list[tuple[str, str]] = []
+    for turn in row["conversations"]:
+        if turn["from"] == "system":
+            continue
+        role, value = roles[turn["from"]], turn["value"]
+        if role == "tool":
+            parsed = _tagged_blocks(value, "tool_response")
+            if parsed is None or parsed[0] or not parsed[1]:
+                return None
+            for block in parsed[1]:
+                result = _json_object(block)
+                if result is None or not pending or pending[0][1] != result.get("name") or "content" not in result:
                     return None
-                call_id = f"call_{row.get('id', 'row')}_{len(pending) + index}"
-                pending.append(call_id)
-                calls.append(
+                call_id, _ = pending.pop(0)
+                content = result["content"]
+                messages.append(
                     {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": json.dumps(arguments, separators=(",", ":"))},
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
                     }
                 )
-            message: dict[str, Any] = {"role": role, "content": visible}
-            if calls:
-                message["tool_calls"] = calls
-            messages.append(message)
-        elif role == "tool":
-            if not pending:
+            continue
+        if pending:
+            return None
+        if role == "user":
+            messages.append({"role": "user", "content": value})
+            continue
+        parsed = _tagged_blocks(value, "tool_call")
+        if parsed is None:
+            return None
+        visible, blocks = parsed
+        calls = []
+        for block in blocks:
+            call = _json_object(block)
+            if call is None or call.get("name") not in declared or not isinstance(call.get("arguments"), dict):
                 return None
-            messages.append({"role": role, "tool_call_id": pending.pop(0), "content": value})
-        else:
-            messages.append({"role": role, "content": value})
-    return {"id": str(row.get("id", "")), "messages": messages, "tools": tools}
+            call_id = f"call{sum(m['role'] == 'tool' for m in messages) + len(calls)}"
+            pending.append((call_id, call["name"]))
+            calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": call["name"], "arguments": json.dumps(call["arguments"], ensure_ascii=False)},
+                }
+            )
+        if not visible and not calls:
+            return None
+        messages.append({"role": "assistant", "content": visible, **({"tool_calls": calls} if calls else {})})
+    if pending or not messages or messages[-1]["role"] != "assistant":
+        return None
+    return {"id": str(row["id"]), "messages": messages, "tools": json.dumps(tools, ensure_ascii=False)}
 
 
-def fetch_function_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
-    """Fetch and validate native function-calling rows from a pinned dataset revision."""
-    if count <= 0:
-        return []
-    try:
-        from datasets import load_dataset  # noqa: PLC0415
-    except ImportError as exc:
-        raise SystemExit("The function-calling replay step needs `datasets`.") from exc
-    ds = load_dataset(replay["dataset"], name=replay["config"], split=replay["split"], revision=replay["revision"])
-    rows = []
-    for index in sample_replay_indices(len(ds), min(len(ds), count * 2 + 10), int(replay["seed"])):
-        converted = _tool_call_messages(ds[index])
-        if converted is not None:
-            rows.append(converted)
-        if len(rows) >= count:
+def fetch_function_calling(
+    source: dict[str, Any], count: int, tokenizer: Any, max_tokens: int
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """``count`` native function-calling rows that convert cleanly and fit ``max_tokens``, taken in a permutation of
+    the pinned split fixed by the source's seed, and how many candidates each rule rejected; raises when the split
+    runs out first."""
+    ds = _load_pinned(source)
+    rows: list[dict[str, Any]] = []
+    rejected = Counter()
+    for index in random.Random(int(source["seed"])).sample(range(len(ds)), len(ds)):
+        if len(rows) == count:
             break
-    return rows
+        row = hermes_to_native(ds[index])
+        if row is None:
+            rejected["malformed"] += 1
+        elif count_row_tokens(tokenizer, row) > max_tokens:
+            rejected["too_long"] += 1
+        else:
+            rows.append(row)
+    if len(rows) < count:
+        raise SystemExit(f"{source['dataset']} holds {len(rows)} usable rows; the mix needs {count}.")
+    return rows, dict(rejected)
 
 
 def load_chat_tokenizer(limit: dict[str, Any]) -> Any:
@@ -288,9 +321,10 @@ def count_chat_tokens(tokenizer: Any, messages: list[dict[str, str]]) -> int:
 
 
 def count_row_tokens(tokenizer: Any, row: Mapping[str, Any]) -> int:
-    """Count a row through the model template, passing native tool declarations when present."""
-    kwargs = {"tools": row["tools"]} if row.get("tools") else {}
-    enc = tokenizer.apply_chat_template(row["messages"], tokenize=True, **kwargs)
+    """Tokens of a mix row rendered through the chat template, with its declared tools when it has them."""
+    if not row.get("tools"):
+        return count_chat_tokens(tokenizer, row["messages"])
+    enc = tokenizer.apply_chat_template(row["messages"], tools=json.loads(row["tools"]), tokenize=True)
     return len(enc["input_ids"] if isinstance(enc, Mapping) else enc)
 
 
@@ -300,11 +334,8 @@ def split_by_length(
     """Keep the rows whose rendered conversation fits ``max_tokens``; return kept, dropped and every row's count."""
     kept, dropped, counts = [], [], {}
     for row in rows:
-        if row.get("tools"):
-            n = count_row_tokens(tokenizer, row)
-        else:
-            msgs, _ = format_sft.normalize_conversation(row["messages"], max_code_blocks_per_turn=None)
-            n = count_chat_tokens(tokenizer, msgs or row["messages"])
+        msgs, _ = format_sft.normalize_conversation(row["messages"], max_code_blocks_per_turn=None)
+        n = count_chat_tokens(tokenizer, msgs or row["messages"])
         counts[str(row[id_field])] = n
         if n <= max_tokens:
             kept.append(row)
@@ -335,6 +366,10 @@ def token_weight_report(rows: list[dict[str, Any]], tokenizer: Any) -> dict[str,
         for msg in row["messages"]:
             if msg["role"] == "assistant":
                 split = split_assistant_tokens(tokenizer, msg["content"])
+                # A native call's name and arguments train like a fenced code cell.
+                for call in msg.get("tool_calls") or ():
+                    text = call["function"]["name"] + call["function"]["arguments"]
+                    split["code"] += len(tokenizer.encode(text, add_special_tokens=False))
                 parts.update(split)
                 n += sum(split.values())
         trained.append(n)
@@ -395,8 +430,12 @@ def _sha256(path: Path) -> str:
 
 
 def _dataset_card(manifest: dict[str, Any]) -> str:
-    replay, function_replay = manifest["replay"], manifest["function_calling"]
-    fin, rule = manifest["final"], manifest["length_rule"]
+    replay, fin, rule, fc = (
+        manifest["replay"],
+        manifest["final"],
+        manifest["length_rule"],
+        manifest.get("function_calling"),
+    )
     runs = "\n".join(
         f"| `{r['name']}` | `{r['commit'][:12]}` | `{r['generator_hash'][:12]}` | {r['seed']} | {len(r['worlds'])} | "
         f"{r['counts']['clean']} |"
@@ -405,16 +444,28 @@ def _dataset_card(manifest: dict[str, Any]) -> str:
     models = next((r["models"] for r in manifest["runs"] if r.get("models")), {})
     model_lines = "\n".join(f"- {role}: `{name}`" for role, name in models.items())
     types = "\n".join(f"| {cat} | {n} |" for cat, n in fin["by_category"].items())
+    fc_rows, fc_section = "", ""
+    if fc:
+        fc_rows = (
+            f"{fin['function_calling_rows']} more are native function-calling chats, "
+            f"{fin['function_calling_token_share']:.1%} of the tokens, which also carry `tools`. "
+        )
+        fc_section = (
+            "## Native function calling\n\n"
+            f"{fin['function_calling_rows']} rows of [{fc['dataset']}]({fc['url']}) ({fc['config']}, {fc['split']}, "
+            f"revision `{fc['revision']}`), taken in a permutation fixed by seed {fc['seed']}. Each call becomes an "
+            "assistant `tool_calls` entry and each result a `tool` message, and the tools are declared in `tools`, so "
+            "the trained model's own chat template renders them; the source's system prompt, which teaches its XML "
+            "call format, is dropped. Rows with a malformed, undeclared or unanswered call are left out. The source "
+            f"is released under the {fc['license'].upper()} license by its authors; credit to them.\n\n"
+        )
     return (
         f"---\nconfigs:\n- config_name: sft\n  data_files:\n  - split: train\n    path: {TRAIN_FILE}\n---\n\n"
         "# AppWorld-UL training data\n\n"
         f"The `sft` config holds {manifest['stages']['final']} chats for supervised fine-tuning. "
-        f"{fin['synthetic_rows']} are synthetic AppWorld-UL episodes, {fin['replay_rows']} are general chat from "
-        f"UltraChat, and {fin['function_calling_rows']} are native function-calling conversations. UltraChat holds "
-        f"{fin['replay_token_share']:.1%} and function-calling holds "
-        f"{fin['function_calling_token_share']:.1%} of the tokens. "
-        "Each row has `messages` and a `source` column, "
-        "plus `task_id`, `world_id` and `category`.\n\n"
+        f"{fin['synthetic_rows']} are synthetic AppWorld-UL episodes and {fin['replay_rows']} are general chat from "
+        f"UltraChat, {fin['replay_token_share']:.1%} of the tokens. {fc_rows}Each row has `messages` and a `source` "
+        "column, plus `task_id`, `world_id` and `category`.\n\n"
         "## How the synthetic rows were made\n\n"
         "A language model invents small personal-app worlds (apps, their API and a database) and writes tasks in "
         "them. Some tasks leave out a detail the user must be asked for, need a confirmation, rest on a wrong user "
@@ -432,15 +483,7 @@ def _dataset_card(manifest: dict[str, Any]) -> str:
         f"{fin['replay_rows']} rows of [{replay['dataset']}]({replay['url']}) ({replay['split']}, revision "
         f"`{replay['revision']}`), sampled with seed {replay['seed']}. UltraChat is released under the "
         f"{replay['license'].upper()} license by its authors; credit to them.\n\n"
-        "## Native function calling\n\n"
-        f"{manifest['final']['function_calling_rows']} rows from "
-        f"[{function_replay['dataset']}]({function_replay['url']}) "
-        f"({function_replay['config']}, revision `{function_replay['revision']}`), sampled with seed "
-        f"{function_replay['seed']}. The source is released under Apache-2.0. Rows carry `tools`, assistant "
-        "`tool_calls`, "
-        "and `tool` messages so the model's own chat template renders native calls. Malformed calls and calls to "
-        "undefined "
-        "tools are dropped.\n\n"
+        f"{fc_section}"
         "## Evaluation overlap\n\n"
         "No row shares a task or world id, or any run of eight words, with the dev_ul_45 and test_ul_60 evaluation "
         "sets; the build fails if one does. The worlds, apps and tasks are synthetic: no AppWorld task, app, API "
@@ -448,41 +491,47 @@ def _dataset_card(manifest: dict[str, Any]) -> str:
         "and `api_docs`, as AppWorld's public Apache-2.0 code words them, because the sandbox keeps AppWorld's "
         "interface.\n\n"
         "## Rebuilding\n\n"
-        f"`bash projects/appworld_ul/scripts/build_dataset_all.sh` at commit `{manifest['built_at_commit'][:12]}` of "
-        "the code rebuilds every run and this mix; `manifest.json` beside the data records every stage and each "
-        "file's sha256.\n"
+        f"`bash projects/appworld_ul/scripts/build_dataset_all.sh --mix {manifest['mix']}` at commit "
+        f"`{manifest['built_at_commit'][:12]}` of the code rebuilds this mix and every run it holds; `manifest.json` "
+        "beside the data records every stage and each file's sha256.\n"
     )
+
+
+def resolve_mix(
+    cfg: dict[str, Any], name: str | None
+) -> tuple[str, list[dict[str, Any]], dict[str, Any], dict | None]:
+    """The named mix's runs, its UltraChat replay and its function-calling source, each with the mix's row share
+    (``None`` for a mix without function calling); raises on an unknown mix or run, or shares that leave no room."""
+    name = name or cfg["default_mix"]
+    if name not in cfg["mixes"]:
+        raise SystemExit(f"mix {name!r} is not in the config; it lists {sorted(cfg['mixes'])}.")
+    mix = cfg["mixes"][name]
+    runs_by_name = {r["name"]: r for r in cfg["runs"]}
+    unknown = [r for r in mix["runs"] if r not in runs_by_name]
+    if unknown:
+        raise SystemExit(f"mix {name!r} names runs {unknown} the config does not list.")
+    replay = {**cfg["replay"], "fraction": float(mix["replay_fraction"])}
+    fc_share = float(mix.get("function_calling_fraction", 0.0))
+    function_calling = {**cfg["function_calling"], "fraction": fc_share} if fc_share else None
+    if min(replay["fraction"], fc_share) < 0.0 or replay["fraction"] + fc_share >= 1.0:
+        raise SystemExit(f"mix {name!r}: replay and function-calling shares must be >= 0 and sum below 1.")
+    return name, [runs_by_name[r] for r in mix["runs"]], replay, function_calling
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    replay = dict(cfg["replay"])
-    frac = float(replay["fraction"] if args.replay_frac is None else args.replay_frac)
-    function_replay = dict(
-        cfg.get(
-            "function_calling",
-            {
-                "dataset": "function_calling",
-                "url": "https://example.org/function-calling",
-                "config": "default",
-                "split": "train",
-                "revision": "",
-                "license": "apache-2.0",
-                "fraction": 0.0,
-                "seed": 314159,
-            },
-        )
-    )
-    function_frac = float(function_replay["fraction"])
-    if not 0.0 <= frac < 1.0:
-        raise SystemExit("--replay-frac must be in [0, 1).")
-    out: Path = args.out.resolve()
+    mix_name, run_cfgs, replay, function_calling = resolve_mix(cfg, args.mix)
+    frac = replay["fraction"]
+    fc_frac = function_calling["fraction"] if function_calling else 0.0
+    # Shares are of the final rows; each source's count is drawn relative to the synthetic rows, which hold the rest.
+    synth_frac = 1.0 - frac - fc_frac
+    out: Path = (args.out or _PROJECT / ".cache/mixes" / mix_name).resolve()
     work = out.with_name(out.name + ".work")
     (out / TRAIN_FILE).parent.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
 
-    runs = [load_run(r) for r in cfg["runs"]]
+    runs = [load_run(r) for r in run_cfgs]
     reject_shared_worlds(runs)
     limit = dict(cfg["length_limit"])
     max_tokens = int(limit["max_tokens"] if args.max_tokens is None else args.max_tokens)
@@ -496,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
     replay_too_long: list[dict[str, Any]] = []
     if frac > 0:
         # Draw a margin over the rows the mix takes, so replay rows that are too long cannot shrink its share.
-        need = int(round(frac / (1.0 - frac - function_frac) * len(fitting)))
+        need = int(round(frac / synth_frac * len(fitting)))
         pool, replay_too_long, _ = split_by_length(
             fetch_replay(replay, need + need // 10 + 5), tokenizer, max_tokens, id_field="id"
         )
@@ -505,8 +554,9 @@ def main(argv: list[str] | None = None) -> int:
         replay_args = [
             "--general-replay-jsonl",
             str(pool_path),
+            # format_sft takes replay as a share of its own output, which holds no function-calling rows.
             "--replay-ratio",
-            str(frac / (1.0 - function_frac)),
+            str(frac / (1.0 - fc_frac)),
             "--replay-conversation-field",
             "messages",
             "--replay-source",
@@ -536,47 +586,48 @@ def main(argv: list[str] | None = None) -> int:
     fmt = json.loads(summary_path.read_text(encoding="utf-8"))
 
     final_rows = _read_jsonl(train_path)
-    synthetic_count = sum(r["source"] == "appworld_ul" for r in final_rows)
-    function_need = int(round(function_frac / (1.0 - frac - function_frac) * synthetic_count))
-    function_pool = fetch_function_replay(function_replay, function_need)
-    function_fit, function_too_long, _ = split_by_length(function_pool, tokenizer, max_tokens, id_field="id")
-    function_rows = function_fit[:function_need]
-    for row in function_rows:
-        row.update(
+    fc_rejected: dict[str, int] = {}
+    if function_calling:
+        synthetic = sum(r["source"] == "appworld_ul" for r in final_rows)
+        fc_rows, fc_rejected = fetch_function_calling(
+            function_calling, int(round(fc_frac / synth_frac * synthetic)), tokenizer, max_tokens
+        )
+        fc_rows = [
             {
+                **row,
+                "source": function_calling["dataset"],
                 "task_id": f"function_calling_{row['id']}",
                 "world_id": "function_calling",
-                "source": function_replay["dataset"],
                 "category": "function_calling",
             }
-        )
-    with train_path.open("a", encoding="utf-8") as handle:
-        for row in function_rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-    final_rows.extend(function_rows)
+            for row in fc_rows
+        ]
+        with train_path.open("a", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in fc_rows)
+        final_rows.extend(fc_rows)
     eval_ids, eval_ngrams = _eval_ids_and_ngrams([_REPO_ROOT / p for p in cfg["eval_jsonl"]])
     overlap = find_eval_overlap(final_rows, eval_ids, eval_ngrams)
     if overlap:
         train_path.unlink()
         raise SystemExit(f"{len(overlap)} training rows overlap the eval sets (ids or 8-word runs): {overlap[:10]}")
 
-    row_tokens = {str(row.get("task_id") or row.get("id")): count_row_tokens(tokenizer, row) for row in final_rows}
+    row_tokens = {row["task_id"]: count_row_tokens(tokenizer, row) for row in final_rows}
     tokens = Counter()
     for row in final_rows:
-        tokens[row["source"]] += row_tokens[str(row.get("task_id") or row.get("id"))]
-    replay_tokens = tokens.get(replay["dataset"], 0)
+        tokens[row["source"]] += row_tokens[row["task_id"]]
     by_source = Counter(row["source"] for row in final_rows)
     manifest: dict[str, Any] = {
+        "mix": mix_name,
         "built_at_commit": _git_head(),
         "runs": [{k: v for k, v in r.items() if k not in ("clean_rows", "tasks")} for r in runs],
-        "replay": {**replay, "fraction": frac},
-        "function_calling": {**function_replay, "fraction": function_frac},
+        "replay": replay,
+        **({"function_calling": function_calling} if function_calling else {}),
         "length_rule": {
             **limit,
             "max_tokens": max_tokens,
             "dropped_synthetic": too_long,
             "dropped_replay_candidates": replay_too_long,
-            "dropped_function_candidates": function_too_long,
+            **({"rejected_function_calling_candidates": fc_rejected} if function_calling else {}),
             "clean_rows_over": {str(n): sum(t > n for t in synth_tokens.values()) for n in _REPORTED_LENGTHS},
         },
         "stages": {
@@ -588,24 +639,24 @@ def main(argv: list[str] | None = None) -> int:
             "after_caps": fmt["train_ul_rows"],
             "dropped": fmt["dropped_reasons"],
             "replay": fmt["train_replay_rows"],
-            "function_calling": len(function_rows),
+            **({"function_calling": by_source[function_calling["dataset"]]} if function_calling else {}),
             "final": len(final_rows),
         },
         "final": {
             "synthetic_rows": by_source.get("appworld_ul", 0),
             "replay_rows": by_source.get(replay["dataset"], 0),
-            "function_calling_rows": by_source.get(function_replay["dataset"], 0),
             "by_category": dict(Counter(row["category"] for row in final_rows).most_common()),
             "tokens": dict(tokens),
-            "replay_token_share": round(replay_tokens / max(1, sum(tokens.values())), 4),
-            "function_calling_token_share": round(
-                tokens.get(function_replay["dataset"], 0) / max(1, sum(tokens.values())), 4
-            ),
+            "replay_token_share": round(tokens.get(replay["dataset"], 0) / max(1, sum(tokens.values())), 4),
         },
         "token_weights": token_weight_report(final_rows, tokenizer),
         "row_tokens": row_tokens,
         "eval_overlap": {"checked_against": [*_EVAL_SPLITS, *cfg["eval_jsonl"]], "rows": 0},
     }
+    if function_calling:
+        fc_tokens = tokens[function_calling["dataset"]]
+        manifest["final"]["function_calling_rows"] = by_source[function_calling["dataset"]]
+        manifest["final"]["function_calling_token_share"] = round(fc_tokens / max(1, sum(tokens.values())), 4)
     (out / "README.md").write_text(_dataset_card(manifest), encoding="utf-8")
     manifest["sha256"] = {p.relative_to(out).as_posix(): _sha256(p) for p in (train_path, out / "README.md")}
     (out / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -620,7 +671,8 @@ def main(argv: list[str] | None = None) -> int:
     _say(
         f"[mix] {st['clean']} clean -> {st['fit_max_tokens']} within {max_tokens} tokens "
         f"(dropped {[d['id'] for d in too_long]}) -> {st['deduped']} deduped -> {st['after_caps']} after caps {st['dropped']} "
-        f"+ {st['replay']} replay = {st['final']} rows; replay token share {manifest['final']['replay_token_share']:.1%}; "
+        f"+ {st['replay']} replay + {st.get('function_calling', 0)} function calling = {st['final']} rows; "
+        f"replay token share {manifest['final']['replay_token_share']:.1%}; "
         f"eval overlap 0"
     )
     _say(f"[out] {out} ({TRAIN_FILE}, {MANIFEST_FILE}, README.md)")

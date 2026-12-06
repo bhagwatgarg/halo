@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""Reproduce the whole SFT training set: build every run in the runs config, mix them, write the review page.
+"""Reproduce one named SFT mix: build the runs it holds, mix them, write the review page.
 
-A run whose folder already holds a rollout is kept as it is, so a rerun spends nothing on finished runs.
+A run whose folder already holds a rollout is kept as it is, so a rerun spends nothing on finished runs. A run made
+with ``from_tasks`` reruns the teacher on that run's tasks, which is built first.
 """
 
 from __future__ import annotations
@@ -22,16 +23,33 @@ _REPO_ROOT = _PROJECT.parents[1]
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path, default=_PROJECT / "configs/sft_runs.yaml")
-    parser.add_argument("--out", type=Path, default=_PROJECT / ".cache/train_mix", help="The mixed dataset folder.")
+    parser.add_argument("--mix", default=None, help="A mix named in the config (its default_mix when unset).")
+    parser.add_argument(
+        "--out", type=Path, default=None, help="The mixed dataset folder (default .cache/mixes/<mix>)."
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print the plan and its cost estimate; run nothing.")
     return parser.parse_args(argv)
 
 
-def plan_steps(cfg: dict, config: Path, out: Path) -> tuple[list[tuple[str, list[str]]], float, float]:
+def _runs_needed(cfg: dict, mix: str) -> list[dict]:
+    """The runs ``mix`` holds and the runs their ``from_tasks`` read, in config order."""
+    by_name = {r["name"]: r for r in cfg["runs"]}
+    needed: set[str] = set()
+    pending = list(cfg["mixes"][mix]["runs"])
+    while pending:
+        name = pending.pop()
+        if name not in needed:
+            needed.add(name)
+            pending.extend([by_name[name]["from_tasks"]] if by_name[name].get("from_tasks") else [])
+    return [r for r in cfg["runs"] if r["name"] in needed]
+
+
+def plan_steps(cfg: dict, config: Path, mix: str, out: Path) -> tuple[list[tuple[str, list[str]]], float, float]:
     """The commands to run in order, with the estimated and the capped USD for the runs still to build."""
     steps: list[tuple[str, list[str]]] = []
     estimate = cap = 0.0
-    for run in cfg["runs"]:
+    out_of = {r["name"]: r["out"] for r in cfg["runs"]}
+    for run in _runs_needed(cfg, mix):
         if (_REPO_ROOT / run["out"] / "rollout/results.jsonl").is_file():
             steps.append((f"{run['name']}: already built, kept ($0)", []))
             continue
@@ -53,19 +71,20 @@ def plan_steps(cfg: dict, config: Path, out: Path) -> tuple[list[tuple[str, list
                     str(run["tasks_per_world"]),
                     "--max-cost-usd",
                     str(run["max_cost_usd"]),
+                    *(["--from-tasks", out_of[run["from_tasks"]]] if run.get("from_tasks") else []),
                 ],
             )
         )
     steps.append(
         (
-            "mix the clean rows with seeded UltraChat replay ($0)",
-            ["bash", str(_SCRIPTS / "build_train_mix.sh"), "--config", str(config), "--out", str(out)],
+            f"mix {mix}: the clean rows with its seeded replay ($0)",
+            ["bash", str(_SCRIPTS / "build_train_mix.sh"), "--config", str(config), "--mix", mix, "--out", str(out)],
         )
     )
     steps.append(
         (
             "write the review page ($0)",
-            [sys.executable, str(_SCRIPTS / "review_dataset.py"), "--mix", str(out), "--config", str(config)],
+            [sys.executable, str(_SCRIPTS / "review_dataset.py"), "--mix", str(out)],
         )
     )
     return steps, estimate, cap
@@ -74,7 +93,11 @@ def plan_steps(cfg: dict, config: Path, out: Path) -> tuple[list[tuple[str, list
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    steps, estimate, cap = plan_steps(cfg, args.config.resolve(), args.out.resolve())
+    mix = args.mix or cfg["default_mix"]
+    if mix not in cfg["mixes"]:
+        raise SystemExit(f"mix {mix!r} is not in {args.config}; it lists {sorted(cfg['mixes'])}.")
+    out = (args.out or _PROJECT / ".cache/mixes" / mix).resolve()
+    steps, estimate, cap = plan_steps(cfg, args.config.resolve(), mix, out)
     for i, (what, cmd) in enumerate(steps, start=1):
         sys.stdout.write(f"{i}. {what}\n" + (f"   {' '.join(cmd)}\n" if cmd else ""))
     sys.stdout.write(f"API cost: about ${estimate:.2f}, at most ${cap:.2f}; no GPU.\n")

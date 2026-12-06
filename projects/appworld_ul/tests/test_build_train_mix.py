@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -78,14 +79,24 @@ def _config(tmp: Path, runs: list[tuple[str, int, list[dict[str, Any]]]], fracti
         cfg_runs.append({"name": name, "out": str(tmp / name), "commit": "HEAD", "seed": seed, "num_worlds": 3})
     cfg = {
         "runs": cfg_runs,
+        "default_mix": "test",
+        "mixes": {"test": {"runs": [name for name, _, _ in runs], "replay_fraction": fraction}},
         "replay": {
             "dataset": "org/chat",
             "url": "https://example.org/chat",
             "split": "train",
             "revision": "abc",
             "license": "mit",
-            "fraction": fraction,
             "seed": 42,
+        },
+        "function_calling": {
+            "dataset": "org/functions",
+            "url": "https://example.org/functions",
+            "config": "calls",
+            "split": "train",
+            "revision": "def",
+            "license": "apache-2.0",
+            "seed": 11,
         },
         "max_normal_ratio": 1.0,
         "length_limit": {"sft_recipe": "unused.yaml", "tokenizer_revision": "r", "max_tokens": 100_000},
@@ -99,8 +110,10 @@ def _config(tmp: Path, runs: list[tuple[str, int, list[dict[str, Any]]]], fracti
 class _CharTokenizer:
     """One token per character of the rendered conversation."""
 
-    def apply_chat_template(self, messages: list[dict[str, str]], tokenize: bool = True) -> list[int]:
-        return [0] * sum(len(m["content"]) for m in messages)
+    def apply_chat_template(
+        self, messages: list[dict[str, Any]], tokenize: bool = True, tools: list | None = None
+    ) -> list[int]:
+        return [0] * (sum(len(m["content"]) for m in messages) + len(json.dumps(tools) if tools else ""))
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return [0] * len(text)
@@ -156,50 +169,127 @@ def test_replay_sampling_is_fixed_by_its_seed() -> None:
     assert first != build_train_mix.sample_replay_indices(10_000, 50, seed=43)
 
 
-def test_function_call_rows_use_native_tool_schema_and_reject_unknown_calls() -> None:
-    raw = {
-        "id": "native-1",
-        "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+def _hermes(calls: str, results: str, *, extra_turns: tuple[dict[str, str], ...] = ()) -> dict[str, Any]:
+    tools = [
+        {"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in ("weather", "time")
+    ]
+    return {
+        "id": "h1",
+        "tools": json.dumps(tools),
         "conversations": [
-            {"from": "system", "value": "Use tools when needed."},
-            {"from": "human", "value": "Weather?"},
-            {"from": "gpt", "value": '<tool_call>{"name":"weather","arguments":{"city":"Seoul"}}</tool_call>'},
-            {"from": "tool", "value": '{"temperature": 12}'},
-            {"from": "gpt", "value": "It is cool."},
+            {"from": "system", "value": "You are a function calling AI model. <tools>[...]</tools> Use <tool_call>."},
+            {"from": "human", "value": "Weather and time in Seoul?"},
+            {"from": "gpt", "value": calls},
+            {"from": "tool", "value": results},
+            *extra_turns,
         ],
     }
-    row = build_train_mix._tool_call_messages(raw)
+
+
+_TWO_CALLS = (
+    '<tool_call>\n{"name": "weather", "arguments": {"city": "Seoul"}}\n</tool_call>\n'
+    '<tool_call>\n{"name": "time", "arguments": {"city": "Seoul"}}\n</tool_call>'
+)
+_TWO_RESULTS = (
+    '<tool_response>\n{"name": "weather", "content": {"celsius": 12}}\n</tool_response>\n'
+    '<tool_response>\n{"name": "time", "content": "09:00"}\n</tool_response>'
+)
+_ANSWER = ({"from": "gpt", "value": "It is 12 degrees at 09:00."},)
+
+
+def test_hermes_rows_become_native_tool_calls_with_one_result_per_call() -> None:
+    row = build_train_mix.hermes_to_native(_hermes(_TWO_CALLS, _TWO_RESULTS, extra_turns=_ANSWER))
     assert row is not None
-    assert row["messages"][2]["tool_calls"][0]["function"]["name"] == "weather"
-    assert row["messages"][3]["tool_call_id"] == "call_native-1_0"
-    raw["tools"] = json.dumps(raw["tools"])
-    assert build_train_mix._tool_call_messages(raw) is not None
-    raw["conversations"][2]["value"] = '<tool_call>{"name":"missing","arguments":{}}</tool_call>'
-    assert build_train_mix._tool_call_messages(raw) is None
+    assert [m["role"] for m in row["messages"]] == ["user", "assistant", "tool", "tool", "assistant"]
+    calls = row["messages"][1]["tool_calls"]
+    assert [c["function"]["name"] for c in calls] == ["weather", "time"]
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Seoul"}
+    assert row["messages"][1]["content"] == ""
+    assert [(m["tool_call_id"], m["content"]) for m in row["messages"][2:4]] == [
+        (calls[0]["id"], '{"celsius": 12}'),
+        (calls[1]["id"], "09:00"),
+    ]
+    assert isinstance(row["tools"], str) and [t["function"]["name"] for t in json.loads(row["tools"])] == [
+        "weather",
+        "time",
+    ]
 
 
-def test_function_replay_rows_use_the_same_eval_overlap_guard() -> None:
-    row = {
-        "id": "function-1",
-        "task_id": "function-1",
-        "messages": [{"role": "user", "content": _EVAL_PROMPT}, {"role": "assistant", "content": "No call."}],
-        "tools": [],
-    }
-    assert build_train_mix.find_eval_overlap([row], set(), build_train_mix._ngrams(_EVAL_PROMPT)) == ["function-1"]
+@pytest.mark.parametrize(
+    ("calls", "results", "extra"),
+    [
+        (_TWO_CALLS, _TWO_RESULTS, ()),  # ends on a tool result: no final answer to train
+        (_TWO_CALLS, _TWO_RESULTS.split("\n<tool_response>")[0], _ANSWER),  # one call left unanswered
+        (_TWO_CALLS.replace('"time"', '"missing"'), _TWO_RESULTS, _ANSWER),  # undeclared tool
+        (_TWO_CALLS.replace('{"city"', "{'city'"), _TWO_RESULTS, _ANSWER),  # not JSON
+        (_TWO_CALLS.replace("</tool_call>", "", 1), _TWO_RESULTS, _ANSWER),  # unbalanced tag
+        (_TWO_CALLS, _TWO_RESULTS.replace('"name": "time"', '"name": "weather"'), _ANSWER),  # result for another call
+    ],
+    ids=["no_final_answer", "unanswered_call", "undeclared_tool", "not_json", "unbalanced_tag", "mismatched_result"],
+)
+def test_hermes_rows_that_would_train_a_broken_call_are_refused(calls: str, results: str, extra) -> None:
+    assert build_train_mix.hermes_to_native(_hermes(calls, results, extra_turns=extra)) is None
 
 
-def test_function_calling_metadata_records_license_and_seed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = yaml.safe_load(_config(tmp_path, [("run_a", 100, [_row("t1", "home_w100", clean=True, passing=True)])]).read_text())
-    cfg["function_calling"] = {
-        "dataset": "org/functions", "url": "https://example.org/functions", "config": "default",
-        "split": "train", "revision": "deadbeef", "license": "apache-2.0", "fraction": 0.0, "seed": 11,
-    }
-    path = tmp_path / "runs.yaml"
+def test_function_calling_rows_are_a_seeded_permutation_within_the_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    good = [{**_hermes(_TWO_CALLS, _TWO_RESULTS, extra_turns=_ANSWER), "id": f"g{i}"} for i in range(40)]
+    broken = [{**_hermes(_TWO_CALLS, _TWO_RESULTS), "id": f"b{i}"} for i in range(40)]
+    monkeypatch.setattr(build_train_mix, "_load_pinned", lambda source: good + broken)
+    source = {"dataset": "org/functions", "seed": 11}
+    rows, rejected = build_train_mix.fetch_function_calling(source, 10, _CharTokenizer(), 10_000)
+    again, _ = build_train_mix.fetch_function_calling(source, 10, _CharTokenizer(), 10_000)
+    ids = [r["id"] for r in rows]
+    assert ids == [r["id"] for r in again] and len(set(ids)) == 10 and all(i.startswith("g") for i in ids)
+    assert ids != sorted(ids, key=lambda i: int(i[1:]))
+    assert set(rejected) == {"malformed"}
+    with pytest.raises(SystemExit, match="usable rows"):
+        build_train_mix.fetch_function_calling(source, 41, _CharTokenizer(), 10_000)
+
+
+def test_a_function_calling_mix_records_its_source_and_keeps_its_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = [{**_hermes(_TWO_CALLS, _TWO_RESULTS, extra_turns=_ANSWER), "id": f"g{i}"} for i in range(50)]
+    monkeypatch.setattr(build_train_mix, "_load_pinned", lambda source: pool)
+    rows = [
+        _row(f"t{k}", f"home_w{100 + 101 * (k % 3)}", clean=True, passing=True, prompt=f"task number {k}")
+        for k in range(13)
+    ]
+    path = _config(tmp_path, [("run_a", 100, rows)])
+    cfg = yaml.safe_load(path.read_text())
+    cfg["mixes"]["test"]["function_calling_fraction"] = 0.35
     path.write_text(yaml.safe_dump(cfg))
     build_train_mix.main(["--config", str(path), "--out", str(tmp_path / "mix")])
+    sources = Counter(r["source"] for r in _train_rows(tmp_path / "mix"))
+    assert sources == {"appworld_ul": 13, "org/functions": 7}
     manifest = json.loads((tmp_path / "mix" / build_train_mix.MANIFEST_FILE).read_text())
-    assert manifest["function_calling"]["license"] == "apache-2.0"
-    assert manifest["function_calling"]["revision"] == "deadbeef"
+    assert manifest["mix"] == "test"
+    assert {k: manifest["function_calling"][k] for k in ("license", "revision", "fraction")} == {
+        "license": "apache-2.0",
+        "revision": "def",
+        "fraction": 0.35,
+    }
+    card = (tmp_path / "mix" / "README.md").read_text()
+    assert "APACHE-2.0 license" in card and "revision `def`" in card
+
+
+def test_a_mix_without_function_calling_records_none(tmp_path: Path) -> None:
+    cfg = _config(tmp_path, [("run_a", 100, [_row("t1", "home_w100", clean=True, passing=True)])])
+    build_train_mix.main(["--config", str(cfg), "--out", str(tmp_path / "mix")])
+    manifest = json.loads((tmp_path / "mix" / build_train_mix.MANIFEST_FILE).read_text())
+    assert "function_calling" not in manifest and "function_calling" not in manifest["stages"]
+    assert "function calling" not in (tmp_path / "mix" / "README.md").read_text().lower()
+
+
+def test_each_mix_keeps_its_own_runs_and_shares() -> None:
+    cfg = yaml.safe_load(build_train_mix._DEFAULT_CONFIG.read_text())
+    published = {name: cfg["mixes"][name] for name in ("hub_a785c784", "hub_28550d17")}
+    assert all(m["replay_fraction"] == 0.25 and "function_calling_fraction" not in m for m in published.values())
+    name, runs, replay, fc = build_train_mix.resolve_mix(cfg, "v3")
+    assert (name, replay["fraction"], fc["fraction"]) == ("v3", 0.20, 0.15)
+    assert all(r.get("from_tasks") for r in runs)
+    with pytest.raises(SystemExit, match="not in the config"):
+        build_train_mix.resolve_mix(cfg, "missing")
 
 
 def test_the_mix_is_byte_identical_across_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -254,9 +344,14 @@ def test_the_top_level_plan_skips_built_runs(tmp_path: Path) -> None:
         }
     )
     cfg["estimated_usd_per_world"] = 0.33
-    steps, estimate, cap = build_dataset_all.plan_steps(cfg, tmp_path / "runs.yaml", tmp_path / "mix")
-    assert steps[0][1] == [] and "build_sft_data.sh" in steps[1][1][1]
-    assert (round(estimate, 2), cap) == (3.3, 5.0)
+    cfg["runs"].append({**cfg["runs"][-1], "name": "rerun", "out": str(tmp_path / "rerun"), "from_tasks": "fresh"})
+    cfg["runs"].append({**cfg["runs"][-1], "name": "unused", "out": str(tmp_path / "unused")})
+    cfg["mixes"]["test"]["runs"] = ["built", "rerun"]
+    steps, estimate, cap = build_dataset_all.plan_steps(cfg, tmp_path / "runs.yaml", "test", tmp_path / "mix")
+    assert steps[0][1] == [] and "build_sft_data.sh" in steps[1][1][1] and "--from-tasks" not in steps[1][1]
+    assert steps[2][1][-2:] == ["--from-tasks", str(tmp_path / "fresh")]
+    assert "--mix" in steps[3][1] and len(steps) == 5
+    assert (round(estimate, 2), cap) == (6.6, 10.0)
 
 
 def test_rows_longer_than_max_tokens_are_dropped_and_recorded(tmp_path: Path) -> None:
