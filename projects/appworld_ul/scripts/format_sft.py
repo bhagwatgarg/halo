@@ -97,7 +97,7 @@ def _extract_world_id(row: Mapping[str, Any]) -> str:
     return ""
 
 
-def _collect_excluded_world_ids(
+def collect_excluded_world_ids(
     raw_items: Sequence[str],
     jsonl_paths: Sequence[Path],
 ) -> set[str]:
@@ -384,7 +384,7 @@ def _format_summary_markdown(summary: Mapping[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    excluded_worlds = _collect_excluded_world_ids(args.exclude_world_ids, args.exclude_worlds_from_jsonl)
+    excluded_worlds = collect_excluded_world_ids(args.exclude_world_ids, args.exclude_worlds_from_jsonl)
 
     raw_ul_rows: list[dict[str, Any]] = []
     for path in args.input_jsonl:

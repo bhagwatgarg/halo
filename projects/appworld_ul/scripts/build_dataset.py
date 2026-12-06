@@ -1,0 +1,374 @@
+#!/usr/bin/env python
+"""One command per dataset: SFT data (generate, teacher rollout, Halo SFT export) or GRPO tasks (generate, export).
+
+Every stage runs as a child process under a USD cap, a stall watchdog and a wall-clock limit; a rerun with the same
+``--out`` resumes, and refuses to mix in output from a different generator.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from projects.appworld_ul.compiler.providers import load_provider_registry, resolve_provider_config  # noqa: E402
+
+_SCRIPTS = Path(__file__).resolve().parent
+_PROJECT = _SCRIPTS.parent
+# Code and config whose content decides what the generator and the teacher produce.
+_GENERATOR_SOURCES = ("compiler", "configs", "datagen", "llm", "scaffold", "user_sim", "scripts")
+_MODEL_ROLES = ("world_codegen", "task_codegen", "policy", "user_sim")
+_DEFAULT_EVAL_JSONL = (
+    _PROJECT / ".cache/eval_frozen_v82/dev_ul_45.jsonl",
+    _PROJECT / ".cache/eval_frozen_v82/test_ul_60.jsonl",
+)
+
+
+def _say(text: str) -> None:
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+
+class StageStopped(RuntimeError):
+    """A stage was stopped by the stall watchdog or its wall-clock limit."""
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("mode", choices=("sft", "grpo"))
+    parser.add_argument("--out", type=Path, required=True, help="Output directory; rerun with the same one to resume.")
+    parser.add_argument("--num-worlds", type=int, required=True)
+    parser.add_argument(
+        "--seed", type=int, required=True, help="World w uses seed + 101*w; keep SFT and GRPO ranges apart."
+    )
+    parser.add_argument("--max-cost-usd", type=float, required=True, help="Hard USD cap for the whole build.")
+    parser.add_argument("--tasks-per-world", type=int, default=10)
+    parser.add_argument(
+        "--gen-share", type=float, default=0.6, help="sft: share of the cap for generation; the rollout gets the rest."
+    )
+    parser.add_argument(
+        "--stall-minutes", type=float, default=10.0, help="Stop a stage whose output has not changed for this long."
+    )
+    parser.add_argument("--stage-timeout-hours", type=float, default=6.0)
+    parser.add_argument(
+        "--secrets-dir", default=os.environ.get("HALO_SECRETS_DIR") or str(Path.home() / ".config/secrets/halo")
+    )
+    parser.add_argument(
+        "--exclude-worlds-from",
+        nargs="*",
+        type=Path,
+        default=None,
+        help="JSONL files whose worlds never enter the export (default: the frozen dev/test eval files, when present).",
+    )
+    return parser.parse_args(argv)
+
+
+def _git(*args: str) -> str:
+    try:
+        return subprocess.run(
+            ["git", *args], cwd=_REPO_ROOT, capture_output=True, text=True, check=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def _generator_hash() -> str:
+    digest = hashlib.sha256()
+    for sub in _GENERATOR_SOURCES:
+        for path in sorted((_PROJECT / sub).rglob("*")):
+            if path.is_file() and path.suffix in (".py", ".yaml", ".yml", ".json") and "__pycache__" not in path.parts:
+                digest.update(str(path.relative_to(_PROJECT)).encode())
+                digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _provenance(args: argparse.Namespace) -> dict[str, Any]:
+    registry = load_provider_registry()
+    models = {}
+    for role in _MODEL_ROLES:
+        cfg = resolve_provider_config(role)
+        models[role] = f"{cfg.provider}:{cfg.model}"
+    decision = next((p.get("decision_model") for p in registry.providers.values() if p.get("decision_model")), None)
+    return {
+        "mode": args.mode,
+        "git_commit": _git("rev-parse", "HEAD"),
+        "uncommitted_changes": bool(_git("status", "--porcelain", "--", str(_PROJECT.relative_to(_REPO_ROOT)))),
+        "generator_hash": _generator_hash(),
+        "models": {**models, "decision_gate": decision},
+        "num_worlds": args.num_worlds,
+        "seed": args.seed,
+        "tasks_per_world": args.tasks_per_world,
+        "max_cost_usd": args.max_cost_usd,
+    }
+
+
+def _record_provenance(out: Path, prov: dict[str, Any]) -> None:
+    path = out / "provenance.json"
+    if path.is_file():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        keys = ("mode", "generator_hash", "num_worlds", "seed", "tasks_per_world")
+        changed = [k for k in keys if old.get(k) != prov.get(k)]
+        if changed:
+            raise SystemExit(
+                f"{out} holds a build made with different {changed}; resuming would mix two datasets. "
+                "Use a new --out, or delete this one."
+            )
+    path.write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
+
+
+def _newest_mtime(paths: list[Path]) -> float:
+    newest = 0.0
+    for root in paths:
+        if root.is_file():
+            newest = max(newest, root.stat().st_mtime)
+        elif root.is_dir():
+            for p in root.rglob("*"):
+                if p.is_file():
+                    newest = max(newest, p.stat().st_mtime)
+    return newest
+
+
+def _run_stage(name: str, cmd: list[str], *, watch: Path, log: Path, stall_s: float, timeout_s: float) -> float:
+    """Run one stage, stopping it when ``watch`` and its log go quiet for ``stall_s`` or it outlives ``timeout_s``."""
+    _say(f"[{name}] started; log: {log}")
+    t0 = time.monotonic()
+    with log.open("a", encoding="utf-8") as fh:
+        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, cwd=_REPO_ROOT, start_new_session=True)
+        last_change, last_seen = time.time(), 0.0
+        while proc.poll() is None:
+            time.sleep(15)
+            seen = _newest_mtime([watch, log])
+            if seen > last_seen:
+                last_seen, last_change = seen, time.time()
+            reason = ""
+            if time.time() - last_change > stall_s:
+                reason = f"no new output for {stall_s / 60:.0f} min"
+            elif time.monotonic() - t0 > timeout_s:
+                reason = f"ran past {timeout_s / 3600:.1f} h"
+            if reason:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise StageStopped(f"[{name}] stopped: {reason}. Rerun the same command to resume.")
+    if proc.returncode != 0:
+        raise SystemExit(f"[{name}] failed with exit code {proc.returncode}; see {log}")
+    wall = time.monotonic() - t0
+    _say(f"[{name}] done in {wall / 60:.1f} min")
+    return wall
+
+
+def _spent_usd(stage_dir: Path) -> float:
+    ledger = stage_dir / "budget_ledger.json"
+    if not ledger.is_file():
+        return 0.0
+    return float(json.loads(ledger.read_text(encoding="utf-8")).get("estimated_cost_usd") or 0.0)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def _summary(out: Path, mode: str, walls: dict[str, float], excluded_from: list[Path]) -> dict[str, Any]:
+    audit = _read_json(out / "gen/diversity_audit.json")
+    funnel = audit.get("acceptance_funnel") or {}
+    gen_cost = _spent_usd(out / "gen")
+    summary: dict[str, Any] = {
+        "generation": {
+            "worlds": f"{funnel.get('worlds_compiled', 0)}/{funnel.get('worlds_attempted', 0)} built",
+            "task_slots": f"{funnel.get('coherent_slots_passed', 0)}/{funnel.get('coherent_slots_attempted', 0)} accepted",
+            "tasks": audit.get("total_tasks", 0),
+            "cost_usd": round(gen_cost, 4),
+            "wall_min": round(walls.get("generate", 0.0) / 60, 1),
+            "stopped_by_budget": bool(funnel.get("stopped_by_budget")),
+            "errors": audit.get("errors") or [],
+        }
+    }
+    total = gen_cost
+    if mode == "sft":
+        ro = _read_json(out / "rollout/summary.json")
+        ro_cost = _spent_usd(out / "rollout")
+        total += ro_cost
+        sft = _read_json(out / "sft_exports/ministral3_sft_ul.summary.json")
+        clean = int(ro.get("sft_passing") or 0)
+        summary["teacher_rollout"] = {
+            "tasks": ro.get("evaluated", 0),
+            "solved_first_try": ro.get("blind_pass_at_1_count", 0),
+            "solved_within_two_tries": ro.get("blind_pass_at_2_count", 0),
+            "clean_rows": clean,
+            "review_rows": ro.get("sft_review", 0),
+            "cost_usd": round(ro_cost, 4),
+            "wall_min": round(walls.get("rollout", 0.0) / 60, 1),
+        }
+        summary["sft_export"] = {
+            "rows": sft.get("train_rows", 0),
+            "by_category": sft.get("train_by_category", {}),
+            "dropped": sft.get("dropped_reasons", {}),
+            "excluded_worlds_from": [str(p) for p in excluded_from],
+        }
+        summary["cost_per_clean_row_usd"] = round(total / clean, 4) if clean else None
+    else:
+        grpo = _read_json(out / "grpo_tasks.summary.json")
+        summary["grpo_export"] = {**grpo, "excluded_worlds_from": [str(p) for p in excluded_from]}
+    summary["total_cost_usd"] = round(total, 4)
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    out: Path = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    prov = _provenance(args)
+    _record_provenance(out, prov)
+    _say(f"generator {prov['git_commit'][:12]} (hash {prov['generator_hash'][:12]}), models {prov['models']}")
+    if prov["uncommitted_changes"]:
+        _say("warning: the generator has uncommitted changes; this build cannot be reproduced from a commit.")
+
+    exclude = (
+        args.exclude_worlds_from
+        if args.exclude_worlds_from is not None
+        else [p for p in _DEFAULT_EVAL_JSONL if p.is_file()]
+    )
+    missing = [p for p in exclude if not p.is_file()]
+    if missing:
+        raise SystemExit(f"--exclude-worlds-from files not found: {missing}")
+    if args.exclude_worlds_from is None and len(exclude) < len(_DEFAULT_EVAL_JSONL):
+        _say(
+            "note: the frozen eval files are absent, so no eval worlds are excluded (synthetic world ids cannot match them)."
+        )
+
+    py, stall_s, timeout_s = sys.executable, args.stall_minutes * 60, args.stage_timeout_hours * 3600
+    common = ["--secrets-dir", args.secrets_dir, "--resume"]
+    gen_cap = args.max_cost_usd * (args.gen_share if args.mode == "sft" else 1.0)
+    walls: dict[str, float] = {}
+    walls["generate"] = _run_stage(
+        "generate",
+        [
+            py,
+            str(_SCRIPTS / "generate.py"),
+            "--num-worlds",
+            str(args.num_worlds),
+            "--tasks-per-world",
+            str(args.tasks_per_world),
+            "--seed",
+            str(args.seed),
+            "--max-cost-usd",
+            f"{gen_cap:.4f}",
+            "--max-calls",
+            "1000000",
+            "--max-total-tokens",
+            "10000000000",
+            "--output-dir",
+            str(out / "gen"),
+            *common,
+        ],
+        watch=out / "gen",
+        log=out / "generate.log",
+        stall_s=stall_s,
+        timeout_s=timeout_s,
+    )
+    tasks_jsonl = out / "gen/train.jsonl"
+    if args.mode == "sft":
+        ro_cap = args.max_cost_usd - _spent_usd(out / "gen")
+        if ro_cap <= 0:
+            raise SystemExit(
+                f"Generation spent the whole ${args.max_cost_usd:.2f}; nothing is left for the teacher rollout."
+            )
+        walls["rollout"] = _run_stage(
+            "rollout",
+            [
+                py,
+                str(_SCRIPTS / "rollout.py"),
+                "--dataset-jsonl",
+                str(tasks_jsonl),
+                "--max-tasks",
+                "1000000",
+                "--enable-thinking",
+                "--pass-k",
+                "2",
+                "--max-cost-usd",
+                f"{ro_cap:.4f}",
+                "--max-calls",
+                "1000000",
+                "--max-total-tokens",
+                "10000000000",
+                "--output-dir",
+                str(out / "rollout"),
+                *common,
+            ],
+            watch=out / "rollout",
+            log=out / "rollout.log",
+            stall_s=stall_s,
+            timeout_s=timeout_s,
+        )
+        (out / "sft_exports").mkdir(exist_ok=True)
+        _run_stage(
+            "export",
+            [
+                py,
+                str(_SCRIPTS / "format_sft.py"),
+                "--input-jsonl",
+                str(out / "rollout/sft_filtered.jsonl"),
+                str(out / "rollout/sft_review.jsonl"),
+                "--output-jsonl",
+                str(out / "sft_exports/ministral3_sft_ul.jsonl"),
+                "--conversation-field",
+                "messages",
+                "--max-normal-ratio",
+                "0.30",
+                "--seed",
+                "42",
+                "--summary-out",
+                str(out / "sft_exports/ministral3_sft_ul.summary.json"),
+                *(["--exclude-worlds-from-jsonl", *map(str, exclude)] if exclude else []),
+            ],
+            watch=out / "sft_exports",
+            log=out / "export.log",
+            stall_s=stall_s,
+            timeout_s=timeout_s,
+        )
+    else:
+        _run_stage(
+            "export",
+            [
+                py,
+                str(_SCRIPTS / "export_grpo_tasks.py"),
+                "--tasks-jsonl",
+                str(tasks_jsonl),
+                "--output-jsonl",
+                str(out / "grpo_tasks.jsonl"),
+                "--summary-out",
+                str(out / "grpo_tasks.summary.json"),
+                *(["--exclude-worlds-from", *map(str, exclude)] if exclude else []),
+            ],
+            watch=out,
+            log=out / "export.log",
+            stall_s=stall_s,
+            timeout_s=timeout_s,
+        )
+
+    summary = _summary(out, args.mode, walls, exclude)
+    summary["provenance"] = prov
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    _say(json.dumps({k: v for k, v in summary.items() if k != "provenance"}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except StageStopped as exc:
+        _say(exc, file=sys.stderr)
+        sys.exit(3)
