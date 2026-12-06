@@ -903,32 +903,32 @@
     {
       "domain_id": "online_clothing_orders_returns",
       "domain_hint": "online_clothing_orders_and_returns (apparel orders, size exchanges, courier dropoffs)",
-      "category": "consumer_everyday"
+      "category": "personal_apps"
     },
     {
       "domain_id": "roommate_bill_splitting_wallet",
       "domain_hint": "roommate_shared_expenses_and_wallet (shared rent tabs, utility splits, household reimbursements)",
-      "category": "personal_finance_hobbies"
+      "category": "personal_apps"
     },
     {
       "domain_id": "personal_inbox_notes_reminders",
       "domain_hint": "personal_mail_notes_and_reminders (inbox threads, quick memos, daily errands)",
-      "category": "consumer_everyday"
+      "category": "personal_apps"
     },
     {
       "domain_id": "music_playlists_podcast_queue",
       "domain_hint": "music_playlists_and_podcast_listening_queue (curated mixes, saved episodes, listening history)",
-      "category": "creative_media"
+      "category": "personal_apps"
     },
     {
       "domain_id": "grocery_delivery_pantry_cart",
       "domain_hint": "grocery_delivery_and_pantry_shopping_cart (weekly baskets, pantry staples, delivery slots)",
-      "category": "consumer_everyday"
+      "category": "personal_apps"
     },
     {
       "domain_id": "secondhand_marketplace_closet",
       "domain_hint": "secondhand_marketplace_and_closet_listings (preowned items, buyer offers, shipping labels)",
-      "category": "consumer_everyday"
+      "category": "personal_apps"
     },
     {
       "domain_id": "weekend_trip_flights_expenses",
@@ -938,7 +938,7 @@
     {
       "domain_id": "dining_takeout_group_orders",
       "domain_hint": "dining_takeout_and_group_food_orders (restaurant menus, group carts, delivery tips)",
-      "category": "consumer_everyday"
+      "category": "personal_apps"
     },
     {
       "domain_id": "apartment_utilities_maintenance",
@@ -948,17 +948,62 @@
     {
       "domain_id": "gift_registry_wishlist_budget",
       "domain_hint": "gift_registry_wishlist_and_holiday_budget (saved gifts, recipient lists, spending caps)",
-      "category": "consumer_everyday"
+      "category": "personal_apps"
     },
     {
       "domain_id": "commuter_transit_passes_receipts",
       "domain_hint": "commuter_transit_passes_and_fare_receipts (rail cards, reload balances, trip receipts)",
-      "category": "consumer_everyday"
+      "category": "personal_apps"
     },
     {
       "domain_id": "friend_event_rsvp_carpool",
       "domain_hint": "friend_gatherings_rsvp_and_carpool_rides (party invites, guest counts, ride shares)",
-      "category": "consumer_everyday"
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "personal_email_inbox_contacts",
+      "domain_hint": "personal_email_inbox_and_contacts (email threads, labels, drafts, attachments, contact cards)",
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "notes_and_todo_lists",
+      "domain_hint": "personal_notes_and_todo_lists (notes, checklists, due dates, tags, shared lists)",
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "peer_payments_group_expenses",
+      "domain_hint": "peer_to_peer_payments_and_group_expenses (friends, payment requests, shared bills, balances)",
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "contacts_text_messages_alarms",
+      "domain_hint": "contacts_text_messages_and_alarms (contact cards, message threads, call log, alarms)",
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "cloud_files_photo_albums",
+      "domain_hint": "cloud_files_folders_and_photo_albums (files, folders, shared links, photo albums)",
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "ride_hailing_trips",
+      "domain_hint": "ride_hailing_trips_and_saved_places (trips, fares, payment methods, saved places, receipts)",
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "fitness_tracker_workouts",
+      "domain_hint": "fitness_tracker_workouts_and_goals (workouts, step goals, routes, friend challenges)",
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "movie_tv_watchlist",
+      "domain_hint": "movie_and_tv_streaming_watchlist (titles, episodes, watchlists, household profiles, ratings)",
+      "category": "personal_apps"
+    },
+    {
+      "domain_id": "social_photo_sharing",
+      "domain_hint": "social_photo_sharing_posts_and_friends (posts, comments, friends, albums, tags)",
+      "category": "personal_apps"
     }
   ],
   "heldout": [

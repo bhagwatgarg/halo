@@ -17,13 +17,13 @@ from projects.appworld_ul.compiler.schema import (
     WorkflowArchetype,
 )
 from projects.appworld_ul.datagen.personas import (
-    _PERSONAL_DOMAIN_CATS,
-    _WORK_DOMAIN_CATS,
+    PERSONAL_DOMAIN_CATS,
+    WORK_DOMAIN_CATS,
     load_persona_config,
     sample_native_app_count,
 )
 
-DEFAULT_SETTING_TARGETS: dict[str, float] = {"personal": 0.65, "work": 0.35}
+DEFAULT_SETTING_TARGETS: dict[str, float] = {"personal": 1.0, "work": 0.0}
 DEFAULT_APP_TOPOLOGY_TARGETS: dict[str, float] = {
     "single_app_deep": 0.20,
     "cross_app_read_act": 0.25,
@@ -42,12 +42,12 @@ DEFAULT_INTERACTION_ROUNDS_TARGETS: dict[str, float] = {
     "rounds_3": 0.20,
 }
 DEFAULT_ACTION_KIND_TARGETS: dict[str, float] = {
-    "update": 0.28,
-    "state_transition": 0.20,
-    "create": 0.17,
-    "delete": 0.10,
+    "update": 0.24,
+    "state_transition": 0.16,
+    "create": 0.16,
+    "delete": 0.20,
     "collection_membership": 0.13,
-    "blob_store": 0.12,
+    "blob_store": 0.11,
 }
 DEFAULT_CATEGORY_TARGETS: dict[str, float] = {
     "underspecified": 0.25,
@@ -57,21 +57,18 @@ DEFAULT_CATEGORY_TARGETS: dict[str, float] = {
     "normal": 0.15,
 }
 DEFAULT_DOMAIN_CATEGORY_TARGETS: dict[str, float] = {
-    "consumer_everyday": 0.35,
-    "personal_finance_hobbies": 0.12,
-    "hospitality_travel": 0.10,
-    "creative_media": 0.08,
-    "ops_enterprise": 0.12,
-    "ops_logistics": 0.10,
-    "civic_education": 0.07,
-    "health_science": 0.06,
+    "personal_apps": 0.65,
+    "consumer_everyday": 0.15,
+    "personal_finance_hobbies": 0.07,
+    "hospitality_travel": 0.07,
+    "creative_media": 0.06,
 }
 DEFAULT_ARCHETYPE_TARGETS: dict[str, float] = {
     arch: round(1.0 / len(ALL_WORKFLOW_ARCHETYPES), 6) for arch in ALL_WORKFLOW_ARCHETYPES
 }
 MULTI_APP_PERSONAL_TARGET = 0.35
 PERSONAL_MULTI_APP_WORLD_TARGET = 0.70
-SUPERVISOR_DETAILS_TARGET = 0.22
+SUPERVISOR_DETAILS_TARGET = 0.30
 
 
 def extract_task_action_kind(task: CompiledTaskSpec) -> str:
@@ -228,6 +225,8 @@ def _pick_highest_deficit(
 ) -> str:
     if not eligible:
         raise ValueError("Cannot pick from an empty eligible sequence.")
+    # A zero-target option is never picked while a positive-target one is eligible (it would win deficit ties).
+    eligible = [k for k in eligible if float(targets.get(k, 0.0)) > 0.0] or list(eligible)
     if len(eligible) == 1:
         return eligible[0]
     norm = _normalize_targets(targets, eligible)
@@ -414,11 +413,11 @@ class DiversityBalancer:
 
         eligible_cats = list(by_cat.keys())
         if setting_kind == "personal":
-            pers_cats = [c for c in eligible_cats if c in _PERSONAL_DOMAIN_CATS]
+            pers_cats = [c for c in eligible_cats if c in PERSONAL_DOMAIN_CATS]
             if pers_cats:
                 eligible_cats = pers_cats
         elif setting_kind == "work":
-            work_cats = [c for c in eligible_cats if c in _WORK_DOMAIN_CATS]
+            work_cats = [c for c in eligible_cats if c in WORK_DOMAIN_CATS]
             if work_cats:
                 eligible_cats = work_cats
 

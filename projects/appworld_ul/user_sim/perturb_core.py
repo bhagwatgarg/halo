@@ -17,6 +17,7 @@ UnifiedPerturbationType = Literal[
     "task_relevant_confirmation",
     "causal_two_round",
     "causal_three_round",
+    "multi_gap",
 ]
 
 ALL_UNIFIED_PERTURBATION_TYPES: tuple[UnifiedPerturbationType, ...] = (
@@ -34,6 +35,7 @@ UNIFIED_TO_CATEGORY: dict[UnifiedPerturbationType, PerturbationCategory] = {
     "task_relevant_confirmation": "confirmation",
     "causal_two_round": "compositional",
     "causal_three_round": "compositional",
+    "multi_gap": "compositional",
 }
 
 CATEGORY_TO_UNIFIED: dict[str, UnifiedPerturbationType] = {
@@ -52,6 +54,7 @@ UNIFIED_DISPLAY_LABELS: dict[UnifiedPerturbationType, str] = {
     "task_relevant_confirmation": "Task-Relevant Confirmation",
     "causal_two_round": "Two-Round Causal Follow-Up",
     "causal_three_round": "Three-Round Causal Follow-Up",
+    "multi_gap": "Several Missing Details",
 }
 
 # Target category mix across eval splits:

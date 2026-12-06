@@ -39,8 +39,8 @@ regions:
   sweden: {faker_locale: sv_SE, currency: SEK, timezone: Europe/Stockholm, tz_offset_hours: 1, date_style: YYYY-MM-DD}
 
 setting_mix:
-  personal: 0.65
-  work: 0.35
+  personal: 1.0
+  work: 0.0
 
 date_ref_style:
   exact_date: 0.50
@@ -137,28 +137,26 @@ datagen:
     hub_note_message: 0.35
     relational_ranked: 0.35
     direct_named: 0.30
-  supervisor_details_target: 0.22
+  supervisor_details_target: 0.30
   interaction_rounds_weights:
     rounds_0: 0.10
     rounds_1: 0.25
     rounds_2: 0.45
     rounds_3: 0.20
   action_kind_weights:
-    update: 0.28
-    state_transition: 0.20
-    create: 0.17
-    delete: 0.10
+    update: 0.24
+    state_transition: 0.16
+    create: 0.16
+    delete: 0.20
     collection_membership: 0.13
-    blob_store: 0.12
+    blob_store: 0.11
+  # Everyday personal-app worlds (email, notes, music, payments, shopping, ...) are the bulk, as in AppWorld.
   domain_category_weights:
-    consumer_everyday: 0.35
-    personal_finance_hobbies: 0.12
-    hospitality_travel: 0.10
-    creative_media: 0.08
-    ops_enterprise: 0.12
-    ops_logistics: 0.10
-    civic_education: 0.07
-    health_science: 0.06
+    personal_apps: 0.65
+    consumer_everyday: 0.15
+    personal_finance_hobbies: 0.07
+    hospitality_travel: 0.07
+    creative_media: 0.06
   category_quotas:
     underspecified: 0.25
     infeasible: 0.20

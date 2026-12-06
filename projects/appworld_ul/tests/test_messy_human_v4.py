@@ -16,8 +16,8 @@ from projects.appworld_ul.compiler.schema_helpers import contains_purpose_leak
 from projects.appworld_ul.datagen.authoring import author_and_gate_task
 from projects.appworld_ul.datagen.diversity import audit_dataset_diversity
 from projects.appworld_ul.datagen.personas import (
-    _PERSONAL_DOMAIN_CATS,
     _PERSONAL_OCCS,
+    PERSONAL_DOMAIN_CATS,
     sample_domain_entry,
     sample_persona,
     sample_target_category,
@@ -178,7 +178,7 @@ def test_natural_label_entity_ref_strips_raw_pk() -> None:
 
 
 def test_everyday_domains_weights_occupations_and_zero_banlist() -> None:
-    """12 everyday domains present with zero banlist overlap; weighted sampling hits ~65% personal with personal occs."""
+    """12 everyday domains present with zero banlist overlap; every training domain is personal, with personal occs."""
     domains = get_domains("train")
     dom_ids = {d["domain_id"] for d in domains}
     expected_12 = {
@@ -201,18 +201,13 @@ def test_everyday_domains_weights_occupations_and_zero_banlist() -> None:
         for banned in APPWORLD_BANLIST:
             assert banned not in blob.split("_"), f"Domain {d['domain_id']} hits banlist {banned}"
 
-    personal_count = 0
-    n = 200
-    for s in range(n):
+    for s in range(200):
         dom = sample_domain_entry(domains, s)
         cat = str(dom.get("category") or "")
+        assert cat in PERSONAL_DOMAIN_CATS
         p = sample_persona(s, str(dom.get("domain_hint", "")), domain_category=cat)
-        if cat in _PERSONAL_DOMAIN_CATS:
-            personal_count += 1
-            assert p.setting_kind == "personal"
-            assert p.occupation in _PERSONAL_OCCS
-    personal_share = personal_count / n
-    assert 0.52 <= personal_share <= 0.78, f"Expected ~65% personal share, got {personal_share:.2%}"
+        assert p.setting_kind == "personal"
+        assert p.occupation in _PERSONAL_OCCS
 
 
 def test_coupled_drip_half_info_and_soft_complication_coupling() -> None:

@@ -26,8 +26,8 @@ _PERSONAL_OCCS = (
     "physical therapist", "architectural drafter", "botanical gardener",
 )
 _WORK_OCCS = ("operations coordinator", "finance analyst", "facilities manager", "dispatch lead", "procurement specialist", "clinical compliance officer", "inventory supervisor", "customer operations manager")
-_PERSONAL_DOMAIN_CATS = frozenset({"consumer_everyday", "personal_finance_hobbies", "hospitality_travel", "creative_media"})
-_WORK_DOMAIN_CATS = frozenset({"ops_enterprise", "ops_logistics"})
+PERSONAL_DOMAIN_CATS = frozenset({"personal_apps", "consumer_everyday", "personal_finance_hobbies", "hospitality_travel", "creative_media"})
+WORK_DOMAIN_CATS = frozenset({"ops_enterprise", "ops_logistics"})
 _DEFAULT_WRITING_NOISE: dict[str, float] = {"clean": 0.70, "lowercase_casual": 0.30}
 
 
@@ -318,9 +318,9 @@ def sample_persona(
         disc, mem, scrut, pat = (str(_weighted_pick(rng, levers[k])) for k in ("disclosure", "memory_reliability", "scrutiny", "patience_and_tone"))
         skind, pname = str(_weighted_pick(rng, cfg["setting_mix"])), "custom_sampled"
 
-    if domain_category in _PERSONAL_DOMAIN_CATS:
+    if domain_category in PERSONAL_DOMAIN_CATS:
         skind = "personal"
-    elif domain_category in _WORK_DOMAIN_CATS:
+    elif domain_category in WORK_DOMAIN_CATS:
         skind = "work"
     noise = str(_weighted_pick(rng, levers.get("writing_noise") or _DEFAULT_WRITING_NOISE))
     if noise in ("typos_abbrev", "rambling_voice"):

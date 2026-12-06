@@ -340,7 +340,7 @@ def test_part3_balanced_weights_three_round_backfill_persona_and_causal_lock() -
     assert DEFAULT_COHERENT_SLOT_WEIGHTS["causal_two_round"] > 0.0
     assert DEFAULT_COHERENT_SLOT_WEIGHTS["causal_three_round"] > 0.0
     assert abs(sum(_WORKFLOW_DEPTH_TARGETS.values()) - 1.0) < 1e-6
-    assert _WORKFLOW_DEPTH_TARGETS["analytical_qa"] == 0.32
+    assert _WORKFLOW_DEPTH_TARGETS["analytical_qa"] > 0.0
     assert UNIFIED_TO_CATEGORY["causal_three_round"] == "compositional"
     assert _UNIFIED_TO_OP["causal_three_round"] == "CASCADE_invalid_param"
     assert _resolve_slot_spec("causal_two_round", 2) == ("causal_two_round", "decline_abort")

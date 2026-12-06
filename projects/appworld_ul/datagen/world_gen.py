@@ -32,6 +32,7 @@ from projects.appworld_ul.compiler.schema_helpers import (
     parse_iso_datetime,
 )
 from projects.appworld_ul.datagen.personas import (
+    PERSONAL_DOMAIN_CATS,
     PersonaProfile,
     fake_email,
     fake_org_identity,
@@ -59,33 +60,6 @@ _HIST_DT_HINTS = ("created", "updated", "sent")
 _FWD_DT_HINTS = ("scheduled", "due", "expires", "valid_until", "starts_at", "ends_at", "delivered")
 
 
-_EVERYDAY_EXTRA_DOMAINS: frozenset[str] = frozenset(
-    {
-        "weekend_trip_flights_expenses",
-        "bed_and_breakfast_guest_stays",
-        "bakery_custom_cake_orders",
-        "cooking_school_class_stations",
-        "roommate_bill_splitting_wallet",
-        "credit_union_loan_payoff_plan",
-        "home_renovation_permit_budget",
-        "music_playlists_podcast_queue",
-        "indie_bookstore_event_calendar",
-        "podcast_episode_production_desk",
-        "local_courier_parcel_delivery",
-        "rental_fleet_maintenance",
-        "corporate_it_laptop_provisioning",
-        "corporate_expense_audit_vouchers",
-        "saas_vendor_procurement_renewals",
-        "insurance_claims_review",
-        "cloud_oncall_incident_rotations",
-        "software_release_change_board",
-        "employee_relocation_stipends",
-        "university_course_advising",
-        "municipal_parks_campground_permits",
-        "dental_practice_hygiene_chairs",
-        "physical_therapy_rehab_plans",
-    }
-)
 _TITLE_COL_HINT = frozenset("title subject headline summary label name item product dish song track album event trip".split())
 
 
@@ -228,17 +202,12 @@ def get_domains(
     *,
     everyday_only: bool = True,
 ) -> list[dict[str, Any]]:
-    """Load non-AppWorld domain seeds, defaulting to clean everyday consumer & normal workplace domains."""
+    """Load non-AppWorld domain seeds, by default only those in a personal (everyday-life) category."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     raw = list(data.get("heldout_eval") or data.get("heldout") or []) if split == "heldout" else list(data.get("train") or [])
     if not everyday_only or split == "heldout":
         return raw
-    filtered = [
-        d
-        for d in raw
-        if str(d.get("category") or "") == "consumer_everyday"
-        or str(d.get("domain_id") or "") in _EVERYDAY_EXTRA_DOMAINS
-    ]
+    filtered = [d for d in raw if str(d.get("category") or "") in PERSONAL_DOMAIN_CATS]
     return filtered or raw
 
 

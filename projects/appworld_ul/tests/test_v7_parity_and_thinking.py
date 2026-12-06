@@ -42,6 +42,7 @@ from projects.appworld_ul.datagen.authoring import (
 )
 from projects.appworld_ul.datagen.balancer import DiversityBalancer, filter_action_kinds_for_archetype
 from projects.appworld_ul.datagen.diversity import audit_dataset_diversity
+from projects.appworld_ul.datagen.personas import PERSONAL_DOMAIN_CATS
 from projects.appworld_ul.datagen.perturb import (
     PerturbationConflictError,
     apply_perturbations,
@@ -844,10 +845,9 @@ def test_v73_balancer_w6_non_update_actions_f4_u2_and_agent_turn_gate() -> None:
     bal = DiversityBalancer()
     domains = get_domains("train")
     picked_settings = [bal.pick_setting_kind(i + 1) for i in range(10)]
-    assert "personal" in picked_settings
-    assert "work" in picked_settings
+    assert set(picked_settings) == {"personal"}
     d1 = bal.pick_domain(domains, 11, setting_kind="personal")
-    assert d1["category"] in {"consumer_everyday", "personal_finance_hobbies", "hospitality_travel", "creative_media"}
+    assert d1["category"] in PERSONAL_DOMAIN_CATS
     # Personal worlds start at 0% multi-app -> pick_native_app_count guarantees >= 2
     assert bal.pick_native_app_count(11, setting_kind="personal") >= 2
     bal.record_world(d1["category"], "personal", 2)
