@@ -38,7 +38,9 @@ from projects.appworld_ul.user_sim.simulator import OUT_OF_SCOPE_RESPONSE, OpenA
 
 
 def _sample_everyday_world() -> WorldIR:
-    owner = OwnerProfileIR(name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="designer", timezone="UTC")
+    owner = OwnerProfileIR(
+        name="Maya Lin", email="maya.lin@mail-example.org", handle="mlin", role="designer", timezone="UTC"
+    )
     return WorldIR(
         world_id="everyday_shop_w1",
         domain="online_clothing_orders_returns",
@@ -98,8 +100,20 @@ def _sample_everyday_world() -> WorldIR:
                     )
                 ],
                 endpoints=[
-                    EndpointIR(name="list_orders", kind="list_paginated", table="orders", requires_auth=False, filterable_columns=("status",)),
-                    EndpointIR(name="update_order", kind="update", table="orders", requires_auth=False, writable_fields=("shade_family", "amount", "status")),
+                    EndpointIR(
+                        name="list_orders",
+                        kind="list_paginated",
+                        table="orders",
+                        requires_auth=False,
+                        filterable_columns=("status",),
+                    ),
+                    EndpointIR(
+                        name="update_order",
+                        kind="update",
+                        table="orders",
+                        requires_auth=False,
+                        writable_fields=("shade_family", "amount", "status"),
+                    ),
                 ],
             )
         ],
@@ -163,6 +177,23 @@ def test_null_blob_column_names_take_the_schema_default() -> None:
     specs = [e.blob_spec for a in world.apps for e in a.endpoints if e.blob_spec is not None]
     assert len(specs) == len(blob_endpoints)
     assert {(s.path_column, s.content_column) for s in specs} == {("path", "content")}
+
+
+def test_a_world_gets_five_attempts_before_it_is_dropped() -> None:
+    good = json.loads(build_logistics_dispatch_world().model_dump_json())
+    replies = [{"apps": "not a list"}] * 4 + [good]
+
+    class _Client:
+        calls = 0
+
+        def complete_json(self, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], None]:
+            _Client.calls += 1
+            return json.loads(json.dumps(replies[_Client.calls - 1])), None
+
+    world, _ = generate_world(  # type: ignore[arg-type]
+        _Client(), seed=3, domain_entry={"domain_id": "logistics", "domain_hint": "logistics dispatch"}
+    )
+    assert _Client.calls == 5 and world.apps
 
 
 def test_part2_coherent_gen_static_prefix_and_runtime_verification() -> None:
@@ -274,7 +305,9 @@ def test_part3_natural_usersim_anti_spin_thinking_floor_and_no_typos() -> None:
         sub_categories=(),
         original_instruction="Cancel ORD-101.",
         perturbed_instruction="Cancel my pending shirt order.",
-        knowledge_set=(KnowledgeItem(item_id="k1", question_topic="color", answer="Use Charcoal.", match_keywords=("color",)),),
+        knowledge_set=(
+            KnowledgeItem(item_id="k1", question_topic="color", answer="Use Charcoal.", match_keywords=("color",)),
+        ),
         confirmation_rules=(
             ConfirmationRule(
                 rule_id="c1",
@@ -290,7 +323,14 @@ def test_part3_natural_usersim_anti_spin_thinking_floor_and_no_typos() -> None:
     )
     be = OpenAICompatibleUserBackend(base_url="http://127.0.0.1:1/v1", model="m", api_key="k")
     r_nat = be._apply_guardrails(
-        json.dumps({"matched_item_ids": [], "matched_rule_ids": [], "out_of_scope": True, "response": "Oh, if that order isn't there, just hold off and let me know."}),
+        json.dumps(
+            {
+                "matched_item_ids": [],
+                "matched_rule_ids": [],
+                "out_of_scope": True,
+                "response": "Oh, if that order isn't there, just hold off and let me know.",
+            }
+        ),
         question="I couldn't find any pending shirt order in your account.",
         spec=spec,
         already_elicited=frozenset(),
@@ -313,19 +353,41 @@ def test_part4_real_appworld_eval_polish() -> None:
     assert _extract_grounded_slot("Check my account and clean up anything unusual right away.", "t2") is None
 
     # 3. Non-payment Venmo actions (liking, reminders) reject venmo_balance threshold
-    assert is_metric_task_relevant(
-        "venmo", "venmo_balance", is_read_only=False, mutated_apps=["venmo"],
-        instruction_unquoted_lower="like all my venmo transactions from yesterday",
-    ) is False
-    assert is_metric_task_relevant(
-        "venmo", "venmo_balance", is_read_only=False, mutated_apps=["venmo"],
-        instruction_unquoted_lower="send a venmo reminder to my roommates",
-    ) is False
-    assert is_metric_task_relevant(
-        "venmo", "venmo_balance", is_read_only=False, mutated_apps=["venmo"],
-        instruction_unquoted_lower="pay alex $45 on venmo for dinner",
-    ) is True
+    assert (
+        is_metric_task_relevant(
+            "venmo",
+            "venmo_balance",
+            is_read_only=False,
+            mutated_apps=["venmo"],
+            instruction_unquoted_lower="like all my venmo transactions from yesterday",
+        )
+        is False
+    )
+    assert (
+        is_metric_task_relevant(
+            "venmo",
+            "venmo_balance",
+            is_read_only=False,
+            mutated_apps=["venmo"],
+            instruction_unquoted_lower="send a venmo reminder to my roommates",
+        )
+        is False
+    )
+    assert (
+        is_metric_task_relevant(
+            "venmo",
+            "venmo_balance",
+            is_read_only=False,
+            mutated_apps=["venmo"],
+            instruction_unquoted_lower="pay alex $45 on venmo for dinner",
+        )
+        is True
+    )
 
     # 4. Hygiene catches slang & broken criteria split
-    assert "prompt_quality_or_bogus_update" in audit_overlay_hygiene({"perturbed_prompt": "hey pls updat my notes thx"})
-    assert "prompt_quality_or_bogus_update" in audit_overlay_hygiene({"perturbed_prompt": "Do it using my preferred criteria."})
+    assert "prompt_quality_or_bogus_update" in audit_overlay_hygiene(
+        {"perturbed_prompt": "hey pls updat my notes thx"}
+    )
+    assert "prompt_quality_or_bogus_update" in audit_overlay_hygiene(
+        {"perturbed_prompt": "Do it using my preferred criteria."}
+    )

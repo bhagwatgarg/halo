@@ -908,7 +908,7 @@ def generate_world(
     app_pool: AppPool | None = None,
     target_num_apps: int | None = None,
     distractor_count: int | None = None,
-    max_attempts: int = 3,
+    max_attempts: int = 5,
     cache_dir: Path | str | None = None,
 ) -> tuple[WorldIR, tuple[str, ...]]:
     """Generate, Faker-expand, validate, and distractor-equip a ``WorldIR`` with optional disk caching."""
