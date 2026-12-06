@@ -25,6 +25,7 @@ Usage (requires ``MODAL_IMAGE_BUILDER_VERSION=2025.06`` and valid Modal auth):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -323,6 +324,26 @@ def copy_mistral_serving_files(
     return copied
 
 
+def parse_hub_dataset_ref(ref: str) -> tuple[str, str, str]:
+    """Split ``hf://<org>/<repo>@<revision>/<path in repo>`` into ``(repo, revision, path)``; the revision is required."""
+    body = ref.removeprefix("hf://")
+    head, _, path = body.partition("/")
+    name, _, rest = path.partition("/")
+    repo_part, _, revision = f"{head}/{name}".partition("@")
+    if "@" not in name or not rest or not revision:
+        raise ValueError(f"Hub dataset ref {ref!r} must look like hf://<org>/<repo>@<revision>/<path in repo>.")
+    return repo_part, revision, rest
+
+
+def verify_hub_file(local_path: str, manifest_path: str, repo_file: str) -> str:
+    """Check a downloaded file against the sha256 its manifest records; return the sha256."""
+    digest = hashlib.sha256(Path(local_path).read_bytes()).hexdigest()
+    expected = json.loads(Path(manifest_path).read_text(encoding="utf-8"))["sha256"].get(repo_file)
+    if digest != expected:
+        raise ValueError(f"{repo_file}: sha256 {digest} does not match its manifest's {expected}.")
+    return digest
+
+
 def parse_lora_modules_spec(spec: str) -> list[tuple[str, str]]:
     """Parse ``name=path`` pairs separated by commas or whitespace for vLLM ``--lora-modules``."""
     raw = (spec or "").strip()
@@ -466,9 +487,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         modal.Image.from_registry(HALO_BLACKWELL_IMAGE)
         .entrypoint([])
         # Pins matter on legacy Image Builder; safe no-ops on MODAL_IMAGE_BUILDER_VERSION=2025.06.
-        .run_commands(
-            f"pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' '{WHITEHALO_SPEC}'"
-        )
+        .run_commands(f"pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' '{WHITEHALO_SPEC}'")
         .env(HALO_TRAIN_ENV)
     )
 
@@ -845,7 +864,9 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     def serve_vllm_eval() -> None:
         """Serve pure BF16 Ministral-3-14B at 64k context with optional multi-LoRA checkpoint switching."""
         volume.reload()
-        model_path = os.environ.get("APPWORLD_VLLM_MODEL", DEFAULT_CACHED_MODEL_DIR).strip() or DEFAULT_CACHED_MODEL_DIR
+        model_path = (
+            os.environ.get("APPWORLD_VLLM_MODEL", DEFAULT_CACHED_MODEL_DIR).strip() or DEFAULT_CACHED_MODEL_DIR
+        )
         if not Path(model_path).is_dir() and model_path == DEFAULT_CACHED_MODEL_DIR:
             model_path = DEFAULT_MODEL_ID
         max_model_len = int(os.environ.get("APPWORLD_VLLM_MAX_MODEL_LEN", str(DEFAULT_VLLM_MAX_MODEL_LEN)))
@@ -952,6 +973,26 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         elif action == "precache_model":
             sys.stdout.write(json.dumps(precache_model.remote(), indent=2) + "\n")
         elif action == "train_sft":
+            staged = {}
+            if dataset_remote.startswith("hf://"):
+                from huggingface_hub import hf_hub_download  # noqa: PLC0415  (only this local step needs it)
+
+                repo, revision, repo_file = parse_hub_dataset_ref(dataset_remote)
+                fetch = {"repo_id": repo, "revision": revision, "repo_type": "dataset"}
+                local_file = hf_hub_download(filename=repo_file, **fetch)
+                manifest = hf_hub_download(filename=f"{Path(repo_file).parent.as_posix()}/manifest.json", **fetch)
+                digest = verify_hub_file(local_file, manifest, repo_file)
+                remote_rel = f"/datasets/hub/{repo.replace('/', '__')}/{revision}/{Path(repo_file).name}"
+                staged[local_file] = remote_rel
+                dataset_remote = f"{VOLUME_MOUNT}{remote_rel}"
+                sys.stdout.write(f"[data] {repo}@{revision}:{repo_file} sha256 {digest} -> {dataset_remote}\n")
+            # The checked-in recipe is the one that trains, so it always replaces the volume's copy.
+            cfg_rel = f"/configs/{Path(local_config).name}"
+            staged[str(Path(local_config).resolve())] = cfg_rel
+            config_remote = f"{VOLUME_MOUNT}{cfg_rel}"
+            with volume.batch_upload(force=True) as batch:
+                for local_path, rel in staged.items():
+                    batch.put_file(local_path, rel)
             sys.stdout.write(
                 json.dumps(
                     train_sft.remote(

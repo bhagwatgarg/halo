@@ -4,24 +4,19 @@
 # - Pure BF16 with use_liger_kernel: false (Liger has no applier for mistral3).
 # - rsLoRA (alpha/sqrt(r)) targets ONLY the 40 language-model decoder layers' attention & MLP
 #   projections via regex — leaves Pixtral vision tower, projector, and tied embed_tokens/lm_head untouched.
-# - Packing is document-isolated on ministral3 (agent-docs/models/ministral3.md).
-# - eval_packing: false prevents empty-pack failures on small held-out eval splits while packing: true.
-# - gradient_checkpointing: false fits comfortably on 1x B200 (180 GB) with LoRA r=32 at 16k packed tokens.
-#   For an 80 GB H100 fallback, switch to:
-#     gradient_checkpointing: true
-#     gradient_checkpointing_kwargs:
-#       use_reentrant: false
+# - The pilot's best arm: lr 5e-5, 2 epochs, no packing, max_length 20480 (the length build_train_mix.sh filters
+#   to, so no row is truncated), gradient checkpointing on (off runs out of memory at 20480 on one B200).
+# - One checkpoint per epoch, so epoch 1 and epoch 2 can both be scored.
 #
-# Launch on Modal 1x B200 via:
-#   modal run projects/appworld_ul/scripts/modal_train_and_eval.py::train_sft \
-#       --dataset-remote /mnt/halo/datasets/appworld_ul/sft_train.jsonl
+# Launch on Modal 1x B200, training on the uploaded Hub dataset at a pinned revision:
+#   bash projects/appworld_ul/scripts/train_sft_modal.sh --dataset hf://<org>/<repo>@<revision>/data/sft/train.jsonl
 
 # --- Model ---
 model_name_or_path: mistralai/Ministral-3-14B-Instruct-2512-BF16
 bf16: true
 use_liger_kernel: false
 
-# --- Dataset ---
+# --- Dataset (train_sft_modal.sh replaces this with the downloaded Hub file) ---
 dataset:
   - /mnt/halo/datasets/appworld_ul/sft_train.jsonl
 conversation_field: messages
@@ -53,26 +48,22 @@ adam_beta2: 0.95
 max_grad_norm: 1.0
 
 # --- Sequence Length, Packing & Utilization (1x B200 180 GB) ---
-max_length: 16384
-packing: true
+max_length: 20480
+packing: false
 eval_packing: false
-# gradient_checkpointing: true (+ use_reentrant: false) prevents OOM at max_length=20480 on 1x B200.
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
 dataloader_num_workers: 4
 
-# --- Epoch Discipline & Multi-Checkpoint Sweep ---
-# 1 x 2 x 16,384 = 32,768 packed tokens per optimizer step.
+# --- Epochs & Checkpoints ---
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 2
 num_train_epochs: 2.0
-eval_strategy: steps
-eval_steps: 24
-save_strategy: steps
-save_steps: 24
-save_total_limit: 5
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: 2
 save_only_model: true
 
 # --- Output & Logging ---

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import pickle
 import py_compile
@@ -151,9 +152,7 @@ def _extract_dataclass_fields_from_ast(py_files: list[Path]) -> dict[str, set[st
                         continue
                     if isinstance(stmt.value, ast.Call):
                         init_false = any(
-                            kw.arg == "init"
-                            and isinstance(kw.value, ast.Constant)
-                            and kw.value.value is False
+                            kw.arg == "init" and isinstance(kw.value, ast.Constant) and kw.value.value is False
                             for kw in stmt.value.keywords
                         )
                         if init_false:
@@ -232,17 +231,18 @@ def test_sft_ministral3_14b_rslora_config_schema_and_invariants() -> None:
     assert cfg["weight_decay"] == pytest.approx(0.01)
     assert cfg["adam_beta2"] == pytest.approx(0.95)
     assert cfg["max_grad_norm"] == pytest.approx(1.0)
-    assert cfg["max_length"] == 16384
-    assert cfg["packing"] is True
+    # Training's length is the one the mix filters to, so no training row is truncated.
+    mix_cfg = yaml.safe_load((_CONFIGS_DIR / "sft_runs.yaml").read_text(encoding="utf-8"))
+    assert cfg["max_length"] == mix_cfg["length_limit"]["max_tokens"]
+    assert cfg["packing"] is False
     assert cfg["eval_packing"] is False
     assert cfg["gradient_checkpointing"] is True
     assert cfg["gradient_checkpointing_kwargs"] == {"use_reentrant": False}
     assert cfg["per_device_train_batch_size"] == 1
     assert cfg["gradient_accumulation_steps"] == 2
     assert cfg["num_train_epochs"] == pytest.approx(2.0)
-    assert cfg["save_strategy"] == "steps"
-    assert cfg["save_steps"] == 24
-    assert cfg["save_total_limit"] == 5
+    assert cfg["eval_strategy"] == cfg["save_strategy"] == "epoch"
+    assert cfg["save_total_limit"] == 2
     assert cfg["save_only_model"] is True
     assert cfg["report_to"] == "none"
 
@@ -774,7 +774,9 @@ def test_evaluator_exception_isolation_incremental_flush_and_resume(tmp_path: Pa
     assert rep1["metrics"]["errored_episodes"] == 1
     assert rep1["metrics"]["truncated_loop_aborts"] == 0
     assert rep1["metrics"]["tgc"] == pytest.approx(2.0 / 3.0)
-    ep_lines = [json.loads(ln) for ln in (tmp_path / "episodes.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ep_lines = [
+        json.loads(ln) for ln in (tmp_path / "episodes.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
     assert len(ep_lines) == 3
 
     # Run 2 with resume=True: skips completed non-error t1 & t3, re-runs only failed t2.
@@ -868,3 +870,27 @@ def test_run_eval_hardening_cli_flags_and_payload_propagation(tmp_path: Path) ->
     assert p.seed == 42
     assert p.max_consecutive_truncated_no_code == 3
     assert p.episode_timeout_s == pytest.approx(600.0)
+
+
+def test_hub_dataset_refs_must_pin_a_revision() -> None:
+    assert mte.parse_hub_dataset_ref("hf://org/repo@abc123/data/sft/train.jsonl") == (
+        "org/repo",
+        "abc123",
+        "data/sft/train.jsonl",
+    )
+    for bad in ("hf://org/repo/data/sft/train.jsonl", "hf://org/repo@abc123", "hf://org/repo@/data/x.jsonl"):
+        with pytest.raises(ValueError, match="revision"):
+            mte.parse_hub_dataset_ref(bad)
+
+
+def test_a_hub_file_must_match_its_manifest(tmp_path: Path) -> None:
+    data = tmp_path / "train.jsonl"
+    data.write_text('{"messages": []}\n')
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"sha256": {"data/sft/train.jsonl": hashlib.sha256(data.read_bytes()).hexdigest()}})
+    )
+    assert mte.verify_hub_file(str(data), str(manifest), "data/sft/train.jsonl")
+    data.write_text('{"messages": [1]}\n')
+    with pytest.raises(ValueError, match="does not match"):
+        mte.verify_hub_file(str(data), str(manifest), "data/sft/train.jsonl")

@@ -19,7 +19,6 @@ OVERLAY_JSONL=""
 OUTPUT_ROOT="/tmp/appworld_ul_modal_sweep"
 DATA_ROOT="${APPWORLD_ROOT:-}"
 SECRETS_DIR="${SECRETS_DIR:-${HOME}/.config/secrets/halo}"
-MODAL_TOML="${MODAL_TOML:-${HOME}/.config/secrets/halo/modal.toml}"
 APP_NAME="halo-appworld-ul-ministral3-14b"
 SEED="42"
 MAX_WORKERS="45"
@@ -28,6 +27,7 @@ BUDGET_CAP_USD="0.25"
 USER_SIM_PROVIDER="nebius"
 MAX_CANARY_ERRORS="1"
 MAX_CANARY_LOOP_ABORTS="2"
+MODE="dev"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,53 +43,25 @@ while [[ $# -gt 0 ]]; do
     --canary-limit) CANARY_LIMIT="$2"; shift 2 ;;
     --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
     --user-sim-provider) USER_SIM_PROVIDER="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ -z "${LORA_MODULES}" || -z "${MODELS}" || -z "${OVERLAY_JSONL}" ]]; then
-  echo "ERROR: --lora-modules, --models, and --overlay-jsonl are required" >&2
+if [[ -z "${LORA_MODULES}" || -z "${MODELS}" ]] || [[ "${MODE}" == "dev" && -z "${OVERLAY_JSONL}" ]]; then
+  echo "ERROR: --lora-modules and --models are required, and --overlay-jsonl for --mode dev" >&2
+  exit 2
+fi
+if [[ "${MODE}" != "dev" && "${MODE}" != "general" ]]; then
+  echo "ERROR: --mode is dev (AppWorld-UL eval) or general (general-abilities check)" >&2
   exit 2
 fi
 
-PYTHON_BIN="${PYTHON_BIN:-}"
-if [[ -z "${PYTHON_BIN}" ]]; then
-  if [[ -x "${REPO_ROOT}/projects/appworld_ul/.venv/bin/python" ]]; then
-    PYTHON_BIN="${REPO_ROOT}/projects/appworld_ul/.venv/bin/python"
-  else
-    PYTHON_BIN="$(command -v python3 || command -v python)"
-  fi
-fi
+source "${SCRIPT_DIR}/modal_env.sh"
 
-# Load Modal credentials in memory without ever printing them.
-if [[ -z "${MODAL_TOKEN_ID:-}" || -z "${MODAL_TOKEN_SECRET:-}" ]]; then
-  if [[ ! -f "${MODAL_TOML}" ]]; then
-    echo "ERROR: Modal credentials not set and ${MODAL_TOML} not found" >&2
-    exit 1
-  fi
-  while IFS=$'\t' read -r k v; do
-    export "${k}=${v}"
-  done < <("${PYTHON_BIN}" - "${MODAL_TOML}" <<'PY'
-import sys
-kv = {}
-with open(sys.argv[1], encoding="utf-8") as fh:
-    for line in fh:
-        line = line.strip()
-        if not line or line.startswith("#") or line.startswith("[") or "=" not in line:
-            continue
-        k, _, v = line.partition("=")
-        kv[k.strip()] = v.strip().strip("\"'")
-print(f"MODAL_TOKEN_ID\t{kv['token_id']}")
-print(f"MODAL_TOKEN_SECRET\t{kv['token_secret']}")
-PY
-  )
-fi
-
-export MODAL_IMAGE_BUILDER_VERSION="2025.06"
 export APPWORLD_VLLM_SERVED_NAME="base"
 export APPWORLD_VLLM_LORA_MODULES="${LORA_MODULES}"
 
-MODAL_CMD=(uvx --from modal --with pyyaml modal)
 mkdir -p "${OUTPUT_ROOT}"
 DEPLOYED_APP_ID=""
 
@@ -173,7 +145,7 @@ fi
 IFS=',' read -r -a MODEL_ARR <<< "${MODELS}"
 FIRST_MODEL="${MODEL_ARR[0]}"
 
-if [[ "${CANARY_LIMIT}" -gt 0 ]]; then
+if [[ "${MODE}" == "dev" && "${CANARY_LIMIT}" -gt 0 ]]; then
   CANARY_DIR="${OUTPUT_ROOT}/canary_${FIRST_MODEL}"
   echo "=== 4. Running ${CANARY_LIMIT}-task canary on ${FIRST_MODEL} ==="
   T0=$(date +%s)
@@ -214,6 +186,22 @@ print(f"Canary gate: TGC={m.get('tgc'):.3f} I-TGC={m.get('i_tgc'):.3f} errors={e
 if errs > int(sys.argv[2]) or aborts > int(sys.argv[3]):
     raise SystemExit(f"Canary gate FAILED (errors={errs}, loop_aborts={aborts})")
 PY
+fi
+
+if [[ "${MODE}" == "general" ]]; then
+  for MODEL_NAME in "${MODEL_ARR[@]}"; do
+    OUT_DIR="${OUTPUT_ROOT}/general_${MODEL_NAME}"
+    echo ""
+    echo "=== 5. General-abilities check on ${MODEL_NAME} -> ${OUT_DIR} ==="
+    T0=$(date +%s)
+    "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/general_canary.py" run \
+      --provider local_vllm --base-url "${VLLM_V1_URL}" --model "${MODEL_NAME}" \
+      --seed "${SEED}" --workers 16 --output-dir "${OUT_DIR}"
+    T1=$(date +%s)
+    echo "=== ${MODEL_NAME} completed in $((T1 - T0))s ==="
+  done
+  echo "=== Sweep completed cleanly ==="
+  exit 0
 fi
 
 for MODEL_NAME in "${MODEL_ARR[@]}"; do
