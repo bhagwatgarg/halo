@@ -481,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
         "excluded_world_ids_count": len(excluded_worlds),
         "normal_dropped_by_cap": normal_dropped,
         "train_by_category": train_by_cat,
+        "train_ul_by_domain": dict(Counter(_domain_of(str(r["world_id"])) for r in train_ul_capped).most_common()),
         "warn_max_tokens": args.warn_max_tokens,
         "exceeds_warn_max_tokens_count": len(long_rows),
         "exceeds_warn_max_tokens_rows": long_rows,
