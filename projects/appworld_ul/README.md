@@ -23,6 +23,18 @@ PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/b
 PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/build_dataset_all.sh
 ```
 
+## Teammate dataset access
+
+Check out the `work` branch, then load a pinned private-dataset revision:
+
+```python
+from datasets import load_dataset
+sft = load_dataset("livingweights/appworld-ul-train", "sft", revision="<revision>")
+grpo = load_dataset("livingweights/appworld-ul-train", "grpo", revision="<revision>")
+```
+
+The answer-format SFT revision regrades answers exactly as AppWorld does (commit `9ab75e09`) and reruns teacher conversations on the same worlds and tasks. The GRPO revision has 282 tasks from fresh worlds with seeds 900000+, generated without a teacher and graded by the deterministic checker. Rebuilding requires each teammate's own Hugging Face token plus `nebius.key` and `openrouter.key` in `~/.config/secrets/halo`; loading the private dataset also requires Hugging Face access.
+
 It reads `configs/sft_runs.yaml`, which lists every build run with its folder, commit, seed, worlds and cost cap, plus the replay and length settings. It runs three steps:
 - It runs `build_sft_data.sh` for each listed run whose folder holds no rollout yet; a built run is kept and costs nothing.
 - It runs `build_train_mix.sh` once over all the runs.
