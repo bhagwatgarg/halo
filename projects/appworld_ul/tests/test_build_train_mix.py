@@ -172,6 +172,8 @@ def test_function_call_rows_use_native_tool_schema_and_reject_unknown_calls() ->
     assert row is not None
     assert row["messages"][2]["tool_calls"][0]["function"]["name"] == "weather"
     assert row["messages"][3]["tool_call_id"] == "call_native-1_0"
+    raw["tools"] = json.dumps(raw["tools"])
+    assert build_train_mix._tool_call_messages(raw) is not None
     raw["conversations"][2]["value"] = '<tool_call>{"name":"missing","arguments":{}}</tool_call>'
     assert build_train_mix._tool_call_messages(raw) is None
 
@@ -179,6 +181,7 @@ def test_function_call_rows_use_native_tool_schema_and_reject_unknown_calls() ->
 def test_function_replay_rows_use_the_same_eval_overlap_guard() -> None:
     row = {
         "id": "function-1",
+        "task_id": "function-1",
         "messages": [{"role": "user", "content": _EVAL_PROMPT}, {"role": "assistant", "content": "No call."}],
         "tools": [],
     }

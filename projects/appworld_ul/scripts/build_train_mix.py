@@ -190,6 +190,11 @@ def fetch_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
 def _tool_call_messages(row: Mapping[str, Any]) -> dict[str, Any] | None:
     """Convert one Hermes row to the OpenAI-native tool message schema, or reject it."""
     tools = row.get("tools")
+    if isinstance(tools, str):
+        try:
+            tools = json.loads(tools)
+        except json.JSONDecodeError:
+            return None
     if not isinstance(tools, list) or not tools:
         return None
     names = {

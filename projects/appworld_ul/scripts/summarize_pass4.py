@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def main() -> int:
         "solved_count_histogram": dict(sorted(solved_counts.items())),
         "by_category": {category: dict(sorted(counts.items())) for category, counts in sorted(category_counts.items())},
     }
-    print(json.dumps(result, indent=2))
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0
 
 
