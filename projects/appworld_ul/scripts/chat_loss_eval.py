@@ -33,7 +33,7 @@ _PROJECT = _REPO_ROOT / "projects/appworld_ul"
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--base-url", required=True, help="vLLM server, e.g. https://<host>/v1")
+    parser.add_argument("--base-url", required=True, help="The vLLM server's OpenAI-compatible base URL, ending in /v1.")
     parser.add_argument("--models", required=True, help="Comma-separated served model names.")
     parser.add_argument("--config", type=Path, default=_PROJECT / "configs/sft_runs.yaml")
     parser.add_argument("--split", default="test_sft")
