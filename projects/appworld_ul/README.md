@@ -14,6 +14,53 @@ Secrets are resolved in portable precedence order (never committed or logged):
 
 `nebius` is configured with `jarvislabs` (`https://models.jarvislabs.net/v1`) as an automatic HTTP 401/402/403/429/billing failover provider in `configs/providers.yaml`. The evaluation runner (`scripts/run_eval.py`) defaults to the keyless `local_vllm` profile (`http://127.0.0.1:8000/v1` and `http://127.0.0.1:8001/v1`) or deterministic offline `mock` mode so judging requires zero paid API keys.
 
+## Building the datasets
+
+Each dataset comes from one command. Every number in the training data is produced by these two scripts, run once on the final code; nothing is merged or edited by hand.
+
+| Command | What it does | Output |
+|---|---|---|
+| `scripts/build_sft_data.sh` | Generates worlds and tasks, runs the blind teacher with thinking on (two tries per task), keeps the clean episodes, exports Halo SFT rows. | `sft_exports/ministral3_sft_ul.jsonl` |
+| `scripts/build_grpo_tasks.sh` | Generates fresh worlds and tasks, with no teacher. The GRPO run grades them with the database-state checker. | `grpo_tasks.jsonl` |
+
+**Setup.** Run `bash projects/appworld_ul/setup_appworld.sh` once. It creates `projects/appworld_ul/.venv` and fetches the AppWorld data. Point `PYTHON` at that interpreter.
+
+**Keys.** The build needs two keys and stops before spending anything if either is missing:
+- `NEBIUS_API_KEY`, for the generator and the teacher.
+- `OPENROUTER_API_KEY`, for the decision gate. Without it the gate would switch itself off and change the data, so the build refuses to run.
+
+Each key can be set as an environment variable or put in `--secrets-dir` as `nebius.key` and `openrouter.key`. The models come from `configs/providers.yaml`, and the build records them in `provenance.json`.
+
+```bash
+PYTHON=projects/appworld_ul/.venv/bin/python \
+  bash projects/appworld_ul/scripts/build_sft_data.sh --out out/sft --num-worlds 60 --seed 30000 --max-cost-usd 25
+PYTHON=projects/appworld_ul/.venv/bin/python \
+  bash projects/appworld_ul/scripts/build_grpo_tasks.sh --out out/grpo --num-worlds 60 --seed 900000 --max-cost-usd 15 \
+  --exclude-worlds-from out/sft/gen/train.jsonl
+```
+
+**Seeds.** World `w` uses seed `seed + 101·w`. Keep the SFT and GRPO seed ranges apart, for example SFT below 500000 and GRPO from 900000. `--exclude-worlds-from` drops any world already used elsewhere. By default the SFT build excludes the frozen dev and test eval files when they are present.
+
+**Cost and time per world of 10 tasks**, measured on batch 4 and on later runs:
+
+| Stage | Cost | Time |
+|---|---|---|
+| Generation | about $0.20 | about 6 min for up to 8 worlds at once (8 worlds and 8 task slots in parallel) |
+| Teacher rollout (SFT only) | about $0.13 | batch 4 took 25 min for 100 tasks at 8 episodes at once; the default is now 24 |
+| Whole SFT build | about $0.35 per world, or $0.066 per clean row | |
+
+- About 1 world in 8 fails to build and is skipped.
+- About 78% of task slots are accepted, and the teacher keeps about 56% of tasks as clean rows.
+
+**Guards.**
+- `--max-cost-usd` is a hard cap for the whole build. The SFT build gives generation 60% of it (`--gen-share`) and the rollout whatever is left. Each running call holds its worst-case cost, so parallel calls cannot overshoot the cap together.
+- A stage that writes nothing for 10 minutes (`--stall-minutes`), or runs past 6 hours (`--stage-timeout-hours`), is stopped together with its processes.
+- A rerun with the same `--out` resumes. It refuses a folder built with a different generator, seed, world count or tasks per world.
+
+**Output.**
+- `summary.json` records each stage's acceptance, cost and time, and the run prints the same summary.
+- `provenance.json` records the git commit, a hash of the generator's code and config, and the models.
+
 ## Common Workflows
 
 ```bash
