@@ -8,7 +8,7 @@ from typing import Any
 
 from projects.appworld_ul.appworld_ul.inspector import InspectedAppWorldTask, LiveMetricFact
 from projects.appworld_ul.appworld_ul.perturbations import _build_confirmation_rule, _pick_metric_for_task
-from projects.appworld_ul.compiler.runtime import _answers_equal, export_arrow_jsonl
+from projects.appworld_ul.compiler.runtime import export_arrow_jsonl
 from projects.appworld_ul.compiler.schema import (
     AppIR,
     ColumnIR,
@@ -30,9 +30,11 @@ from projects.appworld_ul.datagen.coherent_gen import (
 from projects.appworld_ul.datagen.verification import (
     _check_solvability_grounding,
     _evidence_token_in_db,
+    expects_single_value,
 )
 from projects.appworld_ul.datagen.world_gen import _NATURAL_QUALIFIERS, expand_world_rows
 from projects.appworld_ul.scripts.render_showcase_html import build_showcase_data
+from projects.appworld_ul.tests.fixtures.reference_worlds import build_deskops_studio_world
 from projects.appworld_ul.user_sim.knowledge import ConfirmationRule, PerturbedTaskSpec
 from projects.appworld_ul.user_sim.perturb_core import is_metric_task_relevant
 from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend
@@ -244,12 +246,22 @@ def test_part2_and_3_slot_target_card_checks_and_evidence_normalization() -> Non
     assert any("must NOT leak raw target PK" in e for e in errs_leak)
 
 
-def test_part3_multifield_prose_qa_grading() -> None:
-    assert _answers_equal("The claim is currently in review with a payout of $142,000.00.", "in_review, 142000.0")
-    assert _answers_equal("Status: in review | Total: $142,000", "in_review | 142000")
-    assert _answers_equal("in_review, 142000.0", "in_review, 142000.0")
-    assert not _answers_equal("The claim is approved with a payout of $142,000.00.", "in_review, 142000.0")
-    assert not _answers_equal("ORD-1, ORD-2, ORD-3", "ORD-1, ORD-2")
+def test_an_expected_answer_must_be_one_value() -> None:
+    world = build_deskops_studio_world()
+    stored = str(
+        next(
+            v for app in world.apps for t in app.tables for r in t.seed_rows for v in r.values() if isinstance(v, str)
+        )
+    )
+    assert (
+        expects_single_value(None, world)
+        and expects_single_value(142000.0, world)
+        and expects_single_value("329.10", world)
+    )
+    assert expects_single_value(stored, world) and expects_single_value([stored, 3], world)
+    assert not expects_single_value("in_review, 142000.0", world)
+    assert not expects_single_value("$378.38", world)
+    assert not expects_single_value({"status": "in_review", "total": 142000.0}, world)
 
 
 def test_part3_venmo_like_and_reminder_fixes() -> None:

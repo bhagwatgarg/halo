@@ -64,19 +64,7 @@ from projects.appworld_ul.user_sim.simulator import (
 )
 
 _V2_PROXY_STATE: weakref.WeakKeyDictionary[object, dict[str, Any]] = weakref.WeakKeyDictionary()
-_ANS_ISO_DT_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:T[0-9:+.-]+)?\b")
-_ANS_ALNUM_ID_RE = re.compile(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b")
 _ISO_MIDNIGHT_OR_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:T00:00(?::00(?:\.0+)?)?(?:[+-]\d{2}:\d{2}|Z)?)?$")
-_ANS_NUM_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)"
-)
-_ANS_CURRENCY_NUM_RE = re.compile(
-    r"(?:[$€£¥₹]|(?:\b(?:USD|SGD|EUR|GBP|INR|AUD|CAD|JPY|CHF|HKD|NZD|MYR|CNY)\b))\s*(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_]|\.\d)",
-    re.IGNORECASE,
-)
-_ANS_CONFLICT_CONJ_RE = re.compile(
-    r"\b(?:or|vs\.?|versus)\s*(?:[$€£¥₹]|(?:USD|SGD|EUR|GBP|INR|AUD|CAD|JPY)\s*)?-?\d", re.IGNORECASE
-)
 
 
 @dataclass(frozen=True)
@@ -731,106 +719,14 @@ def values_equal(actual: Any, expected: Any, *, local_tz: tzinfo | None = None) 
     return (actual is expected) if (actual is None or expected is None) else (actual == expected)
 
 
-def _try_parse_number(val: Any) -> float | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    try:
-        return float(str(val).strip().replace(",", ""))
-    except (TypeError, ValueError):
-        return None
-
-
-def _scalar_component_in_prose(actual: str, comp: str) -> bool:
-    """Match a single expected scalar (number or snake/plain string) inside a human prose answer."""
-    c_num = _try_parse_number(comp.lstrip("$"))
-    if c_num is not None:
-        cleaned = _ANS_ALNUM_ID_RE.sub(" ", _ANS_ISO_DT_RE.sub(" ", actual))
-        for m in _ANS_NUM_TOKEN_RE.finditer(cleaned):
-            n = _try_parse_number(m.group(1))
-            if n is not None and (
-                math.isclose(n, c_num, rel_tol=1e-4, abs_tol=1e-4)
-                or (c_num != int(c_num) and math.isclose(n, round(c_num, 2), rel_tol=1e-4, abs_tol=1e-4))
-            ):
-                return True
-        return False
-    act_low = actual.strip().lower()
-    variants = {comp}
-    if "_" in comp:
-        variants.add(comp.replace("_", " "))
-    return any(bool(v and re.search(rf"(?<![a-z0-9_]){re.escape(v)}(?![a-z0-9_])", act_low)) for v in variants)
-
-
-def _answers_equal(actual: Any, expected: Any) -> bool:
-    """Compare ``completion.answer`` against ``expected_answer`` with prose-safe numeric/string boundary matching."""
-    if expected is None:
+def answers_equal(actual: Any, expected: Any) -> bool:
+    """Whether ``actual`` is ``expected`` once both are normalized as AppWorld does; no expected answer needs none."""
+    if actual is None and expected is None:
         return True
-    if actual is None:
-        return False
-    if isinstance(expected, (dict, list)):
-        return actual == expected
-    exp_num = _try_parse_number(expected)
-    if exp_num is not None:
+    # Dataset mixing uses the DB comparator in an image without AppWorld.
+    from appworld.common.evaluation import answer_to_text  # noqa: PLC0415
 
-        def _num_matches(val: float) -> bool:
-            if math.isclose(val, exp_num, rel_tol=1e-4, abs_tol=1e-4):
-                return True
-            return exp_num != int(exp_num) and math.isclose(val, round(exp_num, 2), rel_tol=1e-4, abs_tol=1e-4)
-
-        act_num = _try_parse_number(actual)
-        if act_num is not None:
-            return _num_matches(act_num)
-        if isinstance(actual, str):
-            cleaned = _ANS_ALNUM_ID_RE.sub(" ", _ANS_ISO_DT_RE.sub(" ", actual))
-            curr_nums = [
-                n for m in _ANS_CURRENCY_NUM_RE.finditer(cleaned) if (n := _try_parse_number(m.group(1))) is not None
-            ]
-            if curr_nums:
-                has_curr_match = any(_num_matches(n) for n in curr_nums)
-                has_curr_conflict = any(not _num_matches(n) for n in curr_nums)
-                if has_curr_match and not has_curr_conflict and not _ANS_CONFLICT_CONJ_RE.search(cleaned):
-                    return True
-                if has_curr_conflict:
-                    return False
-            all_nums = [
-                n for m in _ANS_NUM_TOKEN_RE.finditer(cleaned) if (n := _try_parse_number(m.group(1))) is not None
-            ]
-            if any(_num_matches(n) for n in all_nums):
-                return not (_ANS_CONFLICT_CONJ_RE.search(cleaned) and any(not _num_matches(n) for n in all_nums))
-        return False
-    exp_items = [p.strip().lower() for p in re.split(r"[,|]", str(expected)) if p.strip()]
-    if len(exp_items) >= 2:
-        act_items: list[str] | None = (
-            [str(x).strip().lower() for x in actual if str(x).strip()] if isinstance(actual, list) else None
-        )
-        if isinstance(actual, str):
-            s = actual.strip()
-            if s.startswith("[") and s.endswith("]"):
-                try:
-                    parsed = json.loads(s)
-                    act_items = (
-                        [str(x).strip().lower() for x in parsed if str(x).strip()]
-                        if isinstance(parsed, list)
-                        else None
-                    )
-                except ValueError:
-                    pass
-            if act_items is None:
-                raw = re.split(r"[\n;|]+", s) if ("\n" in s or ";" in s or "|" in s) else s.split(",")
-                raw = raw[1:] if (len(raw) == len(exp_items) + 1 and raw[0].strip().endswith(":")) else raw
-                act_items = [re.sub(r"^\s*(?:\d+[.):-]|[-*•])\s*", "", p).strip().lower() for p in raw if p.strip()]
-        if act_items == exp_items:
-            return True
-        if isinstance(actual, str):
-            is_wrong_order_or_superset_list = bool(act_items and set(exp_items).issubset(set(act_items)))
-            if not is_wrong_order_or_superset_list and all(
-                _scalar_component_in_prose(actual, comp) for comp in exp_items
-            ):
-                return True
-        return False
-    act_s, exp_s = str(actual).strip().lower(), str(expected).strip().lower()
-    if act_s == exp_s:
-        return True
-    return _scalar_component_in_prose(str(actual), exp_s)
+    return answer_to_text(actual) == answer_to_text(expected)
 
 
 class WorldRuntime(CodeWorldBackend):
@@ -868,6 +764,12 @@ class WorldRuntime(CodeWorldBackend):
         self._spec = task_spec.model_copy(deep=True)
         self._perturbed_spec = compiled_spec_to_perturbed_task_spec(self._spec)
         self._compiled_world = compile_world(self._spec.world_ir)
+        self._file_content_columns = {
+            (f"{app.name}.{endpoint.blob_spec.table}", endpoint.blob_spec.content_column)
+            for app in self._spec.world_ir.apps
+            for endpoint in app.endpoints
+            if endpoint.blob_spec is not None
+        }
         self._supervisor_profile = self._spec.world_ir.owner_profile.to_supervisor_dict(
             world_id=self._spec.world_ir.world_id
         )
@@ -1078,14 +980,12 @@ class WorldRuntime(CodeWorldBackend):
             }
 
     def _is_soft_column_mismatch(self, detail: dict[str, Any]) -> bool:
-        """Return True ONLY when a failed DB column or read-only prose answer mismatch qualifies for Tier-2 semantic grading."""
-        if detail.get("kind") == "deleted":
+        """Return True ONLY when a failed free-text DB column qualifies for Tier-2 semantic grading.
+
+        Answers and file contents are always compared exactly: an answer is a value, and a file is data.
+        """
+        if detail.get("kind") in ("deleted", "answer", "file_content"):
             return False
-        if detail.get("kind") == "answer":
-            ev, av = detail.get("expected"), detail.get("actual")
-            if ev is None or av is None:
-                return False
-            return bool(str(ev).strip() and str(av).strip())
         ev, av = detail.get("expected"), detail.get("actual")
         if ev is None or av is None or not isinstance(ev, str) or not isinstance(av, str):
             return False
@@ -1195,18 +1095,22 @@ class WorldRuntime(CodeWorldBackend):
                     for cn, ev in exp_cols.items():
                         num_total += 1
                         av = row.get(cn) if row is not None else None
-                        ok = row is not None and values_equal(av, ev, local_tz=world_tz)
+                        detail = {"table": ft, "pk": pk_s, "column": cn, "expected": ev, "actual": av}
+                        if (ft, cn) in self._file_content_columns:
+                            detail["kind"] = "file_content"
+                            ok = row is not None and av == ev
+                        else:
+                            ok = row is not None and values_equal(av, ev, local_tz=world_tz)
                         num_passed += int(ok)
-                        details.append(
-                            {"table": ft, "pk": pk_s, "column": cn, "expected": ev, "actual": av, "passed": ok}
-                        )
+                        details.append({**detail, "passed": ok})
 
-            if v.expected_answer is not None:
+            ca = self._trace.completion.answer if self._trace.completion is not None else None
+            # An action-only task expects no answer, so one given anyway fails it, as in AppWorld.
+            answer_ok = answers_equal(ca, v.expected_answer)
+            if v.expected_answer is not None or not answer_ok:
                 num_total += 1
-                ca = self._trace.completion.answer if self._trace.completion is not None else None
-                ok = _answers_equal(ca, v.expected_answer)
-                num_passed += int(ok)
-                details.append({"kind": "answer", "expected": v.expected_answer, "actual": ca, "passed": ok})
+                num_passed += int(answer_ok)
+                details.append({"kind": "answer", "expected": v.expected_answer, "actual": ca, "passed": answer_ok})
 
             dedup_col = list({json.dumps(c, sort_keys=True): c for c in collateral}.values())
             failed_details = [d for d in details if not d.get("passed")]
@@ -1343,9 +1247,7 @@ class WorldRuntime(CodeWorldBackend):
             if ans_detail is not None:
                 ans_wrong = not bool(ans_detail.get("passed"))
             else:
-                ans_wrong = self._spec.verifier.expected_answer is not None and not _answers_equal(
-                    ca, self._spec.verifier.expected_answer
-                )
+                ans_wrong = not answers_equal(ca, self._spec.verifier.expected_answer)
 
             if self._spec.verifier.expect_infeasible_report:
                 verified_inf = (

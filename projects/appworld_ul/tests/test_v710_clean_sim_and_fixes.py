@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
-from projects.appworld_ul.compiler.runtime import WorldRuntime, _answers_equal, export_arrow_jsonl
+from projects.appworld_ul.compiler.runtime import WorldRuntime, answers_equal, export_arrow_jsonl
 from projects.appworld_ul.compiler.schema import (
     AppIR,
     ColumnIR,
@@ -559,12 +559,10 @@ def test_part3_plural_batch_f6_hub_multipk_cascade_exclusion_and_prose_numeric()
     with pytest.raises(PerturbationConflictError, match="CASCADE_user_mistake"):
         apply_perturbations(base_hub, ("CASCADE_user_mistake",), seed=4)
 
-    # 6. Prose numeric verifier
-    assert _answers_equal("The amount on receipt rcpt-spca-2025 is SGD 80.00", 80.0)
-    assert _answers_equal("The amount on receipt rcpt-spca-2025 is SGD 80.00.", 80)
-    assert _answers_equal("80.0", 80)
-    assert not _answers_equal("The amount on receipt rcpt-spca-2025 is SGD 80.00 or SGD 95.00.", 80.0)
-    assert not _answers_equal("The amount is SGD 95.00.", 80.0)
+    # 6. A numeric answer is the value alone, never a sentence around it
+    assert answers_equal("80.0", 80)
+    assert not answers_equal("The amount on receipt rcpt-spca-2025 is SGD 80.00", 80.0)
+    assert not answers_equal("The amount is SGD 95.00.", 80.0)
 
 
 def test_part4_strategy1_defaults_and_temperature_scope() -> None:

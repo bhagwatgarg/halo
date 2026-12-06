@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from projects.appworld_ul.compiler.emitter import compile_world
-from projects.appworld_ul.compiler.runtime import _answers_equal
+from projects.appworld_ul.compiler.runtime import answers_equal
 from projects.appworld_ul.compiler.schema import (
     CoarsePromptSpec,
     ColumnIR,
@@ -556,12 +556,9 @@ def test_pass2_bug2_batch_mismatch_and_noop_update_rejected() -> None:
 
 
 def test_pass2_bug3_readonly_w8_no_confirmation_and_prose_answer_matching() -> None:
-    """Bug 3: W8 read-only QA refuses C0/C1 gates and _answers_equal accepts prose-wrapped exact numbers."""
-    assert _answers_equal("There are 5 loans currently in active status.", 5) is True
-    assert _answers_equal("Total amount is 1,250.50 USD.", 1250.5) is True
-    assert _answers_equal("There are 15 loans currently in active status.", 5) is False
-    assert _answers_equal("Order PO-401 is ready.", "PO-401") is True
-    assert _answers_equal("Order PO-4010 is ready.", "PO-401") is False
+    """Bug 3: W8 read-only QA refuses C0/C1 gates; its answer must be the bare value."""
+    assert answers_equal("5", 5) is True
+    assert answers_equal("There are 5 loans currently in active status.", 5) is False
 
     w = _hydrate_world_cleanly(build_deskops_studio_world())
     w8_plan = TaskPlanIR(

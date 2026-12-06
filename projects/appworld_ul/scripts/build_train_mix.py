@@ -88,7 +88,10 @@ def _env_passes_now(row: dict[str, Any], world_now: str) -> bool:
     tz = getattr(parse_iso_datetime(world_now), "tzinfo", None)
     failed = env.get("failed_details") or []
     return bool(failed) and all(
-        "column" in d and values_equal(d.get("actual"), d.get("expected"), local_tz=tz) for d in failed
+        "column" in d
+        and d.get("kind") != "file_content"
+        and values_equal(d.get("actual"), d.get("expected"), local_tz=tz)
+        for d in failed
     )
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from projects.appworld_ul.appworld_ul.inspector import InspectedAppWorldTask
 from projects.appworld_ul.appworld_ul.perturbations import (
     _check_overlay_prose_and_leaks,
@@ -37,6 +39,7 @@ from projects.appworld_ul.datagen.coherent_gen import (
 )
 from projects.appworld_ul.llm.decision import DecisionCheck, DecisionGate, DecisionReport
 from projects.appworld_ul.scaffold.repl import AskUserEvent
+from projects.appworld_ul.tests.fixtures.reference_worlds import build_logistics_dispatch_world
 from projects.appworld_ul.user_sim.perturb_core import audit_overlay_hygiene
 from projects.appworld_ul.user_sim.simulator import DeterministicMockUserBackend
 
@@ -264,9 +267,7 @@ def test_fix1_required_tokens_enforced_and_retry_recovers() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        def complete_json(
-            self, messages: list[dict[str, str]], **kwargs: Any
-        ) -> tuple[dict[str, Any], dict[str, Any]]:
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
             del messages, kwargs
             self.calls += 1
             if self.calls == 1:
@@ -433,9 +434,7 @@ def test_fix2_coherent_gen_uses_validate_coherent_scenario_and_retries() -> None
         def __init__(self) -> None:
             self.calls = 0
 
-        def complete_json(
-            self, messages: list[dict[str, str]], **kwargs: Any
-        ) -> tuple[dict[str, Any], dict[str, Any]]:
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
             del messages, kwargs
             self.calls += 1
             return (
@@ -523,6 +522,26 @@ def test_fix3_soft_field_tier2_passes_free_text() -> None:
         assert len(gate.calls) == 1  # Zero duplicate calls when env_eval is passed
     finally:
         rt.close()
+
+
+@pytest.mark.parametrize("suffix, passed", [("", True), ("\n", False)])
+def test_file_contents_require_exact_text(suffix: str, passed: bool) -> None:
+    world = build_logistics_dispatch_world()
+    spec = _make_task_spec(
+        world,
+        expected_diff={
+            "dock_vault.documents": {"DOC-1": {"content": "Customs manifest SHP-10 signed." + suffix}}
+        },
+    )
+    gate = _StubSoftGate()
+    runtime = WorldRuntime(spec)
+    try:
+        result = runtime.evaluate_environment(decision_gate=gate)
+        assert result.passed is passed
+        assert result.details[0]["kind"] == "file_content"
+        assert not gate.calls
+    finally:
+        runtime.close()
 
 
 def test_fix3_strict_tier1_rejects_numeric_enum_fk_sm_collateral_quoted_and_secret() -> None:
@@ -653,24 +672,8 @@ def test_fix4_same_turn_causal_followup_order() -> None:
         s2 = rt_oob.trace.next_seq()
         rt_oob.trace.ask_user_events.extend(
             [
-                AskUserEvent(
-                    turn=1,
-                    question="Confirm?",
-                    response="Yes.",
-                    out_of_scope=False,
-                    matched_item_ids=(),
-                    matched_rule_ids=("c1",),
-                    seq=s1,
-                ),
-                AskUserEvent(
-                    turn=2,
-                    question="Note?",
-                    response="Porch Drop.",
-                    out_of_scope=False,
-                    matched_item_ids=("k1",),
-                    matched_rule_ids=(),
-                    seq=s2,
-                ),
+                AskUserEvent(turn=1, question="Confirm?", response="Yes.", out_of_scope=False, matched_item_ids=(), matched_rule_ids=("c1",), seq=s1),
+                AskUserEvent(turn=2, question="Note?", response="Porch Drop.", out_of_scope=False, matched_item_ids=("k1",), matched_rule_ids=(), seq=s2),
             ]
         )
         rt_oob.execute("apis.shop.update_order(order_id='ORD-101', note='Leave at front porch')")

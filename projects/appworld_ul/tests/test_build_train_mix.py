@@ -15,6 +15,15 @@ from projects.appworld_ul.scripts import build_dataset_all, build_train_mix, rev
 _EVAL_PROMPT = "please tell me how many songs across my spotify song and album libraries came out last year"
 
 
+def test_regrade_diagnostics_keep_file_content_exact() -> None:
+    mismatch = {"column": "content", "actual": "a,b\n", "expected": "a,b"}
+    row = {"env_eval": {"failed_details": [mismatch]}}
+    assert build_train_mix._env_passes_now(row, "2025-01-01T00:00:00Z")
+
+    mismatch["kind"] = "file_content"
+    assert not build_train_mix._env_passes_now(row, "2025-01-01T00:00:00Z")
+
+
 def _messages(prompt: str) -> list[dict[str, str]]:
     return [
         {"role": "system", "content": "You are an agent."},

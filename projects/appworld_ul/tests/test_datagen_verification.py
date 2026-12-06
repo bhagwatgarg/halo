@@ -52,9 +52,7 @@ _BALANCE_ORACLE = (
 )
 
 
-def _missing_readonly(
-    alternatives: list[str], oracle: str = _BALANCE_ORACLE, secret: str = "Metro Express Monthly"
-) -> dict[str, Any]:
+def _missing_readonly(alternatives: list[str], oracle: str = _BALANCE_ORACLE, secret: str = "Metro Express Monthly") -> dict[str, Any]:
     return {
         "turn1_prompt": "How much is left on my transit pass?",
         "is_readonly": True,
@@ -98,7 +96,7 @@ def test_readonly_missing_detail_needs_a_live_competing_alternative() -> None:
 def test_withheld_detail_that_does_not_change_the_outcome_is_rejected() -> None:
     constant = (
         "apis.transit.list_passes(status='active')\n"
-        "apis.supervisor.complete_task(status='success', answer='2 passes')\n"
+        "apis.supervisor.complete_task(status='success', answer=2)\n"
     )
     spec, errs = _gen_missing(_missing_readonly(["paused"], oracle=constant, secret="active"))
     assert spec is None and any("does not matter" in e for e in errs)
@@ -115,20 +113,9 @@ def test_alternative_that_crashes_the_oracle_is_rejected() -> None:
 
 def test_chain_alternatives_must_be_live_but_skip_the_counterfactual_rerun() -> None:
     snap = {"transit.passes": [{"pass_id": "PASS-101"}, {"pass_id": "PASS-102"}]}
-    kw: dict[str, Any] = {
-        "oracle_python": "x = 'PASS-102'",
-        "before_snap": snap,
-        "base_diff": {},
-        "base_answer": None,
-        "expect_abort": False,
-    }
-    assert (
-        check_blind_unsolvable({"secret_value": "PASS-102", "alternative_values": ["PASS-101"]}, run_oracle=None, **kw)
-        == []
-    )
-    errs = check_blind_unsolvable(
-        {"secret_value": "PASS-102", "alternative_values": ["PASS-999"]}, run_oracle=None, **kw
-    )
+    kw: dict[str, Any] = {"oracle_python": "x = 'PASS-102'", "before_snap": snap, "base_diff": {}, "base_answer": None, "expect_abort": False}
+    assert check_blind_unsolvable({"secret_value": "PASS-102", "alternative_values": ["PASS-101"]}, run_oracle=None, **kw) == []
+    errs = check_blind_unsolvable({"secret_value": "PASS-102", "alternative_values": ["PASS-999"]}, run_oracle=None, **kw)
     assert errs and "not a live value" in errs[0]
     assert check_blind_unsolvable({"secret_value": "PASS-102", "alternative_values": []}, run_oracle=None, **kw)
 
@@ -215,6 +202,7 @@ def test_decision_gate_retries_rate_limits() -> None:
     assert len(calls) == 3
 
 
+
 def _two_gap_payload(**fact_overrides: Any) -> dict[str, Any]:
     return {
         "turn1_prompt": "Please update the note on one of my transit passes.",
@@ -246,6 +234,7 @@ def _two_gap_payload(**fact_overrides: Any) -> dict[str, Any]:
     }
 
 
+
 def _gen(payload: dict[str, Any], variant: str) -> tuple[Any, list[str]]:
     return generate_coherent_task(
         _StaticClient(payload),  # type: ignore[arg-type]
@@ -256,11 +245,13 @@ def _gen(payload: dict[str, Any], variant: str) -> tuple[Any, list[str]]:
     )
 
 
+
 def test_multi_gap_independent_facts_can_be_asked_together() -> None:
     spec, errs = _gen(_two_gap_payload(), "independent_gaps")
     assert errs == [] and spec is not None
     assert spec.category == "compositional"
     assert [k.depends_on_id for k in spec.k_allowed] == [None, None]
+
 
 
 def test_multi_gap_ambiguity_after_answer_locks_the_second_fact() -> None:
@@ -269,9 +260,11 @@ def test_multi_gap_ambiguity_after_answer_locks_the_second_fact() -> None:
     assert spec.k_allowed[1].depends_on_id == spec.k_allowed[0].item_id
 
 
+
 def test_multi_gap_every_fact_must_pass_the_blind_check() -> None:
     spec, errs = _gen(_two_gap_payload(alternative_values=[]), "independent_gaps")
     assert spec is None and any("alternative_values is empty" in e for e in errs)
+
 
 
 def test_multi_gap_shape_rules() -> None:
@@ -284,19 +277,17 @@ def test_multi_gap_shape_rules() -> None:
     assert not _check_multi_gap_shape("gap_plus_confirmation", [fact], {"x": 1})
 
 
+
 def test_multi_gap_needs_a_record_choice() -> None:
     payload = _two_gap_payload()
-    payload["user_facts"][0] = {
-        **payload["user_facts"][0],
-        "secret_value": "Night Owl",
-        "alternative_values": ["Early Bird"],
-    }
+    payload["user_facts"][0] = {**payload["user_facts"][0], "secret_value": "Night Owl", "alternative_values": ["Early Bird"]}
     payload["oracle_python"] = (
         "apis.transit.update_pass(pass_id='PASS-101', note='Night Owl Summer Commute')\\n"
         "apis.supervisor.complete_task(status='success')\\n"
     )
     spec, errs = _gen(payload, "independent_gaps")
     assert spec is None and any("picks between existing records" in e for e in errs)
+
 
 
 def _world_with_packed_kits() -> Any:
@@ -308,6 +299,7 @@ def _world_with_packed_kits() -> Any:
     return world.model_copy(update={"apps": [app]})
 
 
+
 def test_candidate_groups_are_rows_that_share_a_value() -> None:
     world = _world_with_packed_kits()
     groups = find_candidate_groups(world)
@@ -316,6 +308,7 @@ def test_candidate_groups_are_rows_that_share_a_value() -> None:
     assert "Riverside Day Saver" in describe_candidate_group(active)
     assert names_a_record(world, "PASS-103") and names_a_record(world, "metro express monthly")
     assert not names_a_record(world, "Summer Commute")
+
 
 
 def test_paginated_batch_needs_a_row_beyond_page_one() -> None:
@@ -331,6 +324,7 @@ def test_a_write_that_points_to_a_page_two_record_counts_as_paginated() -> None:
     assert not _writes_beyond_page_one(world, {"transit.songs": {"S9": {"song_id": "S9", "pass_id": "PASS-101"}}})
 
 
+
 def test_requested_operation_is_checked() -> None:
     spec, errs = generate_coherent_task(
         _StaticClient(_two_gap_payload()),  # type: ignore[arg-type]
@@ -343,26 +337,19 @@ def test_requested_operation_is_checked() -> None:
     assert spec is None and any("main write must be a `delete`" in e for e in errs)
 
 
+
 def test_confirmation_trigger_accepts_a_unique_bare_table_name() -> None:
     world = _build_world()
     snap = {"transit.passes": list(world.apps[0].tables[0].seed_rows)}
     trig = {
-        "kind": "violated_threshold",
-        "table": "passes",
-        "pk": "PASS-102",
-        "column": "balance_usd",
-        "operator": "<",
-        "stated_limit": 100,
-        "actual_value": 140.0,
-        "cue_in": "turn1",
+        "kind": "violated_threshold", "table": "passes", "pk": "PASS-102", "column": "balance_usd",
+        "operator": "<", "stated_limit": 100, "actual_value": 140.0, "cue_in": "turn1",
     }
     turn1 = "Top up my ferry pass, it should still be under 100."
-    assert (
-        _check_confirmation_trigger(world, snap, turn1, [], {"x": 1}, trig, is_neg_ctrl=False, expect_abort=False)
-        == []
-    )
+    assert _check_confirmation_trigger(world, snap, turn1, [], {"x": 1}, trig, is_neg_ctrl=False, expect_abort=False) == []
     bad = {**trig, "table": "cards"}
     assert _check_confirmation_trigger(world, snap, turn1, [], {"x": 1}, bad, is_neg_ctrl=False, expect_abort=False)
+
 
 
 def test_secret_used_only_to_pick_a_row_client_side_passes_through_the_rerun() -> None:
@@ -378,14 +365,7 @@ def test_secret_used_only_to_pick_a_row_client_side_passes_through_the_rerun() -
 def test_a_write_that_changes_nothing_is_named() -> None:
     same_note = "apis.transit.update_pass(**_ak('transit'), pass_id='PASS-101', note='Weekday commute')\napis.supervisor.complete_task(status='success')\n"
     spec, errs = generate_coherent_task(
-        _StaticClient(
-            {
-                "turn1_prompt": "Set the note on my monthly pass to Weekday commute.",
-                "is_readonly": False,
-                "user_facts": [],
-                "oracle_python": same_note,
-            }
-        ),  # type: ignore[arg-type]
+        _StaticClient({"turn1_prompt": "Set the note on my monthly pass to Weekday commute.", "is_readonly": False, "user_facts": [], "oracle_python": same_note}),  # type: ignore[arg-type]
         _build_world(),
         target_type="clean_control",
         max_retries=0,
@@ -400,14 +380,7 @@ def test_oracle_helpers_are_predefined() -> None:
         "apis.supervisor.complete_task(status='success')\n"
     )
     spec, errs = generate_coherent_task(
-        _StaticClient(
-            {
-                "turn1_prompt": "Change the note on my active pass to Night bus.",
-                "is_readonly": False,
-                "user_facts": [],
-                "oracle_python": oracle,
-            }
-        ),  # type: ignore[arg-type]
+        _StaticClient({"turn1_prompt": "Change the note on my active pass to Night bus.", "is_readonly": False, "user_facts": [], "oracle_python": oracle}),  # type: ignore[arg-type]
         _build_world(),
         target_type="clean_control",
         max_retries=0,
@@ -419,9 +392,7 @@ def test_oracle_helpers_are_predefined() -> None:
 def test_prefix_marks_exactly_the_fields_list_responses_leave_out() -> None:
     world = _build_world()
     passes = world.apps[0].tables[0]
-    hidden_tbl = TableIR.model_validate(
-        {**passes.model_dump(), "prose_columns": ("note",), "prose_embedded_fields": ("balance_usd",)}
-    )
+    hidden_tbl = TableIR.model_validate({**passes.model_dump(), "prose_columns": ("note",), "prose_embedded_fields": ("balance_usd",)})
     app = world.apps[0].model_copy(update={"tables": [hidden_tbl, *world.apps[0].tables[1:]]})
     world = world.model_copy(update={"apps": [app]})
     (tbl,) = [t for t in json.loads(build_world_context_prefix(world))["apps"][0]["tables"] if t["name"] == "passes"]
@@ -434,14 +405,7 @@ def test_prefix_marks_exactly_the_fields_list_responses_leave_out() -> None:
 def test_scan_all_reads_an_endpoint_without_pages_in_one_call() -> None:
     oracle = "rows = _scan_all('transit', 'get_pass', pass_id='PASS-101')\napis.supervisor.complete_task(status='success', answer=rows[0]['pass_name'])\n"
     spec, errs = generate_coherent_task(
-        _StaticClient(
-            {
-                "turn1_prompt": "What is the name of my pass PASS-101?",
-                "is_readonly": True,
-                "user_facts": [],
-                "oracle_python": oracle,
-            }
-        ),  # type: ignore[arg-type]
+        _StaticClient({"turn1_prompt": "What is the name of my pass PASS-101?", "is_readonly": True, "user_facts": [], "oracle_python": oracle}),  # type: ignore[arg-type]
         _build_world(),
         target_type="clean_control",
         max_retries=0,
@@ -455,33 +419,16 @@ def test_legacy_planner_preamble_still_starts_with_the_shared_helpers() -> None:
 
 
 def _readonly_payload(oracle: str) -> dict[str, Any]:
-    return {
-        "turn1_prompt": "How many transit passes do I have in total?",
-        "is_readonly": True,
-        "user_facts": [],
-        "oracle_python": oracle,
-    }
+    return {"turn1_prompt": "How many transit passes do I have in total?", "is_readonly": True, "user_facts": [], "oracle_python": oracle}
 
 
 def test_read_only_answer_must_need_records_beyond_page_one() -> None:
     world = _build_world().model_copy(update={"page_size": 1})
     count_all = "rows = _scan_all('transit', 'list_passes')\napis.supervisor.complete_task(status='success', answer=str(len(rows)))\n"
     first_only = "p = apis.transit.get_pass(pass_id='PASS-101')\napis.supervisor.complete_task(status='success', answer=p['pass_name'])\n"
-    ok, errs = generate_coherent_task(
-        _StaticClient(_readonly_payload(count_all)),
-        world,
-        target_type="clean_control",
-        workflow_depth="analytical_qa",
-        max_retries=0,
-    )  # type: ignore[arg-type]
+    ok, errs = generate_coherent_task(_StaticClient(_readonly_payload(count_all)), world, target_type="clean_control", workflow_depth="analytical_qa", max_retries=0)  # type: ignore[arg-type]
     assert errs == [] and ok is not None
-    bad, errs = generate_coherent_task(
-        _StaticClient(_readonly_payload(first_only)),
-        world,
-        target_type="clean_control",
-        workflow_depth="analytical_qa",
-        max_retries=0,
-    )  # type: ignore[arg-type]
+    bad, errs = generate_coherent_task(_StaticClient(_readonly_payload(first_only)), world, target_type="clean_control", workflow_depth="analytical_qa", max_retries=0)  # type: ignore[arg-type]
     assert bad is None and any("beyond page 1" in e for e in errs)
 
 

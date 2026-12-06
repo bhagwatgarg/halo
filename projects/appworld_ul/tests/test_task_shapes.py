@@ -7,7 +7,7 @@ from datetime import timedelta, timezone
 import pytest
 
 from projects.appworld_ul.compiler.emitter import CompiledApiError, compile_world, is_api_error_result
-from projects.appworld_ul.compiler.runtime import _answers_equal, values_equal
+from projects.appworld_ul.compiler.runtime import answers_equal, values_equal
 from projects.appworld_ul.compiler.schema import PlanStepIR, TaskPlanIR, WorldIR
 from projects.appworld_ul.datagen.authoring import check_prose_clean
 from projects.appworld_ul.datagen.perturb import (
@@ -325,29 +325,26 @@ def test_aggregate_avg_min_max_and_empty_error() -> None:
         compile_task_plan(world, empty_avg)
 
 
-def test_answers_equal_list_and_comma_grading() -> None:
-    expected = "Item A, Item B, Item C"
-    assert _answers_equal(["Item A", "Item B", "Item C"], expected) is True
-    assert _answers_equal([" item a ", "ITEM B", "item c"], expected) is True
-    assert _answers_equal('["Item A", "Item B", "Item C"]', expected) is True
-    assert _answers_equal("Item A, Item B, Item C", expected) is True
-    assert _answers_equal("1. Item A\n2. Item B\n3. Item C", expected) is True
-    assert _answers_equal("- Item A\n- Item B\n- Item C", expected) is True
-    assert _answers_equal("Top 3 items:\n1. Item A\n2. Item B\n3. Item C", expected) is True
-
-    # Reject wrong order, missing items, or extra items.
-    assert _answers_equal(["Item B", "Item A", "Item C"], expected) is False
-    assert _answers_equal("Item B, Item A, Item C", expected) is False
-    assert _answers_equal(["Item A", "Item B"], expected) is False
-    assert _answers_equal("Item A, Item B", expected) is False
-    assert _answers_equal(["Item A", "Item B", "Item C", "Item D"], expected) is False
-    assert _answers_equal("Item A, Item B, Item C, Item D", expected) is False
-    assert _answers_equal("1. Item A\n2. Item B\n3. Item C\n4. Item D", expected) is False
-
-    # Numeric and single-string matching remain intact.
-    assert _answers_equal("Total is 1,250.50 USD.", 1250.5) is True
-    assert _answers_equal("Order PO-401 is ready.", "PO-401") is True
-    assert _answers_equal("Order PO-4010 is ready.", "PO-401") is False
+def test_answers_match_as_appworld_normalizes_them() -> None:
+    # Lists compare as their sorted items; case, whitespace and surrounding quotes fold away.
+    assert answers_equal(["Item B", "item a"], ["Item A", "Item B"]) is True
+    assert answers_equal(" item a ", "Item A") is True
+    assert answers_equal('"PO-401"', "PO-401") is True
+    assert answers_equal(["Item A", "Item B"], ["Item A", "Item B", "Item C"]) is False
+    # Numbers compare as an integer or rounded to 2 decimals.
+    assert answers_equal("twenty-one", 21) is True
+    assert answers_equal('"', '""') is True
+    assert answers_equal("1250.50", 1250.5) is True
+    assert answers_equal(19.6575, 19.66) is True
+    assert answers_equal("12.01", 12) is False
+    # Prose is never searched for the value.
+    assert answers_equal("Total is 1,250.50 USD.", 1250.5) is False
+    assert answers_equal("Order PO-401 is ready.", "PO-401") is False
+    assert answers_equal("Item A, Item B", ["Item A", "Item B"]) is False
+    # A task expecting no answer needs none, and a blank answer is none.
+    assert answers_equal(None, None) is True
+    assert answers_equal("  ", None) is True
+    assert answers_equal("Done, updated 3 rows.", None) is False
 
 
 def test_sample_plan_specs_guarantees_w6_w7_and_rich_tiers() -> None:

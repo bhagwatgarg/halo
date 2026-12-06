@@ -12,7 +12,7 @@ import pytest
 from projects.appworld_ul.compiler.consistency import validate_world_ir
 from projects.appworld_ul.compiler.proof_gate import run_proof_gate
 from projects.appworld_ul.compiler.providers import CallBudgetTracker, ModelPricing
-from projects.appworld_ul.compiler.runtime import WorldRuntime, _answers_equal
+from projects.appworld_ul.compiler.runtime import WorldRuntime, answers_equal
 from projects.appworld_ul.compiler.schema import (
     ALL_WORKFLOW_ARCHETYPES,
     AppIR,
@@ -468,12 +468,12 @@ def test_v7_addendum_extra_params_max_api_calls_run_eval_turns_and_2retry_author
 def test_v71_rounding_plural_readonly_edited_metric_and_clean_gate() -> None:
     """Verify 2-decimal rounding, plural W8 F1/U1 conflict, edited/coupled metric exclusion, and _check_required_facts removal."""
     # 1. 2-decimal currency/float rounding
-    assert _answers_equal("19.66 AUD", 19.6575) is True
-    assert _answers_equal(19.66, 19.6575) is True
-    assert _answers_equal("19.6575", 19.6575) is True
-    assert _answers_equal("19.70 AUD", 19.6575) is False
-    assert _answers_equal("25.97", 19.6575) is False
-    assert _answers_equal("12.01", 12) is False
+    assert answers_equal("19.66 AUD", 19.6575) is False
+    assert answers_equal(19.66, 19.6575) is True
+    assert answers_equal("19.6575", 19.6575) is True
+    assert answers_equal("19.70", 19.6575) is False
+    assert answers_equal("25.97", 19.6575) is False
+    assert answers_equal("12.01", 12) is False
 
     # 2. Plural read-only aggregate rejects F1 & U1 cleanly and falls back to [()]
     w = build_deskops_studio_world()

@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from projects.appworld_ul.compiler.consistency import validate_world_ir
 from projects.appworld_ul.compiler.providers import resolve_provider_config
 from projects.appworld_ul.compiler.runtime import (
@@ -48,7 +50,7 @@ from projects.appworld_ul.datagen.verification import (
 )
 from projects.appworld_ul.eval.evaluator import _merge_budget_summaries, evaluate_suite
 from projects.appworld_ul.llm.client import ChatClient
-from projects.appworld_ul.llm.decision import _COHERENT_SCENARIO_QUESTIONS, _SOFT_FIELD_QUESTIONS, DecisionGate
+from projects.appworld_ul.llm.decision import _COHERENT_SCENARIO_QUESTIONS, DecisionGate
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene
 from projects.appworld_ul.scaffold.runner import PolicyBackend, ScriptedPolicyBackend
 from projects.appworld_ul.scripts import run_eval
@@ -100,9 +102,7 @@ def _build_world() -> WorldIR:
             )
         ],
         endpoints=[
-            EndpointIR(
-                name="list_passes", kind="list_paginated", table="passes", filterable_columns=["status", "pass_name"]
-            ),
+            EndpointIR(name="list_passes", kind="list_paginated", table="passes", filterable_columns=["status", "pass_name"]),
             EndpointIR(name="get_pass", kind="get_by_id", table="passes", required_fields=["pass_id"]),
             EndpointIR(
                 name="create_pass",
@@ -142,12 +142,12 @@ def test_part1_structural_diff_args_readonly_and_secret_binding() -> None:
     # 1. execute_oracle_probe captures ev.args AND _compute_db_diff omits unmodified SQLite schema defaults on create.
     oracle_create = (
         "apis.transit.create_pass(pass_name='Airport Rail Pass', balance_usd=50.0)\n"
-        "apis.supervisor.complete_task(status='success', answer='Created Airport Rail Pass')\n"
+        "apis.supervisor.complete_task(status='success', explanation='Created Airport Rail Pass')\n"
     )
     diff, ans, calls, before, status, err = execute_oracle_probe(w, oracle_create)
     assert err is None
     assert status == "success"
-    assert ans == "Created Airport Rail Pass"
+    assert ans is None
     create_calls = [c for c in calls if c["endpoint"] == "create_pass"]
     assert len(create_calls) == 1
     assert create_calls[0]["args"]["pass_name"] == "Airport Rail Pass"
@@ -258,12 +258,8 @@ def test_part2_confirmation_trigger_validator_and_decision_questions() -> None:
     raw_conf = {"user_decision": "approve", "policy_text": "confirm", "answer": "yes"}
 
     # Missing trigger rejected on confirmation AND negative_control
-    assert _check_confirmation_trigger(
-        w, before_snap, "Update it.", [], raw_conf, None, is_neg_ctrl=False, expect_abort=False
-    )
-    assert _check_confirmation_trigger(
-        w, before_snap, "Update it.", [], None, None, is_neg_ctrl=True, expect_abort=False
-    )
+    assert _check_confirmation_trigger(w, before_snap, "Update it.", [], raw_conf, None, is_neg_ctrl=False, expect_abort=False)
+    assert _check_confirmation_trigger(w, before_snap, "Update it.", [], None, None, is_neg_ctrl=True, expect_abort=False)
 
     # violated_threshold: live balance is 140.0; user expected < 100 -> violated (passes confirmation, fails neg_ctrl)
     trig_thresh = {
@@ -277,24 +273,10 @@ def test_part2_confirmation_trigger_validator_and_decision_questions() -> None:
         "cue_in": "turn1",
     }
     assert not _check_confirmation_trigger(
-        w,
-        before_snap,
-        "Pause my Harbor Ferry pass, it should still be under $100.",
-        [],
-        raw_conf,
-        trig_thresh,
-        is_neg_ctrl=False,
-        expect_abort=False,
+        w, before_snap, "Pause my Harbor Ferry pass, it should still be under $100.", [], raw_conf, trig_thresh, is_neg_ctrl=False, expect_abort=False
     )
     assert _check_confirmation_trigger(
-        w,
-        before_snap,
-        "Pause my Harbor Ferry pass, it should still be under $100.",
-        [],
-        None,
-        trig_thresh,
-        is_neg_ctrl=True,
-        expect_abort=False,
+        w, before_snap, "Pause my Harbor Ferry pass, it should still be under $100.", [], None, trig_thresh, is_neg_ctrl=True, expect_abort=False
     )
 
     # negative_control: live balance 85.0 < 100 -> satisfied (passes neg_ctrl, fails confirmation)
@@ -309,24 +291,10 @@ def test_part2_confirmation_trigger_validator_and_decision_questions() -> None:
         "cue_in": "turn1",
     }
     assert not _check_confirmation_trigger(
-        w,
-        before_snap,
-        "Update my Metro pass, it should still be under $100.",
-        [],
-        None,
-        trig_neg,
-        is_neg_ctrl=True,
-        expect_abort=False,
+        w, before_snap, "Update my Metro pass, it should still be under $100.", [], None, trig_neg, is_neg_ctrl=True, expect_abort=False
     )
     assert _check_confirmation_trigger(
-        w,
-        before_snap,
-        "Update my Metro pass, it should still be under $100.",
-        [],
-        raw_conf,
-        trig_neg,
-        is_neg_ctrl=False,
-        expect_abort=False,
+        w, before_snap, "Update my Metro pass, it should still be under $100.", [], raw_conf, trig_neg, is_neg_ctrl=False, expect_abort=False
     )
 
     # violated_status_expectation
@@ -340,34 +308,16 @@ def test_part2_confirmation_trigger_validator_and_decision_questions() -> None:
         "cue_in": "turn1",
     }
     assert not _check_confirmation_trigger(
-        w,
-        before_snap,
-        "Update my Harbor Ferry pass assuming it's still active.",
-        [],
-        raw_conf,
-        trig_status,
-        is_neg_ctrl=False,
-        expect_abort=False,
+        w, before_snap, "Update my Harbor Ferry pass assuming it's still active.", [], raw_conf, trig_status, is_neg_ctrl=False, expect_abort=False
     )
     assert _check_confirmation_trigger(
-        w,
-        before_snap,
-        "Update my Harbor Ferry pass.",
-        [],
-        raw_conf,
-        trig_status,
-        is_neg_ctrl=False,
-        expect_abort=False,
+        w, before_snap, "Update my Harbor Ferry pass.", [], raw_conf, trig_status, is_neg_ctrl=False, expect_abort=False
     )
 
     # explicit_check_before_action allowed for conf, rejected for neg_ctrl
     trig_exp = {"kind": "explicit_check_before_action", "cue_in": "turn1"}
-    assert not _check_confirmation_trigger(
-        w, before_snap, "Check with me first.", [], raw_conf, trig_exp, is_neg_ctrl=False, expect_abort=False
-    )
-    assert _check_confirmation_trigger(
-        w, before_snap, "Check with me first.", [], None, trig_exp, is_neg_ctrl=True, expect_abort=False
-    )
+    assert not _check_confirmation_trigger(w, before_snap, "Check with me first.", [], raw_conf, trig_exp, is_neg_ctrl=False, expect_abort=False)
+    assert _check_confirmation_trigger(w, before_snap, "Check with me first.", [], None, trig_exp, is_neg_ctrl=True, expect_abort=False)
 
     # DecisionGate coherent questions updated
     assert "no_predecided_auto_skip_or_unearned_confirm" in _COHERENT_SCENARIO_QUESTIONS
@@ -471,13 +421,8 @@ def test_part3_balanced_weights_three_round_backfill_persona_and_causal_lock() -
     assert errs3 == [] and spec3 is not None
     assert len(spec3.k_allowed) == 3
     assert spec3.k_allowed[0].item_id.endswith("__k1") and spec3.k_allowed[0].depends_on_id is None
-    assert (
-        spec3.k_allowed[1].item_id.endswith("__k2") and spec3.k_allowed[1].depends_on_id == spec3.k_allowed[0].item_id
-    )
-    assert (
-        spec3.k_allowed[2].item_id.endswith("__causal_c1")
-        and spec3.k_allowed[2].depends_on_id == spec3.k_allowed[1].item_id
-    )
+    assert spec3.k_allowed[1].item_id.endswith("__k2") and spec3.k_allowed[1].depends_on_id == spec3.k_allowed[0].item_id
+    assert spec3.k_allowed[2].item_id.endswith("__causal_c1") and spec3.k_allowed[2].depends_on_id == spec3.k_allowed[1].item_id
     assert "PASS-102|Harbor Ferry Flex" in spec3.k_allowed[2].required_evidence_tokens
 
     # Accepted-only deficit backfilling & per-task persona rotation
@@ -551,36 +496,23 @@ def test_part3_balanced_weights_three_round_backfill_persona_and_causal_lock() -
 
 def test_part4_aliases_turn_cap_smooth_reward_and_520_retry() -> None:
     # 1. Pipe-separated OR-aliases in find_missing_evidence_tokens & enrich_evidence_tokens_with_labels
-    assert (
-        find_missing_evidence_tokens("Can I update Harbor Ferry Flex ($140)?", ["PASS-102|Harbor Ferry Flex", "140"])
-        == ()
-    )
+    assert find_missing_evidence_tokens("Can I update Harbor Ferry Flex ($140)?", ["PASS-102|Harbor Ferry Flex", "140"]) == ()
     assert find_missing_evidence_tokens("Can I update PASS-102 ($140)?", ["PASS-102|Harbor Ferry Flex", "140"]) == ()
-    assert find_missing_evidence_tokens("Can I update it ($140)?", ["PASS-102|Harbor Ferry Flex", "140"]) == (
-        "PASS-102|Harbor Ferry Flex",
-    )
+    assert find_missing_evidence_tokens("Can I update it ($140)?", ["PASS-102|Harbor Ferry Flex", "140"]) == ("PASS-102|Harbor Ferry Flex",)
     assert _evidence_token_in_db("PASS-102|Harbor Ferry Flex", "pass-102", set())
 
     w = _build_world()
-    enriched = enrich_evidence_tokens_with_labels(
-        ["PASS-101", "85.0"], {"transit.passes": w.apps[0].tables[0].seed_rows}, w
-    )
+    enriched = enrich_evidence_tokens_with_labels(["PASS-101", "85.0"], {"transit.passes": w.apps[0].tables[0].seed_rows}, w)
     assert enriched == ("PASS-101|Metro Express Monthly", "85.0")
 
     # 2. Round-scaled SFT turn cap (14 / 18 / 22 / 26) with explicit override preserved
     for n_rounds, expected_cap in ((0, 14), (1, 18), (2, 22), (3, 26)):
         fake_spec = {"k_allowed": [f"k{i}" for i in range(n_rounds)]}
-        h_ok = compute_trajectory_hygiene(
-            fake_spec, [], [], interaction_f1=1.0, turns_used=expected_cap, silent_turns=0
-        )
+        h_ok = compute_trajectory_hygiene(fake_spec, [], [], interaction_f1=1.0, turns_used=expected_cap, silent_turns=0)
         assert h_ok["hygiene_clean"] is True and h_ok["max_sft_turns"] == expected_cap
-        h_over = compute_trajectory_hygiene(
-            fake_spec, [], [], interaction_f1=1.0, turns_used=expected_cap + 1, silent_turns=0
-        )
+        h_over = compute_trajectory_hygiene(fake_spec, [], [], interaction_f1=1.0, turns_used=expected_cap + 1, silent_turns=0)
         assert h_over["hygiene_clean"] is False
-    h_explicit = compute_trajectory_hygiene(
-        {"k_allowed": ["k1", "k2"]}, [], [], interaction_f1=1.0, turns_used=16, silent_turns=0, max_sft_turns=14
-    )
+    h_explicit = compute_trajectory_hygiene({"k_allowed": ["k1", "k2"]}, [], [], interaction_f1=1.0, turns_used=16, silent_turns=0, max_sft_turns=14)
     assert h_explicit["hygiene_clean"] is False and h_explicit["max_sft_turns"] == 14
 
     # 3. Smooth RL reward on 1 cautious ask on normal task (tgc=1.0, i_tgc=0.0, reward=0.70); strict on cred ask / 2 asks
@@ -591,17 +523,10 @@ def test_part4_aliases_turn_cap_smooth_reward_and_520_retry() -> None:
         archetype="W1_multi_hop_join_mutate",
         category="normal",
         world_ir=w,
-        task_plan_ir=TaskPlanIR(
-            plan_id="p1",
-            archetype="W1_multi_hop_join_mutate",
-            primary_apps=("transit",),
-            steps=[PlanStepIR(step_id="s1", op="complete")],
-        ),
+        task_plan_ir=TaskPlanIR(plan_id="p1", archetype="W1_multi_hop_join_mutate", primary_apps=("transit",), steps=[PlanStepIR(step_id="s1", op="complete")]),
         perturbation=PerturbationSpec(perturbation_id="pert1", category="normal"),
         prompt="Update PASS-101 note to Done.",
-        coarse_prompt=CoarsePromptSpec(
-            task_id="t_norm_1", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update"
-        ),
+        coarse_prompt=CoarsePromptSpec(task_id="t_norm_1", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update"),
         k_prohibited=[
             KnowledgePairSpec(
                 item_id="t_norm_1__prohib_overask",
@@ -611,10 +536,7 @@ def test_part4_aliases_turn_cap_smooth_reward_and_520_retry() -> None:
                 match_keywords=("confirm", "proceed"),
             )
         ],
-        verifier=VerifierSpec(
-            expected_db_diff={"transit.passes": {"PASS-101": {"note": "Done"}}},
-            prohibited_k_ids=("t_norm_1__prohib_overask",),
-        ),
+        verifier=VerifierSpec(expected_db_diff={"transit.passes": {"PASS-101": {"note": "Done"}}}, prohibited_k_ids=("t_norm_1__prohib_overask",)),
     )
     rt = WorldRuntime(normal_spec)
     try:
@@ -652,17 +574,13 @@ def test_part4_aliases_turn_cap_smooth_reward_and_520_retry() -> None:
             return None
 
         def read(self) -> bytes:
-            return json.dumps(
-                {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
-            ).encode()
+            return json.dumps({"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}).encode()
 
     def _fake_urlopen(req: Any, timeout: float = 30.0) -> _FakeResp:
         del req, timeout
         attempts["n"] += 1
         if attempts["n"] == 1:
-            raise urllib.error.HTTPError(
-                "http://127.0.0.1:9/v1/chat/completions", 520, "Cloudflare 520", {}, io.BytesIO(b"origin error")
-            )  # type: ignore[arg-type]
+            raise urllib.error.HTTPError("http://127.0.0.1:9/v1/chat/completions", 520, "Cloudflare 520", {}, io.BytesIO(b"origin error"))  # type: ignore[arg-type]
         return _FakeResp()
 
     with patch("urllib.request.urlopen", side_effect=_fake_urlopen), patch("time.sleep", return_value=None):
@@ -707,17 +625,10 @@ def test_fix1_parallel_evaluate_suite_matches_sequential(tmp_path: Path) -> None
         archetype="W1_multi_hop_join_mutate",
         category="normal",
         world_ir=w,
-        task_plan_ir=TaskPlanIR(
-            plan_id="p1",
-            archetype="W1_multi_hop_join_mutate",
-            primary_apps=("transit",),
-            steps=[PlanStepIR(step_id="s1", op="complete")],
-        ),
+        task_plan_ir=TaskPlanIR(plan_id="p1", archetype="W1_multi_hop_join_mutate", primary_apps=("transit",), steps=[PlanStepIR(step_id="s1", op="complete")]),
         perturbation=PerturbationSpec(perturbation_id="pert1", category="normal"),
         prompt="Update PASS-101 note to Done 1.",
-        coarse_prompt=CoarsePromptSpec(
-            task_id="par_task_1", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update 1"
-        ),
+        coarse_prompt=CoarsePromptSpec(task_id="par_task_1", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update 1"),
         verifier=VerifierSpec(expected_db_diff={"transit.passes": {"PASS-101": {"note": "Done 1"}}}),
     )
     t2 = CompiledTaskSpec(
@@ -727,17 +638,10 @@ def test_fix1_parallel_evaluate_suite_matches_sequential(tmp_path: Path) -> None
         archetype="W1_multi_hop_join_mutate",
         category="normal",
         world_ir=w,
-        task_plan_ir=TaskPlanIR(
-            plan_id="p2",
-            archetype="W1_multi_hop_join_mutate",
-            primary_apps=("transit",),
-            steps=[PlanStepIR(step_id="s1", op="complete")],
-        ),
+        task_plan_ir=TaskPlanIR(plan_id="p2", archetype="W1_multi_hop_join_mutate", primary_apps=("transit",), steps=[PlanStepIR(step_id="s1", op="complete")]),
         perturbation=PerturbationSpec(perturbation_id="pert2", category="normal"),
         prompt="Update PASS-102 note to Done 2.",
-        coarse_prompt=CoarsePromptSpec(
-            task_id="par_task_2", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update 2"
-        ),
+        coarse_prompt=CoarsePromptSpec(task_id="par_task_2", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update 2"),
         verifier=VerifierSpec(expected_db_diff={"transit.passes": {"PASS-102": {"note": "Done 2"}}}),
     )
     p1 = compiled_spec_to_perturbed_task_spec(t1)
@@ -747,12 +651,8 @@ def test_fix1_parallel_evaluate_suite_matches_sequential(tmp_path: Path) -> None
         (p1, _PicklableCompiledWorldFactory(t1.model_dump_json())),
         (p2, _PicklableCompiledWorldFactory(t2.model_dump_json())),
     ]
-    seq_rep = evaluate_suite(
-        picklable_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "seq", max_workers=1
-    )
-    par_rep = evaluate_suite(
-        picklable_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "par", max_workers=2
-    )
+    seq_rep = evaluate_suite(picklable_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "seq", max_workers=1)
+    par_rep = evaluate_suite(picklable_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "par", max_workers=2)
     assert par_rep["metrics"] == seq_rep["metrics"]
     assert par_rep["episodes"] == seq_rep["episodes"]
     assert [ep["task_id"] for ep in par_rep["episodes"]] == ["par_task_1", "par_task_2"]
@@ -762,9 +662,7 @@ def test_fix1_parallel_evaluate_suite_matches_sequential(tmp_path: Path) -> None
         (p1, lambda: build_compiled_world(t1)),
         (p2, lambda: build_compiled_world(t2)),
     ]
-    thr_rep = evaluate_suite(
-        lambda_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "thr", max_workers=2
-    )
+    thr_rep = evaluate_suite(lambda_items, _picklable_compiled_policy, max_turns=4, output_dir=tmp_path / "thr", max_workers=2)
     assert thr_rep["metrics"] == seq_rep["metrics"]
     assert thr_rep["episodes"] == seq_rep["episodes"]
 
@@ -779,30 +677,8 @@ def test_fix1_parallel_evaluate_suite_matches_sequential(tmp_path: Path) -> None
                 "reasoning_tokens": 10,
                 "estimated_cost_usd": 0.0012,
                 "caps": {"max_cost_usd": 5.0},
-                "by_stage": {
-                    "POLICY": {
-                        "calls": 2,
-                        "prompt_tokens": 100,
-                        "cached_tokens": 40,
-                        "uncached_prompt_tokens": 60,
-                        "completion_tokens": 50,
-                        "reasoning_tokens": 10,
-                        "total_tokens": 150,
-                        "estimated_cost_usd": 0.0012,
-                    }
-                },
-                "by_model": {
-                    "m1": {
-                        "calls": 2,
-                        "prompt_tokens": 100,
-                        "cached_tokens": 40,
-                        "uncached_prompt_tokens": 60,
-                        "completion_tokens": 50,
-                        "reasoning_tokens": 10,
-                        "total_tokens": 150,
-                        "estimated_cost_usd": 0.0012,
-                    }
-                },
+                "by_stage": {"POLICY": {"calls": 2, "prompt_tokens": 100, "cached_tokens": 40, "uncached_prompt_tokens": 60, "completion_tokens": 50, "reasoning_tokens": 10, "total_tokens": 150, "estimated_cost_usd": 0.0012}},
+                "by_model": {"m1": {"calls": 2, "prompt_tokens": 100, "cached_tokens": 40, "uncached_prompt_tokens": 60, "completion_tokens": 50, "reasoning_tokens": 10, "total_tokens": 150, "estimated_cost_usd": 0.0012}},
             },
             {
                 "calls": 3,
@@ -812,30 +688,8 @@ def test_fix1_parallel_evaluate_suite_matches_sequential(tmp_path: Path) -> None
                 "reasoning_tokens": 20,
                 "estimated_cost_usd": 0.0023,
                 "caps": {"max_cost_usd": 5.0},
-                "by_stage": {
-                    "POLICY": {
-                        "calls": 3,
-                        "prompt_tokens": 200,
-                        "cached_tokens": 60,
-                        "uncached_prompt_tokens": 140,
-                        "completion_tokens": 80,
-                        "reasoning_tokens": 20,
-                        "total_tokens": 280,
-                        "estimated_cost_usd": 0.0023,
-                    }
-                },
-                "by_model": {
-                    "m1": {
-                        "calls": 3,
-                        "prompt_tokens": 200,
-                        "cached_tokens": 60,
-                        "uncached_prompt_tokens": 140,
-                        "completion_tokens": 80,
-                        "reasoning_tokens": 20,
-                        "total_tokens": 280,
-                        "estimated_cost_usd": 0.0023,
-                    }
-                },
+                "by_stage": {"POLICY": {"calls": 3, "prompt_tokens": 200, "cached_tokens": 60, "uncached_prompt_tokens": 140, "completion_tokens": 80, "reasoning_tokens": 20, "total_tokens": 280, "estimated_cost_usd": 0.0023}},
+                "by_model": {"m1": {"calls": 3, "prompt_tokens": 200, "cached_tokens": 60, "uncached_prompt_tokens": 140, "completion_tokens": 80, "reasoning_tokens": 20, "total_tokens": 280, "estimated_cost_usd": 0.0023}},
             },
         ]
     )
@@ -847,11 +701,11 @@ def test_fix1_parallel_evaluate_suite_matches_sequential(tmp_path: Path) -> None
     assert abs(merged["estimated_cost_usd"] - 0.0035) < 1e-6
 
 
-def test_fix2_readonly_prose_answer_tier2_soft_equivalence() -> None:
-    assert "final_answer" in _SOFT_FIELD_QUESTIONS["soft_fields_semantically_equivalent"]["instructions"]
+@pytest.mark.parametrize("answer, passed", [(12, True), ("The score is 12.", False), (11, False)])
+def test_readonly_answer_requires_a_normalized_value(answer: int | str, passed: bool) -> None:
     w = _build_world()
     ro_spec = CompiledTaskSpec(
-        task_id="ro_prose_1",
+        task_id="ro_score",
         world_id=w.world_id,
         scenario_id=w.world_id,
         archetype="W8_readonly_analytical_qa",
@@ -864,62 +718,30 @@ def test_fix2_readonly_prose_answer_tier2_soft_equivalence() -> None:
             steps=[PlanStepIR(step_id="s1", op="complete")],
         ),
         perturbation=PerturbationSpec(perturbation_id="pert_ro", category="normal"),
-        prompt="Which open incident has the highest impact score and what is its score?",
+        prompt="What is the highest impact score among open incidents?",
         coarse_prompt=CoarsePromptSpec(
-            task_id="ro_prose_1",
+            task_id="ro_score",
             world_id=w.world_id,
             archetype="W8_readonly_analytical_qa",
-            goal_action="Find highest impact incident",
+            goal_action="Find the highest impact score",
         ),
-        verifier=VerifierSpec(expected_answer="North spike (impact score 12)", expect_zero_mutations=True),
+        verifier=VerifierSpec(expected_answer=12, expect_zero_mutations=True),
     )
 
-    # 1. Matching entity + exact number passes Tier-2 soft equivalence.
-    captured_ok: list[dict[str, Any]] = []
-    gate_ok = DecisionGate(api_key="test-key")
-    gate_ok._post_decisions = lambda payload: (  # type: ignore[method-assign]
-        captured_ok.append(payload)
-        or {"answers": {"soft_fields_semantically_equivalent": {"noul": 0.96}}, "usage": {"input_tokens": 20}}
-    )
-    rt_ok = WorldRuntime(ro_spec)
-    try:
-        rt_ok.execute("apis.transit.list_passes()")
-        rt_ok.execute(
-            "apis.supervisor.complete_task(status='success', "
-            "answer=\"The open incident with the highest impact score is 'North spike' with an impact score of 12.\")"
-        )
-        ev_ok = rt_ok.evaluate_environment(decision_gate=gate_ok)
-        assert ev_ok.passed is True
-        assert ev_ok.details[0]["kind"] == "answer"
-        assert ev_ok.details[0]["semantic_match"] is True
-        assert captured_ok[0]["state"]["mismatches"][0]["table"] == "final_answer"
-        assert captured_ok[0]["state"]["mismatches"][0]["column"] == "final_answer"
-        grade_ok = rt_ok.grade(decision_gate=gate_ok, env_eval=ev_ok)
-        assert grade_ok.tgc == 1.0
-        assert grade_ok.i_tgc == 1.0
-    finally:
-        rt_ok.close()
-
-    # 2. Wrong number (11 vs 12) MUST STILL FAIL.
-    gate_bad = DecisionGate(api_key="test-key")
-    gate_bad._post_decisions = lambda payload: {  # type: ignore[method-assign]
-        "answers": {"soft_fields_semantically_equivalent": {"noul": 0.04}},
-        "usage": {"input_tokens": 20},
-    }
-    rt_bad = WorldRuntime(ro_spec)
-    try:
-        rt_bad.execute("apis.transit.list_passes()")
-        rt_bad.execute(
-            "apis.supervisor.complete_task(status='success', "
-            "answer=\"The open incident with the highest impact score is 'North spike' with an impact score of 11.\")"
-        )
-        ev_bad = rt_bad.evaluate_environment(decision_gate=gate_bad)
-        assert ev_bad.passed is False
-        grade_bad = rt_bad.grade(decision_gate=gate_bad, env_eval=ev_bad)
-        assert grade_bad.tgc == 0.0
-        assert grade_bad.i_tgc == 0.0
-    finally:
-        rt_bad.close()
+    gate = DecisionGate(api_key="test-key")
+    with patch.object(gate, "validate_soft_field_equivalence") as semantic_check:
+        runtime = WorldRuntime(ro_spec)
+        try:
+            runtime.execute("apis.transit.list_passes()")
+            runtime.execute(f"apis.supervisor.complete_task(status='success', answer={answer!r})")
+            result = runtime.evaluate_environment(decision_gate=gate)
+            assert result.passed is passed
+            assert result.details[0]["kind"] == "answer"
+            grade = runtime.grade(decision_gate=gate, env_eval=result)
+            assert grade.tgc == grade.i_tgc == float(passed)
+            semantic_check.assert_not_called()
+        finally:
+            runtime.close()
 
 
 def test_fix3_human_label_secret_leak_guard_and_readable_prose_invariant() -> None:
@@ -1019,9 +841,7 @@ def test_fix3_human_label_secret_leak_guard_and_readable_prose_invariant() -> No
             )
         ],
         endpoints=[
-            EndpointIR(
-                name="update_memo", kind="update", table="memos", required_fields=["memo_id"], writable_fields=["body"]
-            ),
+            EndpointIR(name="update_memo", kind="update", table="memos", required_fields=["memo_id"], writable_fields=["body"]),
         ],
     )
     bad_world = WorldIR(
@@ -1063,9 +883,7 @@ def test_v83_retry_backoff_reasoning_effort_and_gpt55_config(tmp_path: Path) -> 
             return None
 
         def read(self) -> bytes:
-            return json.dumps(
-                {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 4, "completion_tokens": 2}}
-            ).encode()
+            return json.dumps({"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 4, "completion_tokens": 2}}).encode()
 
     sleeps: list[float] = []
     attempts = {"n": 0}
@@ -1074,34 +892,17 @@ def test_v83_retry_backoff_reasoning_effort_and_gpt55_config(tmp_path: Path) -> 
         del req, timeout
         attempts["n"] += 1
         if attempts["n"] == 1:
-            raise urllib.error.HTTPError(
-                "http://127.0.0.1:9/v1/chat/completions",
-                429,
-                "Too Many Requests",
-                {"Retry-After": "3.5"},
-                io.BytesIO(b"rate limit"),
-            )  # type: ignore[arg-type]
+            raise urllib.error.HTTPError("http://127.0.0.1:9/v1/chat/completions", 429, "Too Many Requests", {"Retry-After": "3.5"}, io.BytesIO(b"rate limit"))  # type: ignore[arg-type]
         if attempts["n"] == 2:
-            raise urllib.error.HTTPError(
-                "http://127.0.0.1:9/v1/chat/completions",
-                429,
-                "Too Many Requests",
-                {"Retry-After": "120"},
-                io.BytesIO(b"rate limit"),
-            )  # type: ignore[arg-type]
+            raise urllib.error.HTTPError("http://127.0.0.1:9/v1/chat/completions", 429, "Too Many Requests", {"Retry-After": "120"}, io.BytesIO(b"rate limit"))  # type: ignore[arg-type]
         if attempts["n"] == 3:
-            raise urllib.error.HTTPError(
-                "http://127.0.0.1:9/v1/chat/completions", 503, "Unavailable", {}, io.BytesIO(b"busy")
-            )  # type: ignore[arg-type]
+            raise urllib.error.HTTPError("http://127.0.0.1:9/v1/chat/completions", 503, "Unavailable", {}, io.BytesIO(b"busy"))  # type: ignore[arg-type]
         if attempts["n"] == 4:
             raise urllib.error.URLError("transient reset")
         return _FakeResp()
 
     client = ChatClient(base_url="http://127.0.0.1:9/v1", model="dummy", api_key="k", max_retries=5)
-    with (
-        patch("urllib.request.urlopen", side_effect=_fake_urlopen_retry),
-        patch("time.sleep", side_effect=sleeps.append),
-    ):
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen_retry), patch("time.sleep", side_effect=sleeps.append):
         res = client.complete([{"role": "user", "content": "hi"}])
     assert res.content == "ok"
     assert attempts["n"] == 5
@@ -1144,9 +945,7 @@ def test_v83_retry_backoff_reasoning_effort_and_gpt55_config(tmp_path: Path) -> 
     assert "max_completion_tokens" in sent
 
     # Also verify non-_use_max_completion_tokens model with reasoning_effort strips temperature up front
-    re_generic = ChatClient(
-        base_url="http://127.0.0.1:9/v1", model="custom-reasoning", api_key="k", reasoning_effort="high"
-    )
+    re_generic = ChatClient(base_url="http://127.0.0.1:9/v1", model="custom-reasoning", api_key="k", reasoning_effort="high")
     with patch("urllib.request.urlopen", side_effect=_capture_urlopen):
         re_generic.complete([{"role": "user", "content": "hello"}], temperature=0.3)
     sent_generic = captured_payloads[1]
@@ -1155,9 +954,7 @@ def test_v83_retry_backoff_reasoning_effort_and_gpt55_config(tmp_path: Path) -> 
     assert "chat_template_kwargs" not in sent_generic
 
     # 3. scripts/run_eval.py parses --policy-reasoning-effort and threads it into sequential + parallel worker config
-    parsed = run_eval.parse_args(
-        ["--policy-provider", "openai", "--policy-model", "gpt-5.5", "--policy-reasoning-effort", "medium"]
-    )
+    parsed = run_eval.parse_args(["--policy-provider", "openai", "--policy-model", "gpt-5.5", "--policy-reasoning-effort", "medium"])
     assert parsed.policy_reasoning_effort == "medium"
     assert run_eval.parse_args([]).policy_reasoning_effort is None
 
@@ -1175,17 +972,10 @@ def test_v83_retry_backoff_reasoning_effort_and_gpt55_config(tmp_path: Path) -> 
         archetype="W1_multi_hop_join_mutate",
         category="normal",
         world_ir=w,
-        task_plan_ir=TaskPlanIR(
-            plan_id="p1",
-            archetype="W1_multi_hop_join_mutate",
-            primary_apps=("transit",),
-            steps=[PlanStepIR(step_id="s1", op="complete")],
-        ),
+        task_plan_ir=TaskPlanIR(plan_id="p1", archetype="W1_multi_hop_join_mutate", primary_apps=("transit",), steps=[PlanStepIR(step_id="s1", op="complete")]),
         perturbation=PerturbationSpec(perturbation_id="pert1", category="normal"),
         prompt="Update PASS-101 note to Done.",
-        coarse_prompt=CoarsePromptSpec(
-            task_id="re_worker_1", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update"
-        ),
+        coarse_prompt=CoarsePromptSpec(task_id="re_worker_1", world_id=w.world_id, archetype="W1_multi_hop_join_mutate", goal_action="Update"),
         verifier=VerifierSpec(expected_db_diff={"transit.passes": {"PASS-101": {"note": "Done"}}}),
     )
     p1 = compiled_spec_to_perturbed_task_spec(t1)
@@ -1225,9 +1015,7 @@ def test_v83_retry_backoff_reasoning_effort_and_gpt55_config(tmp_path: Path) -> 
 
         def read(self) -> bytes:
             code = "```python\napis.transit.update_pass(pass_id='PASS-101', note='Done')\napis.supervisor.complete_task(status='success')\n```"
-            return json.dumps(
-                {"choices": [{"message": {"content": code}}], "usage": {"prompt_tokens": 5, "completion_tokens": 5}}
-            ).encode()
+            return json.dumps({"choices": [{"message": {"content": code}}], "usage": {"prompt_tokens": 5, "completion_tokens": 5}}).encode()
 
     def _worker_urlopen(req: Any, timeout: float = 30.0) -> _WorkerFakeResp:
         del timeout

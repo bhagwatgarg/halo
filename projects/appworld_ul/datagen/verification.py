@@ -824,6 +824,37 @@ def _shape_errors(
     return errs
 
 
+def _is_scalar_value(value: Any, world_ir: WorldIR) -> bool:
+    if isinstance(value, (bool, dict, list, tuple)):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    text = str(value).strip()
+    try:
+        float(text)
+        return True
+    except ValueError:
+        pass
+    return text.lower() in {
+        str(v).strip().lower()
+        for app in world_ir.apps
+        for tbl in app.tables
+        for row in tbl.seed_rows
+        for v in row.values()
+        if v is not None
+    }
+
+
+def expects_single_value(answer: Any, world_ir: WorldIR) -> bool:
+    """Whether an expected answer is one value an agent can return as-is: none, a number, a database value, or a list of
+    them. A sentence or a record bundles several things into one answer, which an exact check cannot grade."""
+    if answer is None:
+        return True
+    if isinstance(answer, (list, tuple)):
+        return all(_is_scalar_value(v, world_ir) for v in answer)
+    return _is_scalar_value(answer, world_ir)
+
+
 def _outcome_errors(
     ctx: SlotContext,
     is_readonly: bool,
@@ -857,6 +888,11 @@ def _outcome_errors(
         return [f"Write-task oracle_python produced 0 DB mutations.{why}"]
     if is_readonly and answer is None:
         return ["Read-only oracle_python must pass expected answer to complete_task(answer=...)."]
+    if not expects_single_value(answer, ctx.world_ir):
+        return [
+            f"oracle_python answers {answer!r}; pass ONE value to complete_task(answer=...): a number without currency "
+            "or units, a value as the database stores it, or a list of such values. Never a sentence or a dict."
+        ]
     return []
 
 
