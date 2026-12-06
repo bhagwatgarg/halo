@@ -967,27 +967,34 @@ def generate_coherent_tasks_for_world(
             stats["coherent_slots_attempted"] = stats.get("coherent_slots_attempted", 0) + 1
             stats[f"coherent_type_{target_type}_attempted"] = stats.get(f"coherent_type_{target_type}_attempted", 0) + 1
 
-        spec, _ = generate_coherent_task(
-            client,
-            world_ir,
-            target_type=target_type,
-            slot_idx=attempt_idx,
-            seed=seed,
-            borrowed_distractors=borrowed_distractors,
-            persona=task_persona,
-            prior_prompts=prior_prompts,
-            world_prefix=prefix,
-            confirmation_variant=conf_variant,
-            discovery_mode=disc_mode,
-            workflow_depth=workflow_depth,
-            action_verb=action_verb,
-            page_target=page_target,
-            use_supervisor_details=use_sup,
-            decision_gate=decision_gate,
-            record_choice=_record_choice_hint(
-                conf_variant, candidate_groups, container_groups, s_seed + 13, page_two=page_target == "page_2_plus"
-            ),
-        )
+        # A spent budget ends this world's slots but keeps the tasks it already accepted; every later call
+        # raises again, so the run still stops.
+        try:
+            spec, _ = generate_coherent_task(
+                client,
+                world_ir,
+                target_type=target_type,
+                slot_idx=attempt_idx,
+                seed=seed,
+                borrowed_distractors=borrowed_distractors,
+                persona=task_persona,
+                prior_prompts=prior_prompts,
+                world_prefix=prefix,
+                confirmation_variant=conf_variant,
+                discovery_mode=disc_mode,
+                workflow_depth=workflow_depth,
+                action_verb=action_verb,
+                page_target=page_target,
+                use_supervisor_details=use_sup,
+                decision_gate=decision_gate,
+                record_choice=_record_choice_hint(
+                    conf_variant, candidate_groups, container_groups, s_seed + 13, page_two=page_target == "page_2_plus"
+                ),
+            )
+        except BudgetExceededError:
+            if stats is not None:
+                stats["stopped_by_budget"] = 1
+            break
         if spec is not None:
             for name, option, within in picked:
                 alloc.record_pass(name, option, within=within)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, get_args
 
+from projects.appworld_ul.compiler.providers import BudgetExceededError
 from projects.appworld_ul.datagen.coherent_gen import (
     _COHERENT_SYSTEM_TEMPLATE,
     _CONFIRMATION_RULES,
@@ -12,6 +13,7 @@ from projects.appworld_ul.datagen.coherent_gen import (
     _retry_feedback,
     _rules_for,
     generate_coherent_task,
+    generate_coherent_tasks_for_world,
 )
 from projects.appworld_ul.datagen.verification import SlotContext, verify_candidate
 from projects.appworld_ul.llm.decision import DecisionCheck, DecisionReport
@@ -90,3 +92,30 @@ def test_gate_feedback_says_what_the_reviewer_saw() -> None:
 def test_retry_repairs_the_last_output() -> None:
     text = _retry_feedback([["leaked secret"]], {"turn1_prompt": "Fix my pass", "oracle_python": "x = 1"})
     assert '"turn1_prompt": "Fix my pass"' in text and "change only the fields these errors concern" in text
+
+
+def test_a_spent_budget_keeps_the_tasks_a_world_already_accepted() -> None:
+    oracle = "rows = _scan_all('transit', 'list_passes', status='active')\napis.supervisor.complete_task(status='success', answer=str(len(rows)))\n"
+    payload = {"turn1_prompt": "How many of my transit passes are active right now?", "is_readonly": True, "user_facts": [], "oracle_python": oracle}
+    calls: list[int] = []
+
+    class _Client:
+        def complete_json(self, messages: list[dict[str, str]], **_: Any) -> tuple[dict[str, Any], None]:
+            calls.append(1)
+            if len(calls) > 1:
+                raise BudgetExceededError("USD cost budget exhausted")
+            return payload, None
+
+    stats: dict[str, int] = {}
+    tasks = generate_coherent_tasks_for_world(
+        _Client(),  # type: ignore[arg-type]
+        _build_world(),
+        num_tasks=4,
+        seed=3,
+        borrowed_distractors=[],
+        persona=None,
+        decision_gate=None,
+        stats=stats,
+        slot_weights={"clean_control": 1.0},
+    )
+    assert len(tasks) == 1 and stats["stopped_by_budget"] == 1
