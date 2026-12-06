@@ -148,6 +148,21 @@ def _histogram(title: str, values: list[int], edges: list[int]) -> str:
     return _bars(title, Counter({lab: counts[lab] for lab in labels if counts[lab]}), keep_order=True)
 
 
+def _token_weights_html(tw: dict[str, Any]) -> str:
+    """Where the trained (assistant) tokens sit, since the loss averages over them and long rows weigh more."""
+    types = "".join(
+        f"<tr><td>{html.escape(cat)}</td><td>{v['token_share']:.1%}</td><td>{v['row_share']:.1%}</td></tr>"
+        for cat, v in tw["by_task_type"].items()
+    )
+    parts = ", ".join(f"{k} {v:.1%}" for k, v in sorted(tw["share_by_part"].items(), key=lambda kv: -kv[1]))
+    return (
+        f"<h2>Token weight</h2><p>{tw['trained_tokens']:,} trained (assistant) tokens. The longest 10% of rows "
+        f"hold {tw['share_from_longest_10pct_rows']:.1%} of them and the longest 25% hold "
+        f"{tw['share_from_longest_25pct_rows']:.1%}. By part: {parts}.</p>"
+        f"<table class='card'><tr><th>Task type</th><th>Trained-token share</th><th>Row share</th></tr>{types}</table>"
+    )
+
+
 def _render_conversation(row: dict[str, Any], info: dict[str, Any]) -> str:
     head = f"{info['category']} · {info['source']}"
     meta = [
@@ -233,7 +248,9 @@ def main(argv: list[str] | None = None) -> int:
         f"{fin['replay_rows']} UltraChat; UltraChat holds {fin['replay_token_share']:.1%} of the tokens. "
         f"Sample seed {args.seed}.</p><p>Length rule: rows over {rule['max_tokens']:,} tokens (the model's own "
         f"tokenizer and chat template) are dropped so training truncates nothing. Dropped: {html.escape(dropped)}. "
-        f"Clean rows over each length: {html.escape(json.dumps(rule['clean_rows_over']))}.</p><h2>Distributions</h2><div class='grid'>{''.join(cards)}</div>"
+        f"Clean rows over each length: {html.escape(json.dumps(rule['clean_rows_over']))}.</p>"
+        + _token_weights_html(manifest["token_weights"])
+        + f"<h2>Distributions</h2><div class='grid'>{''.join(cards)}</div>"
         f"<h2>Agent system prompt (shared by every synthetic row)</h2><details class='msg obs'><summary>"
         f"{len(system):,} chars</summary>{html.escape(system)}</details>"
         f"<h2>{len(sample)} sampled conversations</h2>"

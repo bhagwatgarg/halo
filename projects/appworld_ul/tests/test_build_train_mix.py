@@ -93,6 +93,9 @@ class _CharTokenizer:
     def apply_chat_template(self, messages: list[dict[str, str]], tokenize: bool = True) -> list[int]:
         return [0] * sum(len(m["content"]) for m in messages)
 
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [0] * len(text)
+
 
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -210,3 +213,22 @@ def test_rows_longer_than_max_tokens_are_dropped_and_recorded(tmp_path: Path) ->
     assert [r["task_id"] for r in _train_rows(tmp_path / "mix")] == ["t_short"]
     rule = json.loads((tmp_path / "mix" / build_train_mix.MANIFEST_FILE).read_text())["length_rule"]
     assert rule["max_tokens"] == fits and [d["id"] for d in rule["dropped_synthetic"]] == ["t_long"]
+
+
+def test_token_weights_count_assistant_parts_and_long_rows() -> None:
+    def _chat(category: str, think: str, code: str, reply: str) -> dict[str, Any]:
+        content = (f"<think>{think}</think>" if think else "") + reply + (f"```{code}```" if code else "")
+        return {
+            "category": category,
+            "messages": [{"role": "user", "content": "q" * 50}, {"role": "assistant", "content": content}],
+        }
+
+    rows = [_chat("long", "t" * 60, "c" * 24, "v" * 10)] + [_chat("short", "", "", "v" * 10) for _ in range(3)]
+    tw = build_train_mix.token_weight_report(rows, _CharTokenizer())
+    assert tw["trained_tokens"] == 130 and tw["share_from_longest_25pct_rows"] == round(100 / 130, 4)
+    assert tw["share_by_part"] == {
+        "thinking": round(60 / 130, 4),
+        "code": round(30 / 130, 4),
+        "visible": round(40 / 130, 4),
+    }
+    assert tw["by_task_type"]["long"] == {"token_share": round(100 / 130, 4), "row_share": 0.25}

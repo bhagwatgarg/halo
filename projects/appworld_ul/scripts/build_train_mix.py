@@ -40,6 +40,8 @@ _EVAL_SPLITS = ("dev_ul_45", "test_ul_60")
 # Words in a row the eval prompts may not share: long enough that ordinary phrasing never collides.
 _OVERLAP_NGRAM = 8
 _WORLD_SEED_RE = re.compile(r"_w(\d+)$")
+_THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL)
+_FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
 # Training lengths whose row counts the manifest reports beside the one the rule applies.
 _REPORTED_LENGTHS = (16384, 20480, 24576, 32768)
 # Where the SFT config lives in the training-data repo; a GRPO config sits beside it.
@@ -211,6 +213,47 @@ def split_by_length(
         else:
             dropped.append({"id": str(row[id_field]), "tokens": n})
     return kept, dropped, counts
+
+
+def split_assistant_tokens(tokenizer: Any, content: str) -> dict[str, int]:
+    """Tokens of one assistant message by part: ``<think>`` reasoning, fenced tool-call code, and the visible reply."""
+    think = "".join(_THINK_RE.findall(content))
+    rest = _THINK_RE.sub("", content)
+    code = "".join(_FENCE_RE.findall(rest))
+    visible = _FENCE_RE.sub("", rest)
+    return {
+        k: len(tokenizer.encode(v, add_special_tokens=False)) if v.strip() else 0
+        for k, v in (("thinking", think), ("code", code), ("visible", visible))
+    }
+
+
+def token_weight_report(rows: list[dict[str, Any]], tokenizer: Any) -> dict[str, Any]:
+    """Where the trained (assistant) tokens sit: long rows, message parts, and task types against their row share."""
+    trained: list[int] = []
+    parts: Counter[str] = Counter()
+    by_type: Counter[str] = Counter()
+    for row in rows:
+        n = 0
+        for msg in row["messages"]:
+            if msg["role"] == "assistant":
+                split = split_assistant_tokens(tokenizer, msg["content"])
+                parts.update(split)
+                n += sum(split.values())
+        trained.append(n)
+        by_type[row["category"]] += n
+    total = max(1, sum(trained))
+    ranked = sorted(trained, reverse=True)
+    rows_by_type = Counter(row["category"] for row in rows)
+    return {
+        "trained_tokens": sum(trained),
+        "share_from_longest_10pct_rows": round(sum(ranked[: max(1, len(ranked) // 10)]) / total, 4),
+        "share_from_longest_25pct_rows": round(sum(ranked[: max(1, len(ranked) // 4)]) / total, 4),
+        "share_by_part": {k: round(v / total, 4) for k, v in parts.items()},
+        "by_task_type": {
+            cat: {"token_share": round(by_type[cat] / total, 4), "row_share": round(rows_by_type[cat] / len(rows), 4)}
+            for cat in sorted(rows_by_type, key=lambda c: -by_type[c])
+        },
+    }
 
 
 def _eval_ids_and_ngrams(eval_paths: list[Path]) -> tuple[set[str], set[tuple[str, ...]]]:
@@ -407,6 +450,7 @@ def main(argv: list[str] | None = None) -> int:
             "tokens": dict(tokens),
             "replay_token_share": round(replay_tokens / max(1, sum(tokens.values())), 4),
         },
+        "token_weights": token_weight_report(final_rows, tokenizer),
         "row_tokens": row_tokens,
         "eval_overlap": {"checked_against": [*_EVAL_SPLITS, *cfg["eval_jsonl"]], "rows": 0},
     }

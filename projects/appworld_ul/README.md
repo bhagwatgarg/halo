@@ -87,6 +87,23 @@ PYTHON=projects/appworld_ul/.venv/bin/python \
 - `summary.json` records each stage's acceptance, cost and time, and the run prints the same summary.
 - `provenance.json` records the git commit, a hash of the generator's code and config, and the models.
 
+## Training and scoring the SFT model
+
+Training uses the checked-in recipe `configs/sft_ministral3_14b_rslora.yaml`: rsLoRA r=32, lr 5e-5, 2 epochs, seed 42, max_length 20480, with a checkpoint each epoch. It runs on Modal 1x B200 from the training-data repo at a pinned revision:
+
+```bash
+bash projects/appworld_ul/scripts/train_sft_modal.sh \
+  --dataset hf://<org>/<repo>@<revision>/data/sft/train.jsonl --output-dir /mnt/halo/runs/<name>
+```
+
+The local step downloads the file and its manifest at that revision, refuses a file whose sha256 differs from the manifest's, and uploads both the data and the recipe before training. It needs Modal credentials (`MODAL_TOML`, by default `~/.config/secrets/halo/modal.toml`) and `HF_TOKEN` for a private repo.
+
+`run_modal_eval_sweep.sh` serves the checkpoints as LoRA adapters on one B200 and scores them:
+- `--mode dev` runs the judge-style dev_ul_45 eval.
+- `--mode general` runs the general-abilities check, and then `chat_loss_eval.py`, which measures assistant-token loss on 200 held-out UltraChat test rows at the replay's pinned revision.
+
+Each call stops its Modal app on exit.
+
 ## Common Workflows
 
 ```bash

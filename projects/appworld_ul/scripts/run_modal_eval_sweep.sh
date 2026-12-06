@@ -200,6 +200,10 @@ if [[ "${MODE}" == "general" ]]; then
     T1=$(date +%s)
     echo "=== ${MODEL_NAME} completed in $((T1 - T0))s ==="
   done
+  echo ""
+  echo "=== 6. Held-out UltraChat assistant-token loss on ${MODELS} ==="
+  "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/chat_loss_eval.py" \
+    --base-url "${VLLM_V1_URL}" --models "${MODELS}" --seed "${SEED}" --output "${OUTPUT_ROOT}/chat_loss.json"
   echo "=== Sweep completed cleanly ==="
   exit 0
 fi
