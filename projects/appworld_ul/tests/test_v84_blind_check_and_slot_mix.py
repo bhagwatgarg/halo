@@ -15,6 +15,7 @@ from projects.appworld_ul.compiler.schema_helpers import is_mutating_endpoint
 from projects.appworld_ul.datagen import coherent_gen
 from projects.appworld_ul.datagen.blind_check import check_blind_unsolvable
 from projects.appworld_ul.datagen.coherent_gen import build_world_context_prefix, generate_coherent_task
+from projects.appworld_ul.datagen.shape_allocator import ATTEMPT_CAP
 from projects.appworld_ul.llm.decision import DecisionGate
 from projects.appworld_ul.tests.test_v83_clean_datagen_and_rl import _build_world
 
@@ -112,19 +113,22 @@ def _fake_spec(**_: Any) -> tuple[Any, list[str]]:
     return SimpleNamespace(prompt="p"), []
 
 
-def test_slot_deficit_counts_attempts_so_failing_types_do_not_monopolize() -> None:
+def test_a_failing_slot_type_cannot_monopolize_attempts() -> None:
     stats: dict[str, int] = {}
-    with patch.object(coherent_gen, "generate_coherent_task", return_value=(None, ["fail"])):
+
+    def _clean_passes(*_: Any, **kw: Any) -> tuple[Any, list[str]]:
+        return (SimpleNamespace(prompt="p"), []) if kw["target_type"] == "clean_control" else (None, ["fail"])
+
+    with patch.object(coherent_gen, "generate_coherent_task", side_effect=_clean_passes):
         coherent_gen.generate_coherent_tasks_for_world(
             None,  # type: ignore[arg-type]
             _build_world(),
-            num_tasks=6,
-            slot_weights={"clean_control": 0.5, "causal_two_round": 0.5},
+            num_tasks=40,
+            slot_weights={"clean_control": 0.7, "causal_two_round": 0.3},
             stats=stats,
         )
-    a = stats.get("coherent_type_clean_control_attempted", 0)
-    b = stats.get("coherent_type_causal_two_round_attempted", 0)
-    assert a + b == stats["coherent_slots_attempted"] and abs(a - b) <= 1
+    failing = stats.get("coherent_type_causal_two_round_attempted", 0)
+    assert 0 < failing <= ATTEMPT_CAP * 0.3 * stats["coherent_slots_attempted"] + 1
 
 
 def test_wrong_assumption_tasks_are_never_read_only() -> None:

@@ -6,7 +6,7 @@ import json
 import random
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -184,6 +184,7 @@ _WORLD_SYSTEM_PROMPT = (
     "prose_embedded_fields=[1-2 hidden column names], and write COMPLETE natural domain prose directly in seed_rows['body'] that already contains those hidden field values (NEVER output '<FILL_PROSE>' or '<FILL_BG_PROSE>'); "
     "when target_num_apps >= 2, also naturally reference real primary-key identifiers from another app's seed rows inside several prose rows so cross-app prose-clue discovery is grounded in DB state.\n"
     "8. Every primary domain table (non-join/non-blob) MUST have a string label column AND a non-negative numeric metric column.\n"
+    "8b. If require_delete_endpoint is true, give at least one primary domain table a 'delete' endpoint (the user can remove one of its records).\n"
     "9. NEVER use names in banned_names or synthetic markers like 'decoy', 'dummy', 'auto-generated', or '-alt1'.\n"
     "10. Include 1-2 plausible sibling/near-clashing domain endpoints on primary apps (e.g., 'search' alongside 'list_paginated', "
     "'update' alongside 'state_transition' or 'delete', 'get_by_id' alongside 'list_paginated') with distinct clear descriptions "
@@ -872,6 +873,29 @@ def load_cached_world(cache_dir: Path | str, world_id: str) -> tuple[WorldIR, tu
         return None
 
 
+def missing_feature_issues(world_ir: WorldIR, features: Mapping[str, bool]) -> list[str]:
+    """Return a retry message for each requested world feature the built world lacks."""
+    issues: list[str] = []
+    if features.get("require_prose_embedded") and not any(t.prose_embedded_fields for a in world_ir.apps for t in a.tables):
+        issues.append(
+            "MISSING_PROSE_EMBEDDED: require_prose_embedded is true; include >= 1 table with non-empty "
+            "prose_embedded_fields, prose_columns=['body'], prose_target_column='body', and natural prose in seed_rows['body']."
+        )
+    if features.get("require_container_endpoint") and not any(
+        (e.kind == "collection_membership" and e.membership_spec and e.membership_spec.action in ("add", "remove"))
+        or (e.kind == "blob_store" and e.blob_spec and e.blob_spec.action != "list_path")
+        for a in world_ir.apps
+        for e in a.endpoints
+    ):
+        issues.append(
+            "MISSING_CONTAINER_ENDPOINT: require_container_endpoint is true; include >= 1 "
+            "collection_membership (list + add/remove) or blob_store (list_path + write/read) endpoint."
+        )
+    if features.get("require_delete_endpoint") and not any(e.kind == "delete" for a in world_ir.apps for e in a.endpoints):
+        issues.append("MISSING_DELETE_ENDPOINT: require_delete_endpoint is true; include >= 1 'delete' endpoint on a primary domain table.")
+    return issues
+
+
 def generate_world(
     client: ChatClient,
     *,
@@ -1136,25 +1160,7 @@ def generate_world(
         )
 
         report = validate_world_ir(world_ir, min_apps=1, max_apps=5, run_runtime_smoke=True)
-        extra_issues: list[str] = []
-        if attempt < max_attempts - 1:
-            if feat.get("require_prose_embedded") and not any(
-                t.prose_embedded_fields for a in world_ir.apps for t in a.tables
-            ):
-                extra_issues.append(
-                    "MISSING_PROSE_EMBEDDED: require_prose_embedded is true; include >= 1 table with non-empty "
-                    "prose_embedded_fields, prose_columns=['body'], prose_target_column='body', and natural prose in seed_rows['body']."
-                )
-            if feat.get("require_container_endpoint") and not any(
-                (e.kind == "collection_membership" and e.membership_spec and e.membership_spec.action in ("add", "remove"))
-                or (e.kind == "blob_store" and e.blob_spec and e.blob_spec.action != "list_path")
-                for a in world_ir.apps
-                for e in a.endpoints
-            ):
-                extra_issues.append(
-                    "MISSING_CONTAINER_ENDPOINT: require_container_endpoint is true; include >= 1 "
-                    "collection_membership (list + add/remove) or blob_store (list_path + write/read) endpoint."
-                )
+        extra_issues = missing_feature_issues(world_ir, feat) if attempt < max_attempts - 1 else []
         if not report.ok or extra_issues:
             last_issues = [f"{iss.code} ({iss.path}): {iss.message}" for iss in report.issues[:8]] + extra_issues
             continue

@@ -42,12 +42,12 @@ DEFAULT_INTERACTION_ROUNDS_TARGETS: dict[str, float] = {
     "rounds_3": 0.20,
 }
 DEFAULT_ACTION_KIND_TARGETS: dict[str, float] = {
-    "update": 0.24,
+    "update": 0.12,
     "state_transition": 0.16,
-    "create": 0.16,
-    "delete": 0.20,
-    "collection_membership": 0.13,
-    "blob_store": 0.11,
+    "create": 0.26,
+    "delete": 0.16,
+    "collection_membership": 0.22,
+    "blob_store": 0.08,
 }
 DEFAULT_CATEGORY_TARGETS: dict[str, float] = {
     "underspecified": 0.25,

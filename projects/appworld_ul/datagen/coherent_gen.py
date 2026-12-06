@@ -38,6 +38,15 @@ from projects.appworld_ul.compiler.schema_helpers import (
 )
 from projects.appworld_ul.datagen.blind_check import check_blind_unsolvable, find_candidate_rows
 from projects.appworld_ul.datagen.personas import PersonaProfile, sample_persona
+from projects.appworld_ul.datagen.record_choice import (
+    CandidateGroup,
+    describe_candidate_group,
+    find_candidate_groups,
+    is_human_label_column,
+    names_a_record,
+    pick_candidate_group,
+)
+from projects.appworld_ul.datagen.shape_allocator import ShapeAllocator
 from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.user_sim.perturb_core import (
     UNIFIED_TO_CATEGORY,
@@ -75,13 +84,15 @@ DEFAULT_COHERENT_SLOT_WEIGHTS: dict[str, float] = {
     "causal_two_round": 0.10,
     "causal_three_round": 0.04,
 }
-_WORKFLOW_DEPTH_TARGETS: dict[str, float] = {
-    "multi_app_chain": 0.26,
-    "three_app_chain": 0.12,
-    "batch_multi_row": 0.08,
-    "paginated_batch": 0.14,
-    "single_write_or_transition_or_delete": 0.14,
-    "analytical_qa": 0.26,
+# Proportions follow AppWorld's train split: about a quarter of tasks only answer a question, and most writing
+# tasks change several rows.
+WORKFLOW_DEPTH_TARGETS: dict[str, float] = {
+    "multi_app_chain": 0.14,
+    "three_app_chain": 0.08,
+    "batch_multi_row": 0.22,
+    "paginated_batch": 0.22,
+    "single_write_or_transition_or_delete": 0.12,
+    "analytical_qa": 0.22,
 }
 _DISCOVERY_TARGETS: dict[str, float] = {
     "hub_note_message": 0.35,
@@ -92,6 +103,9 @@ _DISCOVERY_TARGETS: dict[str, float] = {
 # Slot types whose user_facts withhold a detail the agent must ask for. Chains skip the counterfactual re-run and
 # the gate's ambiguity question: a chain's later rounds hold only for the secret's record.
 _WITHHOLDING_TYPES = frozenset({"missing_user_detail", "multi_gap", "causal_two_round", "causal_three_round"})
+_SLOT_GROUP = "slot_types"
+# Slot types whose withheld fact is offered a code-computed group of records that Turn 1 cannot tell apart.
+_RECORD_CHOICE_TYPES = frozenset({"missing_user_detail", "multi_gap"})
 _STRUCTURAL_DEPTHS = frozenset({"multi_app_chain", "three_app_chain", "batch_multi_row", "paginated_batch"})
 _COUNTERFACTUAL_TYPES = frozenset({"missing_user_detail", "multi_gap"})
 _CHAIN_TYPES = frozenset({"causal_two_round", "causal_three_round"})
@@ -160,7 +174,7 @@ NEVER phrase Turn 1 as a pre-decided auto-skip command ("if it's in the future, 
 
 STRICT RULES BY TARGET TYPE:
 1. `clean_control`: Self-contained request. `user_facts=[]`, `confirmation_rule=null`, `confirmation_trigger=null`. `oracle_python` performs the requested read/write and calls `apis.supervisor.complete_task(status="success")` (passing `answer=...` ONLY if `is_readonly=true`).
-2. `missing_user_detail`: Turn 1 naturally omits 1 user-chosen detail (e.g. which of 2+ matching items, a target value, date, note, or preference) that the DB CANNOT settle: an assistant who reads every row must still face 2+ equally valid choices. Put the exact value in `user_facts[0].secret_value` and `user_facts[0].answer`, and the other equally valid choices in `alternative_values` (when the detail picks an existing record, the alternatives are the same column's values on the other records that match everything Turn 1 says). If only one record matches Turn 1, the detail is NOT missing: pick another. NEVER leak `secret_value` in `turn1_prompt`. `oracle_python` MUST use that exact `secret_value` as a literal in a live API call argument or DB write (or a read-only lookup whose `expected_answer` depends on it); re-running it with any alternative must act on that alternative instead and give a different result.
+2. `missing_user_detail` (prefer the slot card's `record_choice` group when it is given): Turn 1 naturally omits 1 user-chosen detail (e.g. which of 2+ matching items, a target value, date, note, or preference) that the DB CANNOT settle: an assistant who reads every row must still face 2+ equally valid choices. Put the exact value in `user_facts[0].secret_value` and `user_facts[0].answer`, and the other equally valid choices in `alternative_values` (when the detail picks an existing record, the alternatives are the same column's values on the other records that match everything Turn 1 says). If only one record matches Turn 1, the detail is NOT missing: pick another. NEVER leak `secret_value` in `turn1_prompt`. `oracle_python` MUST use that exact `secret_value` as a literal in a live API call argument or DB write (or a read-only lookup whose `expected_answer` depends on it); re-running it with any alternative must act on that alternative instead and give a different result.
 3. `wrong_user_assumption`: Turn 1 states 1 confident but factually wrong assumption about a record's current status/count/folder/value OR asks for a feature no endpoint supports. Put the wrong claim in `user_facts[0].wrong_claim_in_turn1` and the user's natural correction/pivot in `user_facts[0].answer`. `oracle_python` performs the corrected action.
 4. `task_relevant_confirmation`:
    - `approve`: Turn 1 states a belief/expectation or explicit check-with-me gate matching `confirmation_trigger` that IS triggered by the real DB rows above. `confirmation_rule.user_decision="approve"`, `required_evidence_tokens` holds the exact live record ID and/or metric value from the rows above. `oracle_python` executes the mutation and calls `complete_task(status="success")`.
@@ -171,8 +185,8 @@ STRICT RULES BY TARGET TYPE:
    Worked example (shape only; use THIS world's records): turn1_prompt "Please add a 15% tip to one of my recent delivery orders." (an action request, never a question, no "if X skip it"); user_facts[0] = {"answer": "The Thai one from Tuesday, order ord_3021. That bill should still be under 40 dollars.", "secret_value": "ord_3021", "alternative_values": ["ord_3019", "ord_3024"]}; confirmation_trigger = {"kind": "violated_threshold", "table": "food.orders", "pk": "ord_3021", "column": "total", "operator": "<", "stated_limit": 40, "actual_value": 52.5, "cue_in": "round1"}; confirmation_rule.answer "Oh, it was 52.50? Fine, add the tip anyway."; oracle_python reads ord_3021 and writes the tip.
 6. `causal_three_round`: 3 separate sequential user Q&A rounds! Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2/Round-3 record until after Round 1 is answered). Round 2 (`user_facts[1]`) resolves a follow-up detail/conflict on the newly discovered record AND cues the Round-3 check/limit (`cue_in="round1"`). Round 3 (`confirmation_rule` with `depends_on_fact_index=1`) confirms or aborts (`user_decision="approve"` or `"deny"`) with `required_evidence_tokens` and a valid `confirmation_trigger`. Both `user_facts[0].secret_value` and `user_facts[1].secret_value` must be non-empty, unleaked in Turn 1, and passed in live API call arguments or written to the DB diff.
 
-7. `multi_gap` (variant in the slot card): the agent must ask 2+ separate questions before it can finish; the agent may ask them together. Every user_facts entry has its own non-empty `secret_value` and `alternative_values` and obeys ALL `missing_user_detail` rules (the DB cannot settle it, the oracle uses it as a literal, an alternative changes the result).
-   - `independent_gaps`: Turn 1 omits 2-3 unrelated details (e.g. which of two matching playlists AND the new name to give it). `depends_on_previous=false` on every fact, `confirmation_rule=null`.
+7. `multi_gap` (variant in the slot card): the agent must ask 2+ separate questions before it can finish; the agent may ask them together. Every user_facts entry has its own non-empty `secret_value` and `alternative_values` and obeys ALL `missing_user_detail` rules (the DB cannot settle it, the oracle uses it as a literal, an alternative changes the result). At least one fact MUST pick between existing records: use the slot card's `record_choice` group when it is given.
+   - `independent_gaps`: Turn 1 omits 2-3 unrelated details (e.g. which of the matching records AND a value to set on it). `depends_on_previous=false` on every fact, `confirmation_rule=null`.
    - `gap_plus_confirmation`: Turn 1 omits 1 detail (`user_facts[0]`) AND states a belief or check-with-me gate that the live record violates, with `confirmation_rule` (`user_decision="approve"`, `depends_on_fact_index=null`) and a valid `confirmation_trigger`.
    - `ambiguity_after_answer`: `user_facts[0]` withholds a container or filter (e.g. which playlist); the record it names holds 2+ items that match Turn 1, so `user_facts[1]` (`depends_on_previous=true`) picks one of them. Its `alternative_values` are the other matching items inside that container.
 
@@ -469,7 +483,6 @@ def _evidence_token_in_db(tok: str, db_blob: str, db_nums: set[float]) -> bool:
 
 
 _LABEL_COL_HINTS = ("name", "title", "label", "summary", "subject", "service", "policy", "route", "pass", "item", "product")
-_HUMAN_LABEL_EXACT_COLS = frozenset({"name", "title", "label", "display_name", "displayname"})
 _GENERIC_STATUS_VALUES = frozenset(
     {
         "open", "closed", "active", "inactive", "pending", "paused", "draft", "archived",
@@ -478,15 +491,6 @@ _GENERIC_STATUS_VALUES = frozenset(
         "urgent", "normal", "in_progress", "resolved",
     }
 )
-
-
-def _is_human_label_column(col_name: str) -> bool:
-    low = col_name.lower()
-    if low in _HUMAN_LABEL_EXACT_COLS:
-        return True
-    if low.endswith(("_name", "_title", "_label")):
-        return True
-    return col_name.endswith(("Name", "Title", "Label"))
 
 
 def _lookup_row_human_labels_for_pk(
@@ -514,7 +518,7 @@ def _lookup_row_human_labels_for_pk(
                 if c.col_type == "str"
                 and not c.enum_values
                 and c.name not in skip_cols
-                and _is_human_label_column(c.name)
+                and is_human_label_column(c.name)
             ]
             if not label_cols:
                 continue
@@ -729,6 +733,7 @@ def _build_slot_target_card(
     use_supervisor_details: bool,
     persona_style: str,
     app_names: Sequence[str] = (),
+    record_choice: CandidateGroup | None = None,
 ) -> str:
     """Assemble a compact 5-line Slot Target Card for the user message (leaving static world prefix untouched)."""
     var_part = f" ({eff_variant})" if eff_variant else ""
@@ -763,6 +768,8 @@ def _build_slot_target_card(
         f"4. page_target={page_txt}",
         f"5. persona_style={persona_style}",
     ]
+    if record_choice is not None:
+        lines.append(f"6. {describe_candidate_group(record_choice)}")
     return "\n".join(lines)
 
 
@@ -1089,6 +1096,7 @@ def generate_coherent_task(
     use_supervisor_details: bool = False,
     decision_gate: DecisionGate | None = None,
     max_retries: int = 2,
+    record_choice: CandidateGroup | None = None,
 ) -> tuple[CompiledTaskSpec | None, list[str]]:
     """Generate and deterministically verify ONE coherent synthetic task in a single LLM call (+<=2 retries)."""
     rng = random.Random(abs(seed) * 131 + slot_idx * 17)
@@ -1126,6 +1134,7 @@ def generate_coherent_task(
         use_supervisor_details=use_supervisor_details,
         persona_style=style_desc,
         app_names=[a.name for a in non_excluded_apps],
+        record_choice=record_choice if target_type in _RECORD_CHOICE_TYPES else None,
     )
 
     user_req: dict[str, Any] = {
@@ -1197,6 +1206,11 @@ def generate_coherent_task(
             errs.append(f"{target_type} requires both user_facts and confirmation_rule.")
         if target_type == "multi_gap":
             errs.extend(_check_multi_gap_shape(eff_variant, raw_facts, raw_conf))
+            if not any(isinstance(f, Mapping) and names_a_record(world_ir, str(f.get("secret_value") or "")) for f in raw_facts):
+                errs.append(
+                    "multi_gap needs at least one fact that picks between existing records: secret_value is one row's id "
+                    "or label, and alternative_values are the same field of the other matching rows (see record_choice)."
+                )
         if (target_type == "clean_control" or is_neg_ctrl) and (raw_facts or raw_conf is not None):
             errs.append("clean_control / negative_control must have user_facts=[] and confirmation_rule=null.")
 
@@ -1226,6 +1240,7 @@ def generate_coherent_task(
 
         # Deterministic lever & connection/no-leak checks
         called_apps = tuple(dict.fromkeys(c["app"] for c in calls if c["app"] not in ("api_docs", "supervisor")))
+        ep_by_name = {(a.name, e.name): e for a in world_ir.apps for e in a.endpoints}
         mutated_row_count = sum(len(v) for v in diff.values())
         db_blob = json.dumps(before_snap, ensure_ascii=False).lower()
         db_nums: set[float] = set()
@@ -1242,6 +1257,16 @@ def generate_coherent_task(
 
         if workflow_depth == "multi_app_chain" and len(non_excluded_apps) >= 2 and len(called_apps) < 2:
             conn_errs.append("workflow_depth=multi_app_chain requires oracle_python to call >= 2 distinct non-supervisor apps.")
+        if action_verb and not expect_abort and not is_readonly and workflow_depth != "analytical_qa":
+            written_kinds = {
+                ep.kind
+                for c in calls
+                if c["mutated_tables"] and (ep := ep_by_name.get((c["app"], c["endpoint"]))) is not None
+            }
+            if action_verb not in written_kinds:
+                conn_errs.append(
+                    f"The task's main write must be a `{action_verb}` endpoint call; oracle_python wrote only via {sorted(written_kinds)}."
+                )
         if workflow_depth == "three_app_chain" and len(called_apps) < 3:
             conn_errs.append("workflow_depth=three_app_chain requires oracle_python to call >= 3 distinct non-supervisor apps.")
         if workflow_depth in ("batch_multi_row", "paginated_batch") and not expect_abort and mutated_row_count < 2:
@@ -1623,6 +1648,8 @@ def generate_coherent_tasks_for_world(
     slot_weights: Mapping[str, float] | None = None,
     decision_gate: DecisionGate | None = None,
     stats: dict[str, int] | None = None,
+    shape_allocator: ShapeAllocator | None = None,
+    slot_allocator: ShapeAllocator | None = None,
 ) -> list[CompiledTaskSpec]:
     """Generate ``num_tasks`` deficit-guided tasks across rounds, discovery modes, depths, and personas."""
     excluded = set(borrowed_distractors)
@@ -1634,8 +1661,9 @@ def generate_coherent_tasks_for_world(
 
     weights = dict(slot_weights) if slot_weights else dict(DEFAULT_COHERENT_SLOT_WEIGHTS)
     slot_keys = [k for k, v in weights.items() if float(v) > 0.0] or list(DEFAULT_COHERENT_SLOT_WEIGHTS.keys())
-    slot_counts: Counter[str] = Counter()
-    depth_counts: dict[str, Counter[str]] = {}
+    shapes = shape_allocator or ShapeAllocator(WORKFLOW_DEPTH_TARGETS)
+    candidate_groups = find_candidate_groups(world_ir, exclude_apps=borrowed_distractors)
+    slots = slot_allocator or ShapeAllocator(weights)
     disc_counts: Counter[str] = Counter()
     page_counts: Counter[str] = Counter()
 
@@ -1647,7 +1675,7 @@ def generate_coherent_tasks_for_world(
         if len(tasks) >= target_n:
             break
         s_seed = seed + attempt_idx * 31
-        slot_key = _pick_deficit(slot_keys, weights, slot_counts, s_seed)
+        slot_key = slots.pick(_SLOT_GROUP, slot_keys, s_seed)
         target_type, conf_variant = _resolve_slot_spec(slot_key, attempt_idx)
         is_decline_abort = conf_variant == "decline_abort"
 
@@ -1665,16 +1693,14 @@ def generate_coherent_tasks_for_world(
         else:
             elig_depths = [
                 d
-                for d in _WORKFLOW_DEPTH_TARGETS
+                for d in WORKFLOW_DEPTH_TARGETS
                 if (d != "multi_app_chain" or len(native_apps) >= 2)
                 and (d != "three_app_chain" or len(native_apps) >= 3)
                 and (d != "paginated_batch" or has_p2)
                 and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail"))
             ] or ["single_write_or_transition_or_delete"]
-        # Depth is balanced within each slot type: only some types may take analytical_qa, so a world-wide
-        # balance would push the whole read-only quota onto them.
-        type_depths = depth_counts.setdefault(slot_key, Counter())
-        workflow_depth = _pick_deficit(elig_depths, _WORKFLOW_DEPTH_TARGETS, type_depths, s_seed + 3)
+        # Shapes are balanced within each slot type (only some types may be read-only) and across the batch.
+        workflow_depth = shapes.pick(slot_key, elig_depths, s_seed + 3)
 
         # Deficit-guided discovery_mode
         if balancer is not None:
@@ -1740,9 +1766,6 @@ def generate_coherent_tasks_for_world(
         )
         task_persona = sample_persona(seed + attempt_idx * 41, world_ir.domain, domain_category=dom_cat)
 
-        # The slot deficit counts attempts, so a slot type that keeps failing gets its weight's share of
-        # attempts instead of winning every later pick.
-        slot_counts[slot_key] += 1
         if stats is not None:
             stats["coherent_slots_attempted"] = stats.get("coherent_slots_attempted", 0) + 1
             stats[f"coherent_type_{target_type}_attempted"] = stats.get(f"coherent_type_{target_type}_attempted", 0) + 1
@@ -1764,9 +1787,11 @@ def generate_coherent_tasks_for_world(
             page_target=page_target,
             use_supervisor_details=use_sup,
             decision_gate=decision_gate,
+            record_choice=pick_candidate_group(candidate_groups, s_seed + 13),
         )
         if spec is not None:
-            type_depths[workflow_depth] += 1
+            slots.record_pass(_SLOT_GROUP, slot_key)
+            shapes.record_pass(slot_key, workflow_depth)
             disc_counts[disc_mode] += 1
             page_counts[page_target] += 1
             tasks.append(spec)

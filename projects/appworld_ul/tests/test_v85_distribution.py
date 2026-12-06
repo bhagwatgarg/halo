@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+from projects.appworld_ul.compiler.schema import EndpointIR
 from projects.appworld_ul.datagen import coherent_gen
 from projects.appworld_ul.datagen.balancer import DiversityBalancer
 from projects.appworld_ul.datagen.coherent_gen import (
@@ -16,7 +17,9 @@ from projects.appworld_ul.datagen.coherent_gen import (
     generate_coherent_task,
 )
 from projects.appworld_ul.datagen.personas import PERSONAL_DOMAIN_CATS
-from projects.appworld_ul.datagen.world_gen import get_domains
+from projects.appworld_ul.datagen.record_choice import describe_candidate_group, find_candidate_groups, names_a_record
+from projects.appworld_ul.datagen.shape_allocator import FLOOR_MIN_ATTEMPTS, ShapeAllocator
+from projects.appworld_ul.datagen.world_gen import get_domains, missing_feature_issues
 from projects.appworld_ul.tests.test_v83_clean_datagen_and_rl import _build_world
 
 
@@ -151,3 +154,77 @@ def test_confirmation_trigger_accepts_a_unique_bare_table_name() -> None:
     assert _check_confirmation_trigger(world, snap, turn1, [], {"x": 1}, trig, is_neg_ctrl=False, expect_abort=False) == []
     bad = {**trig, "table": "cards"}
     assert _check_confirmation_trigger(world, snap, turn1, [], {"x": 1}, bad, is_neg_ctrl=False, expect_abort=False)
+
+
+def test_shape_allocator_caps_a_failing_shape_and_shuts_it_off() -> None:
+    alloc = ShapeAllocator({"easy": 0.6, "mid": 0.2, "broken": 0.2})
+    picks: Counter[str] = Counter()
+    for i in range(100):
+        shape = alloc.pick("t", ["easy", "mid", "broken"], i)
+        picks[shape] += 1
+        if shape != "broken":
+            alloc.record_pass("t", shape)
+    assert picks["broken"] <= FLOOR_MIN_ATTEMPTS
+    assert alloc.report()["t"]["broken"]["below_floor"] is True
+    assert picks["easy"] > picks["mid"] > 0
+
+
+def test_shape_allocator_balances_accepted_tasks_not_attempts() -> None:
+    alloc = ShapeAllocator({"a": 0.5, "b": 0.5})
+    accepted: Counter[str] = Counter()
+    for i in range(60):
+        shape = alloc.pick("t", ["a", "b"], i)
+        if shape == "a" or i % 2 == 0:
+            alloc.record_pass("t", shape)
+            accepted[shape] += 1
+    assert abs(accepted["a"] - accepted["b"]) <= 3
+
+
+def _world_with_packed_kits() -> Any:
+    world = _build_world()
+    rows = list(world.apps[0].tables[0].seed_rows)
+    extra = {**rows[0], "pass_id": "PASS-103", "pass_name": "Riverside Day Saver", "note": "Weekday commute"}
+    tbl = world.apps[0].tables[0].model_copy(update={"seed_rows": [*rows, extra]})
+    app = world.apps[0].model_copy(update={"tables": [tbl]})
+    return world.model_copy(update={"apps": [app]})
+
+
+def test_candidate_groups_are_rows_that_share_a_value() -> None:
+    world = _world_with_packed_kits()
+    groups = find_candidate_groups(world)
+    active = next(g for g in groups if g.column == "status" and g.value == "active")
+    assert set(active.primary_keys) == {"PASS-101", "PASS-103"}
+    assert "Riverside Day Saver" in describe_candidate_group(active)
+    assert names_a_record(world, "PASS-103") and names_a_record(world, "metro express monthly")
+    assert not names_a_record(world, "Summer Commute")
+
+
+def test_multi_gap_needs_a_record_choice() -> None:
+    payload = _two_gap_payload()
+    payload["user_facts"][0] = {**payload["user_facts"][0], "secret_value": "Night Owl", "alternative_values": ["Early Bird"]}
+    payload["oracle_python"] = (
+        "apis.transit.update_pass(pass_id='PASS-101', note='Night Owl Summer Commute')\\n"
+        "apis.supervisor.complete_task(status='success')\\n"
+    )
+    spec, errs = _gen(payload, "independent_gaps")
+    assert spec is None and any("picks between existing records" in e for e in errs)
+
+
+def test_requested_operation_is_checked() -> None:
+    spec, errs = generate_coherent_task(
+        _StaticClient(_two_gap_payload()),  # type: ignore[arg-type]
+        _build_world(),
+        target_type="multi_gap",
+        confirmation_variant="independent_gaps",
+        action_verb="delete",
+        max_retries=0,
+    )
+    assert spec is None and any("main write must be a `delete`" in e for e in errs)
+
+
+def test_world_feature_check_requires_a_delete_endpoint() -> None:
+    world = _build_world()
+    assert any("MISSING_DELETE_ENDPOINT" in i for i in missing_feature_issues(world, {"require_delete_endpoint": True}))
+    app = world.apps[0]
+    with_delete = app.model_copy(update={"endpoints": [*app.endpoints, EndpointIR(name="delete_pass", kind="delete", table="passes")]})
+    assert missing_feature_issues(world.model_copy(update={"apps": [with_delete]}), {"require_delete_endpoint": True}) == []
