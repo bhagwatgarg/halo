@@ -388,6 +388,17 @@ def test_oracle_helpers_are_predefined() -> None:
     assert spec.oracle_code_turns[0].startswith("prof = apis.supervisor.show_profile()")
 
 
+def test_scan_all_reads_an_endpoint_without_pages_in_one_call() -> None:
+    oracle = "rows = _scan_all('transit', 'get_pass', pass_id='PASS-101')\napis.supervisor.complete_task(status='success', answer=rows[0]['pass_name'])\n"
+    spec, errs = generate_coherent_task(
+        _StaticClient({"turn1_prompt": "What is the name of my pass PASS-101?", "is_readonly": True, "user_facts": [], "oracle_python": oracle}),  # type: ignore[arg-type]
+        _build_world(),
+        target_type="clean_control",
+        max_retries=0,
+    )
+    assert errs == [] and spec is not None and spec.verifier.expected_answer == "Metro Express Monthly"
+
+
 def test_legacy_planner_preamble_still_starts_with_the_shared_helpers() -> None:
     world = _build_world()
     assert _repl_preamble(world, ["transit"]).startswith("\n".join(oracle_helper_lines(world, ["transit"])))
