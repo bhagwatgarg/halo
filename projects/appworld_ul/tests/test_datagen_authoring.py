@@ -107,6 +107,7 @@ def test_a_spent_budget_keeps_the_tasks_a_world_already_accepted() -> None:
             return payload, None
 
     stats: dict[str, int] = {}
+    outcomes: list[dict[str, Any]] = []
     tasks = generate_coherent_tasks_for_world(
         _Client(),  # type: ignore[arg-type]
         _build_world(),
@@ -117,5 +118,8 @@ def test_a_spent_budget_keeps_the_tasks_a_world_already_accepted() -> None:
         decision_gate=None,
         stats=stats,
         slot_weights={"clean_control": 1.0},
+        outcomes=outcomes,
     )
     assert len(tasks) == 1 and stats["stopped_by_budget"] == 1
+    (record,) = outcomes
+    assert record["accepted"] and record["last_errors"] == [] and record["picks"]["slot_type"] == "clean_control"

@@ -182,6 +182,7 @@ def _generate_one_world(
         balancer.record_world(persona.setting_kind, len(native_apps))
 
     coh_stats: dict[str, int] = {}
+    slot_outcomes: list[dict[str, Any]] = []
     slot_weights = json.loads(args.slot_weights) if getattr(args, "slot_weights", None) else None
     t_c0 = time.monotonic()
     tasks = generate_coherent_tasks_for_world(
@@ -195,6 +196,11 @@ def _generate_one_world(
         decision_gate=decision_gate,
         stats=coh_stats,
         allocator=allocator,
+        outcomes=slot_outcomes,
+    )
+    _write_json_atomic(
+        ckpt_dir.parent / "slot_outcomes" / f"world_{world_idx:03d}_{world_ir.world_id}.json",
+        {"world_id": world_ir.world_id, "slots": slot_outcomes},
     )
     if funnel is not None:
         funnel.add_time("coherent_gen_s", time.monotonic() - t_c0)

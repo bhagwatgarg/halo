@@ -887,11 +887,13 @@ def generate_coherent_tasks_for_world(
     stats: dict[str, int] | None = None,
     allocator: Allocator | None = None,
     slot_weights: Mapping[str, float] | None = None,
+    outcomes: list[dict[str, Any]] | None = None,
 ) -> list[CompiledTaskSpec]:
     """Generate up to ``num_tasks`` verified tasks for one world, every balanced choice drawn from ``allocator``.
 
     Without ``allocator`` a world-local one is built from the persona config (``slot_weights`` overriding its slot
-    mix); a batch passes one shared allocator so deficits close across worlds.
+    mix); a batch passes one shared allocator so deficits close across worlds. ``outcomes`` receives one record per
+    slot: its picks, whether it was accepted and, if not, its last attempt's errors.
     """
     if allocator is not None and slot_weights is not None:
         raise ValueError("Pass slot_weights when building the allocator, not alongside one.")
@@ -977,7 +979,7 @@ def generate_coherent_tasks_for_world(
         # A spent budget ends this world's slots but keeps the tasks it already accepted; every later call
         # raises again, so the run still stops.
         try:
-            spec, _ = generate_coherent_task(
+            spec, last_errors = generate_coherent_task(
                 client,
                 world_ir,
                 target_type=target_type,
@@ -1002,6 +1004,15 @@ def generate_coherent_tasks_for_world(
             if stats is not None:
                 stats["stopped_by_budget"] = 1
             break
+        if outcomes is not None:
+            outcomes.append(
+                {
+                    "slot": attempt_idx,
+                    "picks": {name: option for name, option, _ in picked},
+                    "accepted": spec is not None,
+                    "last_errors": [] if spec is not None else list(last_errors),
+                }
+            )
         if spec is not None:
             for name, option, within in picked:
                 alloc.record_pass(name, option, within=within)
