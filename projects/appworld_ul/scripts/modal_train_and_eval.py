@@ -957,7 +957,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         os.chdir(FORK_ROOT)
         if run_tests:
             subprocess.run(
-                ["pytest", "-q", "projects/appworld_ul/tests/test_compose_rslora_adapters.py"],
+                ["pytest", "-q", "--noconftest", "projects/appworld_ul/tests/test_compose_rslora_adapters.py"],
                 check=True,
             )
         proc = subprocess.run(
