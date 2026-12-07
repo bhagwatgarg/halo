@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 import yaml
+from datasets import load_dataset
 
 from projects.appworld_ul.scripts import build_dataset_all, build_train_mix, review_dataset
 
@@ -271,6 +272,18 @@ def test_a_function_calling_mix_records_its_source_and_keeps_its_share(
     }
     card = (tmp_path / "mix" / "README.md").read_text()
     assert "APACHE-2.0 license" in card and "revision `def`" in card
+    loaded = load_dataset(
+        "json", data_files=str(tmp_path / "mix" / build_train_mix.TRAIN_FILE), split="train", chunksize=1024
+    )
+    assert len(loaded) == 20
+    plain = next(row for row in loaded if row["source"] == "appworld_ul")
+    native = next(row for row in loaded if row["source"] == "org/functions")
+    assert plain["tools"] is None and plain["id"] is None
+    assert all(message["tool_calls"] is None and message["tool_call_id"] is None for message in plain["messages"])
+    assert isinstance(native["tools"], str) and len(json.loads(native["tools"])) == 2
+    call = native["messages"][1]["tool_calls"][0]
+    assert json.loads(call["function"]["arguments"]) == {"city": "Seoul"}
+    assert native["messages"][2]["tool_call_id"] == call["id"]
 
 
 def test_a_mix_without_function_calling_records_none(tmp_path: Path) -> None:
@@ -287,7 +300,11 @@ def test_each_mix_keeps_its_own_runs_and_shares() -> None:
     assert all(m["replay_fraction"] == 0.25 and "function_calling_fraction" not in m for m in published.values())
     name, runs, replay, fc = build_train_mix.resolve_mix(cfg, "v3")
     assert (name, replay["fraction"], fc["fraction"]) == ("v3", 0.20, 0.15)
-    assert all(r.get("from_tasks") for r in runs)
+    assert [r["name"] for r in runs] == [
+        "sft_final_7b969fe4_answer_format",
+        "batch4_answer_format",
+        "sft_question_60000",
+    ]
     with pytest.raises(SystemExit, match="not in the config"):
         build_train_mix.resolve_mix(cfg, "missing")
 

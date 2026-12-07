@@ -602,9 +602,20 @@ def main(argv: list[str] | None = None) -> int:
             }
             for row in fc_rows
         ]
-        with train_path.open("a", encoding="utf-8") as handle:
-            handle.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in fc_rows)
-        final_rows.extend(fc_rows)
+        # Infer native-call types in the first JSON reader batch, before rows with only null call fields.
+        final_rows = [*fc_rows, *final_rows]
+        columns = sorted({key for row in final_rows for key in row})
+        message_columns = sorted({key for row in final_rows for message in row["messages"] for key in message})
+        final_rows = [
+            {
+                **{key: row.get(key) for key in columns},
+                "messages": [{key: message.get(key) for key in message_columns} for message in row["messages"]],
+            }
+            for row in final_rows
+        ]
+        train_path.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in final_rows), encoding="utf-8"
+        )
     eval_ids, eval_ngrams = _eval_ids_and_ngrams([_REPO_ROOT / p for p in cfg["eval_jsonl"]])
     overlap = find_eval_overlap(final_rows, eval_ids, eval_ngrams)
     if overlap:
