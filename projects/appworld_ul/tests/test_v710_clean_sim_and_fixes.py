@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -40,6 +39,7 @@ from projects.appworld_ul.scripts.render_showcase_html import (
     render_showcase_html,
 )
 from projects.appworld_ul.scripts.rollout import parse_args as parse_rollout_args
+from projects.appworld_ul.tests.conftest import check_js_syntax
 from projects.appworld_ul.user_sim.knowledge import ConfirmationRule, KnowledgeItem, PerturbedTaskSpec
 from projects.appworld_ul.user_sim.simulator import OpenAICompatibleUserBackend
 from projects.appworld_ul.user_sim.stub import UserSimResponse, UserSimulatorBackend
@@ -708,7 +708,4 @@ def test_part5_showcase_html_full_messages_ask_user_bubbles_and_node_check(tmp_p
     # Extract <script> and verify with node --check
     m = re.search(r"<script>(.*?)</script>", html, flags=re.DOTALL)
     assert m is not None
-    js_path = tmp_path / "check.js"
-    js_path.write_text(m.group(1), encoding="utf-8")
-    proc = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+    check_js_syntax(m.group(1), tmp_path)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from collections import Counter
 from pathlib import Path
 
@@ -19,7 +18,7 @@ from projects.appworld_ul.datagen.perturb import (
 from projects.appworld_ul.datagen.task_plan import compile_task_plan
 from projects.appworld_ul.scripts.render_eval_review_html import build_review_payload, render_review_html
 from projects.appworld_ul.scripts.run_eval import DEFAULT_EVAL_MANIFESTS_PATH
-from projects.appworld_ul.tests.conftest import make_isolated_appworld_root
+from projects.appworld_ul.tests.conftest import check_js_syntax, make_isolated_appworld_root
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 from projects.appworld_ul.user_sim.perturb_core import (
     ALL_UNIFIED_PERTURBATION_TYPES,
@@ -36,13 +35,25 @@ def test_unified_5_type_core_and_metric_relevance_filter() -> None:
 
     # Mutating Venmo task accepts venmo_balance, rejects unrelated phone alarms / amazon orders.
     assert is_metric_task_relevant(
-        "venmo", "venmo_balance", is_read_only=False, mutated_apps=("venmo",), instruction_unquoted_lower="send money on venmo"
+        "venmo",
+        "venmo_balance",
+        is_read_only=False,
+        mutated_apps=("venmo",),
+        instruction_unquoted_lower="send money on venmo",
     )
     assert not is_metric_task_relevant(
-        "phone", "alarm_count", is_read_only=False, mutated_apps=("venmo",), instruction_unquoted_lower="send money on venmo"
+        "phone",
+        "alarm_count",
+        is_read_only=False,
+        mutated_apps=("venmo",),
+        instruction_unquoted_lower="send money on venmo",
     )
     assert not is_metric_task_relevant(
-        "amazon", "order_count", is_read_only=False, mutated_apps=("venmo",), instruction_unquoted_lower="send money on venmo"
+        "amazon",
+        "order_count",
+        is_read_only=False,
+        mutated_apps=("venmo",),
+        instruction_unquoted_lower="send money on venmo",
     )
     # Song-skip task strictly forbids Spotify playlist_count.
     assert not is_metric_task_relevant(
@@ -54,7 +65,11 @@ def test_unified_5_type_core_and_metric_relevance_filter() -> None:
     )
     # Read-only tasks NEVER accept confirmation metrics.
     assert not is_metric_task_relevant(
-        "venmo", "venmo_balance", is_read_only=True, mutated_apps=(), instruction_unquoted_lower="what is my venmo balance?"
+        "venmo",
+        "venmo_balance",
+        is_read_only=True,
+        mutated_apps=(),
+        instruction_unquoted_lower="what is my venmo balance?",
     )
 
 
@@ -79,12 +94,15 @@ def test_boilerplate_removal_and_readonly_confirmation_forbidden(tmp_path: Path)
     assert ro_ins.is_read_only is True
     ov_ro = build_real_appworld_overlay(ro_ins, "confirmation", seed=7)
     assert ov_ro.confirmation_rules == ()
-    assert audit_overlay_hygiene(
-        ov_ro.to_jsonl_dict(),
-        original_instruction=ro_ins.original_instruction,
-        is_read_only=True,
-        mutated_apps=(),
-    ) == []
+    assert (
+        audit_overlay_hygiene(
+            ov_ro.to_jsonl_dict(),
+            original_instruction=ro_ins.original_instruction,
+            is_read_only=True,
+            mutated_apps=(),
+        )
+        == []
+    )
 
     # Song-skip task b119b1f_1 must never get playlist_count threshold.
     skip_ins = inspect_appworld_task("b119b1f_1", split="dev", data_root=isolated)
@@ -114,7 +132,11 @@ def test_dev_ul_45_and_test_ul_60_manifests_difficulty_and_disjointness() -> Non
     assert len(set(test_m["base_task_ids"])) == 60
 
     def _split_set(name: str) -> set[str]:
-        return {ln.strip() for ln in (data_root / "data" / "datasets" / f"{name}.txt").read_text().splitlines() if ln.strip()}
+        return {
+            ln.strip()
+            for ln in (data_root / "data" / "datasets" / f"{name}.txt").read_text().splitlines()
+            if ln.strip()
+        }
 
     dev_ids = _split_set("dev")
     train_ids = _split_set("train")
@@ -133,7 +155,11 @@ def test_dev_ul_45_and_test_ul_60_manifests_difficulty_and_disjointness() -> Non
     assert not (dev_sc & test_sc)
 
     def _diff(tid: str) -> int:
-        return int(json.loads((data_root / "data" / "tasks" / tid / "ground_truth" / "metadata.json").read_text())["difficulty"])
+        return int(
+            json.loads((data_root / "data" / "tasks" / tid / "ground_truth" / "metadata.json").read_text())[
+                "difficulty"
+            ]
+        )
 
     assert Counter(_diff(t) for t in dev_m["base_task_ids"]) == {1: 15, 2: 15, 3: 15}
     assert Counter(_diff(t) for t in test_m["base_task_ids"] if t in tn_ids) == {1: 10, 2: 10, 3: 10}
@@ -194,7 +220,4 @@ def test_review_html_renderer_orca_compliant_and_js_valid(tmp_path: Path) -> Non
 
     m = re.search(r"<script>(.*)</script>", rendered, re.DOTALL)
     assert m is not None
-    js_file = tmp_path / "check.js"
-    js_file.write_text(m.group(1), encoding="utf-8")
-    proc = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
+    check_js_syntax(m.group(1), tmp_path)

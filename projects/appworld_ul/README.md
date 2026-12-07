@@ -140,9 +140,10 @@ Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-
 ## Common Workflows
 
 ```bash
-# 1. Offline pytest suite (requires zero external API keys). pytest-xdist runs it in about 1.5 minutes instead of 5;
-#    --dist loadfile keeps each file's real-AppWorld tests in one worker.
-pytest -q -n auto --dist loadfile projects/appworld_ul/tests
+# 1. Offline pytest suite (requires zero external API keys): the project tests and Halo's CPU conventions in the stock
+#    Halo image, with the venv setup_appworld.sh builds on Halo's uv.lock. --dist loadfile keeps each file's
+#    real-AppWorld tests in one worker; PYTEST_WORKERS (default 4) sets the worker count.
+bash projects/appworld_ul/scripts/run_tests_in_image.sh
 
 # 2. Ground enterprise domain blueprints with Firecrawl (cached locally under .cache/firecrawl/)
 python projects/appworld_ul/scripts/crawl_domain_blueprints.py \
