@@ -11,15 +11,23 @@ import argparse
 import json
 import math
 import sys
+import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
-from projects.appworld_ul.scripts.chat_loss_eval import _prompt_logprobs  # noqa: E402
+def fetch_prompt_logprobs(base_url: str, model: str, ids: list[int]) -> list[float | None]:
+    """Query vLLM ``/v1/completions`` with ``prompt_logprobs=0`` for raw token IDs (aligned 1-to-1 with ``ids``)."""
+    body = {"model": model, "prompt": ids, "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": 0}
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer EMPTY"},
+    )
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        entries = json.loads(resp.read().decode("utf-8"))["choices"][0]["prompt_logprobs"]
+    return [None if e is None else float(e[str(tok)]["logprob"]) for e, tok in zip(entries, ids, strict=True)]
 
 
 def summarize_logprob_gaps(
@@ -113,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     hf_merged_aligned = [None, *[float(x) for x in ref["hf_merged_plus_r1_logps"]]]
     hf_composed_aligned = [None, *[float(x) for x in ref["hf_composed_r1_logps"]]]
 
-    vllm_composed = _prompt_logprobs(args.base_url, args.model, token_ids)
+    vllm_composed = fetch_prompt_logprobs(args.base_url, args.model, token_ids)
     vllm_vs_hf_merged = summarize_logprob_gaps(hf_merged_aligned, vllm_composed, split_pos=args.split_pos)
     vllm_vs_hf_composed = summarize_logprob_gaps(hf_composed_aligned, vllm_composed, split_pos=args.split_pos)
     hf_composed_vs_merged = summarize_logprob_gaps(hf_merged_aligned, hf_composed_aligned, split_pos=args.split_pos)
@@ -135,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         "gate_failures": reasons,
     }
     if args.compare_model:
-        vllm_base = _prompt_logprobs(args.base_url, args.compare_model, token_ids)
+        vllm_base = fetch_prompt_logprobs(args.base_url, args.compare_model, token_ids)
         out["vllm_composed_vs_compare_model"] = {
             "compare_model": args.compare_model,
             **summarize_logprob_gaps(vllm_base, vllm_composed, split_pos=args.split_pos),
