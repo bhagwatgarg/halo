@@ -127,10 +127,20 @@ def main(argv: list[str] | None = None) -> int:
     hf_composed_vs_merged = summarize_logprob_gaps(hf_merged_aligned, hf_composed_aligned, split_pos=args.split_pos)
 
     passed, reasons = check_fidelity_gate(
-        vllm_vs_hf_merged,
+        vllm_vs_hf_composed,
         max_mean_gap=args.max_mean_gap,
         max_above_minus_below=args.max_above_minus_below,
     )
+    # Also enforce no above-16k drift relative to the merged-base training reference (HF merged+r1 vs unmerged
+    # composed carries an ~0.09 nat all-token BF16 merge_and_unload baseline equally below and above 16k).
+    mrg_below = vllm_vs_hf_merged["below_split"]["mean"]
+    mrg_above = vllm_vs_hf_merged["above_split"]["mean"]
+    if mrg_below is not None and mrg_above is not None and (mrg_above - mrg_below) > args.max_above_minus_below:
+        passed = False
+        reasons.append(
+            f"merged-ref above-below drift {mrg_above - mrg_below:.4f} > {args.max_above_minus_below:.4f} "
+            f"(below={mrg_below:.4f}, above={mrg_above:.4f})"
+        )
 
     out: dict[str, Any] = {
         "task_id": ref.get("task_id"),
