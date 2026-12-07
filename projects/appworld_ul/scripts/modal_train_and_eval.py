@@ -395,8 +395,12 @@ def build_vllm_serve_command(
     max_loras: int = 8,
     max_lora_rank: int = DEFAULT_VLLM_MAX_LORA_RANK,
     served_model_name: str | None = None,
+    tool_call_parser: str | None = None,
 ) -> list[str]:
-    """Assemble the exact ``vllm serve`` command line for 64k BF16 Ministral-3 (+ optional Multi-LoRA)."""
+    """Assemble the exact ``vllm serve`` command line for 64k BF16 Ministral-3 (+ optional Multi-LoRA).
+
+    ``tool_call_parser`` turns on auto tool choice, so a request that passes ``tools`` gets ``message.tool_calls``
+    back; without it a call stays in the reply text and the tool calls come back empty."""
     cmd = [
         "vllm",
         "serve",
@@ -416,6 +420,8 @@ def build_vllm_serve_command(
         cmd.append("--enable-prefix-caching")
     if served_model_name:
         cmd.extend(["--served-model-name", str(served_model_name)])
+    if tool_call_parser:
+        cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", str(tool_call_parser)])
     if lora_modules:
         cmd.extend(
             [
@@ -960,6 +966,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             lora_modules=lora_modules,
             max_lora_rank=max_lora_rank,
             served_model_name=served_name,
+            tool_call_parser=os.environ.get("APPWORLD_VLLM_TOOL_CALL_PARSER", "").strip() or None,
         )
         sys.stdout.write("[serve_vllm_eval] Launching: " + " ".join(cmd) + "\n")
         sys.stdout.write(

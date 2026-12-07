@@ -78,6 +78,13 @@ source "${SCRIPT_DIR}/modal_env.sh"
 export APPWORLD_VLLM_SERVED_NAME="base"
 export APPWORLD_VLLM_LORA_MODULES="${LORA_MODULES}"
 if [[ -n "${BASE_MODEL}" ]]; then export APPWORLD_VLLM_MODEL="${BASE_MODEL}"; fi
+# BFCL reads message.tool_calls, which the server fills only with a tool parser; mistral is Ministral 3's
+# [TOOL_CALLS] format. The dev and grpo_sort agents write code, not tool calls, so their server runs without one.
+if [[ "${MODE}" == "general" ]]; then
+  export APPWORLD_VLLM_TOOL_CALL_PARSER="${APPWORLD_VLLM_TOOL_CALL_PARSER:-mistral}"
+else
+  unset APPWORLD_VLLM_TOOL_CALL_PARSER
+fi
 
 mkdir -p "${OUTPUT_ROOT}"
 DEPLOYED_APP_ID=""

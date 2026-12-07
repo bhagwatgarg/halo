@@ -119,7 +119,7 @@ The local step downloads the file and its manifest at that revision, refuses a f
 
 `run_modal_eval_sweep.sh` serves the checkpoints as LoRA adapters on one GPU and scores them:
 - `--mode dev` runs the judge-style dev_ul_45 eval into `<output-root>/eval_v2_<model>`. `--seeds 0,1,2,3` repeats it once per seed into `<output-root>/seed_<n>/eval_v2_<model>`, and `summarize_pass4.py <output-root> --model <model>` reports pass@1 and pass@k from those.
-- `--mode general` runs the general-abilities check, and then `chat_loss_eval.py`, which measures assistant-token loss on 200 held-out UltraChat test rows at the replay's pinned revision.
+- `--mode general` runs the general-abilities check, and then `chat_loss_eval.py`, which measures assistant-token loss on 200 held-out UltraChat test rows at the replay's pinned revision. Its server parses tool calls (`APPWORLD_VLLM_TOOL_CALL_PARSER`, default `mistral`, Ministral 3's format), since BFCL scores `message.tool_calls`; the dev and sort servers run without a parser.
 
 Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-hour RATE PHASE COMMAND...` runs any of these Modal stages under one cumulative GPU budget, one container at a time, and stops the app when the stage ends.
 

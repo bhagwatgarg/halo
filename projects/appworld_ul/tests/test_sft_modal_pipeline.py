@@ -544,6 +544,14 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
     merged_cmd = mte.build_vllm_serve_command(model_path="/mnt/halo/checkpoints/merged")
     assert "--enable-lora" not in merged_cmd
     assert "--config-format" in merged_cmd
+    # The AppWorld agent writes code, so its server parses no tool calls; BFCL needs message.tool_calls filled.
+    assert "--enable-auto-tool-choice" not in cmd and "--tool-call-parser" not in cmd
+    tool_cmd = mte.build_vllm_serve_command(
+        model_path="/mnt/halo/hf/m", lora_modules=loras, tool_call_parser="mistral"
+    )
+    assert "--enable-auto-tool-choice" in tool_cmd
+    assert tool_cmd[tool_cmd.index("--tool-call-parser") + 1] == "mistral"
+    assert tool_cmd[tool_cmd.index("--lora-modules") + 1] == "ckpt24=/mnt/halo/c/checkpoint-24"
 
     eval_cmd = mte.format_eval_cli_command(
         base_url="https://demo.modal.run",
