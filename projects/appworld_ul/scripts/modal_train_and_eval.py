@@ -62,6 +62,9 @@ DEFAULT_MAX_LENGTH = 16384
 DEFAULT_BUMP_MAX_LENGTH = 24576
 DEFAULT_VLLM_MAX_MODEL_LEN = 65536
 DEFAULT_VLLM_MAX_LORA_RANK = 64
+# The eval server's GPU (APPWORLD_VLLM_GPU): the 14B bf16 model, its adapters and a 64k context fit one H100 80GB, and
+# an eval mostly waits on the local AppWorld workers. Training stays on B200.
+DEFAULT_VLLM_GPU = "H100"
 
 HALO_TRAIN_ENV: dict[str, str] = {
     "PYTHONPATH": "/workspace",
@@ -849,7 +852,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
 
     @app.function(
         image=vllm_image,
-        gpu="B200",
+        gpu=os.environ.get("APPWORLD_VLLM_GPU", DEFAULT_VLLM_GPU),
         max_containers=1,
         volumes={VOLUME_MOUNT: volume},
         secrets=[
