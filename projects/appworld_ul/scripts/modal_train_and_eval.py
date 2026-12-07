@@ -524,10 +524,13 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         .env(HALO_TRAIN_ENV)
     )
 
+    # Inside a container this file is /root/modal_train_and_eval.py with no checkout above it; the local dirs are
+    # only read at deploy, so there the path is never opened.
+    _checkout = Path(__file__).resolve().parents[3] if modal.is_local() else Path(FORK_ROOT)
     fork_image = train_image.env({"PYTHONPATH": FORK_ROOT})
     for _rel in FORK_DIRS:
         fork_image = fork_image.add_local_dir(
-            str(Path(__file__).resolve().parents[3] / _rel),
+            str(_checkout / _rel),
             remote_path=f"{FORK_ROOT}/{_rel}",
             ignore=list(FORK_IGNORE),
         )
