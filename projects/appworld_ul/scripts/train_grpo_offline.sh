@@ -11,13 +11,16 @@
 #      configs/grpo_ministral3_14b_offline.yaml on the rows from it, assistant turns only.
 # Usage:
 #   bash projects/appworld_ul/scripts/train_grpo_offline.sh --tasks <grpo_tasks.jsonl> --out <local dir outside the
-#     repo> --output-dir /mnt/halo/runs/<name> [--start-adapter name=/mnt/halo/runs/<sft run>/checkpoint-<n>]
+#     repo> --output-dir /mnt/halo/runs/<name> [--start-adapter name=/mnt/halo/checkpoints/<sft run>/checkpoint-<n>]
 #     [--merged-dir /mnt/halo/checkpoints/<merge>] [--attempts N] [--reuse-attempts DIR | --rollouts FILE]
-#     [--user-sim-provider P] [--budget-cap-usd X] [--max-workers N] [--data-root D] [--secrets-dir D] [--config FILE]
-#     [--collect-only]
+#     [--binarize-at FLOAT|none] [--learning-rate LR] [--max-steps N] [--save-strategy STR] [--save-steps N]
+#     [--no-stop-app] [--user-sim-provider P] [--budget-cap-usd X] [--max-workers N] [--data-root D] [--secrets-dir D]
+#     [--config FILE] [--collect-only]
 #   --collect-only stops after step 2, to read the kept count before paying for training; rerun with --rollouts
 #   <out>/collect/kept_tasks.rollouts.jsonl --tasks <out>/collect/kept_tasks.jsonl to train.
-#   --start-adapter defaults to the answer-format SFT epoch 2; --merged-dir to /mnt/halo/checkpoints/<sft run>-<n>-merged.
+#   --start-adapter defaults to v3_a (/mnt/halo/checkpoints/appworld-v3-a/checkpoint-117); --merged-dir defaults to
+#   /mnt/halo/checkpoints/<sft run>-<n>-merged. --binarize-at defaults to 0.9 (pass "none" to keep raw tiered rewards).
+#   Pass --no-stop-app when launching parallel training arms so one arm's exit trap does not stop the shared app.
 # Needs Modal credentials (MODAL_TOML or MODAL_TOKEN_ID/SECRET), and for collection the user simulator's key.
 set -euo pipefail
 
@@ -27,9 +30,15 @@ ROLLOUTS=""
 REUSE_ATTEMPTS=""
 OUT=""
 OUTPUT_DIR=""
-START_ADAPTER="ep2=/mnt/halo/runs/answer_format_reroll/checkpoint-396"
+START_ADAPTER="v3_a=/mnt/halo/checkpoints/appworld-v3-a/checkpoint-117"
 MERGED_DIR=""
 ATTEMPTS=8
+BINARIZE_AT="0.9"
+LEARNING_RATE=""
+MAX_STEPS=""
+SAVE_STRATEGY=""
+SAVE_STEPS=""
+STOP_APP=1
 COLLECT_ONLY=""
 CONFIG="projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml"
 COLLECT_ARGS=()
@@ -44,6 +53,12 @@ while [[ $# -gt 0 ]]; do
     --start-adapter) START_ADAPTER="$2"; shift 2 ;;
     --merged-dir) MERGED_DIR="$2"; shift 2 ;;
     --attempts) ATTEMPTS="$2"; shift 2 ;;
+    --binarize-at) BINARIZE_AT="$2"; shift 2 ;;
+    --learning-rate) LEARNING_RATE="$2"; shift 2 ;;
+    --max-steps) MAX_STEPS="$2"; shift 2 ;;
+    --save-strategy) SAVE_STRATEGY="$2"; shift 2 ;;
+    --save-steps) SAVE_STEPS="$2"; shift 2 ;;
+    --no-stop-app) STOP_APP=0; shift ;;
     --config) CONFIG="$2"; shift 2 ;;
     --collect-only) COLLECT_ONLY=1; shift ;;
     --user-sim-provider|--budget-cap-usd|--max-workers|--data-root|--secrets-dir) COLLECT_ARGS+=("$1" "$2"); shift 2 ;;
@@ -64,7 +79,7 @@ if [[ -z "${MERGED_DIR}" ]]; then
   MERGED_DIR="/mnt/halo/checkpoints/$(basename "$(dirname "${START_PATH}")")-${START_PATH##*checkpoint-}-merged"
 fi
 source "${SCRIPT_DIR}/modal_env.sh"
-OUT="$(realpath -m "${OUT}")"
+OUT="$("${PYTHON_BIN}" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${OUT}")"
 case "${OUT}/" in
   "${REPO_ROOT}/"*) echo "ERROR: --out must be outside the checkout (${REPO_ROOT})" >&2; exit 2 ;;
 esac
@@ -91,8 +106,12 @@ if [[ -z "${ROLLOUTS}" ]]; then
 fi
 
 echo "=== 2. Grouping ${ROLLOUTS} into offline GRPO rows ==="
-"${PYTHON_BIN}" "${SCRIPT_DIR}/build_offline_grpo_rows.py" --rollouts "${ROLLOUTS}" --tasks "${KEPT_TASKS}" \
-  --output "${OUT}/rows.jsonl"
+ROW_CMD=("${PYTHON_BIN}" "${SCRIPT_DIR}/build_offline_grpo_rows.py" --rollouts "${ROLLOUTS}" --tasks "${KEPT_TASKS}"
+  --output "${OUT}/rows.jsonl")
+if [[ -n "${BINARIZE_AT}" && "${BINARIZE_AT}" != "none" ]]; then
+  ROW_CMD+=(--binarize-at "${BINARIZE_AT}")
+fi
+"${ROW_CMD[@]}"
 if [[ -n "${COLLECT_ONLY}" ]]; then
   echo "=== Stopping before training (--collect-only): kept tasks in ${KEPT_TASKS}, rows in ${OUT}/rows.jsonl ==="
   exit 0
@@ -100,15 +119,23 @@ fi
 
 cleanup() {
   local rc=$?
-  "${MODAL_CMD[@]}" app stop -y "${APP_NAME}" >/dev/null 2>&1 || true
+  if [[ "${STOP_APP}" == "1" ]]; then
+    "${MODAL_CMD[@]}" app stop -y "${APP_NAME}" >/dev/null 2>&1 || true
+  fi
   echo "=== [cleanup] running containers after training ==="
   "${MODAL_CMD[@]}" container list || true
   exit "${rc}"
 }
 trap cleanup EXIT INT TERM
 
+TRAIN_ARGS=()
+if [[ -n "${LEARNING_RATE}" ]]; then TRAIN_ARGS+=(--learning-rate "${LEARNING_RATE}"); fi
+if [[ -n "${MAX_STEPS}" ]]; then TRAIN_ARGS+=(--max-steps "${MAX_STEPS}"); fi
+if [[ -n "${SAVE_STRATEGY}" ]]; then TRAIN_ARGS+=(--save-strategy "${SAVE_STRATEGY}"); fi
+if [[ -n "${SAVE_STEPS}" ]]; then TRAIN_ARGS+=(--save-steps "${SAVE_STEPS}"); fi
+
 echo "=== 3. Training ${CONFIG} from ${MERGED_DIR} (${START_PATH} merged) -> ${OUTPUT_DIR} ==="
 "${MODAL_CMD[@]}" run "${SCRIPT_DIR}/modal_train_and_eval.py" --action train_grpo_offline \
   --local-dataset "${OUT}/rows.jsonl" --local-config "${CONFIG}" \
   --remote-dataset-dir "/datasets/appworld_ul/grpo_offline/$(basename "${OUTPUT_DIR}")" --output-dir "${OUTPUT_DIR}" \
-  --adapter-dir "${START_PATH}" --merged-output-dir "${MERGED_DIR}" 2>&1 | tee "${OUT}/train.log"
+  --adapter-dir "${START_PATH}" --merged-output-dir "${MERGED_DIR}" "${TRAIN_ARGS[@]}" 2>&1 | tee "${OUT}/train.log"

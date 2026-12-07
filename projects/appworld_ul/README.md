@@ -147,10 +147,10 @@ bash projects/appworld_ul/scripts/train_grpo_offline.sh --tasks <grpo_tasks.json
   --output-dir /mnt/halo/runs/<name> --start-adapter <name>=/mnt/halo/runs/<sft run>/checkpoint-<n> --attempts 8
 ```
 
-- `--start-adapter` names the SFT adapter GRPO starts from (default `ep2=/mnt/halo/runs/answer_format_reroll/checkpoint-396`, the answer-format SFT epoch 2).
+- `--start-adapter` names the SFT adapter GRPO starts from (default `v3_a=/mnt/halo/checkpoints/appworld-v3-a/checkpoint-117`).
 - It collects `--attempts` attempts per task (default 8, one seed each) from that adapter with the GRPO recipe's sampling, through `run_modal_eval_sweep.sh --mode grpo_sort`. The server's GPU follows `APPWORLD_VLLM_GPU`.
 - `sort_grpo_tasks.py` keeps the tasks solved on some but not all attempts. The kept set depends on the adapter, so give `--tasks` the full GRPO task set (`build_grpo_tasks.sh` output) for a new adapter. `--reuse-attempts <sort dir>` starts from the `seed_<n>` attempts an earlier sort of the same adapter left and samples only the seeds it lacks. `--rollouts <kept_tasks.rollouts.jsonl>` skips collection, and `--tasks` is then the kept set.
-- `build_offline_grpo_rows.py` makes one row per kept task: the prompt, every attempt's reply, and its tiered reward from the deterministic database checker.
+- `build_offline_grpo_rows.py` makes one row per kept task: the prompt, every attempt's reply trimmed to its last assistant turn, and its reward (binarized at `--binarize-at 0.9` by default for `advantage_method: quantile_uniform`; pass `--binarize-at none` for raw tiered rewards).
 - On Modal 1x B200 it merges the adapter into the base at `--merged-dir` (default `/mnt/halo/checkpoints/<sft run>-<n>-merged`), unless that directory already holds the merge, and trains `configs/grpo_ministral3_14b_offline.yaml`, a new rsLoRA, from it. A merge this stage made names its adapter in `halo_merged_from.txt`, and a different adapter is refused. Serve the trained adapter on that merge (`run_modal_eval_sweep.sh --base-model <merged dir>`).
 - The recipe sets `assistant_message_template`, so only the agent's turns take loss. The observations and the simulated user's replies stay in context. Training logs once how many completion tokens train.
 

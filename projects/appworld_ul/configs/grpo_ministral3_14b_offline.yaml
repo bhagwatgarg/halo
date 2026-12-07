@@ -1,18 +1,19 @@
-# Halo offline GRPO, one round — Ministral-3-14B from an SFT checkpoint merged into the base, 1x B200.
+# Halo offline GRPO, Round 1 — Ministral-3-14B from the v3_a SFT checkpoint merged into the base, 1x B200.
 #
 # Rows: one per kept GRPO task, its prompt (system + first user turn), the attempts sampled from the starting SFT
-# adapter with the GRPO recipe's settings, and each attempt's tiered reward from the deterministic database checker
-# (scripts/build_offline_grpo_rows.py). assistant_message_template trains the agent's turns only: the observations and
-# the simulated user's replies between them stay in context with no loss. That field is new in this fork's Halo, and
-# an unmodified Halo refuses it at load.
+# adapter trimmed to their last assistant turn, and binary pass/fail rewards (build_offline_grpo_rows.py
+# --binarize-at 0.9). On 0/1 rewards, advantage_method: quantile_uniform equals mean-centered (r - mean) * n/(n - 1)
+# without std-normalization blow-up on 1/8 or 7/8 groups. assistant_message_template trains the agent's turns only:
+# the observations and the simulated user's replies between them stay in context with no loss. That field is new in
+# this fork's Halo, and an unmodified Halo refuses it at load.
 #
 # One command collects, builds the rows, trains and writes outside the repo: bash
 # projects/appworld_ul/scripts/train_grpo_offline.sh. It fills dataset and output_dir, and sets model_name_or_path to
-# the merge of its --start-adapter (below, the answer-format SFT epoch 2's); the Modal driver runs this checkout's
-# halo/, not the image's.
+# the merge of its --start-adapter (below, v3_a checkpoint-117); the Modal driver runs this checkout's halo/, not the
+# image's.
 
 # --- Model ---
-model_name_or_path: /mnt/halo/checkpoints/answer_format_reroll-396-merged
+model_name_or_path: /mnt/halo/checkpoints/appworld-v3-a-117-merged
 bf16: true
 use_liger_kernel: false
 
@@ -24,12 +25,13 @@ test_size: null
 # --- Objective ---
 assistant_message_template: "[/INST]"
 loss_type: dapo
-advantage_method: z_norm
+advantage_method: quantile_uniform
+min_log_prob: -3.0
 kl_beta: 0.0
 drop_degenerate_groups: true
 policy_gradient_formulation: prob_weighted
 
-# --- Sequence lengths: the longest kept prompt is 1,377 tokens and the longest completion 19,225, so nothing is cut ---
+# --- Sequence lengths: prompts ~1.5k-1.7k tok; completions p99 ~13.7k tok, max ~28.5k (only 2/1,256 cut at 20,480) ---
 max_prompt_length: 2048
 max_completion_length: 20480
 use_chunked_grpo_logprobs: true
@@ -42,7 +44,7 @@ lora_alpha: 32
 lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
 
-# --- Training: 8 completions (two groups) per optimizer step, one pass over the rows ---
+# --- Training: 8 completions per optimizer step, 1 epoch (~157 steps on 1,249 kept completions), save at 50% & 100% ---
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 8
 num_train_epochs: 1.0
@@ -59,7 +61,8 @@ gradient_checkpointing_kwargs:
 # --- Output (train_grpo_offline.sh replaces output_dir) ---
 output_dir: /mnt/halo/runs/grpo_offline
 eval_strategy: "no"
-save_strategy: epoch
+save_strategy: steps
+save_steps: 78
 save_only_model: true
 logging_steps: 1
 logging_first_step: true

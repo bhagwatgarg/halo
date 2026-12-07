@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from projects.appworld_ul.scripts import build_offline_grpo_rows, modal_train_and_eval
 
@@ -42,6 +44,122 @@ def test_attempts_from_different_prompts_are_refused() -> None:
     other["messages"][1] = {"role": "user", "content": "another task"}
     with pytest.raises(SystemExit, match="different prompts"):
         build_offline_grpo_rows.build_rows([_attempt("t1", 0, 1.0, "y"), other], ["t1"])
+
+
+def test_rows_trim_trailing_non_assistant_turns_and_drop_assistantless_attempts() -> None:
+    a0 = {
+        "task_id": "t1",
+        "attempt": 0,
+        "reward": 1.0,
+        "messages": [
+            *_PROMPT,
+            {"role": "assistant", "content": "step 1"},
+            {"role": "user", "content": "Observation: mid"},
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "Observation: [Task completed: status=success]"},
+        ],
+    }
+    a1 = {
+        "task_id": "t1",
+        "attempt": 1,
+        "reward": 0.0,
+        "messages": [
+            *_PROMPT,
+            {"role": "assistant", "content": "wrong"},
+            {"role": "user", "content": "Observation: error"},
+        ],
+    }
+    a2_no_asst = {
+        "task_id": "t1",
+        "attempt": 2,
+        "reward": 0.0,
+        "messages": [*_PROMPT, {"role": "user", "content": "orphan observation"}],
+    }
+    rows, dropped = build_offline_grpo_rows.build_rows([a0, a1, a2_no_asst], ["t1"])
+    assert dropped == {"errored_attempts": 1, "tasks_under_two_attempts": 0}
+    assert len(rows) == 1
+    assert rows[0]["completions"] == [
+        [
+            {"role": "assistant", "content": "step 1"},
+            {"role": "user", "content": "Observation: mid"},
+            {"role": "assistant", "content": "done"},
+        ],
+        [{"role": "assistant", "content": "wrong"}],
+    ]
+    assert all(comp[-1]["role"] == "assistant" for comp in rows[0]["completions"])
+
+
+def test_rows_binarize_rewards_at_threshold() -> None:
+    rollouts = [
+        _attempt("t1", 0, 1.0, "clean pass"),
+        _attempt("t1", 1, 0.98, "shaved pass"),
+        _attempt("t1", 2, 0.28, "goal only"),
+        _attempt("t1", 3, 0.0, "fail"),
+    ]
+    raw_rows, _ = build_offline_grpo_rows.build_rows(rollouts, ["t1"])
+    assert raw_rows[0]["rewards"] == [1.0, 0.98, 0.28, 0.0]
+
+    bin_rows, _ = build_offline_grpo_rows.build_rows(rollouts, ["t1"], binarize_at=0.9)
+    assert bin_rows[0]["rewards"] == [1.0, 1.0, 0.0, 0.0]
+
+
+def test_build_rows_cli_reports_binarized_and_degenerate_counts(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    rollouts_path = tmp_path / "rollouts.jsonl"
+    tasks_path = tmp_path / "tasks.jsonl"
+    out_path = tmp_path / "rows.jsonl"
+    rollouts = [
+        _attempt("t1", 0, 1.0, "ok"),
+        _attempt("t1", 1, 0.28, "partial"),
+        _attempt("t2", 0, 1.0, "ok"),
+        _attempt("t2", 1, 0.98, "shaved"),
+    ]
+    rollouts_path.write_text("\n".join(json.dumps(r) for r in rollouts) + "\n", encoding="utf-8")
+    tasks_path.write_text('{"task_id": "t1"}\n{"task_id": "t2"}\n', encoding="utf-8")
+
+    rc = build_offline_grpo_rows.main(
+        [
+            "--rollouts",
+            str(rollouts_path),
+            "--tasks",
+            str(tasks_path),
+            "--binarize-at",
+            "0.9",
+            "--output",
+            str(out_path),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out.strip())
+    assert summary == {
+        "tasks": 2,
+        "rows": 2,
+        "degenerate_groups": 1,
+        "non_degenerate_rows": 1,
+        "completions": 4,
+        "non_degenerate_completions": 2,
+        "errored_attempts": 0,
+        "tasks_under_two_attempts": 0,
+        "binarize_at": 0.9,
+    }
+
+
+def test_offline_grpo_runtime_yaml_supports_smoke_and_lr_arm_overrides(tmp_path: Path) -> None:
+    base_yaml = _REPO / "projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml"
+    smoke_path = modal_train_and_eval.write_runtime_sft_yaml(
+        base_yaml,
+        tmp_path / "smoke.yaml",
+        dataset_paths=["/mnt/halo/datasets/appworld_ul/grpo_offline/rows.jsonl"],
+        output_dir="/mnt/halo/runs/grpo_smoke",
+        model_path="/mnt/halo/checkpoints/appworld-v3-a-117-merged",
+        learning_rate=2.0e-5,
+        overrides={"max_steps": 5, "save_strategy": "no"},
+    )
+    loaded = yaml.safe_load(smoke_path.read_text(encoding="utf-8"))
+    assert loaded["learning_rate"] == pytest.approx(2.0e-5)
+    assert loaded["max_steps"] == 5
+    assert loaded["save_strategy"] == "no"
+    assert loaded["advantage_method"] == "quantile_uniform"
+    assert loaded["min_log_prob"] == pytest.approx(-3.0)
 
 
 def test_the_modal_image_ships_every_directory_training_imports() -> None:
@@ -90,3 +208,60 @@ def test_the_stage_command_refuses_a_start_adapter_it_cannot_serve_or_merge(tmp_
         )
         assert proc.returncode == 2 and "--start-adapter is name=" in proc.stderr, spec
     assert not (tmp_path / "o").exists()
+
+
+def test_validate_collector_env_requires_live_api_keys() -> None:
+    modal_train_and_eval.validate_collector_env(
+        "nebius",
+        {"NEBIUS_API_KEY": "nk-1", "OPENROUTER_API_KEY": "ok-1"},
+    )
+    with pytest.raises(ValueError, match="OPENROUTER_API_KEY"):
+        modal_train_and_eval.validate_collector_env("nebius", {"NEBIUS_API_KEY": "nk-1", "OPENROUTER_API_KEY": "  "})
+    with pytest.raises(ValueError, match="NEBIUS_API_KEY"):
+        modal_train_and_eval.validate_collector_env("nebius", {"OPENROUTER_API_KEY": "ok-1"})
+    modal_train_and_eval.validate_collector_env("mock", {})
+    modal_train_and_eval.validate_collector_env("local_vllm", {})
+
+
+def test_collect_grpo_modal_rejects_bad_adapter_and_output_dir(tmp_path: Path) -> None:
+    script = _REPO / "projects/appworld_ul/scripts/collect_grpo_modal.sh"
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text('{"task_id": "t1"}\n', encoding="utf-8")
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+
+    for spec in ("/mnt/halo/runs/a/checkpoint-9", "a=/tmp/a/checkpoint-9", "a=/mnt/halo/runs/a/final"):
+        proc = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--tasks",
+                str(tasks),
+                "--output-dir",
+                "/mnt/halo/datasets/appworld_ul/grpo_offline/out",
+                "--start-adapter",
+                spec,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 2 and "--start-adapter must be name=" in proc.stderr, spec
+
+    proc_out = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--tasks",
+            str(tasks),
+            "--output-dir",
+            "/tmp/not_on_volume",
+            "--start-adapter",
+            "v3_a=/mnt/halo/checkpoints/appworld-v3-a/checkpoint-117",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_out.returncode == 2 and "--output-dir must start with /mnt/halo/" in proc_out.stderr

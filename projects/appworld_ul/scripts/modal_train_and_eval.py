@@ -33,6 +33,8 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -512,6 +514,48 @@ def _merge_adapter_and_preserve_mistral_files(
     }
 
 
+COLLECTOR_API_ENV_VARS: tuple[str, ...] = ("NEBIUS_API_KEY", "OPENROUTER_API_KEY", "JARVISLABS_API_KEY")
+
+
+def validate_collector_env(user_sim_provider: str, env: Mapping[str, str]) -> None:
+    """Require user-simulator and decision-gate API keys when collecting with a live provider."""
+    if user_sim_provider == "nebius":
+        missing = [k for k in ("NEBIUS_API_KEY", "OPENROUTER_API_KEY") if not str(env.get(k, "")).strip()]
+        if missing:
+            raise ValueError(
+                f"Missing required environment variable(s) for user_sim_provider='nebius': {', '.join(missing)}"
+            )
+
+
+def wait_for_vllm_model(
+    base_url: str,
+    model_name: str,
+    *,
+    timeout_s: float = 900.0,
+    poll_s: float = 10.0,
+) -> list[str]:
+    """Poll ``{base_url}/models`` until HTTP 200 and verify ``model_name`` is registered."""
+    url = base_url.rstrip("/") + "/models"
+    deadline = time.monotonic() + float(timeout_s)
+    last_exc: Exception | None = None
+    while True:
+        try:
+            req = urllib.request.Request(url, headers={"Authorization": "Bearer EMPTY"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+            last_exc = exc
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for vLLM /models at {url}: {last_exc}") from exc
+            time.sleep(float(poll_s))
+            continue
+
+        ids = [str(item["id"]) for item in data.get("data", []) if isinstance(item, Mapping) and "id" in item]
+        if model_name not in ids:
+            raise RuntimeError(f"Expected model {model_name!r} missing from vLLM /models: {ids}")
+        return ids
+
+
 if modal is not None:  # pragma: no cover - requires Modal runtime
     app = modal.App(APP_NAME)
     volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
@@ -541,6 +585,29 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         ignore=[".venv", ".cache", ".appworld_data", "__pycache__", "*.pyc"],
     )
 
+    grpo_collect_image = (
+        modal.Image.debian_slim(python_version="3.12")
+        .apt_install("git")
+        .pip_install(
+            "appworld @ git+https://github.com/StonyBrookNLP/appworld.git@42b5bcf3cd334fee33f0c37c02070a9f5807add5",
+            "sqlmodel==0.0.44",
+            "pydantic<2.14",
+            "pydantic-extra-types==2.11.1",
+            "fastapi<0.165",
+            "freezegun==1.5.1",
+            "sqlalchemy==2.0.58",
+            "sqlalchemy-utils==0.43.0",
+            "pyyaml",
+            "packaging",
+        )
+        .env({"PYTHONPATH": "/workspace", "PYTHONDONTWRITEBYTECODE": "1"})
+        .add_local_dir(
+            str(_checkout / "projects/appworld_ul"),
+            remote_path="/workspace/projects/appworld_ul",
+            ignore=list(FORK_IGNORE),
+        )
+    )
+
     vllm_image = (
         modal.Image.from_registry(HALO_VLLM_IMAGE)
         .entrypoint([])
@@ -563,6 +630,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         local_config: str = "projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml",
         remote_dataset_dir: str = "/datasets/appworld_ul",
         remote_config_dir: str = "/configs",
+        remote_config_name: str | None = None,
     ) -> dict[str, Any]:
         """Upload local SFT JSONL file(s) and SFT YAML config onto the ``halo-runs`` Modal Volume."""
         uploaded_datasets: list[str] = []
@@ -579,7 +647,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 batch.put_file(str(ds_path), remote_rel)
                 uploaded_datasets.append(f"{VOLUME_MOUNT}{remote_rel}")
 
-            remote_cfg_rel = f"{remote_config_dir.rstrip('/')}/{cfg_path.name}"
+            cfg_name = remote_config_name or cfg_path.name
+            remote_cfg_rel = f"{remote_config_dir.rstrip('/')}/{cfg_name}"
             batch.put_file(str(cfg_path), remote_cfg_rel)
 
         return {
@@ -762,6 +831,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         per_device_train_batch_size: int | None = None,
         gradient_accumulation_steps: int | None = None,
         num_train_epochs: float | None = None,
+        max_steps: int | None = None,
+        save_strategy: str = "",
         save_steps: int | None = None,
         eval_steps: int | None = None,
         gradient_checkpointing: bool | None = None,
@@ -898,7 +969,15 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         timeout=4 * 3600,
     )
     def train_grpo_offline(
-        dataset_remote: str, config_remote: str, output_dir: str, start_adapter: str, merged_dir: str
+        dataset_remote: str,
+        config_remote: str,
+        output_dir: str,
+        start_adapter: str,
+        merged_dir: str,
+        learning_rate: float | None = None,
+        max_steps: int | None = None,
+        save_strategy: str = "",
+        save_steps: int | None = None,
     ) -> dict[str, Any]:
         """Offline GRPO on 1x B200 with this checkout's Halo, from a recipe and grouped rows on the volume.
 
@@ -916,18 +995,156 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 f"{merged_dir} merges {source.read_text(encoding='utf-8').strip()}, not {start_adapter}; "
                 "pass a --merged-dir of its own for this adapter"
             )
+        overrides: dict[str, Any] = {}
+        if max_steps is not None:
+            overrides["max_steps"] = int(max_steps)
+        if save_strategy.strip():
+            overrides["save_strategy"] = save_strategy.strip()
+        if save_steps is not None:
+            overrides["save_steps"] = int(save_steps)
+        run_tag = f"{Path(output_dir).name}_{time.strftime('%Y%m%d_%H%M%S')}"
         runtime_yaml = write_runtime_sft_yaml(
             config_remote,
-            f"{VOLUME_MOUNT}/configs/grpo_offline_{time.strftime('%Y%m%d_%H%M%S')}.yaml",
+            f"{VOLUME_MOUNT}/configs/grpo_offline_{run_tag}.yaml",
             dataset_paths=[dataset_remote],
             output_dir=output_dir,
             model_path=merged_dir,
+            learning_rate=learning_rate,
+            overrides=overrides or None,
         )
         os.chdir(FORK_ROOT)
         log_halo_origin()
         subprocess.run(["python", "scripts/training/grpo/offline.py", str(runtime_yaml)], check=True)
         volume.commit()
         return {"runtime_yaml": str(runtime_yaml), "output_dir": output_dir, "model": merged_dir, "merge": merge}
+
+    _collector_api_env = {k: os.environ[k] for k in COLLECTOR_API_ENV_VARS if os.environ.get(k, "").strip()}
+
+    @app.function(
+        image=grpo_collect_image,
+        cpu=16.0,
+        memory=32768,
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[
+            modal.Secret.from_name("huggingface-secret"),
+            *([modal.Secret.from_dict(_collector_api_env)] if _collector_api_env else []),
+        ],
+        timeout=12 * 3600,
+    )
+    def collect_grpo_offline(
+        tasks_remote: str,
+        output_dir: str,
+        policy_base_url: str,
+        policy_model: str,
+        attempts: int = 8,
+        max_workers: int = 32,
+        budget_cap_usd: float = 1.0,
+        user_sim_provider: str = "nebius",
+        max_tasks: int | None = None,
+        start_adapter: str = "",
+        vllm_gpu: str = "",
+    ) -> dict[str, Any]:
+        """Collect GRPO attempts against ``serve_vllm_eval`` and build ``rows.jsonl`` on the volume."""
+        volume.reload()
+        validate_collector_env(user_sim_provider, os.environ)
+        tasks_path = Path(tasks_remote)
+        if not tasks_path.is_file():
+            raise FileNotFoundError(f"Tasks JSONL not found on volume: {tasks_remote}")
+        if not output_dir.startswith(f"{VOLUME_MOUNT}/"):
+            raise ValueError(f"output_dir must start with {VOLUME_MOUNT}/, got {output_dir!r}")
+
+        out_root = Path(output_dir)
+        collect_dir = out_root / "collect"
+        out_root.mkdir(parents=True, exist_ok=True)
+        collect_dir.mkdir(parents=True, exist_ok=True)
+
+        raw_lines = [ln for ln in tasks_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if max_tasks is not None:
+            raw_lines = raw_lines[: int(max_tasks)]
+            effective_tasks = out_root / "tasks_subset.jsonl"
+            effective_tasks.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+        else:
+            effective_tasks = tasks_path
+        expected_tasks = len(raw_lines)
+        if expected_tasks == 0:
+            raise ValueError(f"No tasks found in {effective_tasks}")
+
+        wait_for_vllm_model(policy_base_url, policy_model, timeout_s=900.0)
+
+        for k in range(1, int(attempts) + 1):
+            episodes_path = collect_dir / f"seed_{k - 1}" / f"eval_v2_{policy_model}" / "episodes.jsonl"
+            if k < int(attempts) and episodes_path.is_file():
+                done_lines = sum(1 for ln in episodes_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+                if done_lines >= expected_tasks:
+                    sys.stdout.write(
+                        f"[collect_grpo_offline] seed_{k - 1} already has {done_lines} episodes; skipping\n"
+                    )
+                    sys.stdout.flush()
+                    continue
+            subprocess.run(
+                [
+                    sys.executable,
+                    "/workspace/projects/appworld_ul/scripts/sort_grpo_tasks.py",
+                    "--tasks",
+                    str(effective_tasks),
+                    "--output",
+                    str(collect_dir / "kept_tasks.jsonl"),
+                    "--eval-root",
+                    str(collect_dir),
+                    "--policy-base-url",
+                    policy_base_url,
+                    "--policy-model",
+                    policy_model,
+                    "--user-sim-provider",
+                    user_sim_provider,
+                    "--max-workers",
+                    str(int(max_workers)),
+                    "--budget-cap-usd",
+                    str(float(budget_cap_usd)),
+                    "--attempts",
+                    str(k),
+                ],
+                check=True,
+            )
+            sys.stdout.write(f"[collect_grpo_offline] committed through seed_{k - 1} ({k}/{attempts})\n")
+            sys.stdout.flush()
+            volume.commit()
+
+        rows_proc = subprocess.run(
+            [
+                sys.executable,
+                "/workspace/projects/appworld_ul/scripts/build_offline_grpo_rows.py",
+                "--rollouts",
+                str(collect_dir / "kept_tasks.rollouts.jsonl"),
+                "--tasks",
+                str(collect_dir / "kept_tasks.jsonl"),
+                "--output",
+                str(out_root / "rows.jsonl"),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        rows_summary = json.loads(rows_proc.stdout.strip().splitlines()[-1])
+        sort_summary = json.loads((collect_dir / "kept_tasks.summary.json").read_text(encoding="utf-8"))
+        metadata: dict[str, Any] = {
+            "tasks_remote": str(tasks_remote),
+            "effective_tasks": str(effective_tasks),
+            "expected_tasks": expected_tasks,
+            "output_dir": str(output_dir),
+            "policy_model": policy_model,
+            "start_adapter": start_adapter,
+            "vllm_gpu": vllm_gpu,
+            "attempts": int(attempts),
+            "max_workers": int(max_workers),
+            "budget_cap_usd": float(budget_cap_usd),
+            "user_sim_provider": user_sim_provider,
+            "sort_summary": sort_summary,
+            "rows_summary": rows_summary,
+        }
+        (out_root / "collection_metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        volume.commit()
+        return metadata
 
     _vllm_runtime_env = {k: v for k, v in os.environ.items() if k.startswith("APPWORLD_VLLM_")}
 
@@ -1010,6 +1227,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         per_device_train_batch_size: int | None = None,
         gradient_accumulation_steps: int | None = None,
         num_train_epochs: float | None = None,
+        max_steps: int | None = None,
+        save_strategy: str = "",
         save_steps: int | None = None,
         eval_steps: int | None = None,
         gradient_checkpointing: bool | None = None,
@@ -1121,7 +1340,13 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                     "--adapter-dir (the starting SFT adapter) and --merged-output-dir (its merge, the model trained) "
                     "are required for train_grpo_offline"
                 )
-            uploaded = upload_data([local_dataset], local_config=local_config, remote_dataset_dir=remote_dataset_dir)
+            cfg_name = f"{Path(output_dir).name}_{Path(local_config).name}"
+            uploaded = upload_data(
+                [local_dataset],
+                local_config=local_config,
+                remote_dataset_dir=remote_dataset_dir,
+                remote_config_name=cfg_name,
+            )
             sys.stdout.write(
                 json.dumps(
                     train_grpo_offline.remote(
@@ -1130,6 +1355,10 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                         output_dir=output_dir,
                         start_adapter=adapter_dir,
                         merged_dir=merged_output_dir,
+                        learning_rate=learning_rate,
+                        max_steps=max_steps,
+                        save_strategy=save_strategy,
+                        save_steps=save_steps,
                     ),
                     indent=2,
                 )
