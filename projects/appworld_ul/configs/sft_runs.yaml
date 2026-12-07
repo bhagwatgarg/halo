@@ -36,14 +36,13 @@ runs:
     num_worlds: 11
     tasks_per_world: 10
     max_cost_usd: 2.0
-  # Slot for the exact-grading question run; uncomment with its commit once built, and add it to the v3 mix.
-  # - name: sft_question_60000
-  #   out: projects/appworld_ul/.cache/sft_question_60000
-  #   commit: <commit>
-  #   seed: 60000
-  #   num_worlds: <n>
-  #   tasks_per_world: 10
-  #   max_cost_usd: <cap>
+  - name: sft_question_60000
+    out: projects/appworld_ul/.cache/sft_question_60000
+    commit: db775d44fa148db58c20ae9beebbdf4e67e56043
+    seed: 60000
+    num_worlds: 55
+    tasks_per_world: 10
+    max_cost_usd: 25.0
 
 # One entry per built mix. Shares are of the final rows; the synthetic rows hold the rest.
 default_mix: v3
@@ -57,7 +56,7 @@ mixes:
     runs: [sft_final_7b969fe4_answer_format, batch4_answer_format]
     replay_fraction: 0.25
   v3:
-    runs: [sft_final_7b969fe4_answer_format, batch4_answer_format]
+    runs: [sft_final_7b969fe4_answer_format, batch4_answer_format, sft_question_60000]
     replay_fraction: 0.20
     function_calling_fraction: 0.15
 

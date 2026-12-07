@@ -178,7 +178,7 @@ def test_a_rerun_takes_the_source_tasks_today_s_generator_accepts(
         build_dataset,
         "_provenance",
         lambda args: {"git_commit": "c", "generator_hash": "h", "models": {}, "uncommitted_changes": False}
-        | {"from_tasks": build_dataset._from_tasks_record(args.from_tasks)},
+        | {"from_tasks": build_dataset._from_tasks_record(args)},
     )
     monkeypatch.setattr(build_dataset, "_run_stage", _fake_stage)
     argv = ["sft", "--out", str(out), "--num-worlds", "1", "--seed", "1", "--max-cost-usd", "0.10"]
@@ -188,3 +188,17 @@ def test_a_rerun_takes_the_source_tasks_today_s_generator_accepts(
     assert float(stages["rollout"][stages["rollout"].index("--max-cost-usd") + 1]) == pytest.approx(0.10)
     with pytest.raises(SystemExit, match="no teacher"):
         build_dataset.main(["grpo", *argv[1:], "--from-tasks", str(source)])
+
+
+def test_a_rerun_sample_keeps_each_category_s_share() -> None:
+    lines = [
+        json.dumps({"task_id": f"{c}{i}", "category": c}).encode() + b"\n"
+        for c, k in (("a", 60), ("b", 30), ("c", 10))
+        for i in range(k)
+    ]
+    picked = build_dataset.stratified_sample(lines, 15, seed=3)
+    cats = [json.loads(line)["category"] for line in picked]
+    # Quotas 9, 4.5 and 1.5: the one row left over goes to the first of the tied remainders.
+    assert (cats.count("a"), cats.count("b"), cats.count("c")) == (9, 5, 1)
+    assert picked == build_dataset.stratified_sample(lines, 15, seed=3) and picked == sorted(picked, key=lines.index)
+    assert picked != build_dataset.stratified_sample(lines, 15, seed=4)

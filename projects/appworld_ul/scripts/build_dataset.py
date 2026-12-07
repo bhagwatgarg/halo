@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -61,6 +62,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--max-cost-usd", type=float, required=True, help="Hard USD cap for the whole build.")
     parser.add_argument("--tasks-per-world", type=int, default=10)
+    parser.add_argument(
+        "--sample",
+        type=int,
+        default=None,
+        help="with --from-tasks: rerun only this many tasks, spread over the categories in proportion.",
+    )
+    parser.add_argument("--sample-seed", type=int, default=0)
+    parser.add_argument(
+        "--user-sim-provider",
+        default=None,
+        help="sft: the simulated user's provider from configs/providers.yaml (default: the user_sim role's provider).",
+    )
     parser.add_argument(
         "--from-tasks",
         type=Path,
@@ -111,7 +124,9 @@ def generator_hash(commit: str | None = None) -> str:
         for rel in sorted(rels, key=lambda r: PurePosixPath(r).parts):
             if PurePosixPath(rel).suffix in (".py", ".yaml", ".yml", ".json") and "__pycache__" not in rel:
                 digest.update(rel.encode())
-                digest.update(_PROJECT.joinpath(rel).read_bytes() if commit is None else _git_bytes(commit, f"{prefix}/{rel}"))
+                digest.update(
+                    _PROJECT.joinpath(rel).read_bytes() if commit is None else _git_bytes(commit, f"{prefix}/{rel}")
+                )
     return digest.hexdigest()
 
 
@@ -123,7 +138,8 @@ def _provenance(args: argparse.Namespace) -> dict[str, Any]:
     """Resolve every model the build calls; raise before any spend when a key is missing, the gate's included."""
     models = {}
     for role in _MODEL_ROLES:
-        cfg = resolve_provider_config(role, secrets_dir=args.secrets_dir, require_api_key=True)
+        provider = args.user_sim_provider if role == "user_sim" else None
+        cfg = resolve_provider_config(role, provider=provider, secrets_dir=args.secrets_dir, require_api_key=True)
         models[role] = f"{cfg.provider}:{cfg.model}"
     gate = DecisionGate(secrets_dir=args.secrets_dir)
     if not gate.available:
@@ -142,15 +158,35 @@ def _provenance(args: argparse.Namespace) -> dict[str, Any]:
         "seed": args.seed,
         "tasks_per_world": args.tasks_per_world,
         "max_cost_usd": args.max_cost_usd,
-        **({"from_tasks": _from_tasks_record(args.from_tasks)} if args.from_tasks else {}),
+        **({"from_tasks": _from_tasks_record(args)} if args.from_tasks else {}),
     }
 
 
-def _from_tasks_record(run: Path) -> dict[str, Any]:
-    tasks = run.resolve() / "gen/train.jsonl"
+def _from_tasks_record(args: argparse.Namespace) -> dict[str, Any]:
+    tasks = args.from_tasks.resolve() / "gen/train.jsonl"
     if not tasks.is_file():
-        raise SystemExit(f"--from-tasks {run}: {tasks} is missing.")
-    return {"path": str(tasks), "sha256": hashlib.sha256(tasks.read_bytes()).hexdigest()}
+        raise SystemExit(f"--from-tasks {args.from_tasks}: {tasks} is missing.")
+    record = {"path": str(tasks), "sha256": hashlib.sha256(tasks.read_bytes()).hexdigest()}
+    if args.sample is not None:
+        record["sample"] = {"tasks": args.sample, "seed": args.sample_seed}
+    return record
+
+
+def stratified_sample(lines: list[bytes], n: int, seed: int) -> list[bytes]:
+    """``n`` of ``lines`` spread over their task categories in proportion (largest remainder), drawn with ``seed``
+    within each category and kept in source order."""
+    if n > len(lines):
+        raise SystemExit(f"--sample {n} exceeds the {len(lines)} tasks selected.")
+    by_cat: dict[str, list[int]] = {}
+    for i, line in enumerate(lines):
+        by_cat.setdefault(json.loads(line)["category"], []).append(i)
+    quota = {c: n * len(ix) / len(lines) for c, ix in sorted(by_cat.items())}
+    take = {c: int(q) for c, q in quota.items()}
+    for c in sorted(quota, key=lambda c: (take[c] - quota[c], c))[: n - sum(take.values())]:
+        take[c] += 1
+    rng = random.Random(seed)
+    picked = sorted(i for c, ix in sorted(by_cat.items()) for i in rng.sample(ix, take[c]))
+    return [lines[i] for i in picked]
 
 
 def select_rerun_tasks(source: Path) -> tuple[bytes, list[str]]:
@@ -170,7 +206,7 @@ def _record_provenance(out: Path, prov: dict[str, Any]) -> None:
     path = out / "provenance.json"
     if path.is_file():
         old = json.loads(path.read_text(encoding="utf-8"))
-        keys = ("mode", "generator_hash", "num_worlds", "seed", "tasks_per_world", "from_tasks")
+        keys = ("mode", "generator_hash", "num_worlds", "seed", "tasks_per_world", "from_tasks", "models")
         changed = [k for k in keys if old.get(k) != prov.get(k)]
         if changed:
             raise SystemExit(
@@ -282,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.from_tasks is not None and args.mode != "sft":
         raise SystemExit("--from-tasks reruns the SFT teacher; GRPO tasks have no teacher to rerun.")
+    if args.sample is not None and args.from_tasks is None:
+        raise SystemExit("--sample draws from --from-tasks; a generated build has nothing to sample from.")
     # A TERM (a scheduler, a closed terminal) unwinds like Ctrl-C, so the running stage is stopped with the driver.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     out: Path = args.out.resolve()
@@ -338,6 +376,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         selected, dropped = select_rerun_tasks(Path(prov["from_tasks"]["path"]))
+        if args.sample is not None:
+            lines = selected.splitlines(keepends=True)
+            selected = b"".join(stratified_sample(lines, args.sample, args.sample_seed))
         gen_tasks = out / "gen/train.jsonl"
         if gen_tasks.is_file() and gen_tasks.read_bytes() != selected:
             raise SystemExit(f"{gen_tasks} differs from the tasks --from-tasks selects; use a new --out.")
@@ -372,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
                 "10000000000",
                 "--output-dir",
                 str(out / "rollout"),
+                *(["--user-sim-provider", args.user_sim_provider] if args.user_sim_provider else []),
                 *common,
             ],
             watch=out / "rollout",

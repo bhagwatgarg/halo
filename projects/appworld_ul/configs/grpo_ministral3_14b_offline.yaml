@@ -1,84 +1,69 @@
-# Halo 1.3.0 Stage-2 Offline GRPO Fallback — Ministral-3-14B (Merged SFT Checkpoint)
+# Halo offline GRPO, one round — Ministral-3-14B from an SFT checkpoint merged into the base, 1x B200.
 #
-# Runs on 1x B200 (or 4x B200 FSDP2) with no live rollout server required.
-# Dataset rows must carry `prompt`, `completions` (list), and `rewards` (list of floats)
-# generated offline from the merged SFT checkpoint via AppWorld-UL rollout sampling.
+# Rows: one per kept GRPO task, its prompt (system + first user turn), the attempts sampled from the starting SFT
+# adapter with the GRPO recipe's settings, and each attempt's tiered reward from the deterministic database checker
+# (scripts/build_offline_grpo_rows.py). assistant_message_template trains the agent's turns only: the observations and
+# the simulated user's replies between them stay in context with no loss. That field is new in this fork's Halo, and
+# an unmodified Halo refuses it at load.
 #
-# Launch on 1x B200:
-#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-#       python scripts/training/grpo/offline.py \
-#       projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml
-#
-# Launch on 4x B200 (FSDP2):
-#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-#       torchrun --nproc_per_node=4 scripts/training/grpo/offline.py \
-#       projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml
+# One command collects, builds the rows, trains and writes outside the repo: bash
+# projects/appworld_ul/scripts/train_grpo_offline.sh. It fills dataset and output_dir, and sets model_name_or_path to
+# the merge of its --start-adapter (below, the answer-format SFT epoch 2's); the Modal driver runs this checkout's
+# halo/, not the image's.
 
 # --- Model ---
-model_name_or_path: /mnt/halo/checkpoints/sft-ministral3-14b-merged
+model_name_or_path: /mnt/halo/checkpoints/answer_format_reroll-396-merged
 bf16: true
 use_liger_kernel: false
 
-# --- Dataset ---
+# --- Dataset (train_grpo_offline.sh replaces this with the uploaded rows) ---
 dataset:
-  - /mnt/halo/datasets/appworld_ul/grpo_offline_train.jsonl
-test_size: 0.05
+  - /mnt/halo/datasets/appworld_ul/grpo_offline/rows.jsonl
+test_size: null
 
-# --- Offline GRPO Hyperparameters ---
+# --- Objective ---
+assistant_message_template: "[/INST]"
 loss_type: dapo
-kl_beta: 0.04
-advantage_method: quantile_norm
-min_log_prob: -3.0
-initial_min_log_prob: -0.5
+advantage_method: z_norm
+kl_beta: 0.0
 drop_degenerate_groups: true
+policy_gradient_formulation: prob_weighted
+
+# --- Sequence lengths: the longest kept prompt is 1,377 tokens and the longest completion 19,225, so nothing is cut ---
+max_prompt_length: 2048
+max_completion_length: 20480
 use_chunked_grpo_logprobs: true
-disable_dropout: true
 
-# --- Sequence Lengths ---
-max_prompt_length: 8192
-max_completion_length: 8192
-
-# --- Training ---
-per_device_train_batch_size: 1
-per_device_eval_batch_size: 1
-gradient_accumulation_steps: 8
-num_train_epochs: 1.0
-learning_rate: 1.5e-06
-lr_scheduler_type: cosine_with_min_lr
-lr_scheduler_kwargs:
-  min_lr_rate: 0.1
-warmup_steps: 0.05
-weight_decay: 0.01
-adam_beta2: 0.95
-max_grad_norm: 1.0
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
-
-# --- PEFT (rsLoRA on language-model projections only; disabled adapter serves as KL ref) ---
+# --- rsLoRA, the SFT recipe's targets (language-model projections only) ---
 use_peft: true
 use_rslora: true
 lora_r: 32
 lora_alpha: 32
 lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
-lora_task_type: CAUSAL_LM
 
-# --- Output & Logging ---
-output_dir: /mnt/halo/checkpoints/grpo-offline-ministral3-14b
-eval_strategy: steps
-eval_steps: 25
-save_strategy: steps
-save_steps: 25
-save_total_limit: 4
+# --- Training: 8 completions (two groups) per optimizer step, one pass over the rows ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 1.0e-05
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 0.05
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output (train_grpo_offline.sh replaces output_dir) ---
+output_dir: /mnt/halo/runs/grpo_offline
+eval_strategy: "no"
+save_strategy: epoch
 save_only_model: true
 logging_steps: 1
 logging_first_step: true
 report_to: none
-generate_eval_examples: false
-seed: 42
-
-# --- Data ---
 dataloader_num_workers: 2
 remove_unused_columns: false
-dataloader_drop_last: true
+seed: 42

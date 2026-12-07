@@ -1,7 +1,11 @@
 """Shared pytest configuration and read-only AppWorld data isolation helpers."""
 
+import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -20,3 +24,13 @@ def make_isolated_appworld_root(tmp_path: Path) -> Path:
         data_link.symlink_to(source_root / "data")
     (isolated / "experiments").mkdir(exist_ok=True)
     return isolated
+
+
+def check_js_syntax(script: str, tmp_path: Path) -> None:
+    """Fail on a script ``node --check`` rejects; skip when node is absent, as in the stock Halo image."""
+    if shutil.which("node") is None:
+        pytest.skip("node is not installed, so the rendered page's script cannot be syntax-checked")
+    js_path = tmp_path / "check.js"
+    js_path.write_text(script, encoding="utf-8")
+    proc = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"node --check failed: {proc.stderr}"

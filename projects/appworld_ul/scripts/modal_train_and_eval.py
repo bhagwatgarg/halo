@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Modal 1x B200 Halo 1.3.0 SFT training, PEFT merge, and 64k Multi-LoRA vLLM eval pipeline for Ministral-3-14B.
+"""Modal 1x B200 Halo 1.3.0 SFT training, PEFT merge, and 128k Multi-LoRA vLLM eval pipeline for Ministral-3-14B.
 
 Usage (requires ``MODAL_IMAGE_BUILDER_VERSION=2025.06`` and valid Modal auth):
   # 1. Upload local SFT JSONL and YAML config to Modal Volume `halo-runs` (/mnt/halo)
@@ -19,7 +19,7 @@ Usage (requires ``MODAL_IMAGE_BUILDER_VERSION=2025.06`` and valid Modal auth):
       --adapter-dir /mnt/halo/checkpoints/sft-ministral3-14b-rslora/checkpoint-48 \
       --output-dir /mnt/halo/checkpoints/sft-ministral3-14b-merged-step48
 
-  # 5. Serve 64k BF16 vLLM with optional multi-LoRA checkpoint switching
+  # 5. Serve 128k BF16 vLLM with optional multi-LoRA checkpoint switching
   MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve projects/appworld_ul/scripts/modal_train_and_eval.py
 """
 
@@ -46,6 +46,8 @@ except ImportError:  # pragma: no cover - host unit-test venv without modal inst
 
 APP_NAME = "halo-appworld-ul-ministral3-14b"
 VOLUME_NAME = "halo-runs"
+# Written beside a merge train_grpo_offline makes, naming the adapter it merged.
+MERGED_FROM_FILE = "halo_merged_from.txt"
 VOLUME_MOUNT = "/mnt/halo"
 
 HALO_BLACKWELL_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
@@ -60,8 +62,19 @@ DEFAULT_OUTPUT_DIR = f"{VOLUME_MOUNT}/checkpoints/sft-ministral3-14b-rslora"
 
 DEFAULT_MAX_LENGTH = 16384
 DEFAULT_BUMP_MAX_LENGTH = 24576
-DEFAULT_VLLM_MAX_MODEL_LEN = 65536
+# The eval server's context (APPWORLD_VLLM_MAX_MODEL_LEN). A 30-turn dev episode can pass 64k, and vLLM refuses the
+# turn that does; Ministral 3 takes 262144 positions, and one 128k sequence needs about 20 GiB of bf16 KV cache.
+DEFAULT_VLLM_MAX_MODEL_LEN = 131072
 DEFAULT_VLLM_MAX_LORA_RANK = 64
+# The eval server's GPU (APPWORLD_VLLM_GPU): the 14B bf16 model, its adapters and a 128k context fit one H100 80GB,
+# and an eval mostly waits on the local AppWorld workers. Training stays on B200.
+DEFAULT_VLLM_GPU = "H100"
+
+# Training runs this checkout's Halo, not the image's: a judge retraining from the fork mounts the checkout at
+# /workspace, so a fresh root here keeps no file the checkout deleted, and its path in the log tells the two apart.
+FORK_ROOT = "/fork"
+FORK_DIRS: tuple[str, ...] = ("halo", "scripts", "jinja-templates", "projects/appworld_ul")
+FORK_IGNORE: tuple[str, ...] = (".venv", ".cache", ".appworld_data", "__pycache__", "*.pyc")
 
 HALO_TRAIN_ENV: dict[str, str] = {
     "PYTHONPATH": "/workspace",
@@ -384,8 +397,12 @@ def build_vllm_serve_command(
     max_loras: int = 8,
     max_lora_rank: int = DEFAULT_VLLM_MAX_LORA_RANK,
     served_model_name: str | None = None,
+    tool_call_parser: str | None = None,
 ) -> list[str]:
-    """Assemble the exact ``vllm serve`` command line for 64k BF16 Ministral-3 (+ optional Multi-LoRA)."""
+    """Assemble the exact ``vllm serve`` command line for 128k BF16 Ministral-3 (+ optional Multi-LoRA).
+
+    ``tool_call_parser`` turns on auto tool choice, so a request that passes ``tools`` gets ``message.tool_calls``
+    back; without it a call stays in the reply text and the tool calls come back empty."""
     cmd = [
         "vllm",
         "serve",
@@ -405,6 +422,8 @@ def build_vllm_serve_command(
         cmd.append("--enable-prefix-caching")
     if served_model_name:
         cmd.extend(["--served-model-name", str(served_model_name)])
+    if tool_call_parser:
+        cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", str(tool_call_parser)])
     if lora_modules:
         cmd.extend(
             [
@@ -449,6 +468,19 @@ def format_eval_cli_command(
     )
 
 
+def log_halo_origin() -> None:
+    """Print where the training interpreter imports Halo from, so a run log shows it used this checkout's code."""
+    origin = subprocess.run(
+        ["python", "-c", "import halo; print(halo.__file__)"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    sys.stdout.write(f"[halo] imported from {origin}\n")
+    sys.stdout.flush()
+    if not origin.startswith(f"{FORK_ROOT}/"):
+        raise RuntimeError(
+            f"Halo resolves to {origin}, not this checkout under {FORK_ROOT}; the run would miss its code."
+        )
+
+
 def _merge_adapter_and_preserve_mistral_files(
     *,
     adapter_dir: str,
@@ -457,7 +489,8 @@ def _merge_adapter_and_preserve_mistral_files(
     dtype: str = "bfloat16",
 ) -> dict[str, Any]:
     """Run Halo's ``merge_peft_adapters.py`` and copy Mistral serving metadata into ``output_dir``."""
-    os.chdir("/workspace")
+    os.chdir(FORK_ROOT)
+    log_halo_origin()
     merge_cmd = [
         "python",
         "scripts/after_training/merge_peft_adapters.py",
@@ -490,6 +523,17 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         .run_commands(f"pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' '{WHITEHALO_SPEC}'")
         .env(HALO_TRAIN_ENV)
     )
+
+    # Inside a container this file is /root/modal_train_and_eval.py with no checkout above it; the local dirs are
+    # only read at deploy, so there the path is never opened.
+    _checkout = Path(__file__).resolve().parents[3] if modal.is_local() else Path(FORK_ROOT)
+    fork_image = train_image.env({"PYTHONPATH": FORK_ROOT})
+    for _rel in FORK_DIRS:
+        fork_image = fork_image.add_local_dir(
+            str(_checkout / _rel),
+            remote_path=f"{FORK_ROOT}/{_rel}",
+            ignore=list(FORK_IGNORE),
+        )
 
     cpu_data_image = train_image.add_local_dir(
         str(Path(__file__).resolve().parents[1]),
@@ -701,7 +745,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         return summary
 
     @app.function(
-        image=train_image,
+        image=fork_image,
         gpu="B200",
         volumes={VOLUME_MOUNT: volume},
         secrets=[modal.Secret.from_name("huggingface-secret")],
@@ -798,7 +842,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             overrides=extra_overrides,
         )
 
-        os.chdir("/workspace")
+        os.chdir(FORK_ROOT)
+        log_halo_origin()
         subprocess.run(["python", "scripts/training/sft.py", str(runtime_yaml)], check=True)
         volume.commit()
 
@@ -822,7 +867,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         }
 
     @app.function(
-        image=train_image,
+        image=fork_image,
         gpu="B200",
         volumes={VOLUME_MOUNT: volume},
         secrets=[modal.Secret.from_name("huggingface-secret")],
@@ -845,11 +890,50 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         volume.commit()
         return result
 
+    @app.function(
+        image=fork_image,
+        gpu="B200",
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[modal.Secret.from_name("huggingface-secret")],
+        timeout=4 * 3600,
+    )
+    def train_grpo_offline(
+        dataset_remote: str, config_remote: str, output_dir: str, start_adapter: str, merged_dir: str
+    ) -> dict[str, Any]:
+        """Offline GRPO on 1x B200 with this checkout's Halo, from a recipe and grouped rows on the volume.
+
+        Trains a new adapter on ``start_adapter`` merged into the base at ``merged_dir``, merging it first when that
+        directory holds no model yet."""
+        volume.reload()
+        merge = None
+        source = Path(merged_dir) / MERGED_FROM_FILE
+        if not (Path(merged_dir) / "config.json").is_file():
+            merge = _merge_adapter_and_preserve_mistral_files(adapter_dir=start_adapter, output_dir=merged_dir)
+            source.write_text(start_adapter + "\n", encoding="utf-8")
+            volume.commit()
+        elif source.is_file() and source.read_text(encoding="utf-8").strip() != start_adapter:
+            raise ValueError(
+                f"{merged_dir} merges {source.read_text(encoding='utf-8').strip()}, not {start_adapter}; "
+                "pass a --merged-dir of its own for this adapter"
+            )
+        runtime_yaml = write_runtime_sft_yaml(
+            config_remote,
+            f"{VOLUME_MOUNT}/configs/grpo_offline_{time.strftime('%Y%m%d_%H%M%S')}.yaml",
+            dataset_paths=[dataset_remote],
+            output_dir=output_dir,
+            model_path=merged_dir,
+        )
+        os.chdir(FORK_ROOT)
+        log_halo_origin()
+        subprocess.run(["python", "scripts/training/grpo/offline.py", str(runtime_yaml)], check=True)
+        volume.commit()
+        return {"runtime_yaml": str(runtime_yaml), "output_dir": output_dir, "model": merged_dir, "merge": merge}
+
     _vllm_runtime_env = {k: v for k, v in os.environ.items() if k.startswith("APPWORLD_VLLM_")}
 
     @app.function(
         image=vllm_image,
-        gpu="B200",
+        gpu=os.environ.get("APPWORLD_VLLM_GPU", DEFAULT_VLLM_GPU),
         max_containers=1,
         volumes={VOLUME_MOUNT: volume},
         secrets=[
@@ -862,7 +946,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     @modal.concurrent(max_inputs=100)
     @modal.web_server(8000, startup_timeout=900)
     def serve_vllm_eval() -> None:
-        """Serve pure BF16 Ministral-3-14B at 64k context with optional multi-LoRA checkpoint switching."""
+        """Serve pure BF16 Ministral-3-14B at 128k context with optional multi-LoRA checkpoint switching."""
         volume.reload()
         model_path = (
             os.environ.get("APPWORLD_VLLM_MODEL", DEFAULT_CACHED_MODEL_DIR).strip() or DEFAULT_CACHED_MODEL_DIR
@@ -887,6 +971,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             lora_modules=lora_modules,
             max_lora_rank=max_lora_rank,
             served_model_name=served_name,
+            tool_call_parser=os.environ.get("APPWORLD_VLLM_TOOL_CALL_PARSER", "").strip() or None,
         )
         sys.stdout.write("[serve_vllm_eval] Launching: " + " ".join(cmd) + "\n")
         sys.stdout.write(
@@ -1026,12 +1111,36 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 )
                 + "\n"
             )
+        elif action == "train_grpo_offline":
+            if not local_dataset or not output_dir or output_dir == DEFAULT_OUTPUT_DIR:
+                raise ValueError(
+                    "--local-dataset, --local-config and --output-dir are required for train_grpo_offline"
+                )
+            if not adapter_dir or not merged_output_dir:
+                raise ValueError(
+                    "--adapter-dir (the starting SFT adapter) and --merged-output-dir (its merge, the model trained) "
+                    "are required for train_grpo_offline"
+                )
+            uploaded = upload_data([local_dataset], local_config=local_config, remote_dataset_dir=remote_dataset_dir)
+            sys.stdout.write(
+                json.dumps(
+                    train_grpo_offline.remote(
+                        dataset_remote=uploaded["uploaded_datasets"][0],
+                        config_remote=uploaded["uploaded_config"],
+                        output_dir=output_dir,
+                        start_adapter=adapter_dir,
+                        merged_dir=merged_output_dir,
+                    ),
+                    indent=2,
+                )
+                + "\n"
+            )
         elif action == "print_eval_cmd":
             url = base_url or "<MODAL_VLLM_ENDPOINT_URL>/v1"
             sys.stdout.write(format_eval_cli_command(base_url=url, policy_model=policy_model) + "\n")
         else:
             sys.stdout.write(
                 "Actions: upload_data | format_sft_data | precache_model | train_sft | merge_checkpoint | print_eval_cmd\n"
-                "For 64k vLLM serving: MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve "
+                "For 128k vLLM serving: MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve "
                 "projects/appworld_ul/scripts/modal_train_and_eval.py\n"
             )

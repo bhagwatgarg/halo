@@ -196,6 +196,7 @@ def _offline_args(**overrides):
         loss_type="grpo",
         policy_gradient_formulation="prob_weighted",
         kl_beta=0.0,
+        assistant_message_template=None,
     )
     for key, value in overrides.items():
         setattr(args, key, value)

@@ -4,14 +4,55 @@ row per completion, carrying its group-relative advantage."""
 import logging
 from typing import Any
 
+from halo.data.collators.offline_grpo import TOOL_MASK_COLUMN
+from halo.data.completion_spans import (
+    PADDED_SPAN_POLICY,
+    SpanBounds,
+    build_span_labels,
+    resolve_span_bounds,
+    resolve_spans_or_warn,
+)
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.prompt_completion import tokenize_prompt_completions
-from halo.data.turn_markers import resolve_eos_token_ids
+from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.objective.advantages import compute_group_advantages
 
 logger = logging.getLogger(__name__)
+# SFT's padded span rule without the marker: the marker closes the turn before it, which the model never writes.
+_ASSISTANT_SPAN_POLICY = {**PADDED_SPAN_POLICY, "include_marker": False}
+
+
+def assistant_token_mask(
+    prompt_ids: list[int],
+    completion_ids: list[int],
+    *,
+    marker: str,
+    response_token_ids: list[int],
+    eos_token_ids: frozenset[int],
+    span_bounds: SpanBounds,
+    tokenizer: Any,
+    row_label: str,
+) -> list[int]:
+    """1 on each completion token inside an assistant span by SFT's completion-span rule (the marker opens a span, the
+    turn's terminator closes it, the marker itself untrained), 0 elsewhere. Spans resolve over the whole row, since a prompt ending in the marker
+    opens the completion's first assistant turn."""
+    sequence = prompt_ids + completion_ids
+    spans = resolve_spans_or_warn(
+        sequence,
+        response_token_ids,
+        eos_token_ids,
+        train_on_last_assistant_only=False,
+        span_policy=_ASSISTANT_SPAN_POLICY,
+        response_prompt_template=marker,
+        tokenizer=tokenizer,
+        row_label=row_label,
+        span_bounds=span_bounds,
+    )
+    labels = build_span_labels(sequence, sequence, spans)[len(prompt_ids) :]
+    return [int(label != LABEL_IGNORE_INDEX) for label in labels]
 
 
 def tokenize_offline_grpo_rows(
@@ -25,11 +66,14 @@ def tokenize_offline_grpo_rows(
     best_completion_emphasis: float | str,
     eos_token_ids: frozenset[int] = frozenset(),
     drop_degenerate_groups: bool = False,
+    assistant_message_template: str | None = None,
 ) -> dict[str, list]:
     tokenizer = resolve_tokenizer(processing_class)
-    columns = {
-        name: [] for name in ("prompt_input_ids", "completion_input_ids", "group_id", "group_size", "advantage")
-    }
+    names = ("prompt_input_ids", "completion_input_ids", "group_id", "group_size", "advantage")
+    columns = {name: [] for name in (*names, *((TOOL_MASK_COLUMN,) if assistant_message_template else ()))}
+    if assistant_message_template:
+        response_token_ids = tokenize_response_template(assistant_message_template, tokenizer)
+        span_bounds = resolve_span_bounds(tokenizer, assistant_message_template, eos_token_ids)
     for prompt, completions_list, rewards_list, idx in zip(
         batch["prompt"], batch["completions"], batch["rewards"], indices, strict=True
     ):
@@ -63,7 +107,20 @@ def tokenize_offline_grpo_rows(
                 f"Offline GRPO row {idx}: the prompt tokenizes to no tokens, so its completions "
                 f"would train against no context. Fix or drop the row."
             )
-        for completion_ids, advantage in zip(completion_ids_list, advantages_list, strict=True):
+        for k, (completion_ids, advantage) in enumerate(zip(completion_ids_list, advantages_list, strict=True)):
+            if assistant_message_template:
+                columns[TOOL_MASK_COLUMN].append(
+                    assistant_token_mask(
+                        prompt_ids,
+                        completion_ids,
+                        marker=assistant_message_template,
+                        response_token_ids=response_token_ids,
+                        eos_token_ids=eos_token_ids,
+                        span_bounds=span_bounds,
+                        tokenizer=tokenizer,
+                        row_label=f"row {idx} completion {k}",
+                    )
+                )
             columns["prompt_input_ids"].append(prompt_ids)
             columns["completion_input_ids"].append(completion_ids)
             columns["group_id"].append(idx)
@@ -83,6 +140,7 @@ def tokenize_offline_splits(train_dataset, eval_dataset, args, processing_class,
         "best_completion_emphasis": args.best_completion_emphasis,
         "eos_token_ids": resolve_eos_token_ids(resolve_tokenizer(processing_class), model_config, generation_config),
         "drop_degenerate_groups": args.drop_degenerate_groups,
+        "assistant_message_template": args.assistant_message_template,
     }
 
     def tokenize_split(dataset, split: str):
@@ -99,6 +157,7 @@ def tokenize_offline_splits(train_dataset, eval_dataset, args, processing_class,
             fn_kwargs=tokenize_kwargs,
         )
         verify_degenerate_drop(args, tokenized, num_groups_in, split)
+        log_trained_token_share(tokenized, split)
         return tokenized
 
     train_dataset = tokenize_split(train_dataset, "training")
@@ -125,3 +184,16 @@ def verify_degenerate_drop(args, dataset, num_groups_in: int, what: str) -> None
             f"signal — fix the rewards (or disable drop_degenerate_groups to train on "
             f"zero-advantage rows anyway)."
         )
+
+
+def log_trained_token_share(dataset, what: str) -> None:
+    """Log once how many completion tokens take loss under ``assistant_message_template``; a run without it trains all."""
+    if TOOL_MASK_COLUMN not in dataset.column_names or not is_global_main_process():
+        return
+    masks = dataset[TOOL_MASK_COLUMN]
+    total = sum(len(mask) for mask in masks)
+    trained = sum(sum(mask) for mask in masks)
+    logger.info(
+        f"assistant_message_template: {trained}/{total} {what} completion tokens take loss "
+        f"({trained / max(1, total):.1%}); the rest are tool outputs and user turns kept as context"
+    )

@@ -25,12 +25,21 @@ APP_NAME="halo-appworld-ul-ministral3-14b"
 SEED="42"
 SEEDS=""
 MAX_WORKERS="45"
+# REPL turns per dev episode; the answer-format dev scores were measured at 30.
+MAX_TURNS="30"
 CANARY_LIMIT="5"
 BUDGET_CAP_USD="0.25"
 USER_SIM_PROVIDER="nebius"
 MAX_CANARY_ERRORS="1"
 MAX_CANARY_LOOP_ABORTS="2"
 MODE="dev"
+# dev: keep the episodes each eval dir already holds without an error and run only the rest (run_eval.py --resume).
+RESUME=""
+TASKS_JSONL=""
+# grpo_sort: attempts per task, one seed each; seeds whose episodes already sit under --output-root are not resampled.
+ATTEMPTS="4"
+# The served base on the halo-runs volume; a GRPO adapter trained on a merged checkpoint is served on that checkpoint.
+BASE_MODEL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -44,20 +53,26 @@ while [[ $# -gt 0 ]]; do
     --seed) SEED="$2"; shift 2 ;;
     --seeds) SEEDS="${2//,/ }"; shift 2 ;;
     --max-workers) MAX_WORKERS="$2"; shift 2 ;;
+    --max-turns) MAX_TURNS="$2"; shift 2 ;;
     --canary-limit) CANARY_LIMIT="$2"; shift 2 ;;
     --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
     --user-sim-provider) USER_SIM_PROVIDER="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
+    --tasks-jsonl) TASKS_JSONL="$2"; shift 2 ;;
+    --attempts) ATTEMPTS="$2"; shift 2 ;;
+    --base-model) BASE_MODEL="$2"; shift 2 ;;
+    --resume) RESUME="--resume"; shift ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
-if [[ -z "${LORA_MODULES}" || -z "${MODELS}" ]] || [[ "${MODE}" == "dev" && -z "${OVERLAY_JSONL}" ]]; then
-  echo "ERROR: --lora-modules and --models are required, and --overlay-jsonl for --mode dev" >&2
+if [[ -z "${LORA_MODULES}" || -z "${MODELS}" ]] || [[ "${MODE}" == "dev" && -z "${OVERLAY_JSONL}" ]] \
+  || [[ "${MODE}" == "grpo_sort" && -z "${TASKS_JSONL}" ]]; then
+  echo "ERROR: --lora-modules and --models are required, --overlay-jsonl for --mode dev, --tasks-jsonl for grpo_sort" >&2
   exit 2
 fi
-if [[ "${MODE}" != "dev" && "${MODE}" != "general" ]]; then
-  echo "ERROR: --mode is dev (AppWorld-UL eval) or general (general-abilities check)" >&2
+if [[ "${MODE}" != "dev" && "${MODE}" != "general" && "${MODE}" != "grpo_sort" ]]; then
+  echo "ERROR: --mode is dev (AppWorld-UL eval), general (general-abilities check) or grpo_sort (sort_grpo_tasks.py)" >&2
   exit 2
 fi
 
@@ -65,6 +80,14 @@ source "${SCRIPT_DIR}/modal_env.sh"
 
 export APPWORLD_VLLM_SERVED_NAME="base"
 export APPWORLD_VLLM_LORA_MODULES="${LORA_MODULES}"
+if [[ -n "${BASE_MODEL}" ]]; then export APPWORLD_VLLM_MODEL="${BASE_MODEL}"; fi
+# BFCL reads message.tool_calls, which the server fills only with a tool parser; mistral is Ministral 3's
+# [TOOL_CALLS] format. The dev and grpo_sort agents write code, not tool calls, so their server runs without one.
+if [[ "${MODE}" == "general" ]]; then
+  export APPWORLD_VLLM_TOOL_CALL_PARSER="${APPWORLD_VLLM_TOOL_CALL_PARSER:-mistral}"
+else
+  unset APPWORLD_VLLM_TOOL_CALL_PARSER
+fi
 
 mkdir -p "${OUTPUT_ROOT}"
 DEPLOYED_APP_ID=""
@@ -83,7 +106,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "=== 1. Deploying serve_vllm_eval (strictly max_containers=1, concurrent=100, 64k, Multi-LoRA) ==="
+echo "=== 1. Deploying serve_vllm_eval (strictly max_containers=1, concurrent=100, 128k, Multi-LoRA) ==="
 DEPLOY_OUT="$("${MODAL_CMD[@]}" deploy "${REPO_ROOT}/projects/appworld_ul/scripts/modal_train_and_eval.py" 2>&1)"
 echo "${DEPLOY_OUT}"
 
@@ -166,6 +189,7 @@ if [[ "${MODE}" == "dev" && "${CANARY_LIMIT}" -gt 0 ]]; then
     --seed "${SEED}"
     --limit "${CANARY_LIMIT}"
     --max-workers "${CANARY_LIMIT}"
+    --max-turns "${MAX_TURNS}"
     --max-consecutive-truncated-no-code 3
     --episode-timeout-s 600
     --user-sim-provider "${USER_SIM_PROVIDER}"
@@ -190,6 +214,22 @@ print(f"Canary gate: TGC={m.get('tgc'):.3f} I-TGC={m.get('i_tgc'):.3f} errors={e
 if errs > int(sys.argv[2]) or aborts > int(sys.argv[3]):
     raise SystemExit(f"Canary gate FAILED (errors={errs}, loop_aborts={aborts})")
 PY
+fi
+
+if [[ "${MODE}" == "grpo_sort" ]]; then
+  echo ""
+  echo "=== 5. Sorting ${TASKS_JSONL} by ${FIRST_MODEL}'s solves -> ${OUTPUT_ROOT} ==="
+  SORT_CMD=(
+    "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/sort_grpo_tasks.py"
+    --tasks "${TASKS_JSONL}" --output "${OUTPUT_ROOT}/kept_tasks.jsonl" --eval-root "${OUTPUT_ROOT}"
+    --policy-base-url "${VLLM_V1_URL}" --policy-model "${FIRST_MODEL}" --user-sim-provider "${USER_SIM_PROVIDER}"
+    --max-workers "${MAX_WORKERS}" --budget-cap-usd "${BUDGET_CAP_USD}" --secrets-dir "${SECRETS_DIR}"
+    --attempts "${ATTEMPTS}"
+  )
+  if [[ -n "${DATA_ROOT}" ]]; then SORT_CMD+=(--data-root "${DATA_ROOT}"); fi
+  "${SORT_CMD[@]}"
+  echo "=== Sweep completed cleanly ==="
+  exit 0
 fi
 
 if [[ "${MODE}" == "general" ]]; then
@@ -230,6 +270,7 @@ for RUN_SEED in ${SEEDS:-${SEED}}; do
       --policy-keep-think-history
       --seed "${RUN_SEED}"
       --max-workers "${MAX_WORKERS}"
+      --max-turns "${MAX_TURNS}"
       --max-consecutive-truncated-no-code 3
       --episode-timeout-s 600
       --user-sim-provider "${USER_SIM_PROVIDER}"
@@ -238,6 +279,7 @@ for RUN_SEED in ${SEEDS:-${SEED}}; do
       --output-dir "${OUT_DIR}"
     )
     if [[ -n "${DATA_ROOT}" ]]; then EVAL_CMD+=(--data-root "${DATA_ROOT}"); fi
+    if [[ -n "${RESUME}" ]]; then EVAL_CMD+=("${RESUME}"); fi
     "${EVAL_CMD[@]}"
     T1=$(date +%s)
     echo "=== ${MODEL_NAME} seed=${RUN_SEED} completed in $((T1 - T0))s ==="

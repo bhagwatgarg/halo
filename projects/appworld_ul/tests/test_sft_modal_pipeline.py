@@ -315,8 +315,10 @@ def test_grpo_ministral3_14b_offline_config_schema_and_invariants() -> None:
 
     assert cfg["bf16"] is True
     assert cfg["use_liger_kernel"] is False
+    # Only the agent's turns take loss; the observations and the simulated user's replies stay context.
+    assert cfg["assistant_message_template"] == "[/INST]"
+    assert cfg["model_name_or_path"].endswith("-merged") and cfg["use_peft"] is True
     assert cfg["loss_type"] == "dapo"
-    assert cfg["kl_beta"] == pytest.approx(0.04)
     assert cfg["use_chunked_grpo_logprobs"] is True
     assert cfg["adam_beta2"] == pytest.approx(0.95)
     assert cfg["lora_r"] == 32
@@ -540,8 +542,18 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
 
     # Standalone merged checkpoint (no LoRA flags).
     merged_cmd = mte.build_vllm_serve_command(model_path="/mnt/halo/checkpoints/merged")
+    # A 30-turn dev episode passes 64k: the default context must hold it, within the model's 262144 positions.
+    assert merged_cmd[merged_cmd.index("--max-model-len") + 1] == "131072"
     assert "--enable-lora" not in merged_cmd
     assert "--config-format" in merged_cmd
+    # The AppWorld agent writes code, so its server parses no tool calls; BFCL needs message.tool_calls filled.
+    assert "--enable-auto-tool-choice" not in cmd and "--tool-call-parser" not in cmd
+    tool_cmd = mte.build_vllm_serve_command(
+        model_path="/mnt/halo/hf/m", lora_modules=loras, tool_call_parser="mistral"
+    )
+    assert "--enable-auto-tool-choice" in tool_cmd
+    assert tool_cmd[tool_cmd.index("--tool-call-parser") + 1] == "mistral"
+    assert tool_cmd[tool_cmd.index("--lora-modules") + 1] == "ckpt24=/mnt/halo/c/checkpoint-24"
 
     eval_cmd = mte.format_eval_cli_command(
         base_url="https://demo.modal.run",

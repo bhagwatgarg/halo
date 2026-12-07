@@ -30,6 +30,10 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
+<!-- Note for the final text: the offline GRPO stage (projects/appworld_ul/scripts/train_grpo_offline.sh) needs this
+fork's halo/, which adds OfflineGRPOConfig.assistant_message_template. Retrain from the fork checkout: an unmodified
+Halo refuses that recipe key at load. -->
+
 ## What it builds on
 
 <!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->

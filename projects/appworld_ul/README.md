@@ -29,9 +29,11 @@ The config lists every build run with its folder, commit, seed, worlds and cost 
 |---|---|---|---|---|
 | `hub_a785c784` | `a785c7844a941b68fa8f864590c3ab01bdffbb7f` | `sft_final_7b969fe4`, `batch4` | 25% | none |
 | `hub_28550d17` | `28550d1778cc96989e68e2261c64c1ffb25723f3` | the answer-format reruns of both | 25% | none |
-| `v3` (default) | not published | the answer-format reruns of both | 20% | 15% |
+| `v3` (default) | `2130d5885bf9ba2109ab660ed5b9ac5719321674` | the answer-format reruns of both, plus `sft_question_60000` | 20% | 15% |
 
 The answer-format runs rerun the teacher on the worlds and tasks of the two first runs under exact answer grading (commit `9ab75e09`), keeping the tasks whose answer key today's generator accepts (`build_sft_data.sh --from-tasks`). The `grpo` config of revision `28550d17` holds 282 tasks from fresh worlds with seeds 900000+, generated without a teacher and graded by the deterministic checker.
+
+The v3 mix adds 324 clean episodes from seed 60000 at generator commit `db775d44`; one exceeds 20480 tokens. Its 979 rows comprise 636 synthetic episodes, 196 UltraChat chats and 147 Hermes function-calling chats. UltraChat contributes 7.05% of rendered tokens and Hermes 6.03%. The old named mixes retain their published training-file bytes.
 
 The command runs three steps:
 - It runs `build_sft_data.sh` for each run the mix holds whose folder holds no rollout yet, and for the runs those rerun; a built run is kept and costs nothing.
@@ -115,11 +117,20 @@ bash projects/appworld_ul/scripts/train_sft_modal.sh \
 
 The local step downloads the file and its manifest at that revision, refuses a file whose sha256 differs from the manifest's, and uploads both the data and the recipe before training. It needs Modal credentials (`MODAL_TOML`, by default `~/.config/secrets/halo/modal.toml`) and `HF_TOKEN` for a private repo.
 
-`run_modal_eval_sweep.sh` serves the checkpoints as LoRA adapters on one B200 and scores them:
+`run_modal_eval_sweep.sh` serves the checkpoints as LoRA adapters on one GPU and scores them:
 - `--mode dev` runs the judge-style dev_ul_45 eval into `<output-root>/eval_v2_<model>`. `--seeds 0,1,2,3` repeats it once per seed into `<output-root>/seed_<n>/eval_v2_<model>`, and `summarize_pass4.py <output-root> --model <model>` reports pass@1 and pass@k from those.
-- `--mode general` runs the general-abilities check, and then `chat_loss_eval.py`, which measures assistant-token loss on 200 held-out UltraChat test rows at the replay's pinned revision.
+- `--mode general` runs the general-abilities check, and then `chat_loss_eval.py`, which measures assistant-token loss on 200 held-out UltraChat test rows at the replay's pinned revision. Its server parses tool calls (`APPWORLD_VLLM_TOOL_CALL_PARSER`, default `mistral`, Ministral 3's format), since BFCL scores `message.tool_calls`; the dev and sort servers run without a parser.
 
 Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-hour RATE PHASE COMMAND...` runs any of these Modal stages under one cumulative GPU budget, one container at a time, and stops the app when the stage ends.
+
+### Cheap evals
+
+- Finished eval results live in the private HF dataset `livingweights/appworld-ul-evals`. A model, seed and setting already there is not rerun.
+- One vLLM server holds all the adapters at once: `run_modal_eval_sweep.sh --lora-modules "a=/mnt/halo/runs/.../checkpoint-N,b=..." --models a,b` serves them together and scores each in turn. The list reaches the server as `APPWORLD_VLLM_LORA_MODULES`.
+- `APPWORLD_VLLM_GPU` picks the server's Modal GPU, by default `H100`: the 14B model, its adapters and the 128k context (`APPWORLD_VLLM_MAX_MODEL_LEN`, default 131072) fit in 80 GB, and an eval mostly waits on the local AppWorld workers. Training stays on B200. Give `gpu_guard.py` the matching `--usd-per-hour`.
+- `--seed` (default 42) runs one pass. Ask for `--seeds 0,1,2` only to compare models closer than the seed-to-seed spread.
+- `--resume` keeps the episodes an eval directory already holds without an error and runs only the rest, with the same seed. Copy a finished `seed_<n>/eval_v2_<model>` under `--output-root` to rerun just its errored episodes, such as turns a smaller context refused.
+- To score several models against one running server (`modal deploy projects/appworld_ul/scripts/modal_train_and_eval.py` with `APPWORLD_VLLM_LORA_MODULES` set), point `run_eval.py --policy-provider local_vllm --policy-base-url <endpoint>/v1` at it once per adapter, `--policy-model <adapter name>`. `modal run projects/appworld_ul/scripts/modal_train_and_eval.py --action print_eval_cmd --base-url <endpoint> --policy-model <name>` prints that command. Stop the app when the last model is scored.
 
 ## GRPO
 
@@ -127,12 +138,31 @@ Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-
 
 `sort_grpo_tasks.py` keeps the tasks a served policy solves on some but not all of k attempts, sampled with the recipe's settings and the run's user simulator, since a group that always or never solves carries no advantage.
 
+### Offline GRPO
+
+One command runs a round from a chosen SFT adapter and writes everything outside the repo:
+
+```bash
+bash projects/appworld_ul/scripts/train_grpo_offline.sh --tasks <grpo_tasks.jsonl> --out <dir outside the repo> \
+  --output-dir /mnt/halo/runs/<name> --start-adapter <name>=/mnt/halo/runs/<sft run>/checkpoint-<n> --attempts 8
+```
+
+- `--start-adapter` names the SFT adapter GRPO starts from (default `ep2=/mnt/halo/runs/answer_format_reroll/checkpoint-396`, the answer-format SFT epoch 2).
+- It collects `--attempts` attempts per task (default 8, one seed each) from that adapter with the GRPO recipe's sampling, through `run_modal_eval_sweep.sh --mode grpo_sort`. The server's GPU follows `APPWORLD_VLLM_GPU`.
+- `sort_grpo_tasks.py` keeps the tasks solved on some but not all attempts. The kept set depends on the adapter, so give `--tasks` the full GRPO task set (`build_grpo_tasks.sh` output) for a new adapter. `--reuse-attempts <sort dir>` starts from the `seed_<n>` attempts an earlier sort of the same adapter left and samples only the seeds it lacks. `--rollouts <kept_tasks.rollouts.jsonl>` skips collection, and `--tasks` is then the kept set.
+- `build_offline_grpo_rows.py` makes one row per kept task: the prompt, every attempt's reply, and its tiered reward from the deterministic database checker.
+- On Modal 1x B200 it merges the adapter into the base at `--merged-dir` (default `/mnt/halo/checkpoints/<sft run>-<n>-merged`), unless that directory already holds the merge, and trains `configs/grpo_ministral3_14b_offline.yaml`, a new rsLoRA, from it. A merge this stage made names its adapter in `halo_merged_from.txt`, and a different adapter is refused. Serve the trained adapter on that merge (`run_modal_eval_sweep.sh --base-model <merged dir>`).
+- The recipe sets `assistant_message_template`, so only the agent's turns take loss. The observations and the simulated user's replies stay in context. Training logs once how many completion tokens train.
+
+**Retrain from the fork checkout.** `assistant_message_template` exists only in this fork's `halo/`. An unmodified Halo refuses the key when it loads the recipe, so a retrain on stock Halo fails loudly rather than training every token. The Modal driver ships the checkout's `halo/`, `scripts/`, `jinja-templates/` and this project to `/fork` and points `PYTHONPATH` there. Each training run logs `[halo] imported from /fork/halo/__init__.py` and stops if Halo resolves anywhere else. A local `whitehalo` run mounts the checkout at `/workspace`, so it runs the same code.
+
 ## Common Workflows
 
 ```bash
-# 1. Offline pytest suite (requires zero external API keys). pytest-xdist runs it in about 1.5 minutes instead of 5;
-#    --dist loadfile keeps each file's real-AppWorld tests in one worker.
-pytest -q -n auto --dist loadfile projects/appworld_ul/tests
+# 1. Offline pytest suite (requires zero external API keys): the project tests and Halo's CPU conventions in the stock
+#    Halo image, with the venv setup_appworld.sh builds on Halo's uv.lock. --dist loadfile keeps each file's
+#    real-AppWorld tests in one worker; PYTEST_WORKERS (default 4) sets the worker count.
+bash projects/appworld_ul/scripts/run_tests_in_image.sh
 
 # 2. Ground enterprise domain blueprints with Firecrawl (cached locally under .cache/firecrawl/)
 python projects/appworld_ul/scripts/crawl_domain_blueprints.py \

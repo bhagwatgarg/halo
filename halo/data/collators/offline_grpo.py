@@ -14,6 +14,15 @@ logger = info_logger(__name__)
 
 # Raw reference scores align with completion tokens, independent of the scoring parallelism.
 REF_PER_TOKEN_LOGPS_COLUMN = "ref_per_token_logps"
+# 1 on a completion's assistant tokens, 0 on its tool outputs and user turns; present only under
+# ``assistant_message_template``, and multiplied into the loss mask.
+TOOL_MASK_COLUMN = "tool_mask"
+
+
+def completion_loss_mask(batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    """The completion tokens that take loss: the attention mask, narrowed to assistant tokens by a ``tool_mask``."""
+    mask = batch["completion_attention_mask"]
+    return mask if TOOL_MASK_COLUMN not in batch else mask * batch[TOOL_MASK_COLUMN]
 
 
 def _group_tensors(features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
@@ -86,6 +95,9 @@ class OfflineGRPODataCollatorWithPadding:
         }
         if has_ref_logps:
             output[REF_PER_TOKEN_LOGPS_COLUMN] = pad(ref_logps, padding_value=0)
+        if TOOL_MASK_COLUMN in features[0]:
+            masks = [torch.tensor(row[TOOL_MASK_COLUMN] or [0], dtype=torch.long) for row in features]
+            output[TOOL_MASK_COLUMN] = pad(masks, padding_value=0)
 
         return output
 
