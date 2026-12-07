@@ -33,6 +33,8 @@ USER_SIM_PROVIDER="nebius"
 MAX_CANARY_ERRORS="1"
 MAX_CANARY_LOOP_ABORTS="2"
 MODE="dev"
+# dev: keep the episodes each eval dir already holds without an error and run only the rest (run_eval.py --resume).
+RESUME=""
 TASKS_JSONL=""
 # grpo_sort: attempts per task, one seed each; seeds whose episodes already sit under --output-root are not resampled.
 ATTEMPTS="4"
@@ -59,6 +61,7 @@ while [[ $# -gt 0 ]]; do
     --tasks-jsonl) TASKS_JSONL="$2"; shift 2 ;;
     --attempts) ATTEMPTS="$2"; shift 2 ;;
     --base-model) BASE_MODEL="$2"; shift 2 ;;
+    --resume) RESUME="--resume"; shift ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -276,6 +279,7 @@ for RUN_SEED in ${SEEDS:-${SEED}}; do
       --output-dir "${OUT_DIR}"
     )
     if [[ -n "${DATA_ROOT}" ]]; then EVAL_CMD+=(--data-root "${DATA_ROOT}"); fi
+    if [[ -n "${RESUME}" ]]; then EVAL_CMD+=("${RESUME}"); fi
     "${EVAL_CMD[@]}"
     T1=$(date +%s)
     echo "=== ${MODEL_NAME} seed=${RUN_SEED} completed in $((T1 - T0))s ==="
