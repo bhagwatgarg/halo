@@ -127,7 +127,7 @@ Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-
 
 - Finished eval results live in the private HF dataset `livingweights/appworld-ul-evals`. A model, seed and setting already there is not rerun.
 - One vLLM server holds all the adapters at once: `run_modal_eval_sweep.sh --lora-modules "a=/mnt/halo/runs/.../checkpoint-N,b=..." --models a,b` serves them together and scores each in turn. The list reaches the server as `APPWORLD_VLLM_LORA_MODULES`.
-- `APPWORLD_VLLM_GPU` picks the server's Modal GPU, by default `H100`: the 14B model, its adapters and a 64k context fit in 80 GB, and an eval mostly waits on the local AppWorld workers. Training stays on B200. Give `gpu_guard.py` the matching `--usd-per-hour`.
+- `APPWORLD_VLLM_GPU` picks the server's Modal GPU, by default `H100`: the 14B model, its adapters and the 128k context (`APPWORLD_VLLM_MAX_MODEL_LEN`, default 131072) fit in 80 GB, and an eval mostly waits on the local AppWorld workers. Training stays on B200. Give `gpu_guard.py` the matching `--usd-per-hour`.
 - `--seed` (default 42) runs one pass. Ask for `--seeds 0,1,2` only to compare models closer than the seed-to-seed spread.
 - To score several models against one running server (`modal deploy projects/appworld_ul/scripts/modal_train_and_eval.py` with `APPWORLD_VLLM_LORA_MODULES` set), point `run_eval.py --policy-provider local_vllm --policy-base-url <endpoint>/v1` at it once per adapter, `--policy-model <adapter name>`. `modal run projects/appworld_ul/scripts/modal_train_and_eval.py --action print_eval_cmd --base-url <endpoint> --policy-model <name>` prints that command. Stop the app when the last model is scored.
 

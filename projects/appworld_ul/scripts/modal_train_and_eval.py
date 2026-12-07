@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Modal 1x B200 Halo 1.3.0 SFT training, PEFT merge, and 64k Multi-LoRA vLLM eval pipeline for Ministral-3-14B.
+"""Modal 1x B200 Halo 1.3.0 SFT training, PEFT merge, and 128k Multi-LoRA vLLM eval pipeline for Ministral-3-14B.
 
 Usage (requires ``MODAL_IMAGE_BUILDER_VERSION=2025.06`` and valid Modal auth):
   # 1. Upload local SFT JSONL and YAML config to Modal Volume `halo-runs` (/mnt/halo)
@@ -19,7 +19,7 @@ Usage (requires ``MODAL_IMAGE_BUILDER_VERSION=2025.06`` and valid Modal auth):
       --adapter-dir /mnt/halo/checkpoints/sft-ministral3-14b-rslora/checkpoint-48 \
       --output-dir /mnt/halo/checkpoints/sft-ministral3-14b-merged-step48
 
-  # 5. Serve 64k BF16 vLLM with optional multi-LoRA checkpoint switching
+  # 5. Serve 128k BF16 vLLM with optional multi-LoRA checkpoint switching
   MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve projects/appworld_ul/scripts/modal_train_and_eval.py
 """
 
@@ -62,10 +62,12 @@ DEFAULT_OUTPUT_DIR = f"{VOLUME_MOUNT}/checkpoints/sft-ministral3-14b-rslora"
 
 DEFAULT_MAX_LENGTH = 16384
 DEFAULT_BUMP_MAX_LENGTH = 24576
-DEFAULT_VLLM_MAX_MODEL_LEN = 65536
+# The eval server's context (APPWORLD_VLLM_MAX_MODEL_LEN). A 30-turn dev episode can pass 64k, and vLLM refuses the
+# turn that does; Ministral 3 takes 262144 positions, and one 128k sequence needs about 20 GiB of bf16 KV cache.
+DEFAULT_VLLM_MAX_MODEL_LEN = 131072
 DEFAULT_VLLM_MAX_LORA_RANK = 64
-# The eval server's GPU (APPWORLD_VLLM_GPU): the 14B bf16 model, its adapters and a 64k context fit one H100 80GB, and
-# an eval mostly waits on the local AppWorld workers. Training stays on B200.
+# The eval server's GPU (APPWORLD_VLLM_GPU): the 14B bf16 model, its adapters and a 128k context fit one H100 80GB,
+# and an eval mostly waits on the local AppWorld workers. Training stays on B200.
 DEFAULT_VLLM_GPU = "H100"
 
 # Training runs this checkout's Halo, not the image's: a judge retraining from the fork mounts the checkout at
@@ -397,7 +399,7 @@ def build_vllm_serve_command(
     served_model_name: str | None = None,
     tool_call_parser: str | None = None,
 ) -> list[str]:
-    """Assemble the exact ``vllm serve`` command line for 64k BF16 Ministral-3 (+ optional Multi-LoRA).
+    """Assemble the exact ``vllm serve`` command line for 128k BF16 Ministral-3 (+ optional Multi-LoRA).
 
     ``tool_call_parser`` turns on auto tool choice, so a request that passes ``tools`` gets ``message.tool_calls``
     back; without it a call stays in the reply text and the tool calls come back empty."""
@@ -941,7 +943,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     @modal.concurrent(max_inputs=100)
     @modal.web_server(8000, startup_timeout=900)
     def serve_vllm_eval() -> None:
-        """Serve pure BF16 Ministral-3-14B at 64k context with optional multi-LoRA checkpoint switching."""
+        """Serve pure BF16 Ministral-3-14B at 128k context with optional multi-LoRA checkpoint switching."""
         volume.reload()
         model_path = (
             os.environ.get("APPWORLD_VLLM_MODEL", DEFAULT_CACHED_MODEL_DIR).strip() or DEFAULT_CACHED_MODEL_DIR
@@ -1136,6 +1138,6 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         else:
             sys.stdout.write(
                 "Actions: upload_data | format_sft_data | precache_model | train_sft | merge_checkpoint | print_eval_cmd\n"
-                "For 64k vLLM serving: MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve "
+                "For 128k vLLM serving: MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve "
                 "projects/appworld_ul/scripts/modal_train_and_eval.py\n"
             )

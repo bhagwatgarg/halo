@@ -542,6 +542,8 @@ def test_modal_runtime_yaml_mistral_copy_and_vllm_cli(tmp_path: Path) -> None:
 
     # Standalone merged checkpoint (no LoRA flags).
     merged_cmd = mte.build_vllm_serve_command(model_path="/mnt/halo/checkpoints/merged")
+    # A 30-turn dev episode passes 64k: the default context must hold it, within the model's 262144 positions.
+    assert merged_cmd[merged_cmd.index("--max-model-len") + 1] == "131072"
     assert "--enable-lora" not in merged_cmd
     assert "--config-format" in merged_cmd
     # The AppWorld agent writes code, so its server parses no tool calls; BFCL needs message.tool_calls filled.

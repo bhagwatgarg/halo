@@ -103,7 +103,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "=== 1. Deploying serve_vllm_eval (strictly max_containers=1, concurrent=100, 64k, Multi-LoRA) ==="
+echo "=== 1. Deploying serve_vllm_eval (strictly max_containers=1, concurrent=100, 128k, Multi-LoRA) ==="
 DEPLOY_OUT="$("${MODAL_CMD[@]}" deploy "${REPO_ROOT}/projects/appworld_ul/scripts/modal_train_and_eval.py" 2>&1)"
 echo "${DEPLOY_OUT}"
 
