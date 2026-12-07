@@ -14,6 +14,9 @@
 #     repo> --output-dir /mnt/halo/runs/<name> [--start-adapter name=/mnt/halo/runs/<sft run>/checkpoint-<n>]
 #     [--merged-dir /mnt/halo/checkpoints/<merge>] [--attempts N] [--reuse-attempts DIR | --rollouts FILE]
 #     [--user-sim-provider P] [--budget-cap-usd X] [--max-workers N] [--data-root D] [--secrets-dir D] [--config FILE]
+#     [--collect-only]
+#   --collect-only stops after step 2, to read the kept count before paying for training; rerun with --rollouts
+#   <out>/collect/kept_tasks.rollouts.jsonl --tasks <out>/collect/kept_tasks.jsonl to train.
 #   --start-adapter defaults to the answer-format SFT epoch 2; --merged-dir to /mnt/halo/checkpoints/<sft run>-<n>-merged.
 # Needs Modal credentials (MODAL_TOML or MODAL_TOKEN_ID/SECRET), and for collection the user simulator's key.
 set -euo pipefail
@@ -27,6 +30,7 @@ OUTPUT_DIR=""
 START_ADAPTER="ep2=/mnt/halo/runs/answer_format_reroll/checkpoint-396"
 MERGED_DIR=""
 ATTEMPTS=8
+COLLECT_ONLY=""
 CONFIG="projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml"
 COLLECT_ARGS=()
 APP_NAME="halo-appworld-ul-ministral3-14b"
@@ -41,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     --merged-dir) MERGED_DIR="$2"; shift 2 ;;
     --attempts) ATTEMPTS="$2"; shift 2 ;;
     --config) CONFIG="$2"; shift 2 ;;
+    --collect-only) COLLECT_ONLY=1; shift ;;
     --user-sim-provider|--budget-cap-usd|--max-workers|--data-root|--secrets-dir) COLLECT_ARGS+=("$1" "$2"); shift 2 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -88,6 +93,10 @@ fi
 echo "=== 2. Grouping ${ROLLOUTS} into offline GRPO rows ==="
 "${PYTHON_BIN}" "${SCRIPT_DIR}/build_offline_grpo_rows.py" --rollouts "${ROLLOUTS}" --tasks "${KEPT_TASKS}" \
   --output "${OUT}/rows.jsonl"
+if [[ -n "${COLLECT_ONLY}" ]]; then
+  echo "=== Stopping before training (--collect-only): kept tasks in ${KEPT_TASKS}, rows in ${OUT}/rows.jsonl ==="
+  exit 0
+fi
 
 cleanup() {
   local rc=$?
