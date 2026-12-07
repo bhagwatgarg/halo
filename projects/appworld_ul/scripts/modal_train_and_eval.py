@@ -46,6 +46,8 @@ except ImportError:  # pragma: no cover - host unit-test venv without modal inst
 
 APP_NAME = "halo-appworld-ul-ministral3-14b"
 VOLUME_NAME = "halo-runs"
+# Written beside a merge train_grpo_offline makes, naming the adapter it merged.
+MERGED_FROM_FILE = "halo_merged_from.txt"
 VOLUME_MOUNT = "/mnt/halo"
 
 HALO_BLACKWELL_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
@@ -884,20 +886,37 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         secrets=[modal.Secret.from_name("huggingface-secret")],
         timeout=4 * 3600,
     )
-    def train_grpo_offline(dataset_remote: str, config_remote: str, output_dir: str) -> dict[str, Any]:
-        """Offline GRPO on 1x B200 with this checkout's Halo, from a recipe and grouped rows on the volume."""
+    def train_grpo_offline(
+        dataset_remote: str, config_remote: str, output_dir: str, start_adapter: str, merged_dir: str
+    ) -> dict[str, Any]:
+        """Offline GRPO on 1x B200 with this checkout's Halo, from a recipe and grouped rows on the volume.
+
+        Trains a new adapter on ``start_adapter`` merged into the base at ``merged_dir``, merging it first when that
+        directory holds no model yet."""
         volume.reload()
+        merge = None
+        source = Path(merged_dir) / MERGED_FROM_FILE
+        if not (Path(merged_dir) / "config.json").is_file():
+            merge = _merge_adapter_and_preserve_mistral_files(adapter_dir=start_adapter, output_dir=merged_dir)
+            source.write_text(start_adapter + "\n", encoding="utf-8")
+            volume.commit()
+        elif source.is_file() and source.read_text(encoding="utf-8").strip() != start_adapter:
+            raise ValueError(
+                f"{merged_dir} merges {source.read_text(encoding='utf-8').strip()}, not {start_adapter}; "
+                "pass a --merged-dir of its own for this adapter"
+            )
         runtime_yaml = write_runtime_sft_yaml(
             config_remote,
             f"{VOLUME_MOUNT}/configs/grpo_offline_{time.strftime('%Y%m%d_%H%M%S')}.yaml",
             dataset_paths=[dataset_remote],
             output_dir=output_dir,
+            model_path=merged_dir,
         )
         os.chdir(FORK_ROOT)
         log_halo_origin()
         subprocess.run(["python", "scripts/training/grpo/offline.py", str(runtime_yaml)], check=True)
         volume.commit()
-        return {"runtime_yaml": str(runtime_yaml), "output_dir": output_dir}
+        return {"runtime_yaml": str(runtime_yaml), "output_dir": output_dir, "model": merged_dir, "merge": merge}
 
     _vllm_runtime_env = {k: v for k, v in os.environ.items() if k.startswith("APPWORLD_VLLM_")}
 
@@ -1085,6 +1104,11 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 raise ValueError(
                     "--local-dataset, --local-config and --output-dir are required for train_grpo_offline"
                 )
+            if not adapter_dir or not merged_output_dir:
+                raise ValueError(
+                    "--adapter-dir (the starting SFT adapter) and --merged-output-dir (its merge, the model trained) "
+                    "are required for train_grpo_offline"
+                )
             uploaded = upload_data([local_dataset], local_config=local_config, remote_dataset_dir=remote_dataset_dir)
             sys.stdout.write(
                 json.dumps(
@@ -1092,6 +1116,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                         dataset_remote=uploaded["uploaded_datasets"][0],
                         config_remote=uploaded["uploaded_config"],
                         output_dir=output_dir,
+                        start_adapter=adapter_dir,
+                        merged_dir=merged_output_dir,
                     ),
                     indent=2,
                 )

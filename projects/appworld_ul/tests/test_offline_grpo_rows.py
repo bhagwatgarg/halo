@@ -55,7 +55,7 @@ def test_the_stage_command_refuses_output_inside_the_checkout(tmp_path: Path) ->
     script = _REPO / "projects/appworld_ul/scripts/train_grpo_offline.sh"
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "MODAL_TOKEN_ID": "x", "MODAL_TOKEN_SECRET": "y"}
     proc = subprocess.run(
-        ["bash", str(script), "--kept-tasks", "k.jsonl", "--out", str(_REPO / "out"), "--output-dir", "/mnt/x"],
+        ["bash", str(script), "--tasks", "k.jsonl", "--out", str(_REPO / "out"), "--output-dir", "/mnt/x"],
         capture_output=True,
         text=True,
         env=env,
@@ -63,3 +63,30 @@ def test_the_stage_command_refuses_output_inside_the_checkout(tmp_path: Path) ->
     )
     assert proc.returncode == 2 and "outside the checkout" in proc.stderr
     assert not (_REPO / "out").exists()
+
+
+def test_the_stage_command_refuses_a_start_adapter_it_cannot_serve_or_merge(tmp_path: Path) -> None:
+    """A bare path gives the collection no served name, and a path off the volume has nothing to merge."""
+    script = _REPO / "projects/appworld_ul/scripts/train_grpo_offline.sh"
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "MODAL_TOKEN_ID": "x", "MODAL_TOKEN_SECRET": "y"}
+    for spec in ("/mnt/halo/runs/a/checkpoint-9", "a=/tmp/a/checkpoint-9", "a=/mnt/halo/runs/a/final"):
+        proc = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--tasks",
+                "k.jsonl",
+                "--out",
+                str(tmp_path / "o"),
+                "--output-dir",
+                "/mnt/x",
+                "--start-adapter",
+                spec,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 2 and "--start-adapter is name=" in proc.stderr, spec
+    assert not (tmp_path / "o").exists()

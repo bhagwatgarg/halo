@@ -139,17 +139,18 @@ Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-
 
 ### Offline GRPO
 
-One command runs a round on Modal 1x B200 and writes everything outside the repo:
+One command runs a round from a chosen SFT adapter and writes everything outside the repo:
 
 ```bash
-bash projects/appworld_ul/scripts/train_grpo_offline.sh --kept-tasks <kept_tasks.jsonl> --out <dir outside the repo> \
-  --output-dir /mnt/halo/runs/<name> --lora-modules ep2=/mnt/halo/runs/answer_format_reroll/checkpoint-396 --models ep2 \
-  --attempts 8
+bash projects/appworld_ul/scripts/train_grpo_offline.sh --tasks <grpo_tasks.jsonl> --out <dir outside the repo> \
+  --output-dir /mnt/halo/runs/<name> --start-adapter <name>=/mnt/halo/runs/<sft run>/checkpoint-<n> --attempts 8
 ```
 
-- It collects `--attempts` attempts per kept task (default 4, one seed each) from the current checkpoint with the GRPO recipe's sampling, through `run_modal_eval_sweep.sh --mode grpo_sort`. `--reuse-attempts <sort dir>` starts from the `seed_<n>` attempts an earlier sort of that checkpoint left and samples only the seeds it lacks. `--rollouts <kept_tasks.rollouts.jsonl>` skips collection.
-- `build_offline_grpo_rows.py` makes one row per task: the prompt, every attempt's reply, and its tiered reward from the deterministic database checker.
-- It trains `configs/grpo_ministral3_14b_offline.yaml`, a new rsLoRA on the merged SFT checkpoint (`merge_sft_modal.sh`).
+- `--start-adapter` names the SFT adapter GRPO starts from (default `ep2=/mnt/halo/runs/answer_format_reroll/checkpoint-396`, the answer-format SFT epoch 2).
+- It collects `--attempts` attempts per task (default 8, one seed each) from that adapter with the GRPO recipe's sampling, through `run_modal_eval_sweep.sh --mode grpo_sort`. The server's GPU follows `APPWORLD_VLLM_GPU`.
+- `sort_grpo_tasks.py` keeps the tasks solved on some but not all attempts. The kept set depends on the adapter, so give `--tasks` the full GRPO task set (`build_grpo_tasks.sh` output) for a new adapter. `--reuse-attempts <sort dir>` starts from the `seed_<n>` attempts an earlier sort of the same adapter left and samples only the seeds it lacks. `--rollouts <kept_tasks.rollouts.jsonl>` skips collection, and `--tasks` is then the kept set.
+- `build_offline_grpo_rows.py` makes one row per kept task: the prompt, every attempt's reply, and its tiered reward from the deterministic database checker.
+- On Modal 1x B200 it merges the adapter into the base at `--merged-dir` (default `/mnt/halo/checkpoints/<sft run>-<n>-merged`), unless that directory already holds the merge, and trains `configs/grpo_ministral3_14b_offline.yaml`, a new rsLoRA, from it. A merge this stage made names its adapter in `halo_merged_from.txt`, and a different adapter is refused. Serve the trained adapter on that merge (`run_modal_eval_sweep.sh --base-model <merged dir>`).
 - The recipe sets `assistant_message_template`, so only the agent's turns take loss. The observations and the simulated user's replies stay in context. Training logs once how many completion tokens train.
 
 **Retrain from the fork checkout.** `assistant_message_template` exists only in this fork's `halo/`. An unmodified Halo refuses the key when it loads the recipe, so a retrain on stock Halo fails loudly rather than training every token. The Modal driver ships the checkout's `halo/`, `scripts/`, `jinja-templates/` and this project to `/fork` and points `PYTHONPATH` there. Each training run logs `[halo] imported from /fork/halo/__init__.py` and stops if Halo resolves anywhere else. A local `whitehalo` run mounts the checkout at `/workspace`, so it runs the same code.
