@@ -939,6 +939,168 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
 
     @app.function(
         image=fork_image,
+        cpu=4.0,
+        memory=16384,
+        volumes={VOLUME_MOUNT: volume},
+        timeout=900,
+    )
+    def compose_adapters(
+        adapter1_dir: str,
+        adapter2_dir: str,
+        output_dir: str,
+        expected_r: int = 32,
+        expected_alpha: float = 32.0,
+        run_tests: bool = True,
+    ) -> dict[str, Any]:
+        """Compose two rank-r rsLoRA adapters on the volume into one rank-2r rsLoRA adapter (CPU only)."""
+        volume.reload()
+        os.chdir(FORK_ROOT)
+        if run_tests:
+            subprocess.run(
+                ["pytest", "-q", "projects/appworld_ul/tests/test_compose_rslora_adapters.py"],
+                check=True,
+            )
+        proc = subprocess.run(
+            [
+                "python",
+                "projects/appworld_ul/scripts/compose_rslora_adapters.py",
+                "--adapter1",
+                adapter1_dir,
+                "--adapter2",
+                adapter2_dir,
+                "--output",
+                output_dir,
+                "--expected-r",
+                str(int(expected_r)),
+                "--expected-alpha",
+                str(float(expected_alpha)),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        volume.commit()
+        return json.loads(proc.stdout)
+
+    @app.function(
+        image=fork_image,
+        gpu="B200",
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[modal.Secret.from_name("huggingface-secret")],
+        timeout=1800,
+    )
+    def score_hf_episode_logprobs(
+        rows_remote: str,
+        merged_model_dir: str,
+        grpo_adapter_dir: str,
+        composed_adapter_dir: str,
+        output_json: str,
+        hub_base_dir: str = DEFAULT_CACHED_MODEL_DIR,
+        min_tokens: int = 21000,
+        max_tokens: int = 24576,
+        split_pos: int = 16384,
+    ) -> dict[str, Any]:
+        """Score a >20k-token AppWorld episode with HF/PEFT on (merged+GRPO) and (Hub base+composed rank-64)."""
+        import gc  # noqa: PLC0415
+
+        import torch  # noqa: PLC0415
+        import torch.nn.functional as F  # noqa: PLC0415
+        from peft import PeftModel  # noqa: PLC0415
+        from transformers import AutoModelForImageTextToText, AutoTokenizer  # noqa: PLC0415
+
+        volume.reload()
+        os.chdir(FORK_ROOT)
+        log_halo_origin()
+
+        tokenizer = AutoTokenizer.from_pretrained(hub_base_dir)
+        picked_task = ""
+        picked_ids: list[int] = []
+        with Path(rows_remote).open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                prompt = row["prompt"]
+                for comp in row["completions"]:
+                    enc = tokenizer.apply_chat_template(prompt + comp, tokenize=True)
+                    ids = list(enc["input_ids"] if hasattr(enc, "keys") else enc)
+                    if len(ids) >= min_tokens:
+                        picked_task = str(row.get("task_id", ""))
+                        picked_ids = ids[:max_tokens]
+                        break
+                if picked_ids:
+                    break
+        if len(picked_ids) < min_tokens:
+            raise RuntimeError(f"No episode in {rows_remote} reached {min_tokens} tokens (best={len(picked_ids)})")
+
+        def _score_model(base_path: str, adapter_path: str) -> list[float]:
+            base = AutoModelForImageTextToText.from_pretrained(
+                base_path,
+                dtype=torch.bfloat16,
+                attn_implementation="sdpa",
+                device_map="cuda",
+            )
+            model = PeftModel.from_pretrained(base, adapter_path)
+            model.eval()
+            input_ids = torch.tensor([picked_ids], dtype=torch.long, device="cuda")
+            with torch.no_grad():
+                logits = model(input_ids=input_ids, use_cache=False).logits[0, :-1]  # [T-1, V]
+                targets = input_ids[0, 1:]
+                out_logps: list[float] = []
+                for start in range(0, logits.size(0), 2048):
+                    end = min(start + 2048, logits.size(0))
+                    lp = F.log_softmax(logits[start:end].float(), dim=-1)
+                    sel = lp.gather(-1, targets[start:end].unsqueeze(-1)).squeeze(-1)
+                    out_logps.extend(sel.cpu().tolist())
+            del logits, model, base
+            gc.collect()
+            torch.cuda.empty_cache()
+            return out_logps
+
+        hf_merged = _score_model(merged_model_dir, grpo_adapter_dir)
+        hf_composed = _score_model(hub_base_dir, composed_adapter_dir)
+
+        diffs_below = [
+            abs(a - b)
+            for pos, (a, b) in enumerate(zip(hf_merged, hf_composed, strict=True), start=1)
+            if pos < split_pos
+        ]
+        diffs_above = [
+            abs(a - b)
+            for pos, (a, b) in enumerate(zip(hf_merged, hf_composed, strict=True), start=1)
+            if pos >= split_pos
+        ]
+
+        payload = {
+            "task_id": picked_task,
+            "num_tokens": len(picked_ids),
+            "split_pos": split_pos,
+            "merged_model_dir": merged_model_dir,
+            "grpo_adapter_dir": grpo_adapter_dir,
+            "hub_base_dir": hub_base_dir,
+            "composed_adapter_dir": composed_adapter_dir,
+            "token_ids": picked_ids,
+            "hf_merged_plus_r1_logps": hf_merged,
+            "hf_composed_r1_logps": hf_composed,
+        }
+        out_path = Path(output_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload), encoding="utf-8")
+        volume.commit()
+
+        return {
+            "task_id": picked_task,
+            "num_tokens": len(picked_ids),
+            "output_json": str(out_path),
+            "hf_composed_vs_merged_below_split_mean": round(sum(diffs_below) / len(diffs_below), 6),
+            "hf_composed_vs_merged_above_split_mean": round(sum(diffs_above) / len(diffs_above), 6),
+            "hf_composed_vs_merged_max": round(max(diffs_below + diffs_above), 6),
+            "count_below": len(diffs_below),
+            "count_above": len(diffs_above),
+        }
+
+    @app.function(
+        image=fork_image,
         gpu="B200",
         volumes={VOLUME_MOUNT: volume},
         secrets=[modal.Secret.from_name("huggingface-secret")],
@@ -1234,6 +1396,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         gradient_checkpointing: bool | None = None,
         test_size: float | None = None,
         adapter_dir: str = "",
+        adapter2_dir: str = "",
         merged_output_dir: str = "",
         merge_checkpoint_name: str = "",
         base_url: str = "",
@@ -1326,6 +1489,41 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             sys.stdout.write(
                 json.dumps(
                     merge_checkpoint.remote(adapter_dir=adapter_dir, output_dir=merged_output_dir),
+                    indent=2,
+                )
+                + "\n"
+            )
+        elif action == "compose_adapters":
+            if not adapter_dir or not adapter2_dir or not output_dir or output_dir == DEFAULT_OUTPUT_DIR:
+                raise ValueError(
+                    "--adapter-dir, --adapter2-dir, and --output-dir are required for --action compose_adapters"
+                )
+            sys.stdout.write(
+                json.dumps(
+                    compose_adapters.remote(
+                        adapter1_dir=adapter_dir,
+                        adapter2_dir=adapter2_dir,
+                        output_dir=output_dir,
+                    ),
+                    indent=2,
+                )
+                + "\n"
+            )
+        elif action == "score_hf_logprobs":
+            if not dataset_remote or not merged_output_dir or not adapter_dir or not adapter2_dir or not output_jsonl:
+                raise ValueError(
+                    "--dataset-remote, --merged-output-dir, --adapter-dir (GRPO ckpt), --adapter2-dir (composed), "
+                    "and --output-jsonl are required for --action score_hf_logprobs"
+                )
+            sys.stdout.write(
+                json.dumps(
+                    score_hf_episode_logprobs.remote(
+                        rows_remote=dataset_remote,
+                        merged_model_dir=merged_output_dir,
+                        grpo_adapter_dir=adapter_dir,
+                        composed_adapter_dir=adapter2_dir,
+                        output_json=output_jsonl,
+                    ),
                     indent=2,
                 )
                 + "\n"

@@ -40,6 +40,11 @@ TASKS_JSONL=""
 ATTEMPTS="4"
 # The served base on the halo-runs volume; a GRPO adapter trained on a merged checkpoint is served on that checkpoint.
 BASE_MODEL=""
+# Optional pre-sweep >20k-token log-prob fidelity gate (verify_composed_adapter_fidelity.py).
+FIDELITY_REF_JSON=""
+FIDELITY_MODEL=""
+FIDELITY_COMPARE_MODEL=""
+FIDELITY_ONLY=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,6 +66,10 @@ while [[ $# -gt 0 ]]; do
     --tasks-jsonl) TASKS_JSONL="$2"; shift 2 ;;
     --attempts) ATTEMPTS="$2"; shift 2 ;;
     --base-model) BASE_MODEL="$2"; shift 2 ;;
+    --fidelity-ref-json) FIDELITY_REF_JSON="$2"; shift 2 ;;
+    --fidelity-model) FIDELITY_MODEL="$2"; shift 2 ;;
+    --fidelity-compare-model) FIDELITY_COMPARE_MODEL="$2"; shift 2 ;;
+    --fidelity-only) FIDELITY_ONLY=1; shift ;;
     --resume) RESUME="--resume"; shift ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -171,6 +180,26 @@ fi
 
 IFS=',' read -r -a MODEL_ARR <<< "${MODELS}"
 FIRST_MODEL="${MODEL_ARR[0]}"
+
+if [[ -n "${FIDELITY_REF_JSON}" ]]; then
+  FID_MODEL="${FIDELITY_MODEL:-${FIRST_MODEL}}"
+  echo "=== 3b. Running >20k-token log-prob fidelity gate on ${FID_MODEL} ==="
+  FID_CMD=(
+    "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/verify_composed_adapter_fidelity.py"
+    --ref-json "${FIDELITY_REF_JSON}"
+    --base-url "${VLLM_V1_URL}"
+    --model "${FID_MODEL}"
+    --output "${OUTPUT_ROOT}/fidelity_report.json"
+  )
+  if [[ -n "${FIDELITY_COMPARE_MODEL}" ]]; then
+    FID_CMD+=(--compare-model "${FIDELITY_COMPARE_MODEL}")
+  fi
+  "${FID_CMD[@]}"
+  if [[ -n "${FIDELITY_ONLY}" ]]; then
+    echo "=== Fidelity gate passed (--fidelity-only); stopping cleanly ==="
+    exit 0
+  fi
+fi
 
 if [[ "${MODE}" == "dev" && "${CANARY_LIMIT}" -gt 0 ]]; then
   CANARY_DIR="${OUTPUT_ROOT}/canary_${FIRST_MODEL}"
