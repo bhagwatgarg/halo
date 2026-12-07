@@ -137,6 +137,23 @@ Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-
 
 `sort_grpo_tasks.py` keeps the tasks a served policy solves on some but not all of k attempts, sampled with the recipe's settings and the run's user simulator, since a group that always or never solves carries no advantage.
 
+### Offline GRPO
+
+One command runs a round on Modal 1x B200 and writes everything outside the repo:
+
+```bash
+bash projects/appworld_ul/scripts/train_grpo_offline.sh --kept-tasks <kept_tasks.jsonl> --out <dir outside the repo> \
+  --output-dir /mnt/halo/runs/<name> --lora-modules ep2=/mnt/halo/runs/answer_format_reroll/checkpoint-396 --models ep2 \
+  --attempts 8
+```
+
+- It collects `--attempts` attempts per kept task (default 4, one seed each) from the current checkpoint with the GRPO recipe's sampling, through `run_modal_eval_sweep.sh --mode grpo_sort`. `--reuse-attempts <sort dir>` starts from the `seed_<n>` attempts an earlier sort of that checkpoint left and samples only the seeds it lacks. `--rollouts <kept_tasks.rollouts.jsonl>` skips collection.
+- `build_offline_grpo_rows.py` makes one row per task: the prompt, every attempt's reply, and its tiered reward from the deterministic database checker.
+- It trains `configs/grpo_ministral3_14b_offline.yaml`, a new rsLoRA on the merged SFT checkpoint (`merge_sft_modal.sh`).
+- The recipe sets `assistant_message_template`, so only the agent's turns take loss. The observations and the simulated user's replies stay in context. Training logs once how many completion tokens train.
+
+**Retrain from the fork checkout.** `assistant_message_template` exists only in this fork's `halo/`. An unmodified Halo refuses the key when it loads the recipe, so a retrain on stock Halo fails loudly rather than training every token. The Modal driver ships the checkout's `halo/`, `scripts/`, `jinja-templates/` and this project to `/fork` and points `PYTHONPATH` there. Each training run logs `[halo] imported from /fork/halo/__init__.py` and stops if Halo resolves anywhere else. A local `whitehalo` run mounts the checkout at `/workspace`, so it runs the same code.
+
 ## Common Workflows
 
 ```bash

@@ -41,6 +41,7 @@ from halo.data.collators.offline_grpo import (
     REF_PER_TOKEN_LOGPS_COLUMN,
     OfflineGRPOCPDataCollatorWithPadding,
     OfflineGRPODataCollatorWithPadding,
+    completion_loss_mask,
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -68,6 +69,7 @@ from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
     forwards_rows_alone,
+    reject_assistant_mask_parallelism,
     reject_encoder_decoder,
     reject_offline_cp_options,
     reject_offline_pp_options,
@@ -165,6 +167,7 @@ class OfflineGRPOTrainer(
         self.temperature = 1.0
 
         reject_offline_pp_options(args, parallelism_config, peft_config, compute_metrics)
+        reject_assistant_mask_parallelism(args, parallelism_config)
         args.max_length = resolve_pp_max_length(args, parallelism_config)
         model = resolve_trainer_model(model, args, parallelism_config=parallelism_config)
         reject_encoder_decoder(model)
@@ -324,7 +327,7 @@ class OfflineGRPOTrainer(
         """Each row's supervised-token count, as the loss counts it: from the full-row labels every CP rank holds."""
         if self.parallelism_config.is_cp_mode:
             return loss_token_counts_per_row(batch["labels"]).float()
-        return batch["completion_attention_mask"].sum(dim=1, dtype=torch.float32)
+        return completion_loss_mask(batch).sum(dim=1, dtype=torch.float32)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Refuses a micro-batch the train loop hands no step share, which would normalize over its own rows alone."""
@@ -348,7 +351,7 @@ class OfflineGRPOTrainer(
         if self.parallelism_config.is_cp_mode:
             return self._compute_cp_loss_inner(model, inputs, normalizer)
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
-        completion_mask = inputs["completion_attention_mask"]
+        completion_mask = completion_loss_mask(inputs)
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
         logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
 

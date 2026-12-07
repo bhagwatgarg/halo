@@ -29,6 +29,10 @@ Three conversational columns. A group is one **row**: put every completion of a 
 - A `tools_field` column is passed as `tools=`, and a `reasoning_effort_field` column as `reasoning_effort=`.
 - Every split, one passed to `evaluate()` included, must be a map-style `datasets.Dataset`: the sampler cuts rows by group, and anything else raises.
 
+### Multi-turn completions
+
+A completion may hold several turns: assistant turns with the tool outputs and user replies between them. By default every completion token takes loss, those outputs and replies included. `assistant_message_template` (the template's assistant-turn prefix, SFT's [response template](../../data/collators.md#eos-pad-and-the-response-template)) narrows the loss to the assistant turns. Each row then carries a `tool_mask`, found by SFT's completion-span rule over the rendered prompt and completion, the marker itself untrained; the loss multiplies it into the completion mask, so `dapo`, `grpo` and `dr_grpo` count trained tokens alone. The other turns stay in the row as context. Tokenization logs once how many completion tokens train. CP and PP refuse the field, since their full-row labels carry no such mask.
+
 `scripts/inference/reward_model/rejection_sample.py` emits this shape with `--output_format offline_grpo`. `scripts/before_training/score_offline_grpo.py` writes the `rewards` of rows that carry only `prompt` and `completions` with any reward terms, a `whitecircle` term included ([Offline GRPO](rewards/whitecircle.md#offline-grpo)).
 
 ## Configuration

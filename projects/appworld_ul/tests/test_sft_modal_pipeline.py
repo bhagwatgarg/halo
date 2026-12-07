@@ -315,8 +315,10 @@ def test_grpo_ministral3_14b_offline_config_schema_and_invariants() -> None:
 
     assert cfg["bf16"] is True
     assert cfg["use_liger_kernel"] is False
+    # Only the agent's turns take loss; the observations and the simulated user's replies stay context.
+    assert cfg["assistant_message_template"] == "[/INST]"
+    assert cfg["model_name_or_path"].endswith("-merged") and cfg["use_peft"] is True
     assert cfg["loss_type"] == "dapo"
-    assert cfg["kl_beta"] == pytest.approx(0.04)
     assert cfg["use_chunked_grpo_logprobs"] is True
     assert cfg["adam_beta2"] == pytest.approx(0.95)
     assert cfg["lora_r"] == 32

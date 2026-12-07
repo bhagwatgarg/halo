@@ -34,6 +34,10 @@ MAX_CANARY_ERRORS="1"
 MAX_CANARY_LOOP_ABORTS="2"
 MODE="dev"
 TASKS_JSONL=""
+# grpo_sort: attempts per task, one seed each; seeds whose episodes already sit under --output-root are not resampled.
+ATTEMPTS="4"
+# The served base on the halo-runs volume; a GRPO adapter trained on a merged checkpoint is served on that checkpoint.
+BASE_MODEL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,6 +57,8 @@ while [[ $# -gt 0 ]]; do
     --user-sim-provider) USER_SIM_PROVIDER="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --tasks-jsonl) TASKS_JSONL="$2"; shift 2 ;;
+    --attempts) ATTEMPTS="$2"; shift 2 ;;
+    --base-model) BASE_MODEL="$2"; shift 2 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -71,6 +77,7 @@ source "${SCRIPT_DIR}/modal_env.sh"
 
 export APPWORLD_VLLM_SERVED_NAME="base"
 export APPWORLD_VLLM_LORA_MODULES="${LORA_MODULES}"
+if [[ -n "${BASE_MODEL}" ]]; then export APPWORLD_VLLM_MODEL="${BASE_MODEL}"; fi
 
 mkdir -p "${OUTPUT_ROOT}"
 DEPLOYED_APP_ID=""
@@ -207,6 +214,7 @@ if [[ "${MODE}" == "grpo_sort" ]]; then
     --tasks "${TASKS_JSONL}" --output "${OUTPUT_ROOT}/kept_tasks.jsonl" --eval-root "${OUTPUT_ROOT}"
     --policy-base-url "${VLLM_V1_URL}" --policy-model "${FIRST_MODEL}" --user-sim-provider "${USER_SIM_PROVIDER}"
     --max-workers "${MAX_WORKERS}" --budget-cap-usd "${BUDGET_CAP_USD}" --secrets-dir "${SECRETS_DIR}"
+    --attempts "${ATTEMPTS}"
   )
   if [[ -n "${DATA_ROOT}" ]]; then SORT_CMD+=(--data-root "${DATA_ROOT}"); fi
   "${SORT_CMD[@]}"

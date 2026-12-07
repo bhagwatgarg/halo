@@ -57,6 +57,20 @@ def reject_offline_pp_options(args, parallelism_config, peft_config, compute_met
         )
 
 
+def reject_assistant_mask_parallelism(args, parallelism_config) -> None:
+    """``assistant_message_template`` masks the loss through the padded layout's per-token mask; CP and PP build their
+    own full-row labels, whose reference sweeps need every completion token, and carry no such mask."""
+    if args.assistant_message_template is None or parallelism_config is None:
+        return
+    for mode, active in (("context", parallelism_config.is_cp_mode), ("pipeline", parallelism_config.is_pp_mode)):
+        if active:
+            raise ValueError(
+                f"assistant_message_template is not supported under {mode} parallelism: its loss mask rides the "
+                f"padded batch layout only. Drop {mode} parallelism, or unset assistant_message_template to train "
+                f"every completion token."
+            )
+
+
 def forwards_rows_alone(args, parallelism_config, config) -> bool:
     """Whether this run must score each row through the per-row path: a left-padded row's columns are not the positions
     a family's attention reads (:func:`~halo.models.moe.family_specs.attention_reads_row_positions`). Under PP the

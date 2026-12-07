@@ -210,8 +210,11 @@ class TokenMetricsMixin:
         if labels is not None and input_ids is not None and labels.shape == input_ids.shape:
             return (labels != LABEL_IGNORE_INDEX).sum()
         loss_mask = effective_loss_mask(inputs)
-        if loss_mask is None:
-            loss_mask = inputs.get("completion_attention_mask")
+        if loss_mask is None and inputs.get("completion_attention_mask") is not None:
+            loss_mask = inputs["completion_attention_mask"]
+            # Offline GRPO's assistant-only loss narrows its completion mask by a tool_mask.
+            if inputs.get("tool_mask") is not None:
+                loss_mask = loss_mask * inputs["tool_mask"]
         return loss_mask.sum() if loss_mask is not None else None
 
     def _accumulate_unmasked_output_tokens(self, local_count):

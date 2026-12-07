@@ -95,6 +95,15 @@ class OfflineGRPOConfig(
             "max_completion_length, a row weighing w·tokens, length-bias-free)."
         },
     )
+    assistant_message_template: str | None = field(
+        default=None,
+        metadata={
+            "help": "The rendered assistant-turn prefix of the model's chat template, like SFT's (Ministral: "
+            "'[/INST]'). Set, only the assistant turns of a multi-turn completion take loss: tool outputs and user "
+            "turns stay in context with no loss, and every token count of the normalizer counts trained tokens alone. "
+            "Unset, every completion token trains."
+        },
+    )
     policy_gradient_formulation: Literal["prob_weighted", "reinforce"] = field(
         default="prob_weighted",
         metadata={
@@ -134,6 +143,11 @@ class OfflineGRPOConfig(
             raise ValueError(
                 f"initial_min_log_prob={self.initial_min_log_prob} schedules min_log_prob, which is unset: there is "
                 f"no floor to schedule toward. Set min_log_prob, or drop initial_min_log_prob."
+            )
+        if self.assistant_message_template is not None and not self.assistant_message_template.strip():
+            raise ValueError(
+                f"{owner}: assistant_message_template is blank, so no assistant turn would match and nothing would "
+                f"train. Set the template's assistant-turn prefix, or leave it unset to train every completion token."
             )
         require_int(
             owner,
