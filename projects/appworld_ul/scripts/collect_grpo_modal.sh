@@ -16,7 +16,11 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 TASKS=""
 OUTPUT_DIR=""
 START_ADAPTER="v3_a=/mnt/halo/checkpoints/appworld-v3-a/checkpoint-117"
+START_ADAPTER_EXPLICIT=0
+BASE_MODEL=""
+PROFILE="${APPWORLD_MODEL_PROFILE:-}"
 GPU="A100-80GB"
+GPU_EXPLICIT=0
 MAX_MODEL_LEN="131072"
 ATTEMPTS="8"
 MAX_WORKERS="32"
@@ -25,15 +29,17 @@ USER_SIM_PROVIDER="nebius"
 MAX_TASKS=""
 SECRETS_DIR="${SECRETS_DIR:-${HOME}/.config/secrets/halo}"
 MODE="detach"
-APP_NAME="halo-appworld-ul-ministral3-14b"
+APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"
 VOLUME_NAME="halo-runs"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
     --tasks) TASKS="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
-    --start-adapter) START_ADAPTER="$2"; shift 2 ;;
-    --gpu) GPU="$2"; shift 2 ;;
+    --start-adapter) START_ADAPTER="$2"; START_ADAPTER_EXPLICIT=1; shift 2 ;;
+    --base-model) BASE_MODEL="$2"; shift 2 ;;
+    --gpu) GPU="$2"; GPU_EXPLICIT=1; shift 2 ;;
     --max-model-len) MAX_MODEL_LEN="$2"; shift 2 ;;
     --attempts) ATTEMPTS="$2"; shift 2 ;;
     --max-workers) MAX_WORKERS="$2"; shift 2 ;;
@@ -52,13 +58,6 @@ if [[ -z "${TASKS}" || -z "${OUTPUT_DIR}" ]]; then
   exit 2
 fi
 
-START_NAME="${START_ADAPTER%%=*}"
-START_PATH="${START_ADAPTER#*=}"
-if [[ "${START_ADAPTER}" != *=* || -z "${START_NAME}" || "${START_PATH}" != /mnt/halo/*/checkpoint-* ]]; then
-  echo "ERROR: --start-adapter must be name=/mnt/halo/<dir>/<run>/checkpoint-<n>, got ${START_ADAPTER}" >&2
-  exit 2
-fi
-
 if [[ "${OUTPUT_DIR}" != /mnt/halo/* ]]; then
   echo "ERROR: --output-dir must start with /mnt/halo/, got ${OUTPUT_DIR}" >&2
   exit 2
@@ -69,7 +68,56 @@ if [[ ! -f "${TASKS}" || ! -r "${TASKS}" ]]; then
   exit 2
 fi
 
+if [[ -n "${START_ADAPTER}" && ( "${START_ADAPTER_EXPLICIT}" == "1" || -z "${PROFILE}" ) ]]; then
+  START_NAME="${START_ADAPTER%%=*}"
+  START_PATH="${START_ADAPTER#*=}"
+  if [[ "${START_ADAPTER}" != *=* || -z "${START_NAME}" || "${START_PATH}" != /mnt/halo/*/checkpoint-* ]]; then
+    echo "ERROR: --start-adapter must be name=/mnt/halo/<dir>/<run>/checkpoint-<n>, got ${START_ADAPTER}" >&2
+    exit 2
+  fi
+fi
+
 source "${SCRIPT_DIR}/modal_env.sh"
+
+if [[ -n "${PROFILE}" ]]; then
+  eval "$("${PYTHON_BIN}" "${SCRIPT_DIR}/model_profiles.py" --profile "${PROFILE}" --mode grpo_sort)"
+  export APPWORLD_MODEL_PROFILE="${PROFILE}"
+  if [[ -z "${APPWORLD_MODAL_APP_NAME:-}" ]]; then
+    APP_NAME="${PROFILE_MODAL_APP_NAME}"
+    export APPWORLD_MODAL_APP_NAME="${APP_NAME}"
+  fi
+  if [[ "${GPU_EXPLICIT}" == "0" ]]; then GPU="${PROFILE_VLLM_GPU}"; fi
+  export APPWORLD_VLLM_CONFIG_FORMAT="${APPWORLD_VLLM_CONFIG_FORMAT:-${PROFILE_VLLM_CONFIG_FORMAT}}"
+  export APPWORLD_VLLM_TOKENIZER_MODE="${APPWORLD_VLLM_TOKENIZER_MODE:-${PROFILE_VLLM_TOKENIZER_MODE}}"
+  if [[ -n "${PROFILE_VLLM_CHAT_TEMPLATE}" ]]; then
+    export APPWORLD_VLLM_CHAT_TEMPLATE="${APPWORLD_VLLM_CHAT_TEMPLATE:-${PROFILE_VLLM_CHAT_TEMPLATE}}"
+  fi
+  if [[ -n "${PROFILE_VLLM_EXTRA_ARGS}" ]]; then
+    export APPWORLD_VLLM_EXTRA_ARGS="${APPWORLD_VLLM_EXTRA_ARGS:-${PROFILE_VLLM_EXTRA_ARGS}}"
+  fi
+  if [[ -n "${PROFILE_VLLM_REASONING_PARSER}" ]]; then
+    export APPWORLD_VLLM_REASONING_PARSER="${APPWORLD_VLLM_REASONING_PARSER:-${PROFILE_VLLM_REASONING_PARSER}}"
+  fi
+  export APPWORLD_VLLM_MODEL="${BASE_MODEL:-${APPWORLD_VLLM_MODEL:-${PROFILE_CACHED_MODEL_DIR}}}"
+  export APPWORLD_VLLM_MODEL_ID="${PROFILE_MODEL_ID}"
+  if [[ "${START_ADAPTER_EXPLICIT}" == "0" && "${PROFILE_SUPPORTS_VLLM_LORA}" == "0" ]]; then
+    START_ADAPTER=""
+  fi
+elif [[ -n "${BASE_MODEL}" ]]; then
+  export APPWORLD_VLLM_MODEL="${BASE_MODEL}"
+fi
+
+if [[ -n "${START_ADAPTER}" ]]; then
+  START_NAME="${START_ADAPTER%%=*}"
+  START_PATH="${START_ADAPTER#*=}"
+  if [[ "${START_ADAPTER}" != *=* || -z "${START_NAME}" || "${START_PATH}" != /mnt/halo/*/checkpoint-* ]]; then
+    echo "ERROR: --start-adapter must be name=/mnt/halo/<dir>/<run>/checkpoint-<n>, got ${START_ADAPTER}" >&2
+    exit 2
+  fi
+else
+  START_NAME="base"
+  START_PATH=""
+fi
 
 # Resolve API secrets silently without ever echoing key values.
 while IFS=$'\t' read -r key val; do
@@ -202,20 +250,13 @@ while time.time() < deadline:
 raise SystemExit("Timed out waiting for /v1/models")
 PY
 
-echo "=== 4. Checking modal container list (must be <= 1 container) ==="
-CONT_OUT="$("${MODAL_CMD[@]}" container list 2>&1)"
-echo "${CONT_OUT}"
-CONT_COUNT="$("${PYTHON_BIN}" - "${CONT_OUT}" <<'PY'
-import re
-import sys
-
-ids = re.findall(r"\bta-[A-Za-z0-9]+\b", sys.argv[1])
-print(len(set(ids)))
-PY
-)"
-echo "Active container count: ${CONT_COUNT}"
+echo "=== 4. Checking modal container list for ${APP_NAME} (must be <= 1 container) ==="
+CONT_JSON="$("${MODAL_CMD[@]}" container list --json)"
+echo "${CONT_JSON}"
+CONT_COUNT="$("${PYTHON_BIN}" -c "import json, sys; sys.path.insert(0, '${REPO_ROOT}'); from projects.appworld_ul.scripts.modal_train_and_eval import count_app_containers; print(count_app_containers(json.loads(sys.argv[3] or '[]'), sys.argv[1], app_id=sys.argv[2]))" "${APP_NAME}" "${DEPLOYED_APP_ID}" "${CONT_JSON}")"
+echo "Active container count (${APP_NAME}): ${CONT_COUNT}"
 if [[ "${CONT_COUNT}" -gt 1 ]]; then
-  echo "ERROR: Expected <= 1 active container, found ${CONT_COUNT}!" >&2
+  echo "ERROR: Expected <= 1 active container for ${APP_NAME}, found ${CONT_COUNT}!" >&2
   exit 1
 fi
 

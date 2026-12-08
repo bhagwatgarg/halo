@@ -1,0 +1,87 @@
+# Halo 1.3.0 SFT rsLoRA — NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 on AppWorld-UL v3.1 (1x B200, 180 GB)
+#
+# Notes:
+# - Text-only NemotronHForCausalLM (31.6B total / 3B active: 23 Mamba-2, 23 MoE, 6 attention layers).
+# - Standalone grouped GEMM at ep_size=1 with native grouped expert-LoRA + PEFT on attention & Mamba projections.
+# - merge_expert_lora_on_save: true folds both halves into a standalone servable BF16 checkpoint (~59 GiB) at save.
+# - Custom chat_template sets truncate_history_thinking=False so multi-turn <think> blocks stay in context.
+#
+# Launch on Modal 1x B200:
+#   bash projects/appworld_ul/scripts/train_sft_modal.sh --profile nemotron_3_5_lightning \
+#     --dataset /mnt/halo/datasets/appworld_ul/sft_v3_1_nemotron_lightning/train.jsonl \
+#     --output-dir /mnt/halo/checkpoints/nemotron-lightning-v3-1-a
+
+# --- Model ---
+model_name_or_path: /mnt/halo/hf/nemotron-3.5-lightning-30b-a3b-bf16
+bf16: true
+moe_balancing: bias_update
+expert_parallel_size: 1
+use_grouped_gemm: true
+
+# --- Dataset ---
+dataset:
+  - /mnt/halo/datasets/appworld_ul/sft_v3_1_nemotron_lightning/train.jsonl
+conversation_field: messages
+tools_field: tools
+test_size: 0.05
+
+# --- Tokens & Assistant-Only Completion Loss ---
+pad_token: "<unk>"
+chat_template: projects/appworld_ul/configs/templates/nemotron-3.5-preserve-thinking.jinja
+force_chat_template: true
+train_on_completions_only: true
+train_on_last_assistant_only: false
+assistant_message_template: "<|im_start|>assistant\n"
+
+# --- rsLoRA: attention + Mamba (PEFT) + routed experts (native grouped expert-LoRA) ---
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - in_proj
+  - out_proj
+  - up_proj
+  - down_proj
+merge_expert_lora_on_save: true
+
+# --- Optimization & Decay (matched to Ministral sft_v3_a) ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+warmup_steps: 0.05
+weight_decay: 0.01
+adam_beta2: 0.95
+max_grad_norm: 1.0
+
+# --- Sequence Length & Memory (1x B200 180 GB) ---
+max_length: 20480
+packing: false
+eval_packing: false
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+dataloader_num_workers: 4
+
+# --- Epochs & Checkpoints ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: 1
+save_only_model: true
+
+# --- Output & Logging ---
+output_dir: /mnt/halo/checkpoints/nemotron-lightning-v3-1-a
+logging_steps: 1
+logging_first_step: true
+report_to: none
+seed: 42

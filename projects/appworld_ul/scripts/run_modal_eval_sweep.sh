@@ -21,7 +21,10 @@ OVERLAY_JSONL=""
 OUTPUT_ROOT="/tmp/appworld_ul_modal_sweep"
 DATA_ROOT="${APPWORLD_ROOT:-}"
 SECRETS_DIR="${SECRETS_DIR:-${HOME}/.config/secrets/halo}"
+PROFILE="${APPWORLD_MODEL_PROFILE:-}"
 APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"
+CHAT_LOSS_TOKENIZER=""
+CHAT_LOSS_TEMPLATE=""
 SEED="42"
 SEEDS=""
 MAX_WORKERS=""
@@ -49,6 +52,7 @@ FIDELITY_ONLY=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
     --lora-modules) LORA_MODULES="$2"; shift 2 ;;
     --models) MODELS="$2"; shift 2 ;;
     --overlay-jsonl) OVERLAY_JSONL="$2"; shift 2 ;;
@@ -97,18 +101,60 @@ fi
 
 export APPWORLD_VLLM_SERVED_NAME="base"
 export APPWORLD_VLLM_LORA_MODULES="${LORA_MODULES}"
-if [[ -n "${BASE_MODEL}" ]]; then export APPWORLD_VLLM_MODEL="${BASE_MODEL}"; fi
-# BFCL reads message.tool_calls, which the server fills only with a tool parser; mistral is Ministral 3's
-# [TOOL_CALLS] format. The dev and grpo_sort agents write code, not tool calls, so their server runs without one.
-if [[ "${MODE}" == "general" ]]; then
-  export APPWORLD_VLLM_TOOL_CALL_PARSER="${APPWORLD_VLLM_TOOL_CALL_PARSER:-mistral}"
-  if [[ -n "${APPWORLD_VLLM_REASONING_PARSER:-}" ]]; then
-    export APPWORLD_VLLM_REASONING_PARSER
+if [[ -n "${PROFILE}" ]]; then
+  eval "$("${PYTHON_BIN}" "${SCRIPT_DIR}/model_profiles.py" --profile "${PROFILE}" --mode "${MODE}")"
+  export APPWORLD_MODEL_PROFILE="${PROFILE}"
+  if [[ -z "${APPWORLD_MODAL_APP_NAME:-}" ]]; then
+    APP_NAME="${PROFILE_MODAL_APP_NAME}"
+    export APPWORLD_MODAL_APP_NAME="${APP_NAME}"
+  fi
+  export APPWORLD_VLLM_GPU="${APPWORLD_VLLM_GPU:-${PROFILE_VLLM_GPU}}"
+  export APPWORLD_VLLM_CONFIG_FORMAT="${APPWORLD_VLLM_CONFIG_FORMAT:-${PROFILE_VLLM_CONFIG_FORMAT}}"
+  export APPWORLD_VLLM_TOKENIZER_MODE="${APPWORLD_VLLM_TOKENIZER_MODE:-${PROFILE_VLLM_TOKENIZER_MODE}}"
+  export APPWORLD_VLLM_MAX_MODEL_LEN="${APPWORLD_VLLM_MAX_MODEL_LEN:-${PROFILE_VLLM_MAX_MODEL_LEN}}"
+  if [[ -n "${PROFILE_VLLM_CHAT_TEMPLATE}" ]]; then
+    export APPWORLD_VLLM_CHAT_TEMPLATE="${APPWORLD_VLLM_CHAT_TEMPLATE:-${PROFILE_VLLM_CHAT_TEMPLATE}}"
+  fi
+  if [[ -n "${PROFILE_VLLM_EXTRA_ARGS}" ]]; then
+    export APPWORLD_VLLM_EXTRA_ARGS="${APPWORLD_VLLM_EXTRA_ARGS:-${PROFILE_VLLM_EXTRA_ARGS}}"
+  fi
+  export APPWORLD_VLLM_MODEL="${BASE_MODEL:-${APPWORLD_VLLM_MODEL:-${PROFILE_CACHED_MODEL_DIR}}}"
+  export APPWORLD_VLLM_MODEL_ID="${PROFILE_MODEL_ID}"
+  CHAT_LOSS_TOKENIZER="${PROFILE_MODEL_ID}"
+  CHAT_LOSS_TEMPLATE="${PROFILE_CHAT_TEMPLATE_LOCAL}"
+  if [[ "${MODE}" == "general" ]]; then
+    if [[ -n "${PROFILE_VLLM_TOOL_CALL_PARSER}" ]]; then
+      export APPWORLD_VLLM_TOOL_CALL_PARSER="${APPWORLD_VLLM_TOOL_CALL_PARSER:-${PROFILE_VLLM_TOOL_CALL_PARSER}}"
+    else
+      unset APPWORLD_VLLM_TOOL_CALL_PARSER
+    fi
+    if [[ -n "${PROFILE_VLLM_REASONING_PARSER}" ]]; then
+      export APPWORLD_VLLM_REASONING_PARSER="${APPWORLD_VLLM_REASONING_PARSER:-${PROFILE_VLLM_REASONING_PARSER}}"
+    else
+      unset APPWORLD_VLLM_REASONING_PARSER
+    fi
   else
-    unset APPWORLD_VLLM_REASONING_PARSER
+    unset APPWORLD_VLLM_TOOL_CALL_PARSER
+    if [[ -n "${PROFILE_VLLM_REASONING_PARSER}" ]]; then
+      export APPWORLD_VLLM_REASONING_PARSER="${APPWORLD_VLLM_REASONING_PARSER:-${PROFILE_VLLM_REASONING_PARSER}}"
+    else
+      unset APPWORLD_VLLM_REASONING_PARSER
+    fi
   fi
 else
-  unset APPWORLD_VLLM_TOOL_CALL_PARSER APPWORLD_VLLM_REASONING_PARSER
+  if [[ -n "${BASE_MODEL}" ]]; then export APPWORLD_VLLM_MODEL="${BASE_MODEL}"; fi
+  # BFCL reads message.tool_calls, which the server fills only with a tool parser; mistral is Ministral 3's
+  # [TOOL_CALLS] format. The dev and grpo_sort agents write code, not tool calls, so their server runs without one.
+  if [[ "${MODE}" == "general" ]]; then
+    export APPWORLD_VLLM_TOOL_CALL_PARSER="${APPWORLD_VLLM_TOOL_CALL_PARSER:-mistral}"
+    if [[ -n "${APPWORLD_VLLM_REASONING_PARSER:-}" ]]; then
+      export APPWORLD_VLLM_REASONING_PARSER
+    else
+      unset APPWORLD_VLLM_REASONING_PARSER
+    fi
+  else
+    unset APPWORLD_VLLM_TOOL_CALL_PARSER APPWORLD_VLLM_REASONING_PARSER
+  fi
 fi
 
 mkdir -p "${OUTPUT_ROOT}"
@@ -284,8 +330,13 @@ if [[ "${MODE}" == "general" ]]; then
   done
   echo ""
   echo "=== 6. Held-out UltraChat assistant-token loss on ${MODELS} ==="
-  "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/chat_loss_eval.py" \
+  CHAT_LOSS_CMD=(
+    "${PYTHON_BIN}" "${REPO_ROOT}/projects/appworld_ul/scripts/chat_loss_eval.py"
     --base-url "${VLLM_V1_URL}" --models "${MODELS}" --seed "${SEED}" --output "${OUTPUT_ROOT}/chat_loss.json"
+  )
+  if [[ -n "${CHAT_LOSS_TOKENIZER}" ]]; then CHAT_LOSS_CMD+=(--tokenizer "${CHAT_LOSS_TOKENIZER}"); fi
+  if [[ -n "${CHAT_LOSS_TEMPLATE}" ]]; then CHAT_LOSS_CMD+=(--chat-template "${CHAT_LOSS_TEMPLATE}"); fi
+  "${CHAT_LOSS_CMD[@]}"
   echo "=== Sweep completed cleanly ==="
   exit 0
 fi

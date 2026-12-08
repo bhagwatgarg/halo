@@ -1,0 +1,50 @@
+# Model profiles for multi-model training, merging, and vLLM serving in AppWorld-UL.
+# Selected via --profile <name> or APPWORLD_MODEL_PROFILE; defaults to ministral3_14b so all
+# existing Ministral commands preserve byte-for-byte behavior.
+
+default_profile: ministral3_14b
+
+profiles:
+  ministral3_14b:
+    model_id: mistralai/Ministral-3-14B-Instruct-2512-BF16
+    cached_model_dir: /mnt/halo/hf/ministral3-14b-bf16
+    modal_app_name: halo-appworld-ul-ministral3-14b
+    sft_config: projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml
+    grpo_config: projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml
+    sft_output_dir: /mnt/halo/checkpoints/sft-ministral3-14b-rslora
+    vllm_gpu: H100
+    vllm_config_format: mistral
+    vllm_tokenizer_mode: mistral
+    vllm_max_model_len: 131072
+    vllm_general_max_model_len: 131072
+    vllm_dev_reasoning_parser: null
+    vllm_general_tool_call_parser: mistral
+    vllm_general_reasoning_parser: null
+    vllm_extra_args: []
+    chat_template: null
+    assistant_message_template: "[/INST]"
+    is_mistral: true
+    supports_vllm_lora: true
+
+  nemotron_3_5_lightning:
+    model_id: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+    cached_model_dir: /mnt/halo/hf/nemotron-3.5-lightning-30b-a3b-bf16
+    modal_app_name: halo-appworld-ul-nemotron-lightning
+    sft_config: projects/appworld_ul/configs/sft_nemotron_3_5_lightning_v3_1.yaml
+    grpo_config: projects/appworld_ul/configs/grpo_nemotron_3_5_lightning_compiled_gated.yaml
+    sft_output_dir: /mnt/halo/checkpoints/nemotron-lightning-v3-1-a
+    vllm_gpu: B200
+    vllm_config_format: auto
+    vllm_tokenizer_mode: auto
+    vllm_max_model_len: 131072
+    vllm_general_max_model_len: 131072
+    vllm_dev_reasoning_parser: nemotron_v3
+    vllm_general_tool_call_parser: qwen3_coder
+    vllm_general_reasoning_parser: nemotron_v3
+    vllm_extra_args:
+      - "--mamba-ssm-cache-dtype"
+      - "float32"
+    chat_template: projects/appworld_ul/configs/templates/nemotron-3.5-preserve-thinking.jinja
+    assistant_message_template: "<|im_start|>assistant\n"
+    is_mistral: false
+    supports_vllm_lora: false

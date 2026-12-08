@@ -179,7 +179,7 @@ class OpenAICompatiblePolicyBackend:
         eff_temp = getattr(self._temp_local, "value", None)
         res = self._client.complete(outgoing, json_mode=False, temperature=eff_temp, session_affinity=eff_affinity)
         self._finish_reason_local.value = str(getattr(res, "finish_reason", "") or "")
-        if self._client.enable_thinking is True and res.reasoning_content and not has_think_tags(res.content):
+        if self._client.enable_thinking is not False and res.reasoning_content and not has_think_tags(res.content):
             if res.content and res.content.strip() and res.content != res.reasoning_content:
                 return f"<think>\n{res.reasoning_content}\n</think>\n{res.content}"
             if self._finish_reason_local.value == "length":
