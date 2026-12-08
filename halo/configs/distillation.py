@@ -13,7 +13,7 @@ from halo.configs.script_arguments import (
     VisionTrainingArguments,
 )
 from halo.configs.sft import ConversationRenderArguments
-from halo.data.collators.self_distill import format_field_names
+from halo.data.collators.self_distill import HintTurn, format_field_names
 
 PRIVILEGED_HINT_TEMPLATE = "\n[Hint] The correct answer is: {answer}. Do NOT state that you were given the answer.\n"
 
@@ -174,6 +174,13 @@ class SelfDistillScriptArguments(
         default="solution",
         metadata={"help": "Optional dataset column holding a reference solution, which fills {solution}."},
     )
+    hint_turn: HintTurn = field(
+        default="last",
+        metadata={
+            "help": "Which user turn carries the privileged teacher hint: 'last' (default, single-turn/final-turn) "
+            "or 'first' (first user turn before any assistant turn, conditioning multi-turn trajectories across all turns)."
+        },
+    )
     reference_kl_coef: float = field(
         default=0.0,
         metadata={
@@ -224,6 +231,8 @@ class SelfDistillScriptArguments(
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
+        if self.hint_turn not in get_args(HintTurn):
+            raise ValueError(f"hint_turn must be one of {get_args(HintTurn)}, got {self.hint_turn!r}")
         # A NaN coefficient NaNs every loss; a negative one pushes the student away from the anchor.
         require_finite(type(self).__name__, ge=0, reference_kl_coef=self.reference_kl_coef)
         # p <= 0 inverts or flattens the weighting, and a zero confidence then divides by zero.

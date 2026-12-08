@@ -145,6 +145,7 @@ def _build_text_dataset_and_collator(
         tokenizer=tokenizer,
         max_length=max_length,
         hint_template=hint_template,
+        hint_turn=args.hint_turn,
         answer_field=args.sdpg_answer_field,
         solution_field=args.privileged_solution_field,
         confidence_field=args.confidence_field,
@@ -170,7 +171,11 @@ def _build_vlm_dataset_and_collator(
     """The over-length filter measures the hinted teacher branch, the longer: a row whose hint pushes it over would
     otherwise raise in one rank's collator and hang its peers."""
     privileged = tuple(f for f in (args.sdpg_answer_field, args.privileged_solution_field, args.confidence_field) if f)
-    hint_kwargs = {"answer_field": args.sdpg_answer_field, "solution_field": args.privileged_solution_field}
+    hint_kwargs = {
+        "answer_field": args.sdpg_answer_field,
+        "solution_field": args.privileged_solution_field,
+        "hint_turn": args.hint_turn,
+    }
     measured_history = (
         None if hint_template is None else partial(teacher_history, hint_template=hint_template, **hint_kwargs)
     )
@@ -280,6 +285,7 @@ def main():
             *args.sdpg_field_names(exclude=frozenset(still_read)),
             "sdpg_answer_field",
             "privileged_solution_field",
+            "hint_turn",
             "confidence_weight_opd",
             "opd_exclude_eos",
         )

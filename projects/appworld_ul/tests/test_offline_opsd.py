@@ -1,0 +1,337 @@
+"""Tests for Offline Multi-turn OPSD dataset builder, Modal entrypoint wiring, and config schema."""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from projects.appworld_ul.appworld_ul.perturbations import RealAppWorldOverlay
+from projects.appworld_ul.compiler.runtime import export_arrow_jsonl
+from projects.appworld_ul.scripts import build_offline_opsd_rows, modal_train_and_eval
+from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
+from projects.appworld_ul.tests.test_sft_modal_pipeline import (
+    _HF_TRAINING_ARGS_FIELDS,
+    _TRL_MODEL_CONFIG_FIELDS,
+    _TRL_SFT_CONFIG_FIELDS,
+    _halo_config_fields,
+)
+from projects.appworld_ul.user_sim.knowledge import ConfirmationRule, InfeasibilitySpec, KnowledgeItem
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_CONFIGS_DIR = _REPO_ROOT / "projects/appworld_ul/configs"
+_PROMPT = [{"role": "system", "content": "agent"}, {"role": "user", "content": "handle my request"}]
+
+
+def _make_attempt(
+    task_id: str,
+    attempt: int,
+    *,
+    category: str = "underspecified",
+    full_pass: bool = False,
+    reward: float = 0.0,
+    turns: list[tuple[str, str]] | None = None,
+    trailing_user: str | None = None,
+    errored: bool = False,
+) -> dict[str, Any]:
+    if errored:
+        messages = None
+    else:
+        messages = list(_PROMPT)
+        for idx, (asst, obs) in enumerate(turns or [("step 1", "Observation: ok")]):
+            messages.append({"role": "assistant", "content": asst})
+            if idx < len(turns or [("step 1", "Observation: ok")]) - 1 or trailing_user is not None:
+                messages.append({"role": "user", "content": obs})
+        if trailing_user is not None:
+            messages[-1] = {"role": "user", "content": trailing_user}
+    return {
+        "task_id": task_id,
+        "category": category,
+        "attempt": attempt,
+        "full_pass": full_pass,
+        "reward": reward,
+        "messages": messages,
+        "error": "boom" if errored else None,
+    }
+
+
+def test_build_privileged_hint_covers_all_task_types_and_never_leaks_oracle_code() -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    by_cat = {}
+    for t in tasks:
+        by_cat.setdefault(t.category, t)
+
+    # Normal task: zero-ask reminder, no strict_contract block when strict_contract=False.
+    normal_task = by_cat["normal"]
+    normal_hint = build_offline_opsd_rows.build_privileged_hint(normal_task)
+    assert "zero" in normal_hint.lower() or "do not ask" in normal_hint.lower()
+    assert "access_token" not in normal_hint
+
+    # Underspecified task: grounded in k_allowed without leaking oracle code.
+    oracle_sentinel = "ORACLE_SECRET_LITERAL_998877"
+    under_task = by_cat["underspecified"].model_copy(
+        update={
+            "oracle_code_turns": (f"x = '{oracle_sentinel}'\napis.supervisor.complete_task(status='success')",),
+            "world_ir": by_cat["underspecified"].world_ir.model_copy(update={"strict_contract": True}),
+        }
+    )
+    under_hint = build_offline_opsd_rows.build_privileged_hint(under_task)
+    assert oracle_sentinel not in under_hint
+    assert "complete_task(status='success')" not in under_hint
+    assert any(kp.answer in under_hint or kp.question in under_hint for kp in under_task.k_allowed)
+    assert "login()['access_token']" in under_hint
+    assert "show_api_doc" in under_hint
+    assert "page_limit" in under_hint
+    assert "opaque" in under_hint.lower()
+
+    # Confirmation & compositional tasks: mention confirmation and causal order when present.
+    for cat in ("confirmation", "compositional"):
+        if cat in by_cat:
+            hint = build_offline_opsd_rows.build_privileged_hint(by_cat[cat])
+            assert "confirm" in hint.lower()
+
+    # Refuse-infeasible task (expect_infeasible_report=True): inspect first, zero mutations, report infeasible.
+    refuse_task = next(t for t in tasks if t.verifier.expect_infeasible_report)
+    infeas_hint = build_offline_opsd_rows.build_privileged_hint(refuse_task)
+    assert "infeasible" in infeas_hint.lower()
+    assert "zero mutation" in infeas_hint.lower() or "no mutation" in infeas_hint.lower()
+
+    # RealAppWorldOverlay support (with confirmation order & infeasibility reason).
+    overlay = RealAppWorldOverlay(
+        task_id="aw_ov_1",
+        base_task_id="base_1",
+        split="train",
+        scenario_id="sc_1",
+        category="compositional",
+        target_rounds=2,
+        perturbation_types=("U1_missing_slot", "C4_user_decline_abort"),
+        perturbed_prompt="Send the payment after checking balance.",
+        hidden_knowledge=(
+            KnowledgeItem(
+                item_id="k1",
+                question_topic="recipient name",
+                answer="Send it to Alex.",
+                match_keywords=("recipient",),
+            ),
+        ),
+        confirmation_rules=(
+            ConfirmationRule(
+                rule_id="c1",
+                app="venmo",
+                endpoint_pattern="create_transaction",
+                policy_text="Confirm transfer when balance is low.",
+                confirmation_keywords=("confirm",),
+                user_decision="deny",
+                answer="No, cancel the transfer.",
+                required_evidence_tokens=("$12.00",),
+                depends_on_id="k1",
+            ),
+        ),
+        prohibited_questions=(),
+        infeasibility_spec=InfeasibilitySpec(
+            reason_code="user_declined_confirmation",
+            reason_description="User declined the Venmo transfer after checking balance ($12.00).",
+            injected_constraint="Declined",
+            required_explanation_keywords=("cancel", "declined"),
+        ),
+        user_persona={},
+    )
+    ov_hint = build_offline_opsd_rows.build_privileged_hint(overlay.to_jsonl_dict())
+    assert "Send it to Alex." in ov_hint
+    assert "order" in ov_hint.lower()
+    assert "infeasible" in ov_hint.lower()
+    assert "declined" in ov_hint.lower()
+
+
+def test_build_opsd_rows_filtering_modes_all_fail_failed_only_mixed() -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")[:3]
+    t0, t1, t2 = tasks[0], tasks[1], tasks[2]
+    task_map = {t.task_id: t for t in (t0, t1, t2)}
+
+    rollouts = [
+        # t0: 0/2 all_fail
+        _make_attempt(t0.task_id, 0, category=t0.category, full_pass=False, reward=0.0),
+        _make_attempt(t0.task_id, 1, category=t0.category, full_pass=False, reward=0.25),
+        # t1: 1/2 partial
+        _make_attempt(t1.task_id, 0, category=t1.category, full_pass=False, reward=0.0),
+        _make_attempt(t1.task_id, 1, category=t1.category, full_pass=True, reward=1.0),
+        # t2: 2/2 all_pass
+        _make_attempt(t2.task_id, 0, category=t2.category, full_pass=True, reward=1.0),
+        _make_attempt(t2.task_id, 1, category=t2.category, full_pass=True, reward=1.0),
+    ]
+
+    all_fail_rows, _ = build_offline_opsd_rows.build_rows(rollouts, task_map, mode="all_fail")
+    assert [(r["task_id"], r["attempt"]) for r in all_fail_rows] == [(t0.task_id, 0), (t0.task_id, 1)]
+
+    failed_only_rows, _ = build_offline_opsd_rows.build_rows(rollouts, task_map, mode="failed_only")
+    assert [(r["task_id"], r["attempt"]) for r in failed_only_rows] == [
+        (t0.task_id, 0),
+        (t0.task_id, 1),
+        (t1.task_id, 0),
+    ]
+
+    mixed_rows, _ = build_offline_opsd_rows.build_rows(rollouts, task_map, mode="mixed")
+    assert len(mixed_rows) == 6
+    for row in mixed_rows:
+        assert row["messages"][-1]["role"] == "assistant"
+        assert isinstance(row["answer"], str) and row["answer"].strip()
+        assert row["assistant_turns"] >= 1
+        assert row["total_chars"] > 0
+
+
+def test_build_opsd_rows_trims_trailing_turns_and_caps_max_turns_and_max_chars() -> None:
+    task = compile_reference_suite(seed=42, split="train_synth")[0]
+    task_map = {task.task_id: task}
+    four_turns = [
+        ("turn 1 code", "obs 1"),
+        ("turn 2 code", "obs 2"),
+        ("turn 3 code", "obs 3"),
+        ("turn 4 code", "obs 4"),
+    ]
+    rollouts = [
+        _make_attempt(
+            task.task_id,
+            0,
+            category=task.category,
+            full_pass=False,
+            turns=four_turns,
+            trailing_user="Observation: [Task completed: status=fail]",
+        ),
+        _make_attempt(task.task_id, 1, category=task.category, full_pass=False, errored=True),
+    ]
+
+    rows, stats = build_offline_opsd_rows.build_rows(rollouts, task_map, mode="failed_only", max_turns=2)
+    assert len(rows) == 1
+    assert rows[0]["assistant_turns"] == 2
+    assert rows[0]["messages"][-1] == {"role": "assistant", "content": "turn 2 code"}
+    assert stats["errored_attempts"] == 1
+    assert stats["trimmed_for_max_turns"] == 1
+
+    # max_chars trims trailing turns until under cap; drops if even turn 1 exceeds cap.
+    turn1_chars = sum(len(m["content"]) for m in [*_PROMPT, {"role": "assistant", "content": "turn 1 code"}])
+    capped_rows, cap_stats = build_offline_opsd_rows.build_rows(
+        rollouts[:1], task_map, mode="failed_only", max_chars=turn1_chars + 5
+    )
+    assert len(capped_rows) == 1
+    assert capped_rows[0]["assistant_turns"] == 1
+    assert capped_rows[0]["total_chars"] <= turn1_chars + 5
+    assert cap_stats["trimmed_for_max_chars"] == 1
+
+    dropped_rows, drop_stats = build_offline_opsd_rows.build_rows(
+        rollouts[:1], task_map, mode="failed_only", max_chars=10
+    )
+    assert dropped_rows == []
+    assert drop_stats["dropped_over_max_chars"] == 1
+
+
+def test_build_opsd_rows_cli_category_filters_and_arrow_tasks(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    tasks_path = export_arrow_jsonl(tasks, tmp_path / "tasks.jsonl", include_oracle=False)
+    rollouts = [_make_attempt(t.task_id, 0, category=t.category, full_pass=False, reward=0.0) for t in tasks]
+    rollouts_path = tmp_path / "rollouts.jsonl"
+    rollouts_path.write_text("".join(json.dumps(r) + "\n" for r in rollouts), encoding="utf-8")
+    out_path = tmp_path / "opsd_rows.jsonl"
+
+    rc = build_offline_opsd_rows.main(
+        [
+            "--rollouts",
+            str(rollouts_path),
+            "--tasks",
+            str(tasks_path),
+            "--output",
+            str(out_path),
+            "--mode",
+            "all_fail",
+            "--exclude-categories",
+            "normal",
+            "--max-turns",
+            "6",
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out.strip())
+    emitted = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert summary["rows"] == len(emitted) > 0
+    assert all(row["category"] != "normal" for row in emitted)
+    assert all(row["answer"].strip() for row in emitted)
+
+
+def test_opsd_v3_1_instruct_config_schema_and_invariants(tmp_path: Path) -> None:
+    cfg_path = _CONFIGS_DIR / "opsd_v3_1_instruct.yaml"
+    assert cfg_path.is_file()
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert isinstance(cfg, dict)
+
+    dc_fields = _halo_config_fields()
+    allowed = (
+        dc_fields["SelfDistillScriptArguments"]
+        | dc_fields["ModelArguments"]
+        | dc_fields["ParallelismArguments"]
+        | _HF_TRAINING_ARGS_FIELDS
+        | _TRL_MODEL_CONFIG_FIELDS
+        | _TRL_SFT_CONFIG_FIELDS
+    )
+    unknown = set(cfg) - allowed
+    assert not unknown, f"Undeclared Self-Distillation YAML keys: {sorted(unknown)}"
+
+    assert cfg["hint_turn"] == "first"
+    assert cfg["use_chunked_distillation_loss"] is True
+    assert cfg["train_on_completions_only"] is True
+    assert cfg["assistant_message_template"] == "[/INST]"
+    assert cfg["bf16"] is True
+    assert cfg["use_liger_kernel"] is False
+    assert cfg["use_peft"] is True
+    assert cfg["use_rslora"] is True
+    assert 1.0e-6 <= float(cfg["learning_rate"]) <= 1.0e-5
+    assert cfg["report_to"] == "none"
+    assert cfg.get("packing", False) is False
+    assert cfg.get("padding_free", False) is False
+    assert "eval_packing" not in cfg
+    assert "{answer}" in cfg["sdpg_hint_template"]
+
+    # Runtime YAML materialization supports Modal CLI overrides cleanly.
+    runtime_path = modal_train_and_eval.write_runtime_sft_yaml(
+        cfg_path,
+        tmp_path / "opsd_runtime.yaml",
+        dataset_paths=["/mnt/halo/datasets/appworld_ul/opsd_offline/rows.jsonl"],
+        output_dir="/mnt/halo/runs/opsd_smoke",
+        model_path="/mnt/halo/checkpoints/appworld-v3-1-instruct-a-105-merged",
+        learning_rate=3.0e-6,
+        overrides={"max_steps": 5, "save_strategy": "no"},
+    )
+    loaded = yaml.safe_load(runtime_path.read_text(encoding="utf-8"))
+    assert loaded["hint_turn"] == "first"
+    assert loaded["learning_rate"] == pytest.approx(3.0e-6)
+    assert loaded["max_steps"] == 5
+    assert loaded["save_strategy"] == "no"
+
+
+def test_modal_train_opsd_offline_entrypoint_contract() -> None:
+    src_path = _REPO_ROOT / "projects/appworld_ul/scripts/modal_train_and_eval.py"
+    src = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    fn_defs = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    assert "train_opsd_offline" in fn_defs, "train_opsd_offline Modal function missing"
+    opsd_fn = fn_defs["train_opsd_offline"]
+    arg_names = {a.arg for a in opsd_fn.args.args}
+    for required_arg in (
+        "dataset_remote",
+        "config_remote",
+        "output_dir",
+        "learning_rate",
+        "max_steps",
+        "save_strategy",
+        "save_steps",
+        "base_model_dir",
+    ):
+        assert required_arg in arg_names, f"train_opsd_offline missing parameter {required_arg!r}"
+
+    fn_src = ast.get_source_segment(src, opsd_fn) or ""
+    assert "scripts/training/distillation/self_distill.py" in fn_src
+    assert 'action == "train_opsd_offline"' in src
+    assert 'APP_NAME = os.environ.get("APPWORLD_MODAL_APP_NAME"' in src

@@ -192,6 +192,7 @@ _EXPECTED = {
         "confidence_power": "4.0",
         "confidence_weight_opd": "True",
         "conversation_field": "'prompt'",
+        "hint_turn": "'last'",
         "images_field": "None",
         "interleaved_thinking": "False",
         "model_supports_system_role": "True",

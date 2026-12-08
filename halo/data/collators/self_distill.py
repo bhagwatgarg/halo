@@ -4,7 +4,7 @@ turn carries the privileged hint."""
 import math
 import string
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal, get_args
 
 import torch
 from trl.trainer.utils import pad
@@ -20,6 +20,15 @@ from halo.data.completion_spans import (
 from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids
 from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+
+HintTurn = Literal["last", "first"]
+
+
+def _validate_hint_turn(hint_turn: HintTurn) -> HintTurn:
+    valid = get_args(HintTurn)
+    if hint_turn not in valid:
+        raise ValueError(f"hint_turn must be one of {valid}, got {hint_turn!r}")
+    return hint_turn
 
 
 def format_field_names(template: str) -> set[str]:
@@ -46,11 +55,17 @@ def privileged_hint(template: str, **slots: Any) -> str | None:
     return template.format(**named)
 
 
-def inject_privileged_hint(history: list[dict[str, Any]], hint: str | None) -> list[dict[str, Any]]:
+def inject_privileged_hint(
+    history: list[dict[str, Any]],
+    hint: str | None,
+    hint_turn: HintTurn = "last",
+) -> list[dict[str, Any]]:
+    _validate_hint_turn(hint_turn)
     new_history = [dict(msg) for msg in history]
     if hint is None:
         return new_history
-    for i in range(len(new_history) - 1, -1, -1):
+    indices = range(len(new_history)) if hint_turn == "first" else range(len(new_history) - 1, -1, -1)
+    for i in indices:
         if new_history[i].get("role") != "user":
             continue
         content = new_history[i].get("content")
@@ -71,6 +86,7 @@ def teacher_history(
     hint_template: str,
     answer_field: str | None,
     solution_field: str | None,
+    hint_turn: HintTurn = "last",
 ) -> list[dict[str, Any]]:
     """The teacher branch's conversation, for both collators and the VLM over-length filter."""
     hint = privileged_hint(
@@ -78,7 +94,7 @@ def teacher_history(
         answer=row.get(answer_field) if answer_field else None,
         solution=row.get(solution_field) if solution_field else None,
     )
-    return inject_privileged_hint(history, hint)
+    return inject_privileged_hint(history, hint, hint_turn=hint_turn)
 
 
 def require_aligned_responses(batch: Mapping[str, torch.Tensor]) -> None:
@@ -140,13 +156,16 @@ class SelfDistillBranchMixin:
         confidence_field: str | None,
         confidence_power: float,
         confidence_normalizer: float | None,
+        hint_turn: HintTurn = "last",
     ) -> None:
+        _validate_hint_turn(hint_turn)
         if confidence_field is not None and confidence_normalizer is None:
             raise ValueError(
                 f"confidence_field={confidence_field!r} needs confidence_normalizer, the train split's mean of "
                 f"conf ** confidence_power (confidence_normalizer()); a per-batch mean is 1.0 at batch size 1."
             )
         self.hint_template = hint_template
+        self.hint_turn = hint_turn
         self.answer_field = answer_field
         self.solution_field = solution_field
         self.confidence_field = confidence_field
@@ -169,6 +188,7 @@ class SelfDistillBranchMixin:
             hint_template=self.hint_template,
             answer_field=self.answer_field,
             solution_field=self.solution_field,
+            hint_turn=self.hint_turn,
         )
 
     def _add_confidence_weights(self, batch: dict[str, torch.Tensor], examples: list[dict[str, Any]]) -> None:
@@ -193,6 +213,7 @@ class SelfDistillTextCollator(SelfDistillBranchMixin):
         answer_field: str | None,
         solution_field: str | None,
         confidence_power: float,
+        hint_turn: HintTurn = "last",
         confidence_field: str | None = None,
         confidence_normalizer: float | None = None,
         response_prompt_template: str | None = None,
@@ -211,7 +232,13 @@ class SelfDistillTextCollator(SelfDistillBranchMixin):
                 tokenizer, response_prompt_template, eos_token_ids, SELF_DISTILL_SPAN_POLICY, "Self-distillation"
             )
         self._init_self_distill_fields(
-            hint_template, answer_field, solution_field, confidence_field, confidence_power, confidence_normalizer
+            hint_template,
+            answer_field,
+            solution_field,
+            confidence_field,
+            confidence_power,
+            confidence_normalizer,
+            hint_turn=hint_turn,
         )
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -269,13 +296,20 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
         answer_field: str | None,
         solution_field: str | None,
         confidence_power: float,
+        hint_turn: HintTurn = "last",
         confidence_field: str | None = None,
         confidence_normalizer: float | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._init_self_distill_fields(
-            hint_template, answer_field, solution_field, confidence_field, confidence_power, confidence_normalizer
+            hint_template,
+            answer_field,
+            solution_field,
+            confidence_field,
+            confidence_power,
+            confidence_normalizer,
+            hint_turn=hint_turn,
         )
 
     def audit_row(self, example: dict[str, Any]) -> dict[str, Any]:
@@ -368,6 +402,7 @@ def encode_self_distill_row(example: dict[str, Any], collator: SelfDistillTextCo
             hint_template=collator.hint_template,
             answer_field=collator.answer_field,
             solution_field=collator.solution_field,
+            hint_turn=collator.hint_turn,
         )
         branches.append(("teacher", "teacher_", hinted))
     encoded = {}

@@ -265,5 +265,12 @@ def test_self_distillation_may_supervise_the_prompt_only_with_the_opd_term_off()
     ).train_on_completions_only
 
 
+def test_self_distillation_hint_turn_defaults_to_last_and_rejects_invalid_values():
+    assert SelfDistillScriptArguments().hint_turn == "last"
+    assert SelfDistillScriptArguments(hint_turn="first").hint_turn == "first"
+    with pytest.raises(ValueError, match="hint_turn"):
+        SelfDistillScriptArguments(hint_turn="middle")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

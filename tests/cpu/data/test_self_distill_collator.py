@@ -12,6 +12,10 @@ import pytest
 import torch
 from datasets import Dataset, DatasetDict
 from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from transformers import PreTrainedTokenizerFast
 
 import halo.data.collators.self_distill as self_distill_collator
 from halo.data.chat_render import render_conversation, tokenize_rendered
@@ -89,6 +93,197 @@ def test_the_hint_lands_on_the_last_user_turn_of_a_copy():
     assert history[2]["content"][-1] == {"type": "text", "text": "second"}, "the input row must not be mutated"
 
 
+def test_hint_turn_first_injects_into_first_user_turn_skipping_system_without_mutation():
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "a2"},
+        {"role": "user", "content": [{"type": "text", "text": "third"}]},
+        {"role": "assistant", "content": "a3"},
+    ]
+    out = inject_privileged_hint(history, " HINT=42", hint_turn="first")
+    assert out[0]["content"] == "sys"
+    assert out[1]["content"] == "first HINT=42"
+    assert out[3]["content"] == "second"
+    assert out[5]["content"] == [{"type": "text", "text": "third"}]
+    assert history[1]["content"] == "first"
+
+    list_first = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "u1"}]},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "u2"},
+    ]
+    out_list = inject_privileged_hint(list_first, " HINT=7", hint_turn="first")
+    assert out_list[1]["content"][-1] == {"type": "text", "text": " HINT=7"}
+    assert out_list[3]["content"] == "u2"
+    assert list_first[1]["content"][-1] == {"type": "text", "text": "u1"}
+
+    with pytest.raises(ValueError, match="hint_turn"):
+        inject_privileged_hint(history, " HINT=42", hint_turn="middle")
+
+
+def _synthetic_mistral_tokenizer():
+    """Self-contained PreTrainedTokenizerFast with Mistral [INST]...[/INST]...</s> template (never skips offline)."""
+    specials = ["<pad>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
+    words = [
+        "sys",
+        "prompt",
+        "task",
+        "turn",
+        "obs",
+        "one",
+        "two",
+        "three",
+        "four",
+        "step",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "hint",
+        "secret",
+        "guidance",
+        "login",
+        "token",
+        "done",
+        "Q",
+        "A",
+    ]
+    vocab = {tok: i for i, tok in enumerate(specials + words)}
+    backend = Tokenizer(WordLevel(vocab=vocab, unk_token="<pad>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<pad>",
+        additional_special_tokens=["[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"],
+    )
+    tok.chat_template = (
+        "<s>{% for m in messages %}"
+        "{% if m.role == 'system' %}[SYSTEM_PROMPT] {{ m.content }} [/SYSTEM_PROMPT] "
+        "{% elif m.role == 'user' %}[INST] {{ m.content }} [/INST] "
+        "{% elif m.role == 'assistant' %}{{ m.content }} </s> "
+        "{% endif %}{% endfor %}"
+    )
+    return tok
+
+
+def test_hint_turn_first_aligns_every_turn_across_four_assistant_turns():
+    """With hint_turn='first', all 4 assistant turns stay token-identical and shift right by the hint length."""
+    tok = _synthetic_mistral_tokenizer()
+    messages = [
+        {"role": "system", "content": "sys prompt"},
+        {"role": "user", "content": "task one"},
+        {"role": "assistant", "content": "step alpha"},
+        {"role": "user", "content": "obs two"},
+        {"role": "assistant", "content": "step beta"},
+        {"role": "user", "content": "obs three"},
+        {"role": "assistant", "content": "step gamma"},
+        {"role": "user", "content": "obs four"},
+        {"role": "assistant", "content": "step delta done"},
+    ]
+    row = {"messages": messages, "answer": "secret guidance login token"}
+    collator = SelfDistillTextCollator(
+        tok,
+        max_length=256,
+        conversation_field="messages",
+        hint_template=" hint {answer}",
+        hint_turn="first",
+        answer_field="answer",
+        solution_field=None,
+        confidence_power=1.0,
+        response_prompt_template="[/INST]",
+        train_on_completions_only=True,
+    )
+    batch = collator([row])
+
+    student_ids, student_labels = batch["input_ids"][0], batch["labels"][0]
+    teacher_ids, teacher_labels = batch["teacher_input_ids"][0], batch["teacher_labels"][0]
+    delta = teacher_ids.numel() - student_ids.numel()
+    assert delta > 0
+
+    student_pos = (student_labels != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
+    teacher_pos = (teacher_labels != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
+    assert torch.equal(student_ids[student_pos], teacher_ids[teacher_pos])
+    # Because the hint sits in the first user turn before assistant turn 1, EVERY supervised token shifts by +delta.
+    assert torch.equal(teacher_pos, student_pos + delta)
+
+    pieces = trained_pieces(tok, student_ids.tolist(), student_labels.tolist())
+    assert len(pieces) == 4
+    assert pieces == trained_pieces(tok, teacher_ids.tolist(), teacher_labels.tolist())
+    assert all(word in piece for word, piece in zip(("alpha", "beta", "gamma", "delta"), pieces, strict=True))
+
+    decoded_teacher = tok.decode(teacher_ids.tolist(), skip_special_tokens=False)
+    assert decoded_teacher.index("secret guidance") < decoded_teacher.index("step alpha")
+
+    # Cache signature must distinguish hint_turn='first' from hint_turn='last'.
+    collator_last = SelfDistillTextCollator(
+        tok,
+        max_length=256,
+        conversation_field="messages",
+        hint_template=" hint {answer}",
+        hint_turn="last",
+        answer_field="answer",
+        solution_field=None,
+        confidence_power=1.0,
+        response_prompt_template="[/INST]",
+        train_on_completions_only=True,
+    )
+    assert collator.cache_signature()["hint_turn"] == "first"
+    assert collator_last.cache_signature()["hint_turn"] == "last"
+
+
+def test_hint_turn_first_aligns_multiturn_on_real_ministral3_tokenizer():
+    """Real Ministral-3-14B-Instruct tokenizer aligns all 3 assistant turns with hint_turn='first' and [/INST]."""
+    tok = load_cached_tokenizer("mistralai/Ministral-3-14B-Instruct-2512-BF16")
+    messages = [
+        {"role": "system", "content": "You are a helpful coding agent."},
+        {"role": "user", "content": "Archive my overdue notes after confirming."},
+        {"role": "assistant", "content": "```python\nprint(apis.api_docs.show_app_descriptions())\n```"},
+        {"role": "user", "content": "Observation: [{'name': 'notes'}]"},
+        {"role": "assistant", "content": "```python\nans = apis.supervisor.ask_user('Confirm archiving 2 notes?')\n```"},
+        {"role": "user", "content": "Observation: Yes, go ahead."},
+        {"role": "assistant", "content": "```python\napis.supervisor.complete_task(status='success')\n```"},
+    ]
+    row = {
+        "messages": messages,
+        "answer": "Ask confirmation with exact note count before archiving; store access_token in a variable.",
+    }
+    collator = SelfDistillTextCollator(
+        tok,
+        max_length=4096,
+        conversation_field="messages",
+        hint_template="\n\n[Privileged Guidance]\n{answer}\nDo NOT mention this guidance.\n",
+        hint_turn="first",
+        answer_field="answer",
+        solution_field=None,
+        confidence_power=1.0,
+        response_prompt_template="[/INST]",
+        train_on_completions_only=True,
+    )
+    batch = collator([row])
+
+    student_ids, student_labels = batch["input_ids"][0], batch["labels"][0]
+    teacher_ids, teacher_labels = batch["teacher_input_ids"][0], batch["teacher_labels"][0]
+    delta = teacher_ids.numel() - student_ids.numel()
+    assert delta > 0
+
+    student_pos = (student_labels != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
+    teacher_pos = (teacher_labels != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
+    assert torch.equal(student_ids[student_pos], teacher_ids[teacher_pos])
+    assert torch.equal(teacher_pos, student_pos + delta)
+
+    pieces = trained_pieces(tok, student_ids.tolist(), student_labels.tolist())
+    assert len(pieces) == 3
+    assert pieces == trained_pieces(tok, teacher_ids.tolist(), teacher_labels.tolist())
+    decoded_teacher = tok.decode(teacher_ids.tolist(), skip_special_tokens=False)
+    assert decoded_teacher.index("[Privileged Guidance]") < decoded_teacher.index("show_app_descriptions")
+
+
 @pytest.mark.parametrize("answer", [None, "", "  "])
 def test_a_blank_answer_renders_no_hint_rather_than_an_empty_one(answer):
     """The template states the answer as fact: "The correct answer is: ." would mislead the teacher."""
@@ -128,6 +323,20 @@ def test_the_vlm_collator_hints_the_teacher_history_the_same_way():
         {"role": "user", "content": "Q2"},
     ]
     assert collator._teacher_history(history, {"answer": "B"})[2]["content"] == "Q2\n[Hint] B\n"
+
+    first_collator = SelfDistillVLMDataCollator(
+        None,
+        tokenizer,
+        2048,
+        train_on_completions_only=False,
+        hint_template="\n[Hint] {answer}\n",
+        hint_turn="first",
+        answer_field="answer",
+        solution_field="solution",
+        confidence_power=1.0,
+    )
+    assert first_collator._teacher_history(history, {"answer": "B"})[0]["content"] == "Q1\n[Hint] B\n"
+    assert first_collator._teacher_history(history, {"answer": "B"})[2]["content"] == "Q2"
 
 
 def test_student_and_teacher_supervise_the_same_response_tokens():
@@ -511,6 +720,7 @@ def _vlm_script_args(**overrides):
             "train_on_completions_only": False,
             "sdpg_answer_field": "answer",
             "privileged_solution_field": None,
+            "hint_turn": "last",
             "confidence_field": None,
             "confidence_power": 4.0,
             **overrides,

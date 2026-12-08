@@ -1270,6 +1270,80 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         volume.commit()
         return {"runtime_yaml": str(runtime_yaml), "output_dir": output_dir, "model": merged_dir, "merge": merge}
 
+    @app.function(
+        image=fork_image,
+        gpu="B200",
+        volumes={VOLUME_MOUNT: volume},
+        secrets=[modal.Secret.from_name("huggingface-secret")],
+        timeout=4 * 3600,
+    )
+    def train_opsd_offline(
+        dataset_remote: str,
+        config_remote: str,
+        output_dir: str,
+        start_adapter: str = "",
+        merged_dir: str = "",
+        learning_rate: float | None = None,
+        max_steps: int | None = None,
+        save_strategy: str = "",
+        save_steps: int | None = None,
+        base_model_dir: str = "",
+        max_length: int | None = None,
+    ) -> dict[str, Any]:
+        """Offline Multi-turn OPSD on 1x B200 with this checkout's Halo ``self_distill.py``.
+
+        When ``start_adapter`` is supplied, merges it into the base at ``merged_dir`` first (reusing an existing
+        verified merge); otherwise trains directly from ``merged_dir`` / ``base_model_dir`` / the config's model."""
+        volume.reload()
+        merge = None
+        if start_adapter.strip():
+            if not merged_dir.strip():
+                raise ValueError("merged_dir is required when start_adapter is set for train_opsd_offline")
+            source = Path(merged_dir) / MERGED_FROM_FILE
+            if not (Path(merged_dir) / "config.json").is_file():
+                merge = _merge_adapter_and_preserve_mistral_files(
+                    adapter_dir=start_adapter,
+                    output_dir=merged_dir,
+                    base_model_dir=base_model_dir,
+                )
+                source.write_text(start_adapter + "\n", encoding="utf-8")
+                volume.commit()
+            elif source.is_file() and source.read_text(encoding="utf-8").strip() != start_adapter:
+                raise ValueError(
+                    f"{merged_dir} merges {source.read_text(encoding='utf-8').strip()}, not {start_adapter}; "
+                    "pass a --merged-dir of its own for this adapter"
+                )
+            resolved_model = merged_dir
+        else:
+            base_cfg = yaml.safe_load(Path(config_remote).read_text(encoding="utf-8"))
+            resolved_model = resolve_train_model_path(
+                merged_dir or base_model_dir,
+                base_cfg.get("model_name_or_path"),
+            )
+        overrides: dict[str, Any] = {}
+        if max_steps is not None:
+            overrides["max_steps"] = int(max_steps)
+        if save_strategy.strip():
+            overrides["save_strategy"] = save_strategy.strip()
+        if save_steps is not None:
+            overrides["save_steps"] = int(save_steps)
+        run_tag = f"{Path(output_dir).name}_{time.strftime('%Y%m%d_%H%M%S')}"
+        runtime_yaml = write_runtime_sft_yaml(
+            config_remote,
+            f"{VOLUME_MOUNT}/configs/opsd_offline_{run_tag}.yaml",
+            dataset_paths=[dataset_remote],
+            output_dir=output_dir,
+            model_path=resolved_model,
+            max_length=max_length,
+            learning_rate=learning_rate,
+            overrides=overrides or None,
+        )
+        os.chdir(FORK_ROOT)
+        log_halo_origin()
+        subprocess.run(["python", "scripts/training/distillation/self_distill.py", str(runtime_yaml)], check=True)
+        volume.commit()
+        return {"runtime_yaml": str(runtime_yaml), "output_dir": output_dir, "model": resolved_model, "merge": merge}
+
     _collector_api_env = {k: os.environ[k] for k in COLLECTOR_API_ENV_VARS if os.environ.get(k, "").strip()}
 
     @app.function(
@@ -1660,12 +1734,46 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 )
                 + "\n"
             )
+        elif action == "train_opsd_offline":
+            if not local_dataset or not output_dir or output_dir == DEFAULT_OUTPUT_DIR:
+                raise ValueError(
+                    "--local-dataset, --local-config and --output-dir are required for train_opsd_offline"
+                )
+            if adapter_dir and not merged_output_dir:
+                raise ValueError("--merged-output-dir is required when --adapter-dir is set for train_opsd_offline")
+            cfg_name = f"{Path(output_dir).name}_{Path(local_config).name}"
+            uploaded = upload_data(
+                [local_dataset],
+                local_config=local_config,
+                remote_dataset_dir=remote_dataset_dir,
+                remote_config_name=cfg_name,
+            )
+            sys.stdout.write(
+                json.dumps(
+                    train_opsd_offline.remote(
+                        dataset_remote=uploaded["uploaded_datasets"][0],
+                        config_remote=uploaded["uploaded_config"],
+                        output_dir=output_dir,
+                        start_adapter=adapter_dir,
+                        merged_dir=merged_output_dir,
+                        learning_rate=learning_rate,
+                        max_steps=max_steps,
+                        save_strategy=save_strategy,
+                        save_steps=save_steps,
+                        base_model_dir=base_model_dir,
+                        max_length=max_length,
+                    ),
+                    indent=2,
+                )
+                + "\n"
+            )
         elif action == "print_eval_cmd":
             url = base_url or "<MODAL_VLLM_ENDPOINT_URL>/v1"
             sys.stdout.write(format_eval_cli_command(base_url=url, policy_model=policy_model) + "\n")
         else:
             sys.stdout.write(
-                "Actions: upload_data | format_sft_data | precache_model | train_sft | merge_checkpoint | print_eval_cmd\n"
+                "Actions: upload_data | format_sft_data | precache_model | train_sft | train_grpo_offline | "
+                "train_opsd_offline | merge_checkpoint | print_eval_cmd\n"
                 "For 128k vLLM serving: MODAL_IMAGE_BUILDER_VERSION=2025.06 modal serve "
                 "projects/appworld_ul/scripts/modal_train_and_eval.py\n"
             )

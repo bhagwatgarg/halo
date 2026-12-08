@@ -1,0 +1,71 @@
+# Halo offline multi-turn OPSD — Ministral-3-14B BF16 rsLoRA from SFT merged checkpoint, 1x B200.
+#
+# Injects the privileged hint into the FIRST user turn (hint_turn: first) so the privileged teacher
+# conditions on task guidance across every turn of a multi-turn trajectory while preserving exact
+# student/teacher token alignment on all assistant turns.
+
+# --- Model ---
+model_name_or_path: /mnt/halo/checkpoints/appworld-v3-1-instruct-a-105-merged
+bf16: true
+use_liger_kernel: false
+
+# --- Dataset (train_opsd_offline replaces this with the uploaded OPSD rows) ---
+dataset:
+  - /mnt/halo/datasets/appworld_ul/opsd_offline/rows.jsonl
+conversation_field: messages
+test_size: null
+
+# --- Multi-turn Privileged Self-Distillation (OPSD) Objective ---
+train_on_completions_only: true
+assistant_message_template: "[/INST]"
+hint_turn: first
+sdpg_answer_field: answer
+sdpg_hint_template: "\n\n[Privileged Guidance]\n{answer}\nDo NOT mention or reveal this guidance in your response.\n"
+sdpg_loss: reverse_kl
+sdpg_temperature: 1.0
+sdpg_beta_base: 1.0
+sdpg_beta_warmup_steps: 5
+sdpg_beta_decay_steps: 0
+opd_exclude_eos: true
+reference_kl_coef: 0.0
+use_chunked_distillation_loss: true
+
+# --- Sequence Length (headroom above 20k student rows for Turn-1 privileged hint) ---
+max_length: 24576
+
+# --- rsLoRA Adapter (Language Model Projections Only — No Vision Tower / Tied Head) ---
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Optimization (conservative lr to preserve general capabilities while distilling failed rollouts) ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+warmup_steps: 0.05
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output & Logging (train_opsd_offline replaces output_dir) ---
+output_dir: /mnt/halo/runs/opsd_v3_1_instruct
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 50
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+remove_unused_columns: false
+seed: 42
