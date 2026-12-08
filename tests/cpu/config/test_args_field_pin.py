@@ -195,6 +195,7 @@ _EXPECTED = {
         "hint_turn": "'last'",
         "images_field": "None",
         "interleaved_thinking": "False",
+        "mask_think_tokens": "False",
         "model_supports_system_role": "True",
         "opd_exclude_eos": "True",
         "privileged_solution_field": "'solution'",

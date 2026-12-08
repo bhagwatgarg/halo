@@ -2,6 +2,7 @@
 user turn (``hint_turn='first'|'last'``) carries the privileged hint."""
 
 import math
+import re
 import string
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, get_args
@@ -22,6 +23,69 @@ from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 HintTurn = Literal["last", "first"]
+_THINK_SPAN_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _decoded_prefix_len(tokenizer, token_ids: list[int], end: int) -> int:
+    if end <= 0:
+        return 0
+    return len(tokenizer.decode(token_ids[:end], skip_special_tokens=False).rstrip("\ufffd"))
+
+
+def _think_token_ranges(span_ids: list[int], tokenizer) -> list[tuple[int, int]]:
+    """Token index ranges ``[start, end)`` within ``span_ids`` overlapping any ``<think>...</think>`` block.
+
+    Uses prefix decoding + binary search rather than fixed tag token IDs so BPE merges (e.g. ``'>\\n'`` on
+    Ministral-3) and multi-byte UTF-8 sequences stay exact across every tokenizer family."""
+    text = tokenizer.decode(span_ids, skip_special_tokens=False)
+    matches = list(_THINK_SPAN_RE.finditer(text))
+    if not matches:
+        return []
+    n = len(span_ids)
+    ranges: list[tuple[int, int]] = []
+    for match in matches:
+        c_start, c_end = match.start(), match.end()
+        lo, hi = 0, n
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _decoded_prefix_len(tokenizer, span_ids, mid) <= c_start:
+                lo = mid
+            else:
+                hi = mid - 1
+        tok_start = lo
+        lo, hi = tok_start, n
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if _decoded_prefix_len(tokenizer, span_ids, mid) >= c_end:
+                hi = mid
+            else:
+                lo = mid + 1
+        tok_end = lo
+        if tok_end > tok_start:
+            ranges.append((tok_start, tok_end))
+    return ranges
+
+
+def mask_think_spans(input_ids: torch.Tensor, labels: torch.Tensor, tokenizer) -> torch.Tensor:
+    """Mask all ``<think>...</think>`` tokens (opening and closing tags included) within every supervised span."""
+    masked = labels.clone()
+    for row in range(masked.size(0)):
+        row_ids = input_ids[row]
+        row_labels = masked[row]
+        seq_len = row_labels.size(0)
+        pos = 0
+        while pos < seq_len:
+            if row_labels[pos].item() == LABEL_IGNORE_INDEX:
+                pos += 1
+                continue
+            end = pos + 1
+            while end < seq_len and row_labels[end].item() != LABEL_IGNORE_INDEX:
+                end += 1
+            span_ids = row_ids[pos:end].tolist()
+            for rel_start, rel_end in _think_token_ranges(span_ids, tokenizer):
+                row_labels[pos + rel_start : pos + rel_end] = LABEL_IGNORE_INDEX
+            pos = end
+    return masked
 
 
 def _validate_hint_turn(hint_turn: HintTurn) -> HintTurn:
@@ -157,6 +221,7 @@ class SelfDistillBranchMixin:
         confidence_power: float,
         confidence_normalizer: float | None,
         hint_turn: HintTurn = "last",
+        mask_think_tokens: bool = False,
     ) -> None:
         _validate_hint_turn(hint_turn)
         if confidence_field is not None and confidence_normalizer is None:
@@ -166,6 +231,7 @@ class SelfDistillBranchMixin:
             )
         self.hint_template = hint_template
         self.hint_turn = hint_turn
+        self.mask_think_tokens = bool(mask_think_tokens)
         self.answer_field = answer_field
         self.solution_field = solution_field
         self.confidence_field = confidence_field
@@ -214,6 +280,7 @@ class SelfDistillTextCollator(SelfDistillBranchMixin):
         solution_field: str | None,
         confidence_power: float,
         hint_turn: HintTurn = "last",
+        mask_think_tokens: bool = False,
         confidence_field: str | None = None,
         confidence_normalizer: float | None = None,
         response_prompt_template: str | None = None,
@@ -239,6 +306,7 @@ class SelfDistillTextCollator(SelfDistillBranchMixin):
             confidence_power,
             confidence_normalizer,
             hint_turn=hint_turn,
+            mask_think_tokens=mask_think_tokens,
         )
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -297,6 +365,7 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
         solution_field: str | None,
         confidence_power: float,
         hint_turn: HintTurn = "last",
+        mask_think_tokens: bool = False,
         confidence_field: str | None = None,
         confidence_normalizer: float | None = None,
         **kwargs,
@@ -310,7 +379,14 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
             confidence_power,
             confidence_normalizer,
             hint_turn=hint_turn,
+            mask_think_tokens=mask_think_tokens,
         )
+
+    def _build_labels(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        labels = super()._build_labels(input_ids, attention_mask)
+        if self.mask_think_tokens:
+            labels = mask_think_spans(input_ids, labels, self.tokenizer)
+        return labels
 
     def audit_row(self, example: dict[str, Any]) -> dict[str, Any]:
         """Refuse a row whose branches would supervise different tokens; returns no columns. Reads the text before
@@ -385,6 +461,8 @@ def _encode_branch(
         eos_token_ids=collator.eos_token_ids,
         span_bounds=collator.span_bounds,
     )
+    if collator.mask_think_tokens:
+        labels = mask_think_spans(input_ids, labels, collator.tokenizer)
     return input_ids[0].tolist(), labels[0].tolist()
 
 

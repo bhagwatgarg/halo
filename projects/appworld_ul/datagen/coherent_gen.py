@@ -431,6 +431,7 @@ def _build_slot_target_card(
     persona_style: str,
     app_names: Sequence[str] = (),
     record_choice: str | None = None,
+    flavor_cues: Sequence[str] = (),
 ) -> str:
     """Assemble a compact 5-line Slot Target Card for the user message (leaving static world prefix untouched)."""
     var_part = f" ({eff_variant})" if eff_variant else ""
@@ -466,8 +467,76 @@ def _build_slot_target_card(
         f"5. persona_style={persona_style}",
     ]
     if record_choice is not None:
-        lines.append(f"6. {record_choice}")
+        lines.append(f"{len(lines) + 1}. {record_choice}")
+    if flavor_cues:
+        lines.append(f"{len(lines) + 1}. prompt_flavor={'; '.join(flavor_cues)}")
     return "\n".join(lines)
+
+
+def _strict_contract_flavor_cues(
+    world_ir: WorldIR,
+    *,
+    non_excluded_apps: Sequence[Any],
+    target_type: UnifiedPerturbationType,
+    eff_variant: str | None,
+    action_verb: str | None,
+    slot_idx: int,
+    seed: int,
+) -> list[str]:
+    """Optional prompt-flavor cues injected on strict_contract worlds without changing schema or compiler."""
+    if not world_ir.strict_contract:
+        return []
+    cue_rng = random.Random(abs(seed) * 997 + slot_idx * 53 + 17)
+    cues: list[str] = []
+    has_blob_write = any(
+        ep.blob_spec is not None and ep.blob_spec.action == "write"
+        for a in non_excluded_apps
+        for ep in a.endpoints
+    )
+    if action_verb == "blob_store" and has_blob_write and cue_rng.random() < 0.25:
+        cues.append(
+            "unquoted comma-separated CSV export (e.g. 'Col1, Col2' header with secondary '|' inside a "
+            "multi-value field, built via pure Python string join without os or csv.writer)"
+        )
+    has_datetime = any(c.col_type == "datetime" for a in non_excluded_apps for t in a.tables for c in t.columns)
+    if has_datetime and target_type != "infeasible_refuse" and cue_rng.random() < 0.25:
+        cues.append(
+            "inclusive N-day date window ('last N days, including today' = today - timedelta(days=N-1); "
+            "verify exact boundary in oracle_python)"
+        )
+    if (
+        target_type in ("task_relevant_confirmation", "causal_two_round")
+        and eff_variant in ("approve", "decline_abort")
+        and cue_rng.random() < 0.30
+    ):
+        cues.append(
+            "global root-store count threshold (count ALL records/files in the entire store, not one "
+            "subfolder/filter, and cite that exact global count in required_evidence_tokens)"
+        )
+    if target_type == "missing_user_detail" and cue_rng.random() < 0.25:
+        cues.append("use 'my selected <collections/targets>' phrasing for the withheld choice")
+    return cues
+
+
+def apply_strict_workflow_targets(
+    targets: Mapping[str, Mapping[str, float]],
+    *,
+    simple_app_fraction: float = 0.28,
+) -> dict[str, dict[str, float]]:
+    """Rebalance workflow_shape weights for strict_contract: ~70-75% cross-app writes, ~25-30% simpler writes, and ~18-20% analytical_qa."""
+    if not (0.0 <= simple_app_fraction <= 1.0):
+        raise ValueError(f"simple_app_fraction must be in [0, 1], got {simple_app_fraction}")
+    out = {k: dict(v) for k, v in targets.items()}
+    cross = 1.0 - simple_app_fraction
+    out["workflow_shape"] = {
+        "multi_app_chain": round(cross * 0.68, 4),
+        "three_app_chain": round(cross * 0.32, 4),
+        "single_write_or_transition_or_delete": round(simple_app_fraction * 0.30, 4),
+        "batch_multi_row": round(simple_app_fraction * 0.35, 4),
+        "paginated_batch": round(simple_app_fraction * 0.35, 4),
+        "analytical_qa": 1.0,
+    }
+    return out
 
 
 
@@ -673,6 +742,15 @@ def generate_coherent_task(
 
     prefix = world_prefix if world_prefix is not None else build_world_context_prefix(world_ir, exclude_apps=borrowed_distractors)
     sys_msg = _COHERENT_SYSTEM_TEMPLATE.replace("{world_context}", prefix)
+    flavor_cues = _strict_contract_flavor_cues(
+        world_ir,
+        non_excluded_apps=non_excluded_apps,
+        target_type=target_type,
+        eff_variant=eff_variant,
+        action_verb=action_verb,
+        slot_idx=slot_idx,
+        seed=seed,
+    )
     slot_card = _build_slot_target_card(
         target_type=target_type,
         eff_variant=eff_variant,
@@ -685,6 +763,7 @@ def generate_coherent_task(
         persona_style=style_desc,
         app_names=[a.name for a in non_excluded_apps],
         record_choice=record_choice if target_type in _RECORD_CHOICE_TYPES else None,
+        flavor_cues=flavor_cues,
     )
 
     user_req: dict[str, Any] = {
@@ -1051,6 +1130,7 @@ def generate_coherent_tasks_for_world(
     slot_weights: Mapping[str, float] | None = None,
     outcomes: list[dict[str, Any]] | None = None,
     slot_workers: int = 1,
+    simple_app_fraction: float | None = None,
 ) -> list[CompiledTaskSpec]:
     """Generate up to ``num_tasks`` verified tasks for one world, ``slot_workers`` slots at a time, every balanced choice drawn from ``allocator``.
 
@@ -1060,7 +1140,15 @@ def generate_coherent_tasks_for_world(
     """
     if allocator is not None and slot_weights is not None:
         raise ValueError("Pass slot_weights when building the allocator, not alongside one.")
-    alloc = allocator or Allocator(load_allocation_targets(slot_weights=slot_weights))
+    if allocator is not None:
+        alloc = allocator
+    else:
+        targets = load_allocation_targets(slot_weights=slot_weights)
+        if world_ir.strict_contract or simple_app_fraction is not None:
+            targets = apply_strict_workflow_targets(
+                targets, simple_app_fraction=0.28 if simple_app_fraction is None else simple_app_fraction
+            )
+        alloc = Allocator(targets)
     excluded = set(borrowed_distractors)
     prefix = build_world_context_prefix(world_ir, exclude_apps=borrowed_distractors)
     native_apps = [a for a in world_ir.apps if a.name not in excluded]

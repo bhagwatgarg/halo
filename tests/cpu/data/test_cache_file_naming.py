@@ -13,6 +13,7 @@ from halo.data.chat_render import render_conversation, tokenize_rendered
 from halo.data.collators.self_distill import (
     SelfDistillTextCollator,
     encode_self_distill_row,
+    mask_think_spans,
     privileged_hint,
     require_aligned_responses,
     teacher_history,
@@ -587,6 +588,7 @@ def test_self_distill_cache_signature_covers_every_render_knob(subtests):
         ("model_supports_system_role", False),
         ("tools_field", "tools"),
         ("interleaved_thinking", True),
+        ("mask_think_tokens", True),
     ]
     baseline = {
         "tokenizer": _LeafTok(),
@@ -606,6 +608,7 @@ def test_self_distill_cache_signature_covers_every_render_knob(subtests):
         "model_supports_system_role": True,
         "tools_field": None,
         "interleaved_thinking": False,
+        "mask_think_tokens": False,
     }
     fp_base = kwargs_fingerprint(SelfDistillTextCollator(**baseline).cache_signature())
     for knob, value in variants:
@@ -640,6 +643,7 @@ def test_the_self_distill_encode_map_key_covers_the_encoder_source(subtests, mon
         render_conversation,
         tokenize_rendered,
         build_training_labels,
+        mask_think_spans,
         teacher_history,
         privileged_hint,
         require_aligned_responses,

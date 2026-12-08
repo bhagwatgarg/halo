@@ -283,5 +283,12 @@ def test_self_distillation_sft_loss_coef_defaults_to_one_and_validates():
         SelfDistillScriptArguments(sft_loss_coef=0.0, sdpg_beta_base=0.0, reference_kl_coef=0.0)
 
 
+def test_self_distillation_mask_think_tokens_defaults_to_false_and_requires_completions_only():
+    assert SelfDistillScriptArguments().mask_think_tokens is False
+    assert SelfDistillScriptArguments(mask_think_tokens=True).mask_think_tokens is True
+    with pytest.raises(ValueError, match="mask_think_tokens"):
+        SelfDistillScriptArguments(mask_think_tokens=True, train_on_completions_only=False, sdpg_beta_base=0.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -39,6 +41,7 @@ from projects.appworld_ul.compiler.schema import (
     WorldLexiconIR,
 )
 from projects.appworld_ul.compiler.schema_helpers import build_table_map, is_mutating_endpoint
+from projects.appworld_ul.datagen import coherent_gen
 from projects.appworld_ul.datagen.coherent_gen import (
     _RECORD_CHOICE_TYPES,
     _UNIFIED_TO_OP,
@@ -1258,3 +1261,112 @@ def test_polish5_record_choice_allows_groups_up_to_six_rows() -> None:
     w7 = _strict_world(strict_contract=True, num_orders=14)
     pending7 = [g for g in find_candidate_groups(w7) if g.table == "shop.orders" and g.column == "status" and g.value == "pending"]
     assert pending7 == []
+
+
+def test_strict_contract_flavor_cues_and_workflow_mix_with_simple_app_fraction() -> None:
+    # Build a 3-app strict world with blob_store write endpoint + datetime column.
+    base_strict = _strict_world(strict_contract=True, num_orders=14)
+    shop_app = base_strict.apps[0]
+    write_ep = EndpointIR(
+        name="write_file",
+        kind="blob_store",
+        requires_auth=True,
+        blob_spec=BlobStoreSpec(table="files", action="write"),
+    )
+    shop_with_write = shop_app.model_copy(update={"endpoints": [*shop_app.endpoints, write_ep]})
+    app2 = shop_with_write.model_copy(update={"name": "contacts"})
+    app3 = shop_with_write.model_copy(update={"name": "notes"})
+    w_strict = base_strict.model_copy(update={"apps": [shop_with_write, app2, app3]})
+    w_legacy = w_strict.model_copy(update={"strict_contract": False})
+
+    # Legacy (strict_contract=False) emits zero flavor cues.
+    for slot_idx in range(40):
+        assert (
+            coherent_gen._strict_contract_flavor_cues(
+                w_legacy,
+                non_excluded_apps=w_legacy.apps,
+                target_type="missing_user_detail",
+                eff_variant=None,
+                action_verb="blob_store",
+                slot_idx=slot_idx,
+                seed=42,
+            )
+            == []
+        )
+
+    # Strict (strict_contract=True) emits all 4 cues at targeted ~25-30% rates on eligible slots.
+    csv_hits = sum(
+        any("CSV" in c and "csv.writer" in c for c in coherent_gen._strict_contract_flavor_cues(
+            w_strict, non_excluded_apps=w_strict.apps, target_type="clean_control", eff_variant=None,
+            action_verb="blob_store", slot_idx=i, seed=42,
+        ))
+        for i in range(100)
+    )
+    dt_hits = sum(
+        any("timedelta(days=N-1)" in c for c in coherent_gen._strict_contract_flavor_cues(
+            w_strict, non_excluded_apps=w_strict.apps, target_type="clean_control", eff_variant=None,
+            action_verb="update", slot_idx=i, seed=42,
+        ))
+        for i in range(100)
+    )
+    root_hits = sum(
+        any("entire store" in c for c in coherent_gen._strict_contract_flavor_cues(
+            w_strict, non_excluded_apps=w_strict.apps, target_type="causal_two_round", eff_variant="approve",
+            action_verb="delete", slot_idx=i, seed=42,
+        ))
+        for i in range(100)
+    )
+    sel_hits = sum(
+        any("my selected" in c for c in coherent_gen._strict_contract_flavor_cues(
+            w_strict, non_excluded_apps=w_strict.apps, target_type="missing_user_detail", eff_variant=None,
+            action_verb="update", slot_idx=i, seed=42,
+        ))
+        for i in range(100)
+    )
+    assert 15 <= csv_hits <= 35, csv_hits
+    assert 15 <= dt_hits <= 35, dt_hits
+    assert 15 <= root_hits <= 45, root_hits
+    assert 15 <= sel_hits <= 35, sel_hits
+
+    # Workflow mix under strict_contract=True keeps ~25-30% simple write tasks, ~70-75% cross-app, and ~18-20% analytical_qa.
+    picks: list[str] = []
+
+    def _rec(*_: Any, **kw: Any) -> tuple[Any, list[str]]:
+        picks.append(kw["workflow_depth"])
+        return type("S", (), {"prompt": "p"})(), []
+
+    with patch.object(coherent_gen, "generate_coherent_task", side_effect=_rec):
+        coherent_gen.generate_coherent_tasks_for_world(None, w_strict, num_tasks=200, seed=42)  # type: ignore[arg-type]
+    counts = Counter(picks)
+    qa_share = counts["analytical_qa"] / len(picks)
+    writes = [d for d in picks if d != "analytical_qa"]
+    cross_share = sum(d in ("multi_app_chain", "three_app_chain") for d in writes) / len(writes)
+    simple_share = 1.0 - cross_share
+    assert 0.14 <= qa_share <= 0.26, qa_share
+    assert 0.65 <= cross_share <= 0.80, cross_share
+    assert 0.20 <= simple_share <= 0.35, simple_share
+
+    # CLI --simple-app-fraction parses cleanly with default None and explicit float.
+    assert generate_cli.parse_args([]).simple_app_fraction is None
+    assert generate_cli.parse_args(["--simple-app-fraction", "0.3"]).simple_app_fraction == 0.3
+
+    # End-to-end: generate_coherent_task injects prompt_flavor= into slot_target_card on strict_contract worlds.
+    seen_cards: list[str] = []
+
+    class _CardSpy:
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], None]:
+            del kwargs
+            seen_cards.append(json.loads(messages[1]["content"])["slot_target_card"])
+            return {"turn1_prompt": "", "oracle_python": ""}, None
+
+    for idx in range(25):
+        generate_coherent_task(
+            _CardSpy(),  # type: ignore[arg-type]
+            w_strict,
+            target_type="missing_user_detail",
+            slot_idx=idx,
+            seed=42,
+            action_verb="blob_store",
+            max_retries=0,
+        )
+    assert any("prompt_flavor=" in c for c in seen_cards)

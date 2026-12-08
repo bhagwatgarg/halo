@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import random
+import re
 import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -20,6 +21,7 @@ if str(_REPO_ROOT) not in sys.path:
 from projects.appworld_ul.scaffold.protocol import (  # noqa: E402
     NO_VALID_CODE_OBSERVATION_MARKER,
     count_code_blocks,
+    extract_think_blocks,
     has_unbalanced_think_tags,
     strip_think_blocks,
 )
@@ -35,6 +37,15 @@ _ROLE_ALIASES: dict[str, str] = {
 }
 _AUTO_CONV_FIELDS: tuple[str, ...] = ("prompt", "messages", "conversations")
 _CHARS_PER_TOKEN_EST = 3.5
+_HARDCODED_TOKEN_RE = re.compile(r"['\"](?:Bearer\s+)?(?:eyJ[A-Za-z0-9_.-]{10,}|tok_[A-Za-z0-9_-]{8,})['\"]")
+_PAGE_LIMIT_RE = re.compile(r"(?:\b|['\"])(?:page_limit|pageLimit)['\"]?\s*[:=]\s*(\d+)\b")
+_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
+_OBS_ERROR_RE = re.compile(
+    r"\b(?:HTTP\s*401|HTTP\s*422|Traceback|ExecutionError|SecurityError|"
+    r"ERR_UNAUTHORIZED|ERR_INVALID_PARAM|ERR_EXTRA_PARAM|ERR_SCHEMA_VALIDATION)\b"
+)
+_PLATINUM_MAX_SINGLE_THINK_CHARS = 1800
+_PLATINUM_MAX_AVG_THINK_CHARS = 850
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -72,6 +83,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--warn-max-tokens", type=int, default=16384)
     parser.add_argument("--max-code-blocks-per-turn", type=int, default=1)
+    parser.add_argument("--strict-platinum", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--metadata-out", type=Path, default=None)
     parser.add_argument("--summary-out", type=Path, default=None)
@@ -185,6 +197,40 @@ def normalize_conversation(
     return normalized, None
 
 
+def check_strict_platinum(messages: Sequence[Mapping[str, Any]]) -> str | None:
+    """Return a deterministic rejection reason if a UL rollout violates any strict-platinum hygiene gate."""
+    think_total = 0
+    assistant_turns = 0
+    for msg in messages:
+        role = str(msg.get("role") or "")
+        content = str(msg.get("content") or "")
+        if role == "user":
+            if _OBS_ERROR_RE.search(content):
+                return "strict_platinum:observation_error"
+            continue
+        if role != "assistant":
+            continue
+        assistant_turns += 1
+        if "[THINK]" in content or "[/THINK]" in content:
+            return "strict_platinum:bracket_think_leak"
+        if has_unbalanced_think_tags(content):
+            return "strict_platinum:unbalanced_think"
+        if count_code_blocks(content) == 0:
+            return "strict_platinum:zero_code_turn"
+        if _HARDCODED_TOKEN_RE.search(content):
+            return "strict_platinum:hardcoded_token"
+        for code_match in _CODE_BLOCK_RE.finditer(strip_think_blocks(content)):
+            if any(int(m.group(1)) > 20 for m in _PAGE_LIMIT_RE.finditer(code_match.group(1))):
+                return "strict_platinum:page_limit_gt_20"
+        for block in extract_think_blocks(content):
+            if len(block) > _PLATINUM_MAX_SINGLE_THINK_CHARS:
+                return "strict_platinum:verbose_think_single"
+            think_total += len(block)
+    if assistant_turns and (think_total / assistant_turns) > _PLATINUM_MAX_AVG_THINK_CHARS:
+        return "strict_platinum:verbose_think_avg"
+    return None
+
+
 def _extract_raw_conversation(row: Mapping[str, Any], preferred_field: str | None = None) -> Any:
     if preferred_field:
         return row.get(preferred_field)
@@ -260,6 +306,14 @@ def _parse_category_ratios(raw_items: Sequence[str], *, max_normal_ratio: float)
     return caps
 
 
+def _is_causal_two_round(row: Mapping[str, Any]) -> bool:
+    ut = str(row.get("unified_type") or "")
+    if ut == "causal_two_round":
+        return True
+    tid = str(row.get("task_id") or "")
+    return "_causa" in tid or "causal_two_round" in tid
+
+
 def _cap_category_ratios(
     records: Sequence[dict[str, Any]],
     *,
@@ -275,6 +329,9 @@ def _cap_category_ratios(
     for cat in sorted(caps):
         cat_recs = sorted((r for r in records if r["category"] == cat), key=lambda r: str(r["task_id"]))
         random.Random(seed).shuffle(cat_recs)
+        if cat == "compositional":
+            # Keep causal_two_round rows ahead of 1-ask multi_gap/multi_slot rows when trimming compositional.
+            cat_recs.sort(key=lambda r: not _is_causal_two_round(r))
         by_cat[cat] = cat_recs
     dropped: dict[str, int] = {}
     changed = True
@@ -472,6 +529,11 @@ def main(argv: list[str] | None = None) -> int:
         if norm_msgs is None:
             dropped_reasons[f"ul:{err}"] += 1
             continue
+        if args.strict_platinum:
+            plat_err = check_strict_platinum(norm_msgs)
+            if plat_err is not None:
+                dropped_reasons[f"ul:{plat_err}"] += 1
+                continue
         chars, tok_est = estimate_tokens(norm_msgs)
         valid_ul.append(
             {

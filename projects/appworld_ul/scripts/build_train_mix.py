@@ -47,6 +47,15 @@ _EVAL_SPLITS = ("dev_ul_45", "test_ul_60")
 _OVERLAP_NGRAM = 8
 _WORLD_SEED_RE = re.compile(r"_w(\d+)$")
 _FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+_GSM8K_CALC_TAG_RE = re.compile(r"<<[^<>]*>>")
+_FORBIDDEN_SPLIT_RE = re.compile(r"(?:test|eval|val|dev)", re.IGNORECASE)
+_DEFAULT_GSM8K_SOURCE: dict[str, Any] = {"dataset": "openai/gsm8k", "config": "main", "split": "train", "seed": 42}
+_DEFAULT_TULU_IF_SOURCE: dict[str, Any] = {
+    "dataset": "allenai/tulu-3-sft-personas-instruction-following",
+    "split": "train",
+    "seed": 42,
+}
+_TULU_IF_MAX_ASSISTANT_TOKENS = 1024
 # Training lengths whose row counts the manifest reports beside the one the rule applies.
 _REPORTED_LENGTHS = (16384, 20480, 24576, 32768)
 # Where the SFT config lives in the training-data repo; a GRPO config sits beside it.
@@ -75,6 +84,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         default=[],
         help="Optional per-category share cap on appworld_ul rows as category=ratio (e.g. compositional=0.15).",
+    )
+    parser.add_argument(
+        "--compositional-ratio-cap",
+        type=float,
+        default=None,
+        help="Optional cap on compositional UL row share (preserves causal_two_round over multi_gap).",
+    )
+    parser.add_argument(
+        "--ultrachat-max-tokens",
+        type=int,
+        default=1024,
+        help="Max tokens for concise UltraChat replay rows (0 disables extra cap).",
+    )
+    parser.add_argument(
+        "--gsm8k-rows",
+        type=int,
+        default=0,
+        help="Number of train-only openai/gsm8k ('main' train split) CoT rows to mix in.",
+    )
+    parser.add_argument(
+        "--tulu-if-rows",
+        type=int,
+        default=0,
+        help="Number of train-only allenai/tulu-3-sft-personas-instruction-following rows (<=1024 assistant tokens) to mix in.",
     )
     parser.add_argument(
         "--from-train-jsonl",
@@ -203,8 +236,17 @@ def sample_replay_indices(total: int, count: int, seed: int) -> list[int]:
     return sorted(random.Random(seed).sample(range(total), min(count, total)))
 
 
+def _require_train_split(split: str, dataset: str) -> str:
+    """Enforce train-only replay splits to prevent eval/test leakage."""
+    s = str(split or "").strip()
+    if not s.lower().startswith("train") or _FORBIDDEN_SPLIT_RE.search(s):
+        raise ValueError(f"Replay source {dataset!r} must use a train-only split, got {split!r}.")
+    return s
+
+
 def _load_pinned(source: dict[str, Any]) -> Any:
-    """The pinned split of a replay source: dataset, optional config name, split and revision."""
+    """The pinned split of a replay source: dataset, optional config name, split and optional revision."""
+    split = _require_train_split(source["split"], source["dataset"])
     try:
         from datasets import load_dataset  # noqa: PLC0415
     except ImportError as exc:
@@ -212,7 +254,124 @@ def _load_pinned(source: dict[str, Any]) -> Any:
             "The replay step needs `datasets` (in the Halo image, and pinned in requirements-appworld.txt): "
             "run inside the image, or `uv pip install -r projects/appworld_ul/requirements-appworld.txt`."
         ) from exc
-    return load_dataset(source["dataset"], source.get("config"), split=source["split"], revision=source["revision"])
+    return load_dataset(source["dataset"], source.get("config"), split=split, revision=source.get("revision"))
+
+
+def gsm8k_to_chat(row: Mapping[str, Any], idx: int) -> dict[str, Any] | None:
+    """Convert one GSM8K train row to concise step-by-step CoT + final answer chat."""
+    q = str(row.get("question") or "").strip()
+    raw_a = str(row.get("answer") or "").strip()
+    if not q or not raw_a:
+        return None
+    if "####" in raw_a:
+        steps, _, final = raw_a.partition("####")
+        clean_steps = _GSM8K_CALC_TAG_RE.sub("", steps).strip()
+        final_ans = final.strip()
+        content = f"{clean_steps}\n\nFinal answer: {final_ans}" if clean_steps else f"Final answer: {final_ans}"
+    else:
+        content = raw_a
+    return {"id": f"gsm8k_{idx}", "messages": [{"role": "user", "content": q}, {"role": "assistant", "content": content}]}
+
+
+def _sample_train_pillar(
+    source: dict[str, Any],
+    count: int,
+    convert: Any,
+    tokenizer: Any,
+    max_tokens: int,
+    *,
+    max_assistant_tokens: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    _require_train_split(source["split"], source["dataset"])
+    ds = _load_pinned(source)
+    rows: list[dict[str, Any]] = []
+    rejected: Counter[str] = Counter()
+    for index in random.Random(int(source.get("seed", 42))).sample(range(len(ds)), len(ds)):
+        if len(rows) == count:
+            break
+        row = convert(ds[index], index)
+        if row is None:
+            rejected["malformed"] += 1
+            continue
+        if max_assistant_tokens is not None:
+            asst_toks = sum(
+                len(tokenizer.encode(m["content"], add_special_tokens=False))
+                for m in row["messages"]
+                if m["role"] == "assistant"
+            )
+            if asst_toks > max_assistant_tokens:
+                rejected["assistant_too_long"] += 1
+                continue
+        if count_chat_tokens(tokenizer, row["messages"]) > max_tokens:
+            rejected["too_long"] += 1
+            continue
+        rows.append(row)
+    if len(rows) < count:
+        raise SystemExit(f"{source['dataset']} holds {len(rows)} usable rows; requested {count}.")
+    return rows, dict(rejected)
+
+
+def fetch_gsm8k_replay(
+    source: dict[str, Any], count: int, tokenizer: Any, max_tokens: int
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Sample ``count`` train-only GSM8K CoT rows fitting ``max_tokens``."""
+    return _sample_train_pillar(source, count, gsm8k_to_chat, tokenizer, max_tokens)
+
+
+def fetch_tulu_if_replay(
+    source: dict[str, Any],
+    count: int,
+    tokenizer: Any,
+    max_tokens: int,
+    *,
+    max_assistant_tokens: int = _TULU_IF_MAX_ASSISTANT_TOKENS,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Sample ``count`` train-only instruction-following rows with total assistant tokens <= ``max_assistant_tokens``."""
+
+    def _conv(raw: Mapping[str, Any], idx: int) -> dict[str, Any] | None:
+        norm, _ = format_sft.normalize_conversation(raw.get("messages"), max_code_blocks_per_turn=None)
+        return None if norm is None else {"id": str(raw.get("id") or f"tulu_if_{idx}"), "messages": norm}
+
+    return _sample_train_pillar(
+        source, count, _conv, tokenizer, max_tokens, max_assistant_tokens=max_assistant_tokens
+    )
+
+
+def _fetch_extra_replay_pillars(
+    args: argparse.Namespace, cfg: dict[str, Any], tokenizer: Any, max_tokens: int
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Fetch optional train-only GSM8K and Tulu-IF replay pillars as standard mix rows."""
+    extra_rows: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    if args.gsm8k_rows > 0:
+        src = {**_DEFAULT_GSM8K_SOURCE, **(cfg.get("gsm8k") or {})}
+        picked, _ = fetch_gsm8k_replay(src, args.gsm8k_rows, tokenizer, max_tokens)
+        extra_rows.extend(
+            {
+                **r,
+                "source": src["dataset"],
+                "task_id": r["id"],
+                "world_id": "math_cot",
+                "category": "math_cot",
+            }
+            for r in picked
+        )
+        counts["gsm8k"] = len(picked)
+    if args.tulu_if_rows > 0:
+        src = {**_DEFAULT_TULU_IF_SOURCE, **(cfg.get("tulu_if") or {})}
+        picked, _ = fetch_tulu_if_replay(src, args.tulu_if_rows, tokenizer, max_tokens)
+        extra_rows.extend(
+            {
+                **r,
+                "source": src["dataset"],
+                "task_id": f"tulu_if_{r['id']}" if not str(r["id"]).startswith("tulu_if_") else str(r["id"]),
+                "world_id": "instruction_following",
+                "category": "instruction_following",
+            }
+            for r in picked
+        )
+        counts["tulu_if"] = len(picked)
+    return extra_rows, counts
 
 
 def fetch_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
@@ -419,6 +578,8 @@ def token_weight_report(rows: list[dict[str, Any]], tokenizer: Any) -> dict[str,
     trained: list[int] = []
     parts: Counter[str] = Counter()
     by_type: Counter[str] = Counter()
+    by_pillar: Counter[str] = Counter()
+    rows_by_pillar: Counter[str] = Counter()
     for row in rows:
         n = 0
         for msg in row["messages"]:
@@ -432,6 +593,9 @@ def token_weight_report(rows: list[dict[str, Any]], tokenizer: Any) -> dict[str,
                 n += sum(split.values())
         trained.append(n)
         by_type[row["category"]] += n
+        pillar = str(row.get("source") or row.get("category") or "unknown")
+        by_pillar[pillar] += n
+        rows_by_pillar[pillar] += 1
     total = max(1, sum(trained))
     ranked = sorted(trained, reverse=True)
     rows_by_type = Counter(row["category"] for row in rows)
@@ -444,7 +608,22 @@ def token_weight_report(rows: list[dict[str, Any]], tokenizer: Any) -> dict[str,
             cat: {"token_share": round(by_type[cat] / total, 4), "row_share": round(rows_by_type[cat] / len(rows), 4)}
             for cat in sorted(rows_by_type, key=lambda c: -by_type[c])
         },
+        "by_pillar": {
+            pillar: {
+                "rows": rows_by_pillar[pillar],
+                "trained_tokens": by_pillar[pillar],
+                "token_share": round(by_pillar[pillar] / total, 4),
+                "token_pct": round(100.0 * by_pillar[pillar] / total, 2),
+                "row_share": round(rows_by_pillar[pillar] / max(1, len(rows)), 4),
+            }
+            for pillar in sorted(rows_by_pillar, key=lambda p: -by_pillar[p])
+        },
     }
+
+
+def _format_pillar_pct_line(token_weights: Mapping[str, Any]) -> str:
+    by_pillar = token_weights.get("by_pillar") or {}
+    return ", ".join(f"{name}={info['token_pct']:.2f}% ({info['rows']} rows)" for name, info in by_pillar.items())
 
 
 def _eval_ids_and_ngrams(eval_paths: list[Path]) -> tuple[set[str], set[tuple[str, ...]]]:
@@ -647,7 +826,10 @@ def _build_from_train_jsonl(
     ul_fitting, too_long, synth_tokens = split_by_length(
         ul_valid, tokenizer, max_tokens, id_field="task_id", max_turn_tokens=max_turn_tokens
     )
-    category_caps = format_sft._parse_category_ratios(args.max_category_ratio, max_normal_ratio=1.0)
+    cat_ratio_specs = list(args.max_category_ratio)
+    if args.compositional_ratio_cap is not None:
+        cat_ratio_specs.append(f"compositional={args.compositional_ratio_cap}")
+    category_caps = format_sft._parse_category_ratios(cat_ratio_specs, max_normal_ratio=1.0)
     seed = int(cfg["replay"]["seed"])
     ul_capped, cat_dropped = format_sft._cap_category_ratios(
         ul_fitting, max_category_ratios=category_caps, seed=seed
@@ -655,7 +837,8 @@ def _build_from_train_jsonl(
     for cat, count in cat_dropped.items():
         dropped_reasons[f"{cat}_ratio_cap"] += count
 
-    non_fc = [*ul_capped, *chat_replay_rows]
+    extra_replay, _ = _fetch_extra_replay_pillars(args, cfg, tokenizer, max_tokens)
+    non_fc = [*ul_capped, *chat_replay_rows, *extra_replay]
     random.Random(seed + 1).shuffle(non_fc)
     # Keep native tool-calling rows first so Arrow infers the tool_calls struct before null-only rows.
     final_rows = _align_row_columns([*fc_rows, *non_fc])
@@ -717,6 +900,7 @@ def _build_from_train_jsonl(
         f"[from-train-jsonl] {len(ul_raw)} UL -> {len(ul_valid)} valid -> {len(ul_fitting)} fit length -> "
         f"{len(ul_capped)} after caps + {len(chat_replay_rows)} replay + {len(fc_rows)} fc = {len(final_rows)} rows"
     )
+    _say(f"[pillars] {_format_pillar_pct_line(manifest['token_weights'])}")
     _say(f"[out] {train_path} (manifest: {manifest_path})")
     return 0
 
@@ -764,8 +948,10 @@ def main(argv: list[str] | None = None) -> int:
     if frac > 0:
         # Draw a margin over the rows the mix takes, so replay rows that are too long cannot shrink its share.
         need = int(round(frac / synth_frac * len(fitting)))
+        uc_cap = min(max_tokens, args.ultrachat_max_tokens) if args.ultrachat_max_tokens > 0 else max_tokens
+        draw_count = need * 3 + 10 if uc_cap < max_tokens else need + need // 10 + 5
         pool, replay_too_long, _ = split_by_length(
-            fetch_replay(replay, need + need // 10 + 5), tokenizer, max_tokens, id_field="id"
+            fetch_replay(replay, draw_count), tokenizer, uc_cap, id_field="id"
         )
         pool_path = work / "replay_pool.jsonl"
         pool_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in pool), encoding="utf-8")
@@ -782,9 +968,12 @@ def main(argv: list[str] | None = None) -> int:
         ]
     category_ratio_args: list[str] = []
     raw_cat_ratios = {**(cfg.get("max_category_ratios") or {}), **(mix_cfg.get("max_category_ratios") or {})}
-    if args.max_category_ratio:
+    cat_ratio_specs = list(args.max_category_ratio)
+    if args.compositional_ratio_cap is not None:
+        cat_ratio_specs.append(f"compositional={args.compositional_ratio_cap}")
+    if cat_ratio_specs:
         raw_cat_ratios.update(
-            format_sft._parse_category_ratios(args.max_category_ratio, max_normal_ratio=cfg["max_normal_ratio"])
+            format_sft._parse_category_ratios(cat_ratio_specs, max_normal_ratio=cfg["max_normal_ratio"])
         )
     for cat, ratio in sorted(raw_cat_ratios.items()):
         category_ratio_args.extend(["--max-category-ratio", f"{cat}={ratio}"])
@@ -813,7 +1002,9 @@ def main(argv: list[str] | None = None) -> int:
     fmt = json.loads(summary_path.read_text(encoding="utf-8"))
 
     final_rows = _read_jsonl(train_path)
+    extra_replay_rows, extra_replay_counts = _fetch_extra_replay_pillars(args, cfg, tokenizer, max_tokens)
     fc_rejected: dict[str, int] = {}
+    fc_rows: list[dict[str, Any]] = []
     if function_calling:
         synthetic = sum(r["source"] == "appworld_ul" for r in final_rows)
         fc_rows, fc_rejected = fetch_function_calling(
@@ -829,6 +1020,10 @@ def main(argv: list[str] | None = None) -> int:
             }
             for row in fc_rows
         ]
+    if fc_rows or extra_replay_rows:
+        if extra_replay_rows:
+            final_rows = [*final_rows, *extra_replay_rows]
+            random.Random(int(replay["seed"]) + 2).shuffle(final_rows)
         # Infer native-call types in the first JSON reader batch, before rows with only null call fields.
         final_rows = _align_row_columns([*fc_rows, *final_rows])
         train_path.write_text(
@@ -869,6 +1064,7 @@ def main(argv: list[str] | None = None) -> int:
             "after_caps": fmt["train_ul_rows"],
             "dropped": fmt["dropped_reasons"],
             "replay": fmt["train_replay_rows"],
+            **extra_replay_counts,
             **({"function_calling": by_source[function_calling["dataset"]]} if function_calling else {}),
             "final": len(final_rows),
         },
@@ -905,6 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
         f"replay token share {manifest['final']['replay_token_share']:.1%}; "
         f"eval overlap 0"
     )
+    _say(f"[pillars] {_format_pillar_pct_line(manifest['token_weights'])}")
     _say(f"[out] {out} ({TRAIN_FILE}, {MANIFEST_FILE}, README.md)")
     return 0
 

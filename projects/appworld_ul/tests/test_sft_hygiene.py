@@ -12,10 +12,11 @@ from unittest.mock import patch
 import pytest
 
 from projects.appworld_ul.compiler.providers import CallBudgetTracker
-from projects.appworld_ul.compiler.runtime import CallEvent
+from projects.appworld_ul.compiler.runtime import CallEvent, WorldRuntime
 from projects.appworld_ul.llm.decision import DecisionGate
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene
 from projects.appworld_ul.metrics.scoring import EpisodeScore
+from projects.appworld_ul.scaffold.protocol import build_system_prompt
 from projects.appworld_ul.scripts import rollout
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 from projects.appworld_ul.user_sim.simulator import DeterministicMockUserBackend
@@ -473,3 +474,76 @@ def test_rollout_run_attempt_aborts_immediately_on_first_truncated_no_code_turn(
     assert policy.calls == 1
     assert rec["turns_used"] == 1
     assert rec["truncated"] is True
+
+
+def test_rollout_teacher_system_suffix_reaches_policy_and_strips_from_saved_jsonl(tmp_path: Path) -> None:
+    spec = compile_reference_suite()[0]
+    suffix_inline = "TEACHER_ONLY_HYGIENE_RULE: Store access_token in a variable."
+    suffix_file = tmp_path / "teacher_suffix.txt"
+    suffix_file.write_text("TEACHER_ONLY_FILE_RULE: Always paginate with page_limit <= 20.\n", encoding="utf-8")
+
+    # Defaults remain None for 100% backward compatibility.
+    ns_default = rollout.parse_args(["--dataset-jsonl", str(tmp_path / "dummy.jsonl")])
+    assert ns_default.teacher_system_suffix is None
+    assert ns_default.teacher_system_suffix_file is None
+
+    for label, extra_args, expected_token in (
+        ("inline", ["--teacher-system-suffix", suffix_inline], "TEACHER_ONLY_HYGIENE_RULE"),
+        ("file", ["--teacher-system-suffix-file", str(suffix_file)], "TEACHER_ONLY_FILE_RULE"),
+    ):
+        seen_sys_prompts: list[str] = []
+
+        class _RecordingPolicy:
+            model = "mock-teacher"
+            last_finish_reason = "stop"
+
+            def __init__(self, sink: list[str]) -> None:
+                self._sink = sink
+
+            def generate(self, messages: list[dict[str, str]]) -> str:
+                self._sink.append(messages[0]["content"])
+                return 'Done.\n```python\napis.supervisor.complete_task(status="success")\n```'
+
+        out_dir = tmp_path / f"out_{label}"
+        fake_rows = [SimpleNamespace(spec_json=spec.model_dump_json())]
+        with (
+            patch.object(rollout, "load_arrow_jsonl", return_value=fake_rows),
+            patch.object(rollout, "OpenAICompatiblePolicyBackend", return_value=_RecordingPolicy(seen_sys_prompts)),
+            patch("sys.stdout", io.StringIO()),
+        ):
+            rc = rollout.main(
+                [
+                    "--dataset-jsonl",
+                    str(tmp_path / "dummy.jsonl"),
+                    "--max-tasks",
+                    "1",
+                    "--pass-k",
+                    "1",
+                    "--workers",
+                    "1",
+                    "--user-sim-provider",
+                    "mock",
+                    "--no-decision-gate-turns",
+                    "--no-decision-gate-episodes",
+                    "--no-decision-gate-agent-turns",
+                    "--output-dir",
+                    str(out_dir),
+                    *extra_args,
+                ]
+            )
+        assert rc == 0, label
+        assert seen_sys_prompts and expected_token in seen_sys_prompts[0], label
+
+        # Saved rollout JSONL must strip the suffix so messages[0] matches exact unsuffixed protocol.py prompt.
+        w = WorldRuntime(spec)
+        try:
+            expected_clean_sys = build_system_prompt(w.app_descriptions, w.supervisor_profile)
+        finally:
+            w.close()
+
+        saved_eps = [json.loads(line) for line in (out_dir / "episodes.jsonl").read_text(encoding="utf-8").splitlines() if line]
+        assert len(saved_eps) == 1, label
+        saved_sys = saved_eps[0]["messages"][0]["content"]
+        assert expected_token not in saved_sys, label
+        assert saved_sys == expected_clean_sys, label
+        assert seen_sys_prompts[0].startswith(expected_clean_sys), label

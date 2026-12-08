@@ -181,6 +181,13 @@ class SelfDistillScriptArguments(
             "or 'first' (first user turn before any assistant turn, conditioning multi-turn trajectories across all turns)."
         },
     )
+    mask_think_tokens: bool = field(
+        default=False,
+        metadata={
+            "help": "Mask all <think>...</think> tokens (tags included) out of assistant labels so loss and "
+            "distillation supervise only visible and code tokens."
+        },
+    )
     sft_loss_coef: float = field(
         default=1.0,
         metadata={
@@ -268,6 +275,11 @@ class SelfDistillScriptArguments(
                 "hinted teacher's supervised tokens in order, and with the prompt supervised the hint "
                 "shifts every pair after it onto a different token. Supervise the completions only "
                 "(train_on_completions_only: true with assistant_message_template), or set sdpg_beta_base: 0."
+            )
+        if self.mask_think_tokens and not self.train_on_completions_only:
+            raise ValueError(
+                "mask_think_tokens: true requires train_on_completions_only: true so only assistant <think> "
+                "spans are masked."
             )
 
 

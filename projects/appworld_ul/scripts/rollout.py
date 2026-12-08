@@ -68,6 +68,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--escalate-model", default=None)
     parser.add_argument("--max-turns", type=int, default=28)
     parser.add_argument("--policy-max-tokens", type=int, default=4096)
+    parser.add_argument("--teacher-system-suffix", default=None)
+    parser.add_argument("--teacher-system-suffix-file", type=Path, default=None)
     parser.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--user-sim-enable-thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--max-turn-rewinds", type=int, default=2)
@@ -96,6 +98,17 @@ def _count_silent_turns(messages: tuple[dict[str, str], ...]) -> int:
         for m in messages
         if m.get("role") == "user" and str(m.get("content", "")).strip() == "Observation:\nExecution successful."
     )
+
+
+def _resolve_teacher_system_suffix(suffix: str | None, suffix_file: Path | None) -> str:
+    parts: list[str] = []
+    if suffix_file is not None:
+        text = suffix_file.read_text(encoding="utf-8").strip()
+        if text:
+            parts.append(text)
+    if suffix and suffix.strip():
+        parts.append(suffix.strip())
+    return "\n\n".join(parts)
 
 
 def _hygiene_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
@@ -547,6 +560,9 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     hygiene_kwargs = _hygiene_kwargs_from_args(args)
+    teacher_system_suffix = _resolve_teacher_system_suffix(
+        args.teacher_system_suffix, args.teacher_system_suffix_file
+    )
     valid_task_ids = {s.task_id for s in specs}
     checkpoint_path = out_dir / "attempts_checkpoint.jsonl"
     checkpoint_lock = threading.Lock()
@@ -584,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
                     episode_gate=ep_gate,
                     agent_turn_gate=agent_turn_gate,
                     hygiene_kwargs=hygiene_kwargs,
+                    system_prompt_suffix=teacher_system_suffix,
+                    strip_system_prompt_suffix=bool(teacher_system_suffix),
                     max_turn_rewinds=max(0, int(args.max_turn_rewinds)),
                     temperature=attempt_temp,
                 )
@@ -618,6 +636,8 @@ def main(argv: list[str] | None = None) -> int:
                 tracker=tracker,
                 episode_gate=ep_gate,
                 hygiene_kwargs=hygiene_kwargs,
+                system_prompt_suffix=teacher_system_suffix,
+                strip_system_prompt_suffix=bool(teacher_system_suffix),
             )
         except BudgetExceededError as exc:
             stop_event.set()

@@ -360,6 +360,18 @@ def test_self_distill_runs_with_the_opd_term_off(tmp_path):
         _run_main("distillation/self_distill.py", "sdpg_beta_base: 0\n", tmp_path, init_training_script=_stop)
 
 
+def test_self_distill_accepts_mask_think_tokens_with_opd_on_or_off(tmp_path):
+    with pytest.raises(_PastTheGuards):
+        _run_main("distillation/self_distill.py", "mask_think_tokens: true\n", tmp_path, init_training_script=_stop)
+    with pytest.raises(_PastTheGuards):
+        _run_main(
+            "distillation/self_distill.py",
+            "sdpg_beta_base: 0\nmask_think_tokens: true\n",
+            tmp_path,
+            init_training_script=_stop,
+        )
+
+
 _DPO = ("preference/dpo.py", "load_preference_models")
 _SMPO = ("preference/smpo.py", "load_policy_model")
 

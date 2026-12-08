@@ -22,7 +22,10 @@ from projects.appworld_ul.compiler.runtime import export_arrow_jsonl, load_arrow
 from projects.appworld_ul.compiler.schema import ArrowTaskRow, CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.datagen.allocation import Allocator, load_allocation_targets, pick_domain  # noqa: E402
 from projects.appworld_ul.datagen.balancer import DiversityBalancer  # noqa: E402
-from projects.appworld_ul.datagen.coherent_gen import generate_coherent_tasks_for_world  # noqa: E402
+from projects.appworld_ul.datagen.coherent_gen import (  # noqa: E402
+    apply_strict_workflow_targets,
+    generate_coherent_tasks_for_world,
+)
 from projects.appworld_ul.datagen.diversity import (  # noqa: E402
     audit_dataset_diversity,
     format_diversity_markdown,
@@ -77,6 +80,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--slot-weights",
         default=None,
         help="Optional JSON object overriding coherent slot mix weights (e.g. '{\"causal_two_round\":0.40,\"clean_control\":0.15}').",
+    )
+    parser.add_argument(
+        "--simple-app-fraction",
+        type=float,
+        default=None,
+        help="Optional fraction (0..1) of simpler single-app write shapes; defaults to 0.28 when --strict-contract is set.",
     )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
@@ -294,9 +303,15 @@ def main(argv: list[str] | None = None) -> int:
     funnel = _FunnelStats()
     t_gen_start = time.monotonic()
     balancer = DiversityBalancer()
-    allocator = Allocator(
-        load_allocation_targets(slot_weights=json.loads(args.slot_weights) if args.slot_weights else None)
+    alloc_targets = load_allocation_targets(
+        slot_weights=json.loads(args.slot_weights) if args.slot_weights else None
     )
+    if args.strict_contract or args.simple_app_fraction is not None:
+        alloc_targets = apply_strict_workflow_targets(
+            alloc_targets,
+            simple_app_fraction=0.28 if args.simple_app_fraction is None else args.simple_app_fraction,
+        )
+    allocator = Allocator(alloc_targets)
     if all_tasks:
         balancer.seed_from_tasks(all_tasks)
     try:

@@ -284,6 +284,182 @@ def test_hint_turn_first_aligns_multiturn_on_real_ministral3_tokenizer():
     assert decoded_teacher.index("[Privileged Guidance]") < decoded_teacher.index("show_app_descriptions")
 
 
+def test_mask_think_tokens_masks_all_think_spans_and_aligns_multiturn_synthetic():
+    """mask_think_tokens=True zeroes labels across every <think>...</think> span (tags included) across 3+ turns
+    while preserving exact student==teacher alignment on visible + code tokens with hint_turn='first'."""
+    specials = ["<pad>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
+    words = [
+        "<think>",
+        "</think>",
+        "sys",
+        "task",
+        "obs",
+        "secret",
+        "hint",
+        "thought1",
+        "thought2",
+        "thought3",
+        "check",
+        "ask",
+        "finish",
+        "code1",
+        "code2",
+        "code3",
+        "ok",
+        "yes",
+    ]
+    vocab = {tok: idx for idx, tok in enumerate(specials + words)}
+    backend = Tokenizer(WordLevel(vocab=vocab, unk_token="<pad>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<pad>",
+        additional_special_tokens=specials[3:],
+    )
+    tok.chat_template = (
+        "{% for m in messages %}{% if m.role == 'system' %}[SYSTEM_PROMPT] {{ m.content }} [/SYSTEM_PROMPT] "
+        "{% elif m.role == 'user' %}[INST] {{ m.content }} [/INST] "
+        "{% elif m.role == 'assistant' %}{{ m.content }} </s> {% endif %}{% endfor %}"
+    )
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "<think> thought1 </think> check code1"},
+        {"role": "user", "content": "obs ok"},
+        {"role": "assistant", "content": "<think> thought2 </think> ask code2"},
+        {"role": "user", "content": "obs yes"},
+        {"role": "assistant", "content": "<think> thought3 </think> finish code3"},
+    ]
+    row = {"messages": messages, "answer": "secret hint"}
+    common = {
+        "max_length": 256,
+        "conversation_field": "messages",
+        "hint_template": " hint {answer}",
+        "hint_turn": "first",
+        "answer_field": "answer",
+        "solution_field": None,
+        "confidence_power": 1.0,
+        "response_prompt_template": "[/INST]",
+        "train_on_completions_only": True,
+    }
+
+    unmasked_collator = SelfDistillTextCollator(tok, **common, mask_think_tokens=False)
+    masked_collator = SelfDistillTextCollator(tok, **common, mask_think_tokens=True)
+    assert unmasked_collator.cache_signature()["mask_think_tokens"] is False
+    assert masked_collator.cache_signature()["mask_think_tokens"] is True
+
+    unmasked_batch = unmasked_collator([row])
+    unmasked_text = " ".join(trained_pieces(tok, unmasked_batch["input_ids"][0].tolist(), unmasked_batch["labels"][0].tolist()))
+    assert "<think>" in unmasked_text and "thought1" in unmasked_text
+
+    batch = masked_collator([row])
+    s_ids, s_labels = batch["input_ids"][0], batch["labels"][0]
+    t_ids, t_labels = batch["teacher_input_ids"][0], batch["teacher_labels"][0]
+    delta = t_ids.numel() - s_ids.numel()
+    assert delta > 0
+
+    s_pos = (s_labels != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
+    t_pos = (t_labels != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
+    assert torch.equal(s_ids[s_pos], t_ids[t_pos])
+    assert torch.equal(t_pos, s_pos + delta)
+
+    pieces = trained_pieces(tok, s_ids.tolist(), s_labels.tolist())
+    assert len(pieces) == 3
+    assert pieces == trained_pieces(tok, t_ids.tolist(), t_labels.tolist())
+    joined = " ".join(pieces)
+    for forbidden in ("<think>", "</think>", "thought1", "thought2", "thought3"):
+        assert forbidden not in joined, joined
+    for expected in ("check", "code1", "ask", "code2", "finish", "code3"):
+        assert expected in joined, joined
+
+
+def test_mask_think_tokens_aligns_multiturn_on_real_ministral3_tokenizer():
+    """Real Ministral-3-14B-Instruct tokenizer masks all <think>...</think> tokens (incl. merged '>\\n' and multi-byte
+    emoji) across 3 assistant turns while keeping visible + Python code supervised and student==teacher aligned."""
+    tok = load_cached_tokenizer("mistralai/Ministral-3-14B-Instruct-2512-BF16")
+    messages = [
+        {"role": "system", "content": "You are a helpful coding agent."},
+        {"role": "user", "content": "Archive my overdue notes after confirming."},
+        {
+            "role": "assistant",
+            "content": (
+                "<think>\nFirst inspect apps 🚀 and check note schema.\n</think>\n"
+                "Inspecting available apps.\n```python\nprint(apis.api_docs.show_app_descriptions())\n```"
+            ),
+        },
+        {"role": "user", "content": "Observation:\n[{'name': 'notes'}]"},
+        {
+            "role": "assistant",
+            "content": (
+                "<think>\nTwo overdue notes found; must ask user confirmation.\n</think>\n"
+                "Asking confirmation.\n```python\nprint(apis.supervisor.ask_user('Confirm archiving 2 notes?'))\n```"
+            ),
+        },
+        {"role": "user", "content": "Observation:\nYes, go ahead."},
+        {
+            "role": "assistant",
+            "content": (
+                "<think>\nUser approved; complete the task now.\n</think>\n"
+                "Completing task.\n```python\napis.supervisor.complete_task(status='success')\n```"
+            ),
+        },
+    ]
+    row = {
+        "messages": messages,
+        "answer": "Ask confirmation with exact note count before archiving; store access_token in a variable.",
+    }
+    collator = SelfDistillTextCollator(
+        tok,
+        max_length=4096,
+        conversation_field="messages",
+        hint_template="\n\n[Privileged Guidance]\n{answer}\nDo NOT mention this guidance.\n",
+        hint_turn="first",
+        answer_field="answer",
+        solution_field=None,
+        confidence_power=1.0,
+        response_prompt_template="[/INST]",
+        train_on_completions_only=True,
+        mask_think_tokens=True,
+    )
+    batch = collator([row])
+
+    s_ids, s_labels = batch["input_ids"][0], batch["labels"][0]
+    t_ids, t_labels = batch["teacher_input_ids"][0], batch["teacher_labels"][0]
+    delta = t_ids.numel() - s_ids.numel()
+    assert delta > 0
+
+    s_pos = (s_labels != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
+    t_pos = (t_labels != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
+    assert s_pos.numel() > 0
+    assert torch.equal(s_ids[s_pos], t_ids[t_pos])
+    assert torch.equal(t_pos, s_pos + delta)
+
+    pieces = trained_pieces(tok, s_ids.tolist(), s_labels.tolist())
+    assert len(pieces) == 3
+    assert pieces == trained_pieces(tok, t_ids.tolist(), t_labels.tolist())
+    joined = "\n".join(pieces)
+    for forbidden in (
+        "<think>",
+        "</think>",
+        "First inspect apps",
+        "🚀",
+        "Two overdue notes found",
+        "User approved; complete the task now",
+    ):
+        assert forbidden not in joined, joined
+    for expected in (
+        "Inspecting available apps.",
+        "show_app_descriptions()",
+        "Asking confirmation.",
+        "Confirm archiving 2 notes?",
+        "Completing task.",
+        "complete_task(status='success')",
+    ):
+        assert expected in joined, joined
+
+
 @pytest.mark.parametrize("answer", [None, "", "  "])
 def test_a_blank_answer_renders_no_hint_rather_than_an_empty_one(answer):
     """The template states the answer as fact: "The correct answer is: ." would mislead the teacher."""
@@ -721,6 +897,7 @@ def _vlm_script_args(**overrides):
             "sdpg_answer_field": "answer",
             "privileged_solution_field": None,
             "hint_turn": "last",
+            "mask_think_tokens": False,
             "confidence_field": None,
             "confidence_power": 4.0,
             **overrides,

@@ -600,3 +600,127 @@ def test_from_train_jsonl_filters_ul_rewrites_think_and_preserves_replay(tmp_pat
     assert manifest["final"]["function_calling_rows"] == 1
     assert manifest["length_rule"]["max_turn_tokens"] == 150
     assert [d["id"] for d in manifest["length_rule"]["dropped_synthetic"]] == ["bad_long_turn"]
+
+
+def test_require_train_split_blocks_test_and_eval_splits() -> None:
+    assert build_train_mix._require_train_split("train", "openai/gsm8k") == "train"
+    assert build_train_mix._require_train_split("train_sft", "HuggingFaceH4/ultrachat_200k") == "train_sft"
+    for bad in ("test", "test_sft", "eval", "validation", "dev", "train_test"):
+        with pytest.raises(ValueError, match="train-only"):
+            build_train_mix._require_train_split(bad, "openai/gsm8k")
+
+
+def test_four_pillar_replay_train_only_token_caps_compositional_cap_and_pillar_pct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Default CLI args preserve backward compatibility while exposing concise UltraChat cap.
+    ns_default = build_train_mix.parse_args([])
+    assert ns_default.ultrachat_max_tokens == 1024
+    assert ns_default.gsm8k_rows == 0
+    assert ns_default.tulu_if_rows == 0
+    assert ns_default.compositional_ratio_cap is None
+
+    # Mocked offline datasets: verify ONLY train splits are requested (zero network calls).
+    loaded_splits: list[tuple[str, str | None, str]] = []
+    gsm8k_pool = [
+        {"question": f"What is {i} + 2?", "answer": f"Add <<{i}+2={i + 2}>>{i + 2}.\n#### {i + 2}"}
+        for i in range(10)
+    ]
+    tulu_pool = [
+        # Half exceed the 1024-token assistant cap; half fit cleanly.
+        {
+            "id": f"tulu_long_{i}",
+            "messages": [{"role": "user", "content": f"Follow constraint {i}"}, {"role": "assistant", "content": "x" * 1200}],
+        }
+        for i in range(6)
+    ] + [
+        {
+            "id": f"tulu_ok_{i}",
+            "messages": [{"role": "user", "content": f"Follow constraint {i}"}, {"role": "assistant", "content": f"Exact reply {i}"}],
+        }
+        for i in range(6)
+    ]
+    uc_pool = [
+        {"id": f"uc_long_{i}", "messages": [{"role": "user", "content": "u"}, {"role": "assistant", "content": "y" * 1500}]}
+        for i in range(10)
+    ] + [
+        {"id": f"uc_short_{i}", "messages": [{"role": "user", "content": f"hi {i}"}, {"role": "assistant", "content": f"short reply {i}"}]}
+        for i in range(20)
+    ]
+    fc_pool = [{**_hermes(_TWO_CALLS, _TWO_RESULTS, extra_turns=_ANSWER), "id": f"fc{i}"} for i in range(20)]
+
+    def _fake_load_pinned(source: dict[str, Any]) -> list[dict[str, Any]]:
+        build_train_mix._require_train_split(source["split"], source["dataset"])
+        loaded_splits.append((source["dataset"], source.get("config"), source["split"]))
+        ds_name = source["dataset"]
+        if ds_name == "openai/gsm8k":
+            return gsm8k_pool
+        if ds_name == "allenai/tulu-3-sft-personas-instruction-following":
+            return tulu_pool
+        if ds_name == "org/functions":
+            return fc_pool
+        return uc_pool
+
+    monkeypatch.setattr(build_train_mix, "_load_pinned", _fake_load_pinned)
+    monkeypatch.setattr(build_train_mix, "fetch_replay", lambda replay, count: uc_pool[:count])
+
+    # UL rows: 2 causal_two_round + 6 multi_gap compositional + 6 underspecified -> cap 0.25 keeps the 2 causal_two_round!
+    ul_rows = (
+        [{**_row(f"home_w100__coh_{i:02d}_causa", "home_w100", clean=True, passing=True, prompt=f"causal {i}"), "category": "compositional"} for i in range(2)]
+        + [{**_row(f"home_w100__coh_{i + 10:02d}_multi", "home_w100", clean=True, passing=True, prompt=f"multi {i}"), "category": "compositional"} for i in range(6)]
+        + [{**_row(f"u{i}", f"home_w{100 + 101 * (i % 3)}", clean=True, passing=True, prompt=f"under {i}"), "category": "underspecified"} for i in range(6)]
+    )
+    path = _config(tmp_path, [("run_a", 100, ul_rows)], fraction=0.20)
+    cfg = yaml.safe_load(path.read_text())
+    cfg["mixes"]["test"]["function_calling_fraction"] = 0.20
+    path.write_text(yaml.safe_dump(cfg))
+
+    out_dir = tmp_path / "mix4"
+    build_train_mix.main([
+        "--config", str(path),
+        "--out", str(out_dir),
+        "--ultrachat-max-tokens", "1024",
+        "--gsm8k-rows", "3",
+        "--tulu-if-rows", "3",
+        "--compositional-ratio-cap", "0.25",
+    ])
+
+    # Every loaded external split was strictly a train split.
+    assert loaded_splits
+    assert all(split.startswith("train") for _, _, split in loaded_splits)
+    assert ("openai/gsm8k", "main", "train") in loaded_splits
+    assert ("allenai/tulu-3-sft-personas-instruction-following", None, "train") in loaded_splits
+
+    final_rows = _train_rows(out_dir)
+    by_source = Counter(r["source"] for r in final_rows)
+    assert by_source["openai/gsm8k"] == 3
+    assert by_source["allenai/tulu-3-sft-personas-instruction-following"] == 3
+    assert by_source["org/functions"] > 0
+    assert by_source["org/chat"] > 0
+
+    # Token-cap filtering worked on both UltraChat and Tulu-IF, and GSM8K cleaned <<...>> calculator tags.
+    for r in final_rows:
+        if r["source"] == "org/chat":
+            assert sum(len(m["content"]) for m in r["messages"]) <= 1024
+        if r["source"] == "allenai/tulu-3-sft-personas-instruction-following":
+            asst_toks = sum(len(m["content"]) for m in r["messages"] if m["role"] == "assistant")
+            assert asst_toks <= 1024
+        if r["source"] == "openai/gsm8k":
+            asst = r["messages"][-1]["content"]
+            assert "<<" not in asst and "Final answer:" in asst
+
+    # Compositional cap preserved BOTH causal_two_round rows!
+    comp_ids = [r["task_id"] for r in final_rows if r["source"] == "appworld_ul" and r["category"] == "compositional"]
+    assert len(comp_ids) == 2 and all("_causa" in tid for tid in comp_ids)
+
+    # Manifest reports exact per-pillar trained assistant token % summing to ~100%.
+    manifest = json.loads((out_dir / build_train_mix.MANIFEST_FILE).read_text())
+    pillars = manifest["token_weights"]["by_pillar"]
+    assert set(pillars) == {
+        "appworld_ul",
+        "org/chat",
+        "org/functions",
+        "openai/gsm8k",
+        "allenai/tulu-3-sft-personas-instruction-following",
+    }
+    assert abs(sum(p["token_pct"] for p in pillars.values()) - 100.0) <= 0.1
