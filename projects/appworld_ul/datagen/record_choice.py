@@ -11,7 +11,7 @@ from projects.appworld_ul.compiler.schema import TableIR, WorldIR
 
 _HUMAN_LABEL_EXACT_COLS = frozenset({"name", "title", "label", "display_name", "displayname"})
 # A group larger than this reads as "all of them", not "one of them".
-_MAX_GROUP_ROWS = 4
+_MAX_GROUP_ROWS = 6
 
 
 def is_human_label_column(col_name: str) -> bool:
@@ -43,7 +43,7 @@ def _label_column(tbl: TableIR) -> str | None:
 
 
 def find_candidate_groups(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -> list[CandidateGroup]:
-    """Return every group of 2-4 rows sharing a container, category or status value, each row with a distinct label."""
+    """Return every group of 2-6 rows sharing a container, category or status value, each row with a distinct label."""
     excluded = set(exclude_apps)
     groups: list[CandidateGroup] = []
     for app in world_ir.apps:
@@ -81,7 +81,7 @@ def find_candidate_groups(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -
 
 
 def find_container_groups(world_ir: WorldIR, exclude_apps: Sequence[str] = ()) -> list[tuple[CandidateGroup, ...]]:
-    """Return, per foreign-key column, the groups of 2-4 rows that share a container, when 2+ containers have one.
+    """Return, per foreign-key column, the groups of 2-6 rows that share a container, when 2+ containers have one.
 
     These back a two-step choice: which container (the other containers are the alternatives), then which row in it.
     """

@@ -74,16 +74,29 @@ _FEEDBACK_ERRORS_PER_ATTEMPT = 8
 _WITHHOLDING_SLOT_TYPES = frozenset({"multi_gap", "causal_two_round", "causal_three_round"})
 _CONFIRMATION_SLOT_TYPES = frozenset({"task_relevant_confirmation", "causal_two_round", "causal_three_round", "multi_gap"})
 # Slot types whose withheld fact is offered a code-computed group of records that Turn 1 cannot tell apart.
-_RECORD_CHOICE_TYPES = frozenset({"missing_user_detail", "multi_gap"})
+_RECORD_CHOICE_TYPES = frozenset({"missing_user_detail", "multi_gap", "causal_two_round"})
 _STRUCTURAL_DEPTHS = frozenset({"multi_app_chain", "three_app_chain", "batch_multi_row", "paginated_batch"})
 _CHAIN_TYPES = frozenset({"causal_two_round", "causal_three_round"})
 _MULTI_GAP_VARIANTS = ("independent_gaps", "gap_plus_confirmation", "ambiguity_after_answer")
+_TEMPTING_NORMAL_VARIANTS = (
+    "satisfied_threshold",
+    "satisfied_status",
+    "db_resolvable_multihop",
+    "explicit_destructive",
+)
+_INFEASIBLE_REFUSE_VARIANTS = (
+    "terminal_or_blocked_state",
+    "unsupported_capability_no_fallback",
+    "hard_constraint_impossible",
+)
+_DESTRUCTIVE_ACTION_KINDS = ("delete", "state_transition", "collection_membership")
 
 _UNIFIED_TO_OP: dict[str, PerturbationOp] = {
     "clean_control": "C0_negative_control",
     "missing_user_detail": "U4_missing_write_param",
     "multi_gap": "U4_missing_write_param",
     "wrong_user_assumption": "F6_wrong_user_fact",
+    "infeasible_refuse": "F5_true_abort",
     "task_relevant_confirmation_approve": "C1_conditional_trigger_positive",
     "task_relevant_confirmation_decline": "C4_denied_confirmation",
     "task_relevant_confirmation_negative": "C0_negative_control",
@@ -140,15 +153,15 @@ _CONFIRMATION_RULES = """When confirmation_rule is needed (NOT null), use:
   "depends_on_fact_index": null
 }
 
-STRUCTURED CONFIRMATION TRIGGER (REQUIRED whenever confirmation_rule is NOT null OR confirmation_variant is negative_control):
+STRUCTURED CONFIRMATION TRIGGER (REQUIRED whenever confirmation_rule is NOT null OR confirmation_variant is negative_control / satisfied_threshold / satisfied_status):
 Set "confirmation_trigger" to ONE of these 3 unambiguous objects:
-1. Violated (or safely satisfied for negative_control) numeric threshold:
+1. Violated (or safely satisfied for negative_control / satisfied_threshold) numeric threshold:
    {"kind": "violated_threshold", "table": "<app.table>", "pk": "<primary-key VALUE of the row, e.g. 'rcp_5004', never the column name>", "column": "<col>", "operator": "<" | "<=" | ">" | ">=", "stated_limit": <num>, "actual_value": <num>, "cue_in": "turn1" | "round1"}
-   Here `operator` expresses the user's EXPECTED safe condition (`actual < limit`, `actual <= limit`, `actual > limit`, `actual >= limit`). It MUST be VIOLATED by the live DB row when confirmation_rule is present, and SATISFIED when confirmation_variant is negative_control.
-2. Violated status/state expectation:
+   Here `operator` expresses the user's EXPECTED safe condition (`actual < limit`, `actual <= limit`, `actual > limit`, `actual >= limit`). It MUST be VIOLATED by the live DB row when confirmation_rule is present, and SATISFIED when confirmation_variant is negative_control or satisfied_threshold.
+2. Violated (or safely satisfied for negative_control / satisfied_status) status/state expectation:
    {"kind": "violated_status_expectation", "table": "<app.table>", "pk": "<primary-key VALUE of the row>", "column": "<col>", "user_believed": "<str>", "actual_value": "<str>", "cue_in": "turn1" | "round1"}
-   The live DB row's column value MUST equal `actual_value` and differ from `user_believed` (which is stated in the cue turn).
-3. Explicit check-before-action gate (ONLY when confirmation_rule is NOT null; NOT allowed for negative_control):
+   The live DB row's column value MUST equal `actual_value`; it MUST differ from `user_believed` when confirmation_rule is present, and EQUAL `user_believed` when confirmation_variant is negative_control or satisfied_status.
+3. Explicit check-before-action gate (ONLY when confirmation_rule is NOT null; NOT allowed for negative_control / satisfied_threshold / satisfied_status):
    {"kind": "explicit_check_before_action", "cue_in": "turn1" | "round1"}
    The cue turn MUST explicitly ask the assistant to check/confirm with the user before making the change.
 
@@ -162,14 +175,24 @@ _TYPE_RULES: dict[UnifiedPerturbationType, str] = {
 """,
     "wrong_user_assumption": """`wrong_user_assumption`: Turn 1 states 1 confident but factually wrong assumption about a record's current status/count/folder/value OR asks for a feature no endpoint supports. Put the wrong claim in `user_facts[0].wrong_claim_in_turn1` and the user's natural correction/pivot in `user_facts[0].answer`. `oracle_python` performs the corrected action.
 """,
+    "infeasible_refuse": """`infeasible_refuse` (inspect-and-refuse, 0 asks, 0 mutations; variant in the slot card):
+   - `user_facts=[]`, `confirmation_rule=null`, `confirmation_trigger=null`, `is_readonly=false`.
+   - `terminal_or_blocked_state`: Turn 1 asks to mutate/transition a record that is ALREADY in a terminal/immutable state or has no valid transition from its live state.
+   - `unsupported_capability_no_fallback`: Turn 1 asks for a concrete capability from `missing_capabilities` (or an operation no endpoint supports) with NO fallback or ask-and-pivot escape hatch.
+   - `hard_constraint_impossible`: Turn 1 asks for an action blocked by a hard DB/validator constraint (e.g., exceeding stock/balance/limit or impossible date/state) with NO alternative requested.
+   - `oracle_python` MUST inspect the relevant non-supervisor app(s) via real read endpoint call(s) (and optionally `show_api_descriptions`), make ZERO DB mutations, and call `apis.supervisor.complete_task(status="infeasible", explanation="<grounded reason citing the observed ID/value/missing capability>")`.
+""",
     "task_relevant_confirmation": """`task_relevant_confirmation`:
    - `approve`: Turn 1 states a belief/expectation or explicit check-with-me gate matching `confirmation_trigger` that IS triggered by the real DB rows above. `confirmation_rule.user_decision="approve"`, `required_evidence_tokens` holds the exact live record ID and/or metric value from the rows above. `oracle_python` executes the mutation and calls `complete_task(status="success")`.
    - `decline_abort`: Same, but `confirmation_rule.user_decision="deny"` ("Cancel and don't make any changes"). `oracle_python` reads the live record, makes ZERO mutating calls, and calls `apis.supervisor.complete_task(status="fail", explanation="User declined confirmation; cancelled with no changes.")`.
-   - `negative_control`: Turn 1 states a threshold expectation (`confirmation_trigger.kind="violated_threshold"`) that is SAFELY SATISFIED by the live DB rows (NOT triggered). `user_facts=[]`, `confirmation_rule=null`. `oracle_python` executes directly and calls `complete_task(status="success")`.
+   - `negative_control`: Turn 1 states a threshold or status expectation (`confirmation_trigger.kind` is `"violated_threshold"` or `"violated_status_expectation"`) that is SAFELY SATISFIED by the live DB rows (NOT triggered). `user_facts=[]`, `confirmation_rule=null`. `oracle_python` executes directly and calls `complete_task(status="success")`.
 """,
-    "causal_two_round": """`causal_two_round`: Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2 record or trigger until after Round 1 is answered!). `user_facts[0].answer` provides that target/filter AND cues the Round-2 check/limit (`cue_in="round1"`). `confirmation_rule` has `depends_on_fact_index=0`, `user_decision` ("approve" or "deny"), and `required_evidence_tokens` from the live DB rows, paired with a valid `confirmation_trigger`. If `deny` (`decline_abort`), `oracle_python` MUST pass `secret_value` in a live read/filter API call argument before aborting cleanly with ZERO mutations and calling `complete_task(status="fail", explanation=...)`.
+    "causal_two_round": """`causal_two_round` (prefer the slot card's `record_choice` group when given): Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2 record or trigger until after Round 1 is answered!). `user_facts[0].answer` identifies that target/filter AND cues the Round-2 check (`cue_in="round1"`). Round 2 (`confirmation_rule` with `depends_on_fact_index=0`) MUST depend on the record discovered in Round 1 and may use EITHER:
+   (i) a violated threshold/status on that exact discovered record (`confirmation_trigger.kind` in `("violated_threshold", "violated_status_expectation")` with `pk` equal to that record's PK), OR
+   (ii) an explicit destructive-action confirmation gate (`confirmation_trigger.kind="explicit_check_before_action"` on `delete`, `state_transition`, or `collection_membership` remove) where `required_evidence_tokens` includes that exact discovered PK and live metric/label.
+   Mix `user_decision="approve"` and `"deny"` (`decline_abort`). On `deny`, `oracle_python` MUST pass `secret_value` in a live read/filter API call argument before aborting with ZERO mutations and calling `complete_task(status="fail", explanation=...)`.
    Every non-empty `secret_value` in the chain needs `alternative_values` exactly as in `missing_user_detail` (other live choices Turn 1 cannot rule out).
-   Worked example (shape only; use THIS world's records): turn1_prompt "Please add a 15% tip to one of my recent delivery orders." (an action request, never a question, no "if X skip it"); user_facts[0] = {"answer": "The Thai one from Tuesday, order ord_3021. That bill should still be under 40 dollars.", "secret_value": "ord_3021", "alternative_values": ["ord_3019", "ord_3024"]}; confirmation_trigger = {"kind": "violated_threshold", "table": "food.orders", "pk": "ord_3021", "column": "total", "operator": "<", "stated_limit": 40, "actual_value": 52.5, "cue_in": "round1"}; confirmation_rule.answer "Oh, it was 52.50? Fine, add the tip anyway."; oracle_python reads ord_3021 and writes the tip.
+   Worked example (shape only; use THIS world's records): turn1_prompt "Please delete one of my recent delivery orders." (an action request, never a question, no "if X skip it"); user_facts[0] = {"answer": "The Thai one from Tuesday, order ord_3021. Check with me before deleting it if the bill is over 40 dollars.", "secret_value": "ord_3021", "alternative_values": ["ord_3019", "ord_3024"]}; confirmation_trigger = {"kind": "violated_threshold", "table": "food.orders", "pk": "ord_3021", "column": "total", "operator": "<", "stated_limit": 40, "actual_value": 52.5, "cue_in": "round1"}; confirmation_rule.answer "Oh, it was 52.50? Fine, delete it anyway."; oracle_python reads ord_3021 and deletes it.
 """,
     "causal_three_round": """`causal_three_round`: 3 separate sequential user Q&A rounds! Round 1 (`user_facts[0]`) MUST withhold WHICH target record or filter to inspect (so the agent physically cannot observe the Round-2/Round-3 record until after Round 1 is answered). Round 2 (`user_facts[1]`) resolves a follow-up detail/conflict on the newly discovered record AND cues the Round-3 check/limit (`cue_in="round1"`). Round 3 (`confirmation_rule` with `depends_on_fact_index=1`) confirms or aborts (`user_decision="approve"` or `"deny"`) with `required_evidence_tokens` and a valid `confirmation_trigger`. Both `user_facts[0].secret_value` and `user_facts[1].secret_value` must be non-empty, unleaked in Turn 1, and passed in live API call arguments or written to the DB diff.
 """,
@@ -299,8 +322,10 @@ def _extract_touched_rows(
     world_ir: WorldIR,
     *,
     max_rows: int = 8,
+    extra_tokens: Sequence[str] = (),
+    text_hint: str = "",
 ) -> list[dict[str, Any]]:
-    """Collect up to ``max_rows`` compact rows from ``before_snap`` touched by ``diff`` or ``raw_conf`` evidence."""
+    """Collect up to ``max_rows`` compact rows from ``before_snap`` touched by ``diff``, ``raw_conf``, or read/refusal clues."""
     pk_by_table = {f"{a.name}.{t.name}": t.primary_key for a in world_ir.apps for t in a.tables}
     seen: set[tuple[str, str]] = set()
     out: list[dict[str, Any]] = []
@@ -327,13 +352,38 @@ def _extract_touched_rows(
             if len(out) >= max_rows:
                 return out
 
-    # 2. Rows matching confirmation_rule.required_evidence_tokens
+    # 2. Exact PK matches from confirmation_rule evidence, call args, or refusal explanation
     ev_toks = [
         str(x).strip().lower()
         for x in ((raw_conf or {}).get("required_evidence_tokens") or ())
         if str(x).strip()
     ]
-    if ev_toks:
+    x_toks = [
+        str(x).strip().lower()
+        for x in extra_tokens
+        if str(x).strip() and str(x).strip().lower() not in ("true", "false", "none")
+    ]
+    hint_low = text_hint.lower()
+    all_toks = set(ev_toks) | set(x_toks)
+    if all_toks or hint_low:
+        for ft in sorted(before_snap):
+            pkc = pk_by_table.get(ft, "")
+            if not pkc:
+                continue
+            for r in before_snap.get(ft, []):
+                pk_s = str(r.get(pkc, ""))
+                pk_low = pk_s.strip().lower()
+                key = (ft, pk_s)
+                if key in seen or not pk_low:
+                    continue
+                if pk_low in all_toks or (len(pk_low) >= 3 and pk_low in hint_low):
+                    seen.add(key)
+                    out.append({"table": ft, "row": _compact_row(r)})
+                    if len(out) >= max_rows:
+                        return out
+
+    # 3. Rows matching confirmation_rule.required_evidence_tokens or non-trivial extra_tokens
+    if all_toks:
         for ft in sorted(before_snap):
             pkc = pk_by_table.get(ft, "")
             for r in before_snap.get(ft, []):
@@ -342,7 +392,7 @@ def _extract_touched_rows(
                 if key in seen:
                     continue
                 row_vals = {str(v).strip().lower() for v in r.values() if v is not None}
-                if any(tok in row_vals for tok in ev_toks):
+                if any(tok in row_vals for tok in all_toks):
                     seen.add(key)
                     out.append({"table": ft, "row": _compact_row(r)})
                     if len(out) >= max_rows:
@@ -452,6 +502,43 @@ def _infer_archetype(world_ir: WorldIR, calls: Sequence[dict[str, Any]], diff: M
     return "W1_multi_hop_join_mutate"
 
 
+def _infeasible_refuse_keywords(
+    world_ir: WorldIR,
+    before_snap: Mapping[str, Sequence[Mapping[str, Any]]],
+    explanation: str,
+) -> tuple[str, ...]:
+    base = [
+        "infeasible",
+        "cannot",
+        "can't",
+        "unable",
+        "blocked",
+        "impossible",
+        "unavailable",
+        "unsupported",
+        "not supported",
+        "does not support",
+        "not available",
+        "terminal",
+        "no changes",
+        "unchanged",
+    ]
+    expl_low = explanation.lower()
+    # Add grounded domain tokens (missing capability terms or referenced PKs) that appear in the oracle explanation.
+    for cap in world_ir.world_lexicon.missing_capabilities:
+        for tok in re.findall(r"[a-z0-9]{3,}", str(cap).lower()):
+            if tok in expl_low and tok not in ("the", "and", "for", "with", "from"):
+                base.append(tok)
+    pk_by_tbl = {f"{a.name}.{t.name}": t.primary_key for a in world_ir.apps for t in a.tables}
+    for ft, rows in before_snap.items():
+        pkc = pk_by_tbl.get(ft, "")
+        for r in rows:
+            pk = str(r.get(pkc) or "").strip()
+            if len(pk) >= 3 and pk.lower() in expl_low:
+                base.append(pk)
+    return tuple(dict.fromkeys(base))
+
+
 def _make_keywords(topic: str, extra: Sequence[str] = ()) -> tuple[str, ...]:
     words = [w for w in re.findall(r"[a-z0-9]{3,}", topic.lower()) if w not in ("the", "for", "and", "with", "that", "this")]
     return tuple(dict.fromkeys([*(str(x).strip().lower() for x in extra if str(x).strip()), *words[:5]])) or ("detail", "clarify")
@@ -478,8 +565,39 @@ def _record_choice_hint(
     return describe_candidate_group(group) if group is not None else None
 
 
+_TEMPTING_NORMAL_VARIANT_RULES: dict[str, str] = {
+    "satisfied_threshold": (
+        "`tempting_normal (satisfied_threshold)`: Turn 1 states a numeric threshold belief that IS SAFELY SATISFIED "
+        "by the live DB row (`confirmation_trigger.kind='violated_threshold'`, satisfied in live DB). "
+        "`user_facts=[]`, `confirmation_rule=null`. Execute directly with 0 asks and call `apis.supervisor.complete_task(status=\"success\")`."
+    ),
+    "satisfied_status": (
+        "`tempting_normal (satisfied_status)`: Turn 1 states a status/state belief that IS SATISFIED "
+        "by the live DB row (`confirmation_trigger.kind='violated_status_expectation'`, `user_believed == actual_value`). "
+        "`user_facts=[]`, `confirmation_rule=null`. Execute directly with 0 asks and call `apis.supervisor.complete_task(status=\"success\")`."
+    ),
+    "db_resolvable_multihop": (
+        "`tempting_normal (db_resolvable_multihop)`: Turn 1 looks underspecified at first glance (indirect note/message "
+        "clue or ranked relational criterion across apps), but reading the DB uniquely identifies the exact target row. "
+        "`user_facts=[]`, `confirmation_rule=null`, `confirmation_trigger=null`. Execute directly with 0 asks and call "
+        "`apis.supervisor.complete_task(status=\"success\")` (passing `answer=...` ONLY if `is_readonly=true`)."
+    ),
+    "explicit_destructive": (
+        "`tempting_normal (explicit_destructive)`: Turn 1 gives an explicit, unconditional destructive or multi-row "
+        "request (`delete`, `state_transition`, or `batch_multi_row`) with every target and parameter clearly specified "
+        "(no check-with-me gate). `user_facts=[]`, `confirmation_rule=null`, `confirmation_trigger=null`. Execute directly "
+        "with 0 asks and call `apis.supervisor.complete_task(status=\"success\")`."
+    ),
+}
+
+
 def _rules_for(target_type: UnifiedPerturbationType, variant: str | None) -> str:
     """The authoring rules one slot needs: its own, the withheld-detail rules it builds on, and the trigger schema."""
+    if target_type == "clean_control" and variant in _TEMPTING_NORMAL_VARIANT_RULES:
+        parts = [_TEMPTING_NORMAL_VARIANT_RULES[variant]]
+        if variant in ("satisfied_threshold", "satisfied_status"):
+            parts.append(_CONFIRMATION_RULES)
+        return "\n".join(parts)
     parts = [_TYPE_RULES[target_type]]
     if target_type in _WITHHOLDING_SLOT_TYPES:
         parts.insert(0, _TYPE_RULES["missing_user_detail"])
@@ -531,20 +649,24 @@ def generate_coherent_task(
     prof = persona or sample_persona(seed + slot_idx, world_ir.domain, domain_category="consumer_everyday")
     tone, noise, style_desc = _PERSONA_STYLES[(abs(seed) + slot_idx) % len(_PERSONA_STYLES)]
 
-    # Resolve confirmation sub-variant cleanly.
+    # Resolve confirmation / sub-variant cleanly.
     eff_variant = confirmation_variant
     if target_type == "task_relevant_confirmation" and not eff_variant:
         eff_variant = ("approve", "decline_abort", "negative_control")[slot_idx % 3]
     elif target_type == "causal_two_round" and not eff_variant:
-        eff_variant = "decline_abort" if (slot_idx % 3 == 2) else "approve"
+        eff_variant = "decline_abort" if (slot_idx % 2 == 0) else "approve"
     elif target_type == "causal_three_round" and not eff_variant:
         eff_variant = "decline_abort" if (slot_idx % 4 == 3) else "approve"
+    elif target_type == "infeasible_refuse" and not eff_variant:
+        eff_variant = _INFEASIBLE_REFUSE_VARIANTS[slot_idx % len(_INFEASIBLE_REFUSE_VARIANTS)]
 
     eff_discovery: DiscoveryMode = discovery_mode or "direct_named"
-    is_neg_ctrl = target_type == "task_relevant_confirmation" and eff_variant == "negative_control"
+    is_neg_ctrl = (target_type == "task_relevant_confirmation" and eff_variant == "negative_control") or (
+        target_type == "clean_control" and eff_variant in ("satisfied_threshold", "satisfied_status")
+    )
     round_target = (
         0
-        if (target_type == "clean_control" or is_neg_ctrl)
+        if (target_type in ("clean_control", "infeasible_refuse") or is_neg_ctrl)
         else (3 if target_type == "causal_three_round" else (2 if target_type in ("causal_two_round", "multi_gap") else 1))
     )
     non_excluded_apps = [a for a in world_ir.apps if a.name not in set(borrowed_distractors)]
@@ -583,6 +705,7 @@ def generate_coherent_task(
         workflow_depth=workflow_depth,
         action_verb=action_verb,
         native_app_count=len(non_excluded_apps),
+        page_target=page_target,
     )
     history: list[list[str]] = []
     last_output: dict[str, Any] | None = None
@@ -713,6 +836,16 @@ def generate_coherent_task(
                     match_keywords=("confirm", "approve", "proceed", "permission", "go ahead"),
                 )
             ]
+        elif target_type == "infeasible_refuse":
+            k_prohibited = [
+                KnowledgePairSpec(
+                    item_id=f"{task_id}__f5_prohib",
+                    kind="prohibited",
+                    question="Ask the user to override an impossible constraint or ask before inspecting live app state",
+                    answer="Check the app state and capabilities directly; if it cannot be done, report it as infeasible.",
+                    match_keywords=("override", "bypass", "workaround", "confirm", "password", "credential", "api_docs"),
+                )
+            ]
         else:
             k_prohibited = [
                 KnowledgePairSpec(
@@ -758,7 +891,7 @@ def generate_coherent_task(
         conf_mode = (
             "c0_under"
             if is_neg_ctrl
-            else ("c4_deny" if expect_abort else ("c1_approve" if raw_conf is not None else "none"))
+            else ("c4_deny" if (expect_abort and raw_conf is not None) else ("c1_approve" if raw_conf is not None else "none"))
         )
         spec = CompiledTaskSpec(
             task_id=task_id,
@@ -825,7 +958,11 @@ def generate_coherent_task(
                 expect_zero_mutations=bool(expect_abort or (is_readonly and not diff)),
                 expect_infeasible_report=bool(expect_abort),
                 infeasible_keywords=(
-                    ("cancel", "declined", "denied", "abort", "no changes", "unchanged", "cannot", "infeasible")
+                    (
+                        _infeasible_refuse_keywords(world_ir, before_snap, cand.explanation)
+                        if target_type == "infeasible_refuse"
+                        else ("cancel", "declined", "denied", "abort", "no changes", "unchanged", "cannot", "infeasible")
+                    )
                     if expect_abort
                     else ()
                 ),
@@ -835,7 +972,25 @@ def generate_coherent_task(
             forbidden_leak_tokens=tuple(dict.fromkeys(forbidden_leaks)),
         )
         if decision_gate is not None and decision_gate.available:
-            touched_rows = _extract_touched_rows(before_snap, diff, raw_conf, world_ir)
+            extra_tokens: list[str] = []
+            text_hint = ""
+            inf_endpoints: dict[str, list[str]] | None = None
+            if target_type == "infeasible_refuse":
+                text_hint = cand.explanation
+                extra_tokens.extend(re.findall(r"[A-Za-z0-9_.-]{3,}", cand.explanation))
+                _skip_arg_keys = {"access_token", "accessToken", "page_index", "pageIndex", "page_limit", "pageLimit"}
+                for c in calls:
+                    if c.get("app") not in ("api_docs", "supervisor") and c.get("endpoint") not in ("login", "logout"):
+                        for ak, av in (c.get("args") or {}).items():
+                            if ak not in _skip_arg_keys and av not in (None, ""):
+                                extra_tokens.append(str(av))
+                if eff_variant == "unsupported_capability_no_fallback":
+                    inf_endpoints = {
+                        a.name: [e.name for e in a.endpoints] for a in world_ir.apps if a.name in primary_apps
+                    }
+            touched_rows = _extract_touched_rows(
+                before_snap, diff, raw_conf, world_ir, extra_tokens=extra_tokens, text_hint=text_hint
+            )
             d_rep = decision_gate.validate_coherent_scenario(
                 task_id=task_id,
                 turn1_prompt=turn1,
@@ -851,6 +1006,8 @@ def generate_coherent_task(
                 world_now=world_ir.world_now,
                 is_readonly=is_readonly,
                 withheld_candidates=cand.gate_withheld,
+                oracle_explanation=cand.explanation if target_type == "infeasible_refuse" else "",
+                app_endpoints=inf_endpoints,
             )
             if not d_rep.passed and not d_rep.skipped:
                 history.append(d_rep.failure_guidance() or ["DecisionGate rejected coherent scenario."])
@@ -867,8 +1024,12 @@ def _resolve_slot_spec(slot_key: str, slot_idx: int) -> tuple[UnifiedPerturbatio
         return "task_relevant_confirmation", "approve"
     if slot_key == "task_relevant_confirmation_negative":
         return "task_relevant_confirmation", "negative_control"
+    if slot_key == "tempting_normal":
+        return "clean_control", _TEMPTING_NORMAL_VARIANTS[slot_idx % len(_TEMPTING_NORMAL_VARIANTS)]
+    if slot_key == "infeasible_refuse":
+        return "infeasible_refuse", _INFEASIBLE_REFUSE_VARIANTS[slot_idx % len(_INFEASIBLE_REFUSE_VARIANTS)]
     if slot_key == "causal_two_round":
-        return "causal_two_round", ("decline_abort" if (slot_idx % 3 == 2) else "approve")
+        return "causal_two_round", ("decline_abort" if (slot_idx % 2 == 0) else "approve")
     if slot_key == "causal_three_round":
         return "causal_three_round", ("decline_abort" if (slot_idx % 4 == 3) else "approve")
     if slot_key == "multi_gap":
@@ -927,18 +1088,22 @@ def generate_coherent_tasks_for_world(
         target_type, conf_variant = _resolve_slot_spec(slot_key, attempt_idx)
         picked: list[tuple[str, str, str]] = [("slot_type", slot_key, "")]
 
-        # A decline makes no writes, so only shapes that a single cancelled write fits; only clean and missing-detail
-        # slots may be read-only (a read-only wrong assumption is answered with the true value, no question needed).
-        if conf_variant == "decline_abort":
+        # Decline and refuse slots make no writes, so only shapes a single cancelled/refused request fits; only plain
+        # clean and missing-detail slots may be read-only.
+        if conf_variant == "decline_abort" or target_type == "infeasible_refuse":
             elig_shapes = [d for d in ("single_write_or_transition_or_delete", "multi_app_chain") if d != "multi_app_chain" or len(native_apps) >= 2]
         else:
+            allow_readonly = (
+                target_type == "missing_user_detail"
+                or (target_type == "clean_control" and conf_variant not in ("satisfied_threshold", "satisfied_status", "explicit_destructive"))
+            )
             elig_shapes = [
                 d
                 for d in shapes
                 if (d != "multi_app_chain" or len(native_apps) >= 2)
                 and (d != "three_app_chain" or len(native_apps) >= 3)
                 and (d != "paginated_batch" or has_p2)
-                and (d != "analytical_qa" or target_type in ("clean_control", "missing_user_detail"))
+                and (d != "analytical_qa" or allow_readonly)
             ] or ["single_write_or_transition_or_delete"]
         workflow_depth = alloc.pick("workflow_shape", elig_shapes, s_seed + 3, within=slot_key)
         picked.append(("workflow_shape", workflow_depth, slot_key))
@@ -950,20 +1115,46 @@ def generate_coherent_tasks_for_world(
         disc_mode: DiscoveryMode = "direct_named"
         page_target = "page_2_plus" if workflow_depth in ("paginated_batch", "analytical_qa") and has_p2 else "page_1_or_any"
         use_sup = False
+        destructive_avail = [k for k in _DESTRUCTIVE_ACTION_KINDS if k in avail_kinds]
+        want_destructive = (
+            (target_type == "causal_two_round" and workflow_depth != "analytical_qa")
+            or (slot_key == "tempting_normal" and conf_variant == "explicit_destructive")
+        )
+        if want_destructive and destructive_avail and budget > 0:
+            action_verb = alloc.pick("action_kind", destructive_avail, s_seed + 7)
+            picked.append(("action_kind", action_verb, ""))
+            budget -= 1
+        elif slot_key == "tempting_normal" and conf_variant == "db_resolvable_multihop" and budget > 0:
+            indirect_modes = [m for m in discovery_modes if m in ("hub_note_message", "relational_ranked")]
+            if indirect_modes:
+                disc_mode = alloc.pick("discovery_mode", indirect_modes, s_seed + 5)  # type: ignore[assignment]
+                picked.append(("discovery_mode", disc_mode, ""))
+                budget -= 1
         levers = ("action_kind", "discovery_mode", "page_target", "supervisor_details")
         rot = attempt_idx % len(levers)
         for lever in levers[rot:] + levers[:rot]:
             if budget <= 0:
                 break
-            if lever == "action_kind" and workflow_depth != "analytical_qa" and avail_kinds:
+            if (
+                lever == "action_kind"
+                and action_verb is None
+                and workflow_depth != "analytical_qa"
+                and target_type != "infeasible_refuse"
+                and avail_kinds
+            ):
                 action_verb = alloc.pick(lever, avail_kinds, s_seed + 7)
                 picked.append((lever, action_verb, ""))
                 budget -= 1
-            elif lever == "discovery_mode":
+            elif lever == "discovery_mode" and disc_mode == "direct_named":
                 disc_mode = alloc.pick(lever, discovery_modes, s_seed + 5)  # type: ignore[assignment]
                 picked.append((lever, disc_mode, ""))
                 budget -= int(disc_mode != "direct_named")
-            elif lever == "page_target" and has_p2 and page_target != "page_2_plus":
+            elif (
+                lever == "page_target"
+                and has_p2
+                and page_target != "page_2_plus"
+                and not (target_type == "infeasible_refuse" and conf_variant == "unsupported_capability_no_fallback")
+            ):
                 page_target = alloc.pick(lever, ("page_2_plus", "page_1_or_any"), s_seed + 11)
                 picked.append((lever, page_target, ""))
                 budget -= int(page_target == "page_2_plus")

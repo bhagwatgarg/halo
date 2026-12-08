@@ -585,7 +585,14 @@ def _login_app_if_needed(cw: CompiledWorld, app_name: str) -> dict[str, Any]:
     if login_ep is None:
         return {}
     creds = app_obj.credentials
-    res = app_obj.call(login_ep.name, username=cw.world_ir.owner_profile.email, password=creds["password"])
+    lid = app_obj.app_ir.login_identifier
+    if lid == "phone_number":
+        uname = cw.world_ir.owner_profile.to_supervisor_dict(world_id=cw.world_ir.world_id)["phone_number"]
+    elif lid == "username":
+        uname = cw.world_ir.owner_profile.handle
+    else:
+        uname = cw.world_ir.owner_profile.email
+    res = app_obj.call(login_ep.name, username=uname, password=creds["password"])
     tk = _style_name("access_token", cw.world_ir.naming_style)
     return {tk: res["data"][tk] if isinstance(res, dict) and isinstance(res.get("data"), dict) else res[tk]}
 
@@ -714,15 +721,16 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
             ep_p = f"apps.{app.name}.endpoints.{ep.name}"
             if ep.kind == "batch_from_collection" and ep.batch_spec:
                 bs = ep.batch_spec
+                owner_p = _style_name(bs.collection_owner_column, style)
                 cw = compile_world(world_ir.model_copy(deep=True))
                 try:
                     auth = _login_app_if_needed(cw, app.name)
-                    _expect_fail(cw, app.name, ep.name, {**auth, bs.collection_owner_column: "__missing_owner__"}, "BATCH_ROLLBACK_FAILED", ep_p, "batch empty-owner rollback failed.")
+                    _expect_fail(cw, app.name, ep.name, {**auth, owner_p: "__missing_owner__"}, "BATCH_ROLLBACK_FAILED", ep_p, "batch empty-owner rollback failed.")
                     col_rows = cw._fetch_rows(app.name, bs.collection_table)
                     if col_rows and bs.per_item_validators and bs.per_item_validators[0].kind in ("qty_lte_stock", "budget_lte_limit"):
                         v0 = bs.per_item_validators[0]
                         cw._update_row(app.name, bs.collection_table, col_rows[-1][cw._table_ir(app.name, bs.collection_table).primary_key], {v0.field: 999_999})
-                        _expect_fail(cw, app.name, ep.name, {**auth, bs.collection_owner_column: col_rows[-1][bs.collection_owner_column]}, "BATCH_CHILD_ROLLBACK_FAILED", ep_p, "batch child rollback failed.")
+                        _expect_fail(cw, app.name, ep.name, {**auth, owner_p: col_rows[-1][bs.collection_owner_column]}, "BATCH_CHILD_ROLLBACK_FAILED", ep_p, "batch child rollback failed.")
                 finally:
                     cw.close()
             elif ep.kind == "collection_membership" and ep.membership_spec:
@@ -735,18 +743,18 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                     if act == "list_path":
                         bad["prefix"] = "/docs/../secret"
                     elif act == "move":
-                        bad.update({"src_path": "/docs/../secret", "dst_path": "/docs/out.txt"})
+                        bad.update({_style_name("src_path", style): "/docs/../secret", _style_name("dst_path", style): "/docs/out.txt"})
                     elif act == "write":
                         bad.update({"path": "/docs/../secret", "content": "bad"})
                     elif act == "attach_to_record":
                         _, tt, _, pk_ir = resolve_blob_target_table(world_ir, app.name, ep.blob_spec)
-                        bad.update({"path": "/docs/../secret", "target_table": tt, "target_id": _missing_fk_sentinel(pk_ir, "__missing__")})
+                        bad.update({"path": "/docs/../secret", _style_name("target_table", style): tt, _style_name("target_id", style): _missing_fk_sentinel(pk_ir, "__missing__")})
                     else:
                         bad["path"] = "/docs/../secret"
                     _expect_fail(cw, app.name, ep.name, bad, "BLOB_PATH_TRAVERSAL_UNBLOCKED", ep_p, "blob traversal unblocked.")
                     if act == "attach_to_record" and (brows := cw._fetch_rows(app.name, ep.blob_spec.table)):
                         _, tt, _, pk_ir = resolve_blob_target_table(world_ir, app.name, ep.blob_spec)
-                        _expect_fail(cw, app.name, ep.name, {**auth, "path": brows[0][ep.blob_spec.path_column], "target_table": tt, "target_id": _missing_fk_sentinel(pk_ir, "__nonexistent_fk_target__")}, "BLOB_ATTACH_FK_UNBLOCKED", ep_p, "blob attach FK unblocked.")
+                        _expect_fail(cw, app.name, ep.name, {**auth, "path": brows[0][ep.blob_spec.path_column], _style_name("target_table", style): tt, _style_name("target_id", style): _missing_fk_sentinel(pk_ir, "__nonexistent_fk_target__")}, "BLOB_ATTACH_FK_UNBLOCKED", ep_p, "blob attach FK unblocked.")
                 finally:
                     cw.close()
 
@@ -758,13 +766,15 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
                 if add_ep := eps_by_act.get("add"):
                     ms = add_ep.membership_spec
                     assert ms is not None
-                    _expect_fail(cw, app.name, add_ep.name, {**auth, ms.container_fk: _missing_fk_sentinel(cm.get(ms.container_fk), "__missing_c__"), ms.member_fk: _missing_fk_sentinel(cm.get(ms.member_fk), "__missing_m__")}, "MEMBERSHIP_FK_UNBLOCKED", f"apps.{app.name}.endpoints.{add_ep.name}", "membership FK unblocked.")
+                    cfk_p, mfk_p = _style_name(ms.container_fk, style), _style_name(ms.member_fk, style)
+                    _expect_fail(cw, app.name, add_ep.name, {**auth, cfk_p: _missing_fk_sentinel(cm.get(ms.container_fk), "__missing_c__"), mfk_p: _missing_fk_sentinel(cm.get(ms.member_fk), "__missing_m__")}, "MEMBERSHIP_FK_UNBLOCKED", f"apps.{app.name}.endpoints.{add_ep.name}", "membership FK unblocked.")
                     if ex := cw._fetch_rows(app.name, ms.table):
-                        _expect_fail(cw, app.name, add_ep.name, {**auth, ms.container_fk: ex[0][ms.container_fk], ms.member_fk: ex[0][ms.member_fk]}, "MEMBERSHIP_DUPLICATE_UNBLOCKED", f"apps.{app.name}.endpoints.{add_ep.name}", "duplicate membership unblocked.")
+                        _expect_fail(cw, app.name, add_ep.name, {**auth, cfk_p: ex[0][ms.container_fk], mfk_p: ex[0][ms.member_fk]}, "MEMBERSHIP_DUPLICATE_UNBLOCKED", f"apps.{app.name}.endpoints.{add_ep.name}", "duplicate membership unblocked.")
                 if rm_ep := eps_by_act.get("remove"):
                     ms = rm_ep.membership_spec
                     assert ms is not None
-                    _expect_fail(cw, app.name, rm_ep.name, {**auth, ms.container_fk: _missing_fk_sentinel(cm.get(ms.container_fk), "__missing_c__"), ms.member_fk: _missing_fk_sentinel(cm.get(ms.member_fk), "__missing_m__")}, "MEMBERSHIP_MISSING_REMOVE_UNBLOCKED", f"apps.{app.name}.endpoints.{rm_ep.name}", "missing remove unblocked.")
+                    cfk_p, mfk_p = _style_name(ms.container_fk, style), _style_name(ms.member_fk, style)
+                    _expect_fail(cw, app.name, rm_ep.name, {**auth, cfk_p: _missing_fk_sentinel(cm.get(ms.container_fk), "__missing_c__"), mfk_p: _missing_fk_sentinel(cm.get(ms.member_fk), "__missing_m__")}, "MEMBERSHIP_MISSING_REMOVE_UNBLOCKED", f"apps.{app.name}.endpoints.{rm_ep.name}", "missing remove unblocked.")
             finally:
                 cw.close()
 

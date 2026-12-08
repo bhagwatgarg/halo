@@ -6,6 +6,7 @@ from typing import Any
 
 from projects.appworld_ul.compiler.schema import (
     AppIR,
+    ColumnIR,
     EndpointIR,
     ErrorDialect,
     NamingStyle,
@@ -16,6 +17,15 @@ from projects.appworld_ul.compiler.schema import (
 from projects.appworld_ul.compiler.schema_helpers import find_state_machine as _find_state_machine_ir
 
 UNGUARDED_READ_KINDS = frozenset({"list_paginated", "search", "get_by_id", "aggregate_compute"})
+_COL_TYPE_TO_JSON: dict[str, str] = {
+    "str": "string",
+    "int": "integer",
+    "float": "number",
+    "bool": "boolean",
+    "datetime": "string",
+    "enum": "string",
+}
+_ISO_DT_CONSTRAINT = "ISO-8601 datetime (YYYY-MM-DDTHH:MM:SS)"
 _STD_PARAMS = (
     "access_token", "page_index", "page_limit", "date_from", "date_to", "sort_by", "record_id", "group_by",
     "target_table", "target_id", "src_path", "dst_path", "action_name", "query", "tag", "prefix", "path",
@@ -134,6 +144,14 @@ def raise_or_format_error(
     app_ir: AppIR | None = None,
     is_not_found: bool = False,
 ) -> Any:
+    if world_ir.strict_contract and exc.status_code in (401, 422):
+        hint_suffix = f" Hint: {exc.hint}" if exc.hint else ""
+        raise CompiledApiError(
+            exc.code,
+            exc.status_code,
+            f"HTTP {exc.status_code} [{exc.code}] {exc.raw_message}{hint_suffix}",
+            hint=exc.hint,
+        ) from None
     ed: ErrorDialect = app_opt(world_ir, app_ir, "error_dialect")
     if ed == "http_status_dict":
         return {"status_code": exc.status_code, "error": exc.code, "message": exc.raw_message}
@@ -145,6 +163,37 @@ def raise_or_format_error(
     raise CompiledApiError(exc.code, exc.status_code, f"[{exc.code}] {exc.raw_message}{hint_suffix}", hint=exc.hint) from None
 
 
+def _col_param_schema(col: ColumnIR | None, default_type: str = "string") -> tuple[str, list[str]]:
+    if col is None:
+        return default_type, []
+    if col.col_type == "enum":
+        return "string", [f"value in {list(col.enum_values)!r}"]
+    if col.col_type == "datetime":
+        return "string", [_ISO_DT_CONSTRAINT]
+    return _COL_TYPE_TO_JSON.get(col.col_type, default_type), []
+
+
+def _endpoint_col_map(app_ir: AppIR, ep: EndpointIR, table_map: dict[tuple[str, str], TableIR]) -> dict[str, ColumnIR]:
+    cols: dict[str, ColumnIR] = {}
+    t_names: list[str] = []
+    if ep.table:
+        t_names.append(ep.table)
+    if ep.batch_spec:
+        t_names.extend([ep.batch_spec.parent_table, ep.batch_spec.child_table, ep.batch_spec.collection_table])
+    if ep.membership_spec:
+        t_names.append(ep.membership_spec.table)
+    if ep.blob_spec:
+        t_names.append(ep.blob_spec.table)
+    if ep.aggregate_spec:
+        t_names.append(ep.aggregate_spec.table)
+    for tn in t_names:
+        tbl = table_map.get((app_ir.name, tn))
+        if tbl is not None:
+            for c in tbl.columns:
+                cols.setdefault(c.name, c)
+    return cols
+
+
 def build_endpoint_aliases(
     world_ir: WorldIR,
     app_ir: AppIR,
@@ -152,12 +201,19 @@ def build_endpoint_aliases(
     table_map: dict[tuple[str, str], TableIR],
 ) -> dict[str, str]:
     aliases: dict[str, str] = {}
+    strict = bool(world_ir.strict_contract)
+    style = world_ir.naming_style
 
     def _reg(name: str) -> None:
-        aliases[name] = name
-        aliases[to_camel(name)] = name
+        if strict:
+            aliases[style_name(name, style)] = name
+        else:
+            aliases[name] = name
+            aliases[to_camel(name)] = name
 
     for p in _STD_PARAMS:
+        if strict and p in ("email", "record_id"):
+            continue
         _reg(p)
     if ep.table and (app_ir.name, ep.table) in table_map:
         tbl = table_map[(app_ir.name, ep.table)]
@@ -183,8 +239,9 @@ def build_endpoint_aliases(
         _reg(ep.blob_spec.content_column)
     for alias, target in ep.legacy_param_aliases.items():
         aliases[alias] = target
-        aliases.setdefault(to_camel(alias), target)
-    if app_opt(world_ir, app_ir, "api_messiness") == "legacy_quirky":
+        if not strict:
+            aliases.setdefault(to_camel(alias), target)
+    if not strict and app_opt(world_ir, app_ir, "api_messiness") == "legacy_quirky":
         if ep.kind in ("list_paginated", "search"):
             aliases.setdefault("page", "page_index")
             aliases.setdefault("limit", "page_limit")
@@ -202,61 +259,95 @@ def build_api_doc(
     table_map: dict[tuple[str, str], TableIR],
 ) -> dict[str, Any]:
     style = world_ir.naming_style
+    strict = bool(world_ir.strict_contract)
     app_mess, app_ps = app_opt(world_ir, app_ir, "api_messiness"), int(app_opt(world_ir, app_ir, "page_size"))
     ep_desc = ep.description or f"{ep.kind} on {ep.table or app_ir.name}"
+    col_map = _endpoint_col_map(app_ir, ep, table_map)
 
-    def p_dict(name: str, ptype: str = "string", required: bool = False, desc: str = "", default: Any = None) -> dict[str, Any]:
-        return {"name": style_name(name, style), "type": ptype, "required": required, "description": desc, "default": default, "constraints": []}
+    def p_dict(
+        name: str,
+        ptype: str = "string",
+        required: bool = False,
+        desc: str = "",
+        default: Any = None,
+        constraints: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "name": style_name(name, style),
+            "type": ptype,
+            "required": required,
+            "description": desc,
+            "default": default,
+            "constraints": list(constraints or ()),
+        }
+
+    def col_p(name: str, required: bool, desc: str, default: Any = None) -> dict[str, Any]:
+        ptype, constraints = _col_param_schema(col_map.get(name))
+        return p_dict(name, ptype, required, desc, default, constraints)
+
+    def page_params() -> list[dict[str, Any]]:
+        return [
+            p_dict("page_index", "integer", False, "0-based page index.", 0, ["value >= 0"]),
+            p_dict("page_limit", "integer", False, f"Page size (default {app_ps}, max {app_ps}).", app_ps, [f"1 <= value <= {app_ps}"]),
+        ]
 
     params: list[dict[str, Any]] = []
     if ep.kind != "login" and ep.requires_auth and app_ir.requires_login:
-        tok_req = not (app_mess == "unguarded" and ep.kind in UNGUARDED_READ_KINDS)
+        tok_req = True if strict else not (app_mess == "unguarded" and ep.kind in UNGUARDED_READ_KINDS)
         params.append(p_dict("access_token", "string", tok_req, f"Session token from {app_ir.name}.login()."))
 
     method = "POST"
     if ep.kind == "login":
-        params.extend([p_dict("username", "string", False, "User email or handle."), p_dict("password", "string", True, "Account password.")])
+        id_desc = {
+            "email": "Account email address.",
+            "phone_number": "Account phone number from supervisor.show_profile().",
+            "username": "Account username handle.",
+        }[app_ir.login_identifier]
+        params.extend([
+            p_dict("username", "string", strict, id_desc if strict else "User email or handle."),
+            p_dict("password", "string", True, "Account password."),
+        ])
     elif ep.kind in ("list_paginated", "search"):
         method = "GET"
         if ep.kind == "search":
             params.append(p_dict("query", "string", False, "Substring query across searchable columns."))
             if ep.tag_column:
-                params.append(p_dict("tag", "string", False, f"Optional filter on {ep.tag_column}."))
-        params.extend(p_dict(c, "string", False, f"Optional filter on {c}.") for c in ep.filterable_columns)
+                params.append(col_p(ep.tag_column if ep.tag_column == "tag" else "tag", False, f"Optional filter on {ep.tag_column}."))
+        params.extend(col_p(c, False, f"Optional filter on {c}.") for c in ep.filterable_columns)
         if ep.date_column:
-            params.extend([p_dict("date_from", "string", False, "Inclusive ISO start datetime."), p_dict("date_to", "string", False, "Inclusive ISO end datetime.")])
-        params.extend([
-            p_dict("sort_by", "string", False, "Optional sort column (prefix '-' for descending)."),
-            p_dict("page_index", "integer", False, "0-based page index.", 0),
-            p_dict("page_limit", "integer", False, f"Page size (default {app_ps}).", app_ps),
-        ])
+            params.extend([
+                p_dict("date_from", "string", False, "Inclusive ISO start datetime.", constraints=[_ISO_DT_CONSTRAINT]),
+                p_dict("date_to", "string", False, "Inclusive ISO end datetime.", constraints=[_ISO_DT_CONSTRAINT]),
+            ])
+        params.append(p_dict("sort_by", "string", False, "Optional sort column (prefix '-' for descending)."))
+        params.extend(page_params())
     elif ep.kind == "get_by_id":
         pk = table_map[(app_ir.name, ep.table)].primary_key
-        params.append(p_dict(pk, "string", True, f"Primary key {pk}."))
+        params.append(col_p(pk, True, f"Primary key {pk}."))
         method = "GET"
     elif ep.kind == "aggregate_compute":
         method = "GET"
         if ep.aggregate_spec:
-            params.extend(p_dict(c, "string", False, f"Optional filter on {c}.") for c in ep.aggregate_spec.filter_columns)
+            params.extend(col_p(c, False, f"Optional filter on {c}.") for c in ep.aggregate_spec.filter_columns)
     elif ep.kind in ("create", "update", "delete"):
         pk = table_map[(app_ir.name, ep.table)].primary_key
         seen = set(ep.required_fields)
         if ep.kind in ("update", "delete"):
-            params.append(p_dict(pk, "string", True, f"Target {pk}."))
+            params.append(col_p(pk, True, f"Target {pk}."))
             seen.add(pk)
         params.extend(
-            p_dict(f, "any", True, f"Required field {f}.")
+            col_p(f, True, f"Required field {f}.")
             for f in ep.required_fields
             if not (ep.kind in ("update", "delete") and f == pk)
         )
         for f in (*ep.writable_fields, *ep.optional_fields):
             if f not in seen:
-                params.append(p_dict(f, "any", False, f"Optional field {f}."))
+                params.append(col_p(f, False, f"Optional field {f}."))
                 seen.add(f)
         method = {"create": "POST", "update": "PATCH", "delete": "DELETE"}[ep.kind]
     elif ep.kind == "state_transition":
         pk = table_map[(app_ir.name, ep.table)].primary_key
-        params.append(p_dict(pk, "string", True, f"Target {pk}."))
+        params.append(col_p(pk, True, f"Target {pk}."))
         sm = _find_state_machine_ir(app_ir, ep)
         rel = ([r for r in sm.transitions if r.action_name == ep.action_name] if ep.action_name else list(sm.transitions)) if sm else []
         valid_actions = list(dict.fromkeys(r.action_name for r in rel))
@@ -268,29 +359,34 @@ def build_api_doc(
             params.append(ap)
         if edges and (summary := f"Transitions: {', '.join(edges)}.") not in ep_desc:
             ep_desc = f"{ep_desc.rstrip()} {summary}".strip()
-        params.extend(p_dict(f, "any", False, f"Optional field {f}.") for f in ep.optional_fields)
+        params.extend(col_p(f, False, f"Optional field {f}.") for f in ep.optional_fields)
     elif ep.kind == "batch_from_collection":
         if ep.batch_spec:
-            params.append(p_dict(ep.batch_spec.collection_owner_column, "string", False, f"Owner key for {ep.batch_spec.collection_table}."))
-        params.extend(p_dict(f, "any", True, f"Required field {f}.") for f in ep.required_fields)
-        params.extend(p_dict(f, "any", False, f"Optional field {f}.") for f in ep.optional_fields)
+            params.append(col_p(ep.batch_spec.collection_owner_column, False, f"Owner key for {ep.batch_spec.collection_table}."))
+        params.extend(col_p(f, True, f"Required field {f}.") for f in ep.required_fields)
+        params.extend(col_p(f, False, f"Optional field {f}.") for f in ep.optional_fields)
     elif ep.kind == "collection_membership" and ep.membership_spec:
         ms = ep.membership_spec
-        params.append(p_dict(ms.container_fk, "string", True, "Container identifier."))
+        params.append(col_p(ms.container_fk, True, "Container identifier."))
         if ms.action != "list":
-            params.append(p_dict(ms.member_fk, "string", True, "Member identifier."))
-        params.extend(p_dict(ef, "any", False, f"Optional field {ef}.") for ef in ms.extra_fields)
+            params.append(col_p(ms.member_fk, True, "Member identifier."))
+        params.extend(col_p(ef, False, f"Optional field {ef}.") for ef in ms.extra_fields)
+        if ms.action == "list":
+            params.extend(page_params())
         method = {"list": "GET", "remove": "DELETE", "add": "POST"}[ms.action]
     elif ep.blob_spec:
         method = "GET" if ep.blob_spec.action in ("list_path", "read") else "POST"
         for name, ptype, req, desc, default in _BLOB_DOC_PARAMS.get(ep.blob_spec.action, ()):
             params.append(p_dict(name, ptype, req, desc, default))
+        if ep.blob_spec.action == "list_path":
+            params.extend(page_params())
 
     if app_mess == "legacy_quirky" and ep.legacy_param_aliases:
         existing = {p["name"] for p in params}
         for alias, target in sorted(ep.legacy_param_aliases.items()):
             if alias not in existing:
-                params.append({"name": alias, "type": "any", "required": False, "description": f"Legacy alias for {target}.", "default": None, "constraints": []})
+                ptype, constraints = _col_param_schema(col_map.get(target))
+                params.append({"name": alias, "type": ptype, "required": False, "description": f"Legacy alias for {target}.", "default": None, "constraints": constraints})
 
     return {
         "app_name": app_ir.name, "api_name": ep.name, "path": f"/{app_ir.name}/{ep.name}",
@@ -308,6 +404,8 @@ def build_allowed_params(
     app_ir: AppIR,
     ep: EndpointIR,
     aliases: dict[str, str],
+    *,
+    strict_contract: bool = False,
 ) -> frozenset[str]:
     """Return canonical allowed keyword parameter names for ``ep`` matching ``build_api_doc``."""
     allowed: set[str] = set()
@@ -317,8 +415,9 @@ def build_allowed_params(
             allowed.add(aliases.get(raw_name, raw_name))
     if ep.kind != "login" and ep.requires_auth and app_ir.requires_login:
         allowed.add("access_token")
-    if ep.kind == "login":
-        allowed.add("email")
-    if ep.kind in ("get_by_id", "update", "delete", "state_transition"):
-        allowed.add("record_id")
+    if not strict_contract:
+        if ep.kind == "login":
+            allowed.add("email")
+        if ep.kind in ("get_by_id", "update", "delete", "state_transition"):
+            allowed.add("record_id")
     return frozenset(allowed)

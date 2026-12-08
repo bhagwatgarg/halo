@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -16,6 +17,7 @@ from projects.appworld_ul.compiler.api_docs import (
 )
 from projects.appworld_ul.compiler.api_docs import (
     CompiledApiError,
+    _endpoint_col_map,
     app_opt,
     build_allowed_params,
     build_api_doc,
@@ -247,7 +249,11 @@ class CompiledWorld:
         key = (app_name, table_name)
         self._id_counters[key] = self._id_counters.get(key, 1000) + 1
         seq = self._id_counters[key]
-        if get_pk_column(tbl).col_type == "int" or self.world_ir.id_style == "numeric":
+        if get_pk_column(tbl).col_type == "int":
+            return str(seq)
+        if self.world_ir.strict_contract:
+            return hashlib.sha256(f"{self.world_ir.world_id}:{app_name}:{table_name}:{seq}".encode()).hexdigest()[:16]
+        if self.world_ir.id_style == "numeric":
             return str(seq)
         pref = prefix or table_name[:3].upper()
         if self.world_ir.id_style == "slug":
@@ -503,11 +509,109 @@ class CompiledWorld:
     def _require_auth(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> None:
         if not ep.requires_auth or not app_obj.app_ir.requires_login:
             return
-        if self._app_opt(app_obj.app_ir, "api_messiness") == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS:
+        if not self.world_ir.strict_contract and self._app_opt(app_obj.app_ir, "api_messiness") == "unguarded" and ep.kind in _UNGUARDED_READ_KINDS:
             return
-        tok = args.get("access_token") or args.get(style_name("access_token", self.world_ir.naming_style))
+        tok = args.get("access_token") if self.world_ir.strict_contract else (args.get("access_token") or args.get(style_name("access_token", self.world_ir.naming_style)))
+        if self.world_ir.strict_contract:
+            if not isinstance(tok, str) or not tok or tok.startswith("Bearer ") or tok not in app_obj._tokens:
+                msg = (
+                    f"Do not prefix access_token with 'Bearer ' for {app_obj.app_name}.{ep.name}; pass the raw token string."
+                    if isinstance(tok, str) and tok.startswith("Bearer ")
+                    else f"Invalid or missing session token for {app_obj.app_name}.{ep.name}."
+                )
+                raise CompiledApiError(
+                    "ERR_UNAUTHORIZED",
+                    401,
+                    msg,
+                    hint=f"Call apis.{app_obj.app_name}.login(...) and store res['{style_name('access_token', self.world_ir.naming_style)}'] in a variable.",
+                )
+            return
         if not tok or str(tok) not in app_obj._tokens:
             raise CompiledApiError("ERR_UNAUTHORIZED", 401, f"Invalid or missing session token for {app_obj.app_name}.{ep.name}.", hint=f"Call apis.{app_obj.app_name}.login(...) using credentials from show_account_passwords().")
+
+    def _validate_typed_args(
+        self,
+        app_obj: CompiledApp,
+        ep: EndpointIR,
+        doc: dict[str, Any],
+        args: dict[str, Any],
+        aliases: dict[str, str],
+    ) -> None:
+        params = doc.get("parameters") or ()
+        col_map = _endpoint_col_map(app_obj.app_ir, ep, self.table_map)
+        missing: list[str] = []
+        for p in params:
+            raw_name = str(p["name"])
+            canon = aliases.get(raw_name, raw_name)
+            if p.get("required") and canon != "access_token":
+                val = args.get(canon)
+                if canon not in args or val is None or (isinstance(val, str) and not val.strip() and canon != "content"):
+                    missing.append(raw_name)
+        if missing:
+            raise CompiledApiError(
+                "ERR_MISSING_REQUIRED",
+                422,
+                f"Missing required parameter(s) {missing} for {app_obj.app_name}.{ep.name}.",
+                hint=f"Inspect apis.api_docs.show_api_doc({app_obj.app_name!r}, {ep.name!r}).",
+            )
+        for p in params:
+            raw_name = str(p["name"])
+            canon = aliases.get(raw_name, raw_name)
+            if canon not in args or args[canon] is None:
+                continue
+            val = args[canon]
+            ptype = p.get("type", "string")
+            bad_type = (
+                (ptype == "integer" and (isinstance(val, bool) or not isinstance(val, int)))
+                or (ptype == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))))
+                or (ptype == "boolean" and not isinstance(val, bool))
+                or (ptype == "string" and not isinstance(val, str))
+            )
+            if bad_type:
+                raise CompiledApiError(
+                    "ERR_SCHEMA_VALIDATION",
+                    422,
+                    f"Parameter {raw_name!r} expects type {ptype}, got {type(val).__name__} ({val!r}).",
+                    hint=f"Inspect apis.api_docs.show_api_doc({app_obj.app_name!r}, {ep.name!r}).",
+                )
+            col = col_map.get(canon)
+            if col is not None and col.col_type == "enum" and col.enum_values and str(val) not in col.enum_values:
+                raise CompiledApiError(
+                    "ERR_SCHEMA_VALIDATION",
+                    422,
+                    f"Parameter {raw_name!r}={val!r} must be one of {list(col.enum_values)}.",
+                )
+            if (col is not None and col.col_type == "datetime") or canon in ("date_from", "date_to"):
+                try:
+                    datetime.fromisoformat(str(val).strip())
+                except ValueError:
+                    raise CompiledApiError(
+                        "ERR_SCHEMA_VALIDATION",
+                        422,
+                        f"Parameter {raw_name!r}={val!r} must be a valid ISO-8601 datetime.",
+                    ) from None
+        app_ps = int(self._app_opt(app_obj.app_ir, "page_size"))
+        if "page_index" in args and args["page_index"] is not None and args["page_index"] < 0:
+            raise CompiledApiError("ERR_INVALID_PARAM", 422, f"page_index must be >= 0; got {args['page_index']!r}.")
+        if "page_limit" in args and args["page_limit"] is not None and not (1 <= args["page_limit"] <= app_ps):
+            raise CompiledApiError("ERR_INVALID_PARAM", 422, f"page_limit must be between 1 and {app_ps}; got {args['page_limit']!r}.")
+        if "sort_by" in args and args["sort_by"] is not None and str(args["sort_by"]).strip() and ep.table:
+            tbl = self._table_ir(app_obj.app_name, ep.table)
+            ss = str(args["sort_by"]).strip()
+            raw_col = ss[1:] if ss[0] in ("-", "+") else ss
+            visible = {c.name for c in tbl.columns} - (set(tbl.prose_embedded_fields) if ep.hide_prose_embedded else set())
+            if raw_col not in visible:
+                raise CompiledApiError("ERR_INVALID_PARAM", 422, f"Invalid sort_by column {raw_col!r}; allowed: {sorted(visible)}.")
+        if ep.kind == "blob_store":
+            for pk in ("prefix", "path", "src_path", "dst_path"):
+                v = args.get(pk)
+                if isinstance(v, str) and (v.strip().startswith("~") or "/~" in v):
+                    raise CompiledApiError(
+                        "ERR_INVALID_PATH",
+                        422,
+                        f"Invalid blob path {v!r}: '~' home shortcuts are not supported; use absolute '/' paths.",
+                        hint="Pass an absolute path starting with '/'.",
+                    )
 
     def _build_apps(self) -> None:
         for app_ir in self.world_ir.apps:
@@ -523,7 +627,7 @@ class CompiledWorld:
         aliases = build_endpoint_aliases(self.world_ir, app_obj.app_ir, ep, self.table_map)
         is_mut = is_mutating_endpoint(ep)
         doc = build_api_doc(self.world_ir, app_obj.app_ir, ep, is_mutating=is_mut, table_map=self.table_map)
-        allowed_params = build_allowed_params(doc, app_obj.app_ir, ep, aliases)
+        allowed_params = build_allowed_params(doc, app_obj.app_ir, ep, aliases, strict_contract=self.world_ir.strict_contract)
         dispatch: dict[str, Callable[[CompiledApp, EndpointIR, dict[str, Any]], Any]] = {
             "list_paginated": self._exec_list_paginated, "search": self._exec_search, "get_by_id": self._exec_get_by_id,
             "aggregate_compute": self._exec_aggregate, "create": self._exec_crud, "update": self._exec_crud,
@@ -543,8 +647,12 @@ class CompiledWorld:
                         hint=f"Allowed parameters: {sorted(allowed_params)}. Inspect apis.api_docs.show_api_doc({app_obj.app_name!r}, {ep.name!r}).",
                     )
                 if ep.kind == "login":
+                    if self.world_ir.strict_contract:
+                        self._validate_typed_args(app_obj, ep, doc, args, aliases)
                     return self._exec_login(app_obj, args)
                 self._require_auth(app_obj, ep, args)
+                if self.world_ir.strict_contract:
+                    self._validate_typed_args(app_obj, ep, doc, args, aliases)
                 handler = dispatch.get(ep.kind)
                 if handler is None:
                     raise CompiledApiError("ERR_UNSUPPORTED_ENDPOINT", 500, f"Unsupported endpoint kind {ep.kind!r}.")
@@ -555,15 +663,44 @@ class CompiledWorld:
 
         app_obj.register(ep.name, doc, endpoint_fn, is_mutating=is_mut, aliases=aliases)
 
+    def _make_opaque_token(self, app_obj: CompiledApp, password: str) -> str:
+        hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
+        seq = len(app_obj._tokens)
+        p_bytes = (
+            hashlib.sha256(f"p:{self.world_ir.world_id}:{app_obj.app_name}:{seq}:{password}".encode()).digest()
+            + hashlib.sha256(f"q:{app_obj.app_name}:{seq}:{password}".encode()).digest()[:12]
+        )
+        s_bytes = hashlib.sha256(f"s:{self.world_ir.world_id}:{app_obj.app_name}:{seq}:{password}".encode()).digest()
+        pay = base64.urlsafe_b64encode(p_bytes).decode("ascii").rstrip("=")
+        sig = base64.urlsafe_b64encode(s_bytes).decode("ascii").rstrip("=")
+        return f"{hdr}.{pay}.{sig}"
+
     def _exec_login(self, app_obj: CompiledApp, args: dict[str, Any]) -> Any:
         creds = app_obj.credentials
         owner_email = self.world_ir.owner_profile.email
-        username = args.get("username") or args.get("email") or owner_email
-        valid_users = {owner_email, self.world_ir.owner_profile.handle, self.world_ir.owner_profile.name}
-        if str(username) not in valid_users or str(args.get("password")) != creds["password"]:
-            raise CompiledApiError("ERR_INVALID_CREDENTIALS", 401, f"Invalid login credentials for {app_obj.app_name}.", hint="Read credentials via apis.supervisor.show_account_passwords() and profile via show_profile().")
-        digest = hashlib.sha256(f"{app_obj.app_name}:{len(app_obj._tokens)}:{creds['password']}".encode()).hexdigest()[:16]
-        token = f"tok_{app_obj.app_name}_{digest}"
+        if self.world_ir.strict_contract:
+            lid = app_obj.app_ir.login_identifier
+            if lid == "phone_number":
+                expected_user = self.world_ir.owner_profile.to_supervisor_dict(world_id=self.world_ir.world_id)["phone_number"]
+            elif lid == "username":
+                expected_user = self.world_ir.owner_profile.handle
+            else:
+                expected_user = owner_email
+            if str(args.get("username", "")) != expected_user or str(args.get("password", "")) != creds["password"]:
+                raise CompiledApiError(
+                    "ERR_INVALID_CREDENTIALS",
+                    401,
+                    f"Invalid login credentials for {app_obj.app_name} (expected {lid} as username).",
+                    hint="Read credentials via apis.supervisor.show_account_passwords() and profile via show_profile().",
+                )
+            token = self._make_opaque_token(app_obj, creds["password"])
+        else:
+            username = args.get("username") or args.get("email") or owner_email
+            valid_users = {owner_email, self.world_ir.owner_profile.handle, self.world_ir.owner_profile.name}
+            if str(username) not in valid_users or str(args.get("password")) != creds["password"]:
+                raise CompiledApiError("ERR_INVALID_CREDENTIALS", 401, f"Invalid login credentials for {app_obj.app_name}.", hint="Read credentials via apis.supervisor.show_account_passwords() and profile via show_profile().")
+            digest = hashlib.sha256(f"{app_obj.app_name}:{len(app_obj._tokens)}:{creds['password']}".encode()).hexdigest()[:16]
+            token = f"tok_{app_obj.app_name}_{digest}"
         app_obj._tokens.add(token)
         return self._format_success({style_name("access_token", self.world_ir.naming_style): token}, app_ir=app_obj.app_ir)
 
@@ -602,9 +739,11 @@ class CompiledWorld:
         return tbl, rows
 
     def _paginate_and_format(self, app_obj: CompiledApp, tbl: TableIR, ep: EndpointIR, rows: list[dict[str, Any]], args: dict[str, Any]) -> Any:
-        pidx = max(0, int(args.get("page_index") or 0))
+        raw_pidx = args.get("page_index")
+        raw_plim = args.get("page_limit")
+        pidx = max(0, 0 if raw_pidx is None else int(raw_pidx))
         app_ps = int(self._app_opt(app_obj.app_ir, "page_size"))
-        limit = max(1, min(int(args.get("page_limit") or app_ps), app_ps))
+        limit = max(1, min(app_ps if raw_plim is None else int(raw_plim), app_ps))
         start, end = pidx * limit, (pidx + 1) * limit
         sliced = [self._project_row(tbl, r, hide_prose_embedded=ep.hide_prose_embedded) for r in rows[start:end]]
         has_more = end < len(rows)

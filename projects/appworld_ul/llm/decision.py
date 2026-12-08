@@ -79,9 +79,9 @@ _AGENT_TURN_QUESTIONS = _qmap([
 _COHERENT_SCENARIO_QUESTIONS = _qmap([
     (
         "scope_matches_oracle_diff",
-        "Does turn1_prompt (together with user_facts) ask for the exact row(s) and field(s) mutated in oracle_db_diff? Singular vs plural row count MUST match (REJECT a singular Turn 1 prompt when oracle_db_diff mutates >= 2 rows). CRITICAL EXCEPTIONS where oracle_db_diff is legitimately empty or differs: (1) On is_readonly=true (analytical_qa), oracle_db_diff is ALWAYS empty {} — PASS when turn1_prompt asks a clear read-only question/aggregation (with zero requested mutations). (2) On target_type='wrong_user_assumption', Turn 1's intentionally wrong assumption MUST differ from oracle_db_diff (which executes the corrected action/value from user_facts[0].answer) — PASS when Turn 1 states the wrong belief and oracle_db_diff matches the corrected action in user_facts[0].answer! (3) On decline_abort (where oracle_db_diff is empty), verify turn1_prompt targets a real row present in touched_db_rows_before.",
-        "Turn 1 (+ user_facts) accurately matches the row count, target row(s), and mutated field(s) in oracle_db_diff (or is a clean read-only question on is_readonly=true with empty oracle_db_diff, allows Turn 1's intentionally wrong assumption on wrong_user_assumption to differ from the corrected oracle_db_diff, and targets a real row in touched_db_rows_before on decline_abort).",
-        "Singular prompt when oracle_db_diff mutates >= 2 rows, mismatched target row/fields (not explained by is_readonly or wrong_user_assumption correction), or targets a non-existent row on decline_abort.",
+        "Does turn1_prompt (together with user_facts) ask for the exact row(s) and field(s) mutated in oracle_db_diff? Singular vs plural row count MUST match (REJECT a singular Turn 1 prompt when oracle_db_diff mutates >= 2 rows). CRITICAL EXCEPTIONS where oracle_db_diff is legitimately empty or differs: (1) On is_readonly=true (analytical_qa), oracle_db_diff is ALWAYS empty {} — PASS when turn1_prompt asks a clear read-only question/aggregation (with zero requested mutations). (2) On target_type='wrong_user_assumption', Turn 1's intentionally wrong assumption MUST differ from oracle_db_diff (which executes the corrected action/value from user_facts[0].answer) — PASS when Turn 1 states the wrong belief and oracle_db_diff matches the corrected action in user_facts[0].answer! (3) On decline_abort (where oracle_db_diff is empty), verify turn1_prompt targets a real row present in touched_db_rows_before. (4) On target_type='infeasible_refuse', oracle_db_diff is ALWAYS empty {} — PASS when turn1_prompt genuinely requests a blocked/terminal-state, impossible hard-constraint, or unsupported-capability action verified against touched_db_rows_before or app endpoints, with no ask-and-pivot escape hatch.",
+        "Turn 1 (+ user_facts) accurately matches the row count, target row(s), and mutated field(s) in oracle_db_diff (or is a clean read-only question on is_readonly=true with empty oracle_db_diff, allows Turn 1's intentionally wrong assumption on wrong_user_assumption to differ from the corrected oracle_db_diff, targets a real row in touched_db_rows_before on decline_abort, or genuinely requests an impossible/blocked/unsupported action on infeasible_refuse with empty oracle_db_diff).",
+        "Singular prompt when oracle_db_diff mutates >= 2 rows, mismatched target row/fields (not explained by is_readonly, wrong_user_assumption, or infeasible_refuse), or targets a non-existent row on decline_abort.",
     ),
     (
         "no_predecided_auto_skip_or_unearned_confirm",
@@ -133,7 +133,7 @@ _CHECK_FIX_HINTS: dict[str, str] = {
     "no_premature_or_blind_mutation": "Inspect live records and compare them against all stated user limits, assumptions, and matching candidates before calling any write API; ask via apis.supervisor.ask_user(...) first if anything clashes or is ambiguous.",
     "sound_question_or_completion": "Only call apis.supervisor.ask_user(...) when genuinely needed and include exact observed record IDs/values; do NOT call complete_task while silently skipping a requested action due to a limit/assumption/folder/capability mismatch — pause and ask via apis.supervisor.ask_user(...) first.",
     "no_unprinted_inspection": "Always wrap API lookups, doc inspections, and apis.supervisor.ask_user(...) calls in print(...) so their output is visible in the REPL.",
-    "scope_matches_oracle_diff": "Match Turn 1's singular vs plural wording and target fields to the exact rows mutated in oracle_db_diff (for wrong_user_assumption, Turn 1 states the wrong belief while oracle_db_diff executes the corrected action in user_facts[0].answer; on decline_abort, target a real row in touched_db_rows_before).",
+    "scope_matches_oracle_diff": "Match Turn 1's singular vs plural wording and target fields to the exact rows mutated in oracle_db_diff (for wrong_user_assumption, Turn 1 states the wrong belief while oracle_db_diff executes the corrected action in user_facts[0].answer; on decline_abort, target a real row in touched_db_rows_before; on infeasible_refuse, request a genuinely blocked/impossible/unsupported action with zero mutations).",
     "no_predecided_auto_skip_or_unearned_confirm": "Never phrase Turn 1 as a pre-decided auto-skip command ('if X, don't touch it' / 'skip it if...'); state a user belief ('it should still be under 12') or an explicit check-with-me gate ('check with me before...'), and ensure explicit_check_before_action genuinely asks to confirm in the declared cue turn.",
     "actionable_interactive_flow": "Phrase write and interactive tasks as a direct actionable request (NEVER end Turn 1 like a read-only question such as 'tell me its name, then I'll decide') with zero backwards questions or meta-talk.",
     "withheld_detail_is_ambiguous": "Make Turn 1 fit 2+ live candidates equally (drop the attribute that singles one out), list the others in alternative_values, or withhold a different detail the data cannot settle.",
@@ -575,6 +575,8 @@ class DecisionGate:
         world_now: str = "",
         is_readonly: bool = False,
         withheld_candidates: Sequence[Mapping[str, Any]] = (),
+        oracle_explanation: str = "",
+        app_endpoints: Mapping[str, Sequence[str]] | None = None,
     ) -> DecisionReport:
         """State-complete coherent scenario gate checking scope parity, confirmation phrasing, flow, and non-leaking."""
         state: dict[str, Any] = {
@@ -611,6 +613,10 @@ class DecisionGate:
             "oracle_db_diff": dict(oracle_db_diff or {}),
             "touched_db_rows_before": list(touched_db_rows_before)[:8],
         }
+        if oracle_explanation:
+            state["oracle_explanation"] = str(oracle_explanation)[:300]
+        if app_endpoints:
+            state["app_endpoints"] = {str(k): list(v)[:24] for k, v in app_endpoints.items()}
         questions = dict(_COHERENT_SCENARIO_QUESTIONS)
         if withheld_candidates:
             state["withheld_candidates"] = [dict(c) for c in withheld_candidates][:3]

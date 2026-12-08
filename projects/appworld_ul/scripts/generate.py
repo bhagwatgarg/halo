@@ -68,6 +68,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--verify-halo-env", action="store_true")
     parser.add_argument(
+        "--strict-contract",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable strict auth/401, strict schema/422, opaque IDs, and 13-18 row pagination on generated worlds.",
+    )
+    parser.add_argument(
         "--slot-weights",
         default=None,
         help="Optional JSON object overriding coherent slot mix weights (e.g. '{\"causal_two_round\":0.40,\"clean_control\":0.15}').",
@@ -170,6 +176,7 @@ def _generate_one_world(
         app_pool=app_pool,
         target_num_apps=target_n_apps,
         cache_dir=world_cache_dir,
+        strict_contract=bool(getattr(args, "strict_contract", False)),
     )
     if funnel is not None:
         funnel.add_time("world_compile_s", time.monotonic() - t_w0)

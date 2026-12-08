@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import random
 import re
 import threading
@@ -193,9 +195,16 @@ _WORLD_SYSTEM_PROMPT = (
 )
 
 
-def build_world_system_prompt(target_num_apps: int) -> str:
+def build_world_system_prompt(target_num_apps: int, *, strict_contract: bool = False) -> str:
     """Return the compact WorldGen system prompt tuned for ``target_num_apps`` (fast 2-3 seed rows)."""
-    return _WORLD_SYSTEM_PROMPT.replace("{target_num_apps}", str(target_num_apps))
+    prompt = _WORLD_SYSTEM_PROMPT.replace("{target_num_apps}", str(target_num_apps))
+    if strict_contract:
+        prompt += (
+            "\n11. STRICT CONTRACT: set requires_login=true and include a 'login' endpoint (kind='login', table='', requires_auth=false) "
+            "on at least 80% of native apps, with requires_auth=true on their non-login endpoints; you may set AppIR.login_identifier "
+            "to 'email' or 'phone_number'."
+        )
+    return prompt
 
 
 def get_domains(
@@ -433,13 +442,20 @@ def _hydrate_prose_fields(tbl: TableIR, row: dict[str, Any], idx: int) -> None:
         row[target_col] = f"Operational memo #{idx + 1} for {humanize_identifier(tbl.name)}."
 
 
-def _next_pk(tbl: TableIR, existing: set[Any], idx: int) -> Any:
+def _next_pk(tbl: TableIR, existing: set[Any], idx: int, *, opaque_seed: str | None = None) -> Any:
     pk_col = next(c for c in tbl.columns if c.name == tbl.primary_key)
     if pk_col.col_type == "int":
         cand = max((int(v) for v in existing if isinstance(v, int) and not isinstance(v, bool)), default=100) + 1
         while cand in existing:
             cand += 1
         return cand
+    if opaque_seed is not None:
+        nonce = 0
+        while True:
+            cand = hashlib.sha256(f"{opaque_seed}:{idx}:{nonce}".encode()).hexdigest()[:16]
+            if cand not in existing:
+                return cand
+            nonce += 1
     strs = [str(v) for v in existing if v not in (None, "")]
     sample = strs[0] if strs else f"{tbl.name[:3].upper()}-100"
     if m := re.fullmatch(r"(.+?[-_]|[A-Za-z]*)(\d+)", sample):
@@ -481,12 +497,14 @@ def expand_world_rows(
     world_ir: WorldIR,
     *,
     seed: int = 0,
-    min_rows: int = 8,
-    max_rows: int = 10,
+    min_rows: int | None = None,
+    max_rows: int | None = None,
     locale: str = "en_US",
 ) -> WorldIR:
-    """Expand every table in 1 clean Faker pass to ``8-10`` distinct rows and shuffle row order for Page-2+ diversity."""
+    """Expand every table in 1 clean Faker pass to distinct rows and shuffle row order for Page-2+ diversity."""
     copied = _clean_fill_markers(world_ir)
+    eff_min = (13 if copied.strict_contract else 8) if min_rows is None else min_rows
+    eff_max = (18 if copied.strict_contract else 10) if max_rows is None else max_rows
     rng = random.Random(abs(seed) * 131 + 17)
     world_now_dt = datetime.fromisoformat(copied.world_now)
     table_map = {(a.name, t.name): (a, t) for a in copied.apps for t in a.tables}
@@ -509,12 +527,40 @@ def expand_world_rows(
                 elif ep.table and v.kind == "lte_field" and v.field and v.compare_field:
                     lte_pairs.setdefault((app.name, ep.table), []).append((v.field, v.compare_field))
 
-    eff_max = max(min_rows, max_rows)
+    eff_max = max(eff_min, eff_max)
+    pk_remap: dict[tuple[str, str, str], dict[Any, Any]] = {}
     for app_name, tbl_name in _table_dependencies(copied):
         app, tbl = table_map[(app_name, tbl_name)]
         if not tbl.seed_rows:
             continue
-        target_count = rng.randint(min_rows, eff_max)
+        if copied.strict_contract:
+            # Remap FK values on seed rows to any already-opaque parent PKs (parents run first in topological order).
+            for col in tbl.columns:
+                if col.foreign_key:
+                    ref_map = pk_remap.get(parse_foreign_key_ref(col.foreign_key, app_name))
+                    if ref_map:
+                        for row in tbl.seed_rows:
+                            if row.get(col.name) in ref_map:
+                                row[col.name] = ref_map[row[col.name]]
+            pk_col = next(c for c in tbl.columns if c.name == tbl.primary_key)
+            if pk_col.col_type == "str":
+                remap: dict[Any, Any] = {}
+                used_pks: set[Any] = set()
+                for s_idx, row in enumerate(tbl.seed_rows):
+                    old_pk = row.get(tbl.primary_key)
+                    if isinstance(old_pk, str) and re.fullmatch(r"[0-9a-f]{16}", old_pk) and old_pk not in used_pks:
+                        used_pks.add(old_pk)
+                        continue
+                    new_pk = _next_pk(
+                        tbl, used_pks, s_idx, opaque_seed=f"{copied.world_id}:{app_name}:{tbl_name}:seed:{seed}"
+                    )
+                    used_pks.add(new_pk)
+                    if old_pk is not None:
+                        remap[old_pk] = new_pk
+                    row[tbl.primary_key] = new_pk
+                if remap:
+                    pk_remap[(app_name, tbl_name, tbl.primary_key)] = remap
+        target_count = rng.randint(eff_min, eff_max)
         sm = sm_by_tbl.get((app_name, tbl_name))
         ucols = unique_cols.get((app_name, tbl_name), set())
         bpair = blob_cols.get((app_name, tbl_name))
@@ -600,7 +646,12 @@ def expand_world_rows(
         while len(tbl.seed_rows) < target_count:
             idx = len(tbl.seed_rows)
             template = dict(base_rows[idx % len(base_rows)])
-            template[tbl.primary_key] = _next_pk(tbl, existing_pks, idx)
+            template[tbl.primary_key] = _next_pk(
+                tbl,
+                existing_pks,
+                idx,
+                opaque_seed=f"{copied.world_id}:{app_name}:{tbl_name}:{seed}" if copied.strict_contract else None,
+            )
             existing_pks.add(template[tbl.primary_key])
 
             created_dt = world_now_dt - timedelta(days=rng.randint(5, 40), hours=rng.randint(1, 12))
@@ -749,10 +800,47 @@ def expand_world_rows(
             _normalize_row_chronology(tbl, template, world_now_dt)
             tbl.seed_rows.append(template)
 
-        # Deterministically shuffle row order so target records also appear on Page 2+.
-        page_sz = app.page_size if app.page_size is not None else copied.page_size
-        if len(tbl.seed_rows) > page_sz:
-            rng.shuffle(tbl.seed_rows)
+        if copied.strict_contract:
+            # Match CompiledWorld._fetch_rows ORDER BY pk ASC so WORLD CONTEXT, verification, and runtime pages agree.
+            tbl.seed_rows.sort(
+                key=(lambda r, pk=tbl.primary_key: int(r[pk]))
+                if pk_col.col_type == "int"
+                else (lambda r, pk=tbl.primary_key: str(r[pk]))
+            )
+        else:
+            # Deterministically shuffle row order so target records also appear on Page 2+.
+            page_sz = app.page_size if app.page_size is not None else copied.page_size
+            if len(tbl.seed_rows) > page_sz:
+                rng.shuffle(tbl.seed_rows)
+    if pk_remap:
+        # Second pass catches self-referential FKs and mutual FK cycles whose targets remapped after the child ran.
+        for app in copied.apps:
+            for tbl in app.tables:
+                for col in tbl.columns:
+                    if col.foreign_key:
+                        ref_map = pk_remap.get(parse_foreign_key_ref(col.foreign_key, app.name))
+                        if ref_map:
+                            for row in tbl.seed_rows:
+                                if row.get(col.name) in ref_map:
+                                    row[col.name] = ref_map[row[col.name]]
+        flat_remap = {
+            str(old): str(new)
+            for m in pk_remap.values()
+            for old, new in m.items()
+            if len(str(old)) >= 3 and not str(old).isdigit()
+        }
+        if flat_remap:
+            for app in copied.apps:
+                for tbl in app.tables:
+                    pcols = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
+                    for row in tbl.seed_rows:
+                        for pc in pcols:
+                            val = row.get(pc)
+                            if isinstance(val, str) and val:
+                                for old_s, new_s in flat_remap.items():
+                                    if old_s in val:
+                                        val = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(old_s)}(?![A-Za-z0-9_])", new_s, val)
+                                row[pc] = val
     _hydrate_cross_app_prose_clues(copied, rng)
     return copied
 
@@ -910,6 +998,7 @@ def generate_world(
     distractor_count: int | None = None,
     max_attempts: int = 5,
     cache_dir: Path | str | None = None,
+    strict_contract: bool = False,
 ) -> tuple[WorldIR, tuple[str, ...]]:
     """Generate, Faker-expand, validate, and distractor-equip a ``WorldIR`` with optional disk caching."""
     rng = random.Random(abs(seed) * 29 + 5)
@@ -917,13 +1006,13 @@ def generate_world(
     world_id = f"{dom['domain_id']}_w{seed}"
     if cache_dir is not None:
         cached = load_cached_world(cache_dir, world_id)
-        if cached is not None:
+        if cached is not None and cached[0].strict_contract == strict_contract:
             return cached
     prof = persona or sample_persona(seed, str(dom.get("domain_hint", "")))
     feat = dict(features or {})
     n_native = max(1, min(5, int(target_num_apps if target_num_apps is not None else sample_native_app_count(seed))))
     n_distractors = max(0, min(6, int(distractor_count if distractor_count is not None else sample_distractor_count(seed))))
-    sys_prompt = build_world_system_prompt(n_native)
+    sys_prompt = build_world_system_prompt(n_native, strict_contract=strict_contract)
 
     base_user_payload = {
         "world_id": world_id,
@@ -975,6 +1064,41 @@ def generate_world(
         # Enforce exact owner_profile, world_now, persona_card, and normalize minor LLM schema slips.
         raw["schema_version"] = "v2"
         raw["world_now"] = prof.world_now
+        if strict_contract:
+            raw["strict_contract"] = True
+            raw_apps = [a for a in (raw.get("apps") or ()) if isinstance(a, dict)]
+            min_login = math.ceil(0.8 * len(raw_apps)) if raw_apps else 0
+            login_count = sum(1 for a in raw_apps if a.get("requires_login"))
+            for a_idx, app_obj in enumerate(raw_apps):
+                if not app_obj.get("requires_login") and login_count < min_login:
+                    app_obj["requires_login"] = True
+                    login_count += 1
+                if app_obj.get("requires_login"):
+                    if app_obj.get("login_identifier") not in ("email", "phone_number"):
+                        app_obj["login_identifier"] = "phone_number" if ((seed + a_idx) % 4 == 0) else "email"
+                    eps = app_obj.get("endpoints") if isinstance(app_obj.get("endpoints"), list) else []
+                    if not any(isinstance(e, dict) and e.get("kind") == "login" for e in eps):
+                        aname = str(app_obj.get("name") or f"app_{a_idx}")
+                        eps.insert(
+                            0,
+                            {
+                                "name": "login",
+                                "kind": "login",
+                                "description": f"Authenticate to {aname} and obtain an access_token.",
+                                "table": "",
+                                "requires_auth": False,
+                                "filterable_columns": [],
+                                "search_columns": [],
+                                "required_fields": [],
+                                "optional_fields": [],
+                                "writable_fields": [],
+                                "validators": [],
+                            },
+                        )
+                        app_obj["endpoints"] = eps
+                    for ep_d in eps:
+                        if isinstance(ep_d, dict) and ep_d.get("kind") != "login":
+                            ep_d["requires_auth"] = True
         if raw.get("page_size") not in (4, 5):
             raw["page_size"] = (4, 5)[rng.randrange(2)]
         raw["owner_profile"] = OwnerProfileIR.model_validate(prof.owner_profile_dict()).model_dump()

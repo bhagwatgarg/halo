@@ -444,6 +444,7 @@ class AppIR(_StrictModel):
     description: str = Field(min_length=1)
     domain_tags: tuple[str, ...] = ()
     requires_login: bool = True
+    login_identifier: Literal["email", "phone_number", "username"] = "email"
     response_dialect: ResponseDialect | None = None
     error_dialect: ErrorDialect | None = None
     api_messiness: ApiMessiness | None = None
@@ -497,6 +498,7 @@ class WorldIR(_StrictModel):
     page_size: PageSize
     naming_style: NamingStyle
     id_style: IdStyle
+    strict_contract: bool = False
     apps: list[AppIR] = Field(min_length=1)
     world_lexicon: WorldLexiconIR = Field(default_factory=WorldLexiconIR)
     persona_card: WorldPersonaCard = Field(default_factory=WorldPersonaCard)

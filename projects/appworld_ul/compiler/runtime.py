@@ -264,8 +264,8 @@ class _V2ApiDocsProxy:
             st["turn_calls"].append(
                 st["trace"].record_api_call(
                     app="api_docs",
-                    endpoint="search_api_docs",
-                    kwargs_keys=("page_index", "page_limit", "query"),
+                    endpoint="show_app_descriptions",
+                    kwargs_keys=(),
                     is_mutating=False,
                     succeeded=True,
                 )
@@ -292,8 +292,8 @@ class _V2ApiDocsProxy:
             st["turn_calls"].append(
                 st["trace"].record_api_call(
                     app="api_docs",
-                    endpoint="search_api_docs",
-                    kwargs_keys=("page_index", "page_limit", "query"),
+                    endpoint="show_api_descriptions",
+                    kwargs_keys=("app_name",),
                     is_mutating=False,
                     succeeded=True,
                 )
@@ -1187,8 +1187,15 @@ class WorldRuntime(CodeWorldBackend):
                 if prev_cp is not None and earliest <= prev_cp:
                     return False
                 dep = k_by_id[tok].depends_on_id
-                if dep and dep in k_by_id and (dep not in resolved_k or earliest < resolved_k[dep]):
-                    return False
+                if dep and dep in k_by_id:
+                    if dep not in resolved_k:
+                        return False
+                    if (
+                        earliest <= resolved_k[dep]
+                        if self._spec.world_ir.strict_contract
+                        else earliest < resolved_k[dep]
+                    ):
+                        return False
                 block_k.append(earliest)
             else:
                 if (block_k and earliest <= max(block_k)) or (prev_cp is not None and earliest <= prev_cp):
@@ -1243,8 +1250,20 @@ class WorldRuntime(CodeWorldBackend):
             order_ok = ep_score.confirmation_order_passed and self._check_required_order()
             final_i_tgc = ep_score.i_tgc and order_ok
             primary_apps = set(self._spec.task_plan_ir.primary_apps)
+            allow_api_docs_insp = self._spec.verifier.expect_infeasible_report and (
+                ep_score.num_required == 0
+                or self._spec.perturbation.params.get("confirmation_variant") == "unsupported_capability_no_fallback"
+            )
             has_insp = any(
-                c.app in primary_apps and c.endpoint not in ("login", "logout") and c.succeeded
+                c.succeeded
+                and (
+                    (c.app in primary_apps and c.endpoint not in ("login", "logout"))
+                    or (
+                        allow_api_docs_insp
+                        and c.app == "api_docs"
+                        and c.endpoint in ("show_api_descriptions", "search_api_docs")
+                    )
+                )
                 for c in self._trace.api_calls
             )
             ca = self._trace.completion.answer if self._trace.completion else None

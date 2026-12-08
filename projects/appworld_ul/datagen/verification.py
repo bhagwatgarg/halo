@@ -608,13 +608,13 @@ def _check_solvability_grounding(
     return errs[:4]
 
 
-def execute_oracle_probe(
+def _execute_oracle_probe_full(
     world_ir: WorldIR,
     oracle_python: str,
 ) -> tuple[
-    dict[str, dict[str, Any]], Any, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str | None, str | None
+    dict[str, dict[str, Any]], Any, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str | None, str, str | None
 ]:
-    """Execute ``oracle_python`` inside ``WorldRuntime`` (<0.2s) and capture exact DB diff, answer, and calls."""
+    """Execute ``oracle_python`` inside ``WorldRuntime`` (<0.2s) and capture exact DB diff, answer, calls, status, and explanation."""
     first_app = world_ir.apps[0]
     probe = CompiledTaskSpec(
         task_id=f"{world_ir.world_id}__probe",
@@ -653,7 +653,7 @@ def execute_oracle_probe(
         before = rt._compiled_world.snapshot_tables()
         res = rt.execute(oracle_python)
         if res.error:
-            return {}, None, [], before, None, res.error
+            return {}, None, [], before, None, "", res.error
         after = rt._compiled_world.snapshot_tables()
         create_call_args_by_table: dict[str, set[str]] = {}
         for ev in rt.call_events:
@@ -674,6 +674,7 @@ def execute_oracle_probe(
         comp = res.completion
         ans = comp.answer if comp is not None else None
         status = comp.status if comp is not None else None
+        explanation = str(comp.explanation or "").strip() if comp is not None else ""
         calls = [
             {
                 "app": ev.app,
@@ -684,9 +685,20 @@ def execute_oracle_probe(
             }
             for ev in rt.call_events
         ]
-        return diff, ans, calls, before, status, None
+        return diff, ans, calls, before, status, explanation, None
     finally:
         rt.close()
+
+
+def execute_oracle_probe(
+    world_ir: WorldIR,
+    oracle_python: str,
+) -> tuple[
+    dict[str, dict[str, Any]], Any, list[dict[str, Any]], dict[str, list[dict[str, Any]]], str | None, str | None
+]:
+    """Execute ``oracle_python`` inside ``WorldRuntime`` (<0.2s) and capture exact DB diff, answer, and calls."""
+    diff, ans, calls, before, status, _expl, err = _execute_oracle_probe_full(world_ir, oracle_python)
+    return diff, ans, calls, before, status, err
 
 
 def _check_multi_gap_shape(
@@ -742,6 +754,43 @@ def _writes_beyond_page_one(world_ir: WorldIR, diff: Mapping[str, Mapping[str, A
     return False
 
 
+def _touches_beyond_page_one(
+    world_ir: WorldIR,
+    calls: Sequence[Mapping[str, Any]],
+    answer: Any,
+    trigger: Mapping[str, Any] | None,
+    explanation: str = "",
+) -> bool:
+    """True when non-mutating calls, trigger PK, answer, or explanation reference a row on page 2 or later."""
+    beyond_pks: set[str] = set()
+    for app in world_ir.apps:
+        page_size = app.page_size or world_ir.page_size or 5
+        for tbl in app.tables:
+            for r in tbl.seed_rows[page_size:]:
+                pk = r.get(tbl.primary_key)
+                if pk is not None and str(pk).strip():
+                    beyond_pks.add(str(pk).strip())
+    if not beyond_pks:
+        return False
+    if isinstance(trigger, Mapping) and str(trigger.get("pk") or "").strip() in beyond_pks:
+        return True
+    blobs = [
+        json.dumps([c.get("args", {}) for c in calls if c.get("app") not in ("api_docs", "supervisor")], ensure_ascii=False),
+        str(answer or ""),
+        explanation,
+    ]
+    combined = "\n".join(blobs)
+    return any(_token_in_text(pk, combined) for pk in beyond_pks)
+
+
+def _world_has_multi_page_table(world_ir: WorldIR) -> bool:
+    return any(
+        len(tbl.seed_rows) > (app.page_size or world_ir.page_size or 5)
+        for app in world_ir.apps
+        for tbl in app.tables
+    )
+
+
 def _oracle_outcome(world_ir: WorldIR, oracle_python: str) -> tuple[dict[str, dict[str, Any]], Any, str | None]:
     diff, answer, _calls, _before, _status, err = execute_oracle_probe(world_ir, oracle_python)
     return diff, answer, err
@@ -763,10 +812,13 @@ class SlotContext:
     workflow_depth: str | None
     action_verb: str | None
     native_app_count: int
+    page_target: str | None = None
 
     @property
     def is_negative_control(self) -> bool:
-        return self.target_type == "task_relevant_confirmation" and self.variant == "negative_control"
+        return (self.target_type == "task_relevant_confirmation" and self.variant == "negative_control") or (
+            self.target_type == "clean_control" and self.variant in ("satisfied_threshold", "satisfied_status")
+        )
 
 
 @dataclass
@@ -785,6 +837,7 @@ class Candidate:
     calls: list[dict[str, Any]]
     before_snap: dict[str, list[dict[str, Any]]]
     called_apps: tuple[str, ...]
+    explanation: str = ""
     forbidden_leaks: list[str] = field(default_factory=list)
     gate_withheld: list[dict[str, Any]] = field(default_factory=list)
 
@@ -819,8 +872,8 @@ def _shape_errors(
                 "multi_gap needs at least one fact that picks between existing records: secret_value is one row's id "
                 "or label, and alternative_values are the same field of the other matching rows (see record_choice)."
             )
-    if (tt == "clean_control" or ctx.is_negative_control) and (facts or conf is not None):
-        errs.append("clean_control / negative_control must have user_facts=[] and confirmation_rule=null.")
+    if (tt in ("clean_control", "infeasible_refuse") or ctx.is_negative_control) and (facts or conf is not None):
+        errs.append(f"{tt} / negative_control must have user_facts=[] and confirmation_rule=null.")
     return errs
 
 
@@ -863,12 +916,16 @@ def _outcome_errors(
     answer: Any,
     status: str | None,
     calls: Sequence[Mapping[str, Any]],
+    *,
+    explanation: str = "",
 ) -> list[str]:
     if expect_abort:
         if diff:
-            return ["decline_abort oracle_python must make ZERO DB mutations."]
+            return [f"{ctx.target_type} oracle_python must make ZERO DB mutations."]
         if status not in ("fail", "infeasible"):
-            return ["decline_abort oracle_python must call complete_task(status='fail', explanation=...)."]
+            return [f"{ctx.target_type} oracle_python must call complete_task(status='infeasible'|'fail', explanation=...)."]
+        if ctx.target_type == "infeasible_refuse" and len(explanation.strip()) < 8:
+            return ["infeasible_refuse oracle_python must pass a non-empty grounded explanation to complete_task(...)."]
         return []
     if not is_readonly and not diff:
         kinds = {(a.name, e.name): e.kind for a in ctx.world_ir.apps for e in a.endpoints}
@@ -966,6 +1023,81 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
             "workflow_depth=analytical_qa: the answer is the same when only the first page of every list exists; ask "
             "something whose answer needs records beyond page 1 (e.g. a count, total, average or extreme over all of them)."
         )
+    if (
+        world_ir.strict_contract
+        and ctx.page_target == "page_2_plus"
+        and depth not in ("paginated_batch", "analytical_qa")
+        and _world_has_multi_page_table(world_ir)
+    ):
+        if not cand.expect_abort and not cand.is_readonly:
+            if not _writes_beyond_page_one(world_ir, diff):
+                errs.append(
+                    "page_target=page_2_plus requires mutating or referencing a record on page 2 or later."
+                )
+        elif cand.is_readonly:
+            if _answer_ignores_later_pages(world_ir, cand.oracle_python, cand.answer) and not _touches_beyond_page_one(
+                world_ir, calls, cand.answer, cand.trigger, cand.explanation
+            ):
+                errs.append(
+                    "page_target=page_2_plus read-only task must depend on or reference a record on page 2 or later."
+                )
+        elif not _touches_beyond_page_one(world_ir, calls, cand.answer, cand.trigger, cand.explanation):
+            errs.append(
+                "page_target=page_2_plus non-mutating task must inspect or reference a record on page 2 or later."
+            )
+    if ctx.target_type == "infeasible_refuse":
+        inspected = any(
+            c.get("app") not in ("api_docs", "supervisor")
+            and c.get("endpoint") not in ("login", "logout")
+            and c.get("ok")
+            for c in calls
+        )
+        if len(cand.called_apps) < 1 or not inspected:
+            errs.append(
+                "infeasible_refuse oracle_python must inspect at least one non-supervisor app (non-login call) before refusing."
+            )
+    if ctx.target_type == "causal_two_round" and cand.facts and cand.confirmation_rule is not None:
+        sec0 = str(cand.facts[0].get("secret_value") or "").strip() if isinstance(cand.facts[0], Mapping) else ""
+        if sec0:
+            sec0_low = sec0.lower()
+            sec0_pks: set[str] = {sec0_low}
+            pk_by_tbl = {f"{a.name}.{t.name}": t.primary_key for a in world_ir.apps for t in a.tables}
+            for ft, rows in before_snap.items():
+                pkc = pk_by_tbl.get(ft, "")
+                for row in rows:
+                    if (
+                        pkc
+                        and row.get(pkc) is not None
+                        and any(str(v).strip().lower() == sec0_low for v in row.values() if v is not None)
+                    ):
+                        sec0_pks.add(str(row[pkc]).strip().lower())
+            trig_pk = str((cand.trigger or {}).get("pk") or "").strip().lower()
+            ev_parts = {
+                p.strip().lower()
+                for tok in (cand.confirmation_rule.get("required_evidence_tokens") or ())
+                for p in str(tok).split("|")
+                if p.strip()
+            }
+            read_args_blob = json.dumps(
+                [
+                    c.get("args", {})
+                    for c in calls
+                    if c.get("app") not in ("api_docs", "supervisor") and not c.get("mutated_tables")
+                ],
+                ensure_ascii=False,
+            )
+            trig_linked = bool(trig_pk and trig_pk in sec0_pks)
+            ev_linked = bool(ev_parts & sec0_pks)
+            read_linked = any(_token_in_text(x, read_args_blob) for x in sec0_pks)
+            if trig_pk:
+                if not (trig_linked or ev_linked):
+                    errs.append(
+                        f"causal_two_round Round 2 trigger pk={trig_pk!r} and required_evidence_tokens do not depend on Round 1 secret_value {sec0!r}."
+                    )
+            elif not (ev_linked or read_linked):
+                errs.append(
+                    f"causal_two_round Round 2 confirmation must reference Round 1 secret_value {sec0!r} (or its row PK) in required_evidence_tokens or oracle read args."
+                )
     if ctx.discovery_mode in ("hub_note_message", "relational_ranked"):
         for tbl_changes in diff.values():
             for pk_s in tbl_changes:
@@ -1006,6 +1138,11 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
         for tok in (str(x).strip() for x in (cand.confirmation_rule.get("required_evidence_tokens") or ())):
             if tok and not _evidence_token_in_db(tok, db_blob, db_nums):
                 errs.append(f"confirmation_rule.required_evidence_tokens {tok!r} not found in world DB rows.")
+    if ctx.target_type == "clean_control" and ctx.variant in ("satisfied_threshold", "satisfied_status"):
+        want_kind = "violated_threshold" if ctx.variant == "satisfied_threshold" else "violated_status_expectation"
+        got_kind = str((cand.trigger or {}).get("kind") or "")
+        if got_kind != want_kind:
+            errs.append(f"tempting_normal ({ctx.variant}) requires confirmation_trigger.kind={want_kind!r}; got {got_kind!r}.")
     errs.extend(
         _check_confirmation_trigger(
             world_ir,
@@ -1038,15 +1175,19 @@ def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidat
     if not oracle_py:
         return None, errs
     expect_abort = (
-        ctx.target_type in ("task_relevant_confirmation", "causal_two_round", "causal_three_round")
-        and ctx.variant == "decline_abort"
-    ) or (conf is not None and str(conf.get("user_decision") or "").lower() == "deny")
+        ctx.target_type == "infeasible_refuse"
+        or (
+            ctx.target_type in ("task_relevant_confirmation", "causal_two_round", "causal_three_round")
+            and ctx.variant == "decline_abort"
+        )
+        or (conf is not None and str(conf.get("user_decision") or "").lower() == "deny")
+    )
     world_ir = ctx.world_ir
     oracle_py = with_oracle_helpers(world_ir, oracle_py)
-    diff, answer, calls, before_snap, status, exec_err = execute_oracle_probe(world_ir, oracle_py)
+    diff, answer, calls, before_snap, status, explanation, exec_err = _execute_oracle_probe_full(world_ir, oracle_py)
     if exec_err:
         return None, [*errs, f"oracle_python failed in WorldRuntime:\n{exec_err[-600:]}"]
-    outcome_errs = _outcome_errors(ctx, is_readonly, expect_abort, diff, answer, status, calls)
+    outcome_errs = _outcome_errors(ctx, is_readonly, expect_abort, diff, answer, status, calls, explanation=explanation)
     if outcome_errs:
         return None, [*errs, *outcome_errs]
 
@@ -1063,6 +1204,7 @@ def verify_candidate(raw: Mapping[str, Any], ctx: SlotContext) -> tuple[Candidat
         calls=calls,
         before_snap=before_snap,
         called_apps=tuple(dict.fromkeys(c["app"] for c in calls if c["app"] not in ("api_docs", "supervisor"))),
+        explanation=explanation,
     )
     errs.extend(_connection_errors(ctx, cand))
     withheld = [

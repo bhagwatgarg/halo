@@ -16,12 +16,24 @@ def oracle_helper_lines(world_ir: WorldIR, apps_to_login: list[str]) -> list[str
     for a in world_ir.apps:
         if a.name in apps_to_login and a.requires_login:
             lep = next((e.name for e in a.endpoints if e.kind == "login"), "login")
+            user_expr = (
+                "prof['phone_number']"
+                if a.login_identifier == "phone_number"
+                else (repr(world_ir.owner_profile.handle) if a.login_identifier == "username" else "prof['email']")
+            )
             lines.extend([
-                f"_res = apis.{a.name}.{lep}(username=prof['email'], password=creds[{a.name!r}]['password'])",
+                f"_res = apis.{a.name}.{lep}(username={user_expr}, password=creds[{a.name!r}]['password'])",
                 f"tokens[{a.name!r}] = (_res.get('data', _res) if isinstance(_res, dict) and 'status' in _res else _res)[{tk!r}]",
             ])
-    # Only list and search endpoints take page params; any other list-like endpoint is read in one call.
-    paged = sorted((a.name, e.name) for a in world_ir.apps for e in a.endpoints if e.kind in ("list_paginated", "search"))
+    # Only paged endpoints take page params; any other list-like endpoint is read in one call.
+    paged = sorted(
+        (a.name, e.name)
+        for a in world_ir.apps
+        for e in a.endpoints
+        if e.kind in ("list_paginated", "search")
+        or (e.kind == "collection_membership" and e.membership_spec and e.membership_spec.action == "list")
+        or (e.kind == "blob_store" and e.blob_spec and e.blob_spec.action == "list_path")
+    )
     ps_map = ", ".join(f"{a.name!r}: {a.page_size or world_ir.page_size}" for a in world_ir.apps)
     lines.extend([
         f"def _ak(an): return {{{tk!r}: tokens[an]}} if an in tokens else {{}}",
