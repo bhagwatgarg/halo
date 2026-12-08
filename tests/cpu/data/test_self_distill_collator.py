@@ -375,6 +375,58 @@ def test_mask_think_tokens_masks_all_think_spans_and_aligns_multiturn_synthetic(
         assert expected in joined, joined
 
 
+def test_mask_think_tokens_masks_unclosed_think_to_end_of_assistant_turn():
+    """An unclosed <think> masks to the end of that assistant turn without spilling into subsequent turns."""
+    specials = ["<pad>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
+    words = ["<think>", "</think>", "sys", "task", "obs", "hint", "secret", "dangling", "thought", "check", "code1", "code2"]
+    vocab = {tok: idx for idx, tok in enumerate(specials + words)}
+    backend = Tokenizer(WordLevel(vocab=vocab, unk_token="<pad>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<pad>",
+        additional_special_tokens=specials[3:],
+    )
+    tok.chat_template = (
+        "{% for m in messages %}{% if m.role == 'system' %}[SYSTEM_PROMPT] {{ m.content }} [/SYSTEM_PROMPT] "
+        "{% elif m.role == 'user' %}[INST] {{ m.content }} [/INST] "
+        "{% elif m.role == 'assistant' %}{{ m.content }} </s> {% endif %}{% endfor %}"
+    )
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "check <think> dangling thought code1"},
+        {"role": "user", "content": "obs"},
+        {"role": "assistant", "content": "<think> thought </think> code2"},
+    ]
+    row = {"messages": messages, "answer": "secret"}
+    collator = SelfDistillTextCollator(
+        tok,
+        max_length=256,
+        conversation_field="messages",
+        hint_template=" hint {answer}",
+        hint_turn="first",
+        answer_field="answer",
+        solution_field=None,
+        confidence_power=1.0,
+        response_prompt_template="[/INST]",
+        train_on_completions_only=True,
+        mask_think_tokens=True,
+    )
+    batch = collator([row])
+    s_ids, s_labels = batch["input_ids"][0], batch["labels"][0]
+    t_ids, t_labels = batch["teacher_input_ids"][0], batch["teacher_labels"][0]
+    pieces = trained_pieces(tok, s_ids.tolist(), s_labels.tolist())
+    assert pieces == trained_pieces(tok, t_ids.tolist(), t_labels.tolist())
+    joined = " ".join(pieces)
+    assert "check" in joined
+    assert "code2" in joined
+    for forbidden in ("<think>", "dangling", "thought", "code1"):
+        assert forbidden not in joined, joined
+
+
 def test_mask_think_tokens_aligns_multiturn_on_real_ministral3_tokenizer():
     """Real Ministral-3-14B-Instruct tokenizer masks all <think>...</think> tokens (incl. merged '>\\n' and multi-byte
     emoji) across 3 assistant turns while keeping visible + Python code supervised and student==teacher aligned."""

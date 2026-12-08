@@ -19,6 +19,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from projects.appworld_ul.scaffold.protocol import (  # noqa: E402
+    _FENCED_CODE_RE,
     NO_VALID_CODE_OBSERVATION_MARKER,
     count_code_blocks,
     extract_think_blocks,
@@ -39,7 +40,6 @@ _AUTO_CONV_FIELDS: tuple[str, ...] = ("prompt", "messages", "conversations")
 _CHARS_PER_TOKEN_EST = 3.5
 _HARDCODED_TOKEN_RE = re.compile(r"['\"](?:Bearer\s+)?(?:eyJ[A-Za-z0-9_.-]{10,}|tok_[A-Za-z0-9_-]{8,})['\"]")
 _PAGE_LIMIT_RE = re.compile(r"(?:\b|['\"])(?:page_limit|pageLimit)['\"]?\s*[:=]\s*(\d+)\b")
-_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 _OBS_ERROR_RE = re.compile(
     r"\b(?:HTTP\s*401|HTTP\s*422|Traceback|ExecutionError|SecurityError|"
     r"ERR_UNAUTHORIZED|ERR_INVALID_PARAM|ERR_EXTRA_PARAM|ERR_SCHEMA_VALIDATION)\b"
@@ -205,7 +205,7 @@ def check_strict_platinum(messages: Sequence[Mapping[str, Any]]) -> str | None:
         role = str(msg.get("role") or "")
         content = str(msg.get("content") or "")
         if role == "user":
-            if _OBS_ERROR_RE.search(content):
+            if content.lstrip().startswith("Observation:") and _OBS_ERROR_RE.search(content):
                 return "strict_platinum:observation_error"
             continue
         if role != "assistant":
@@ -219,7 +219,7 @@ def check_strict_platinum(messages: Sequence[Mapping[str, Any]]) -> str | None:
             return "strict_platinum:zero_code_turn"
         if _HARDCODED_TOKEN_RE.search(content):
             return "strict_platinum:hardcoded_token"
-        for code_match in _CODE_BLOCK_RE.finditer(strip_think_blocks(content)):
+        for code_match in _FENCED_CODE_RE.finditer(strip_think_blocks(content)):
             if any(int(m.group(1)) > 20 for m in _PAGE_LIMIT_RE.finditer(code_match.group(1))):
                 return "strict_platinum:page_limit_gt_20"
         for block in extract_think_blocks(content):

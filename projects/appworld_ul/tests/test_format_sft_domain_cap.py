@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
+from projects.appworld_ul.scaffold.protocol import _FENCED_CODE_RE
 from projects.appworld_ul.scripts import format_sft
 from projects.appworld_ul.scripts.format_sft import _cap_domain_ratio, _domain_of
 
@@ -293,3 +294,27 @@ def test_compositional_cap_preserves_causal_two_round_over_multi_gap() -> None:
     assert len(comp_ids) == 4
     assert all("_causa" in tid for tid in comp_ids)
     assert dropped == {"compositional": 8}
+
+
+def test_strict_platinum_obs_error_scoped_to_observation_turns_and_reuses_fenced_re() -> None:
+    # format_sft reuses _FENCED_CODE_RE from scaffold/protocol.py (no duplicate regex).
+    assert not hasattr(format_sft, "_CODE_BLOCK_RE")
+    assert format_sft._FENCED_CODE_RE is _FENCED_CODE_RE
+
+    # User Turn 1 mentioning HTTP 401 / Traceback in plain task text MUST NOT false-positive.
+    turn1_mentions_error = [
+        {"role": "system", "content": "You are an agent."},
+        {"role": "user", "content": "Find my note about the HTTP 401 Traceback from yesterday and archive it."},
+        {"role": "assistant", "content": "<think>Inspect notes.</think>\nChecking.\n```python\nprint(1)\n```"},
+        {"role": "user", "content": "Observation:\n1"},
+        {"role": "assistant", "content": "<think>Done.</think>\nDone.\n```python\napis.supervisor.complete_task()\n```"},
+    ]
+    assert format_sft.check_strict_platinum(turn1_mentions_error) is None
+
+    # Observation turn containing HTTP 401 IS rejected.
+    obs_error = [
+        *turn1_mentions_error[:3],
+        {"role": "user", "content": "Observation:\nHTTP 401 Unauthorized"},
+        turn1_mentions_error[4],
+    ]
+    assert format_sft.check_strict_platinum(obs_error) == "strict_platinum:observation_error"

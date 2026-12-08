@@ -122,6 +122,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Rewrite think tags on appworld_ul assistant turns to angle (<think>) or bracket ([THINK]).",
     )
     parser.add_argument(
+        "--strict-platinum",
+        action="store_true",
+        default=False,
+        help="Enforce strict-platinum UL hygiene gates in both --mix and --from-train-jsonl modes.",
+    )
+    parser.add_argument(
         "--tokenizer",
         default=None,
         help="Optional HF tokenizer id/path overriding the config's sft_recipe tokenizer.",
@@ -379,6 +385,38 @@ def fetch_replay(replay: dict[str, Any], count: int) -> list[dict[str, Any]]:
     ds = _load_pinned(replay)
     picked = ds.select(sample_replay_indices(len(ds), count, int(replay["seed"])))
     return [{"id": str(r["prompt_id"]), "messages": r["messages"]} for r in picked]
+
+
+def _collect_fitting_replay(
+    replay: dict[str, Any],
+    need: int,
+    tokenizer: Any,
+    uc_cap: int,
+    max_tokens: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Oversample seeded replay candidates until at least ``need`` fit ``uc_cap`` tokens (never silently under-fill)."""
+    if need <= 0:
+        return [], []
+    draw_count = need * 5 + 20 if uc_cap < max_tokens else need + need // 10 + 5
+    checked: dict[str, tuple[bool, dict[str, Any]]] = {}
+    while True:
+        candidates = fetch_replay(replay, draw_count)
+        new_rows = [r for r in candidates if str(r["id"]) not in checked]
+        if new_rows:
+            kept_new, dropped_new, _ = split_by_length(new_rows, tokenizer, uc_cap, id_field="id")
+            for r in kept_new:
+                checked[str(r["id"])] = (True, r)
+            for d in dropped_new:
+                checked[d["id"]] = (False, d)
+        pool = [checked[str(r["id"])][1] for r in candidates if checked[str(r["id"])][0]]
+        too_long = [checked[str(r["id"])][1] for r in candidates if not checked[str(r["id"])][0]]
+        if len(pool) >= need:
+            return pool, too_long
+        if len(candidates) < draw_count:
+            raise SystemExit(
+                f"{replay['dataset']} holds {len(pool)} rows within {uc_cap} tokens; the mix needs {need}."
+            )
+        draw_count *= 2
 
 
 def _tagged_blocks(text: str, tag: str) -> tuple[str, list[str]] | None:
@@ -817,6 +855,11 @@ def _build_from_train_jsonl(
         if norm_msgs is None:
             dropped_reasons[f"ul:{err}"] += 1
             continue
+        if args.strict_platinum:
+            plat_err = format_sft.check_strict_platinum(norm_msgs)
+            if plat_err is not None:
+                dropped_reasons[f"ul:{plat_err}"] += 1
+                continue
         ul_valid.append(row)
 
     if args.think_format:
@@ -826,6 +869,16 @@ def _build_from_train_jsonl(
     ul_fitting, too_long, synth_tokens = split_by_length(
         ul_valid, tokenizer, max_tokens, id_field="task_id", max_turn_tokens=max_turn_tokens
     )
+    replay_too_long: list[dict[str, Any]] = []
+    if args.ultrachat_max_tokens > 0 and chat_replay_rows:
+        uc_cap = min(max_tokens, args.ultrachat_max_tokens)
+        uc_source = cfg["replay"]["dataset"]
+        uc_in = [r for r in chat_replay_rows if r.get("category") == "general_replay" or r.get("source") == uc_source]
+        other_chat = [
+            r for r in chat_replay_rows if not (r.get("category") == "general_replay" or r.get("source") == uc_source)
+        ]
+        uc_keep, replay_too_long, _ = split_by_length(uc_in, tokenizer, uc_cap, id_field="task_id")
+        chat_replay_rows = [*uc_keep, *other_chat]
     cat_ratio_specs = list(args.max_category_ratio)
     if args.compositional_ratio_cap is not None:
         cat_ratio_specs.append(f"compositional={args.compositional_ratio_cap}")
@@ -837,7 +890,7 @@ def _build_from_train_jsonl(
     for cat, count in cat_dropped.items():
         dropped_reasons[f"{cat}_ratio_cap"] += count
 
-    extra_replay, _ = _fetch_extra_replay_pillars(args, cfg, tokenizer, max_tokens)
+    extra_replay, extra_replay_counts = _fetch_extra_replay_pillars(args, cfg, tokenizer, max_tokens)
     non_fc = [*ul_capped, *chat_replay_rows, *extra_replay]
     random.Random(seed + 1).shuffle(non_fc)
     # Keep native tool-calling rows first so Arrow infers the tool_calls struct before null-only rows.
@@ -865,6 +918,7 @@ def _build_from_train_jsonl(
             "max_tokens": max_tokens,
             **({"max_turn_tokens": max_turn_tokens} if max_turn_tokens is not None else {}),
             "dropped_synthetic": too_long,
+            "dropped_replay_candidates": replay_too_long,
             "clean_rows_over": {str(n): sum(t > n for t in synth_tokens.values()) for n in _REPORTED_LENGTHS},
         },
         "stages": {
@@ -875,6 +929,7 @@ def _build_from_train_jsonl(
             "after_caps": len(ul_capped),
             "dropped": dict(sorted(dropped_reasons.items())),
             "replay": len(chat_replay_rows),
+            **extra_replay_counts,
             "function_calling": len(fc_rows),
             "final": len(final_rows),
         },
@@ -946,13 +1001,10 @@ def main(argv: list[str] | None = None) -> int:
     replay_args: list[str] = []
     replay_too_long: list[dict[str, Any]] = []
     if frac > 0:
-        # Draw a margin over the rows the mix takes, so replay rows that are too long cannot shrink its share.
+        # Oversample replay candidates until at least ``need`` fit ``uc_cap``, so filtering never under-fills its share.
         need = int(round(frac / synth_frac * len(fitting)))
         uc_cap = min(max_tokens, args.ultrachat_max_tokens) if args.ultrachat_max_tokens > 0 else max_tokens
-        draw_count = need * 3 + 10 if uc_cap < max_tokens else need + need // 10 + 5
-        pool, replay_too_long, _ = split_by_length(
-            fetch_replay(replay, draw_count), tokenizer, uc_cap, id_field="id"
-        )
+        pool, replay_too_long = _collect_fitting_replay(replay, need, tokenizer, uc_cap, max_tokens)
         pool_path = work / "replay_pool.jsonl"
         pool_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in pool), encoding="utf-8")
         replay_args = [
@@ -994,6 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--seed",
                 str(replay["seed"]),
                 "--source-columns",
+                *(["--strict-platinum"] if args.strict_platinum else []),
                 "--summary-out",
                 str(summary_path),
                 *replay_args,

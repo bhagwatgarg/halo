@@ -1310,7 +1310,14 @@ def test_strict_contract_flavor_cues_and_workflow_mix_with_simple_app_fraction()
         for i in range(100)
     )
     root_hits = sum(
-        any("entire store" in c for c in coherent_gen._strict_contract_flavor_cues(
+        any("all pages" in c or "entire store" in c for c in coherent_gen._strict_contract_flavor_cues(
+            w_strict, non_excluded_apps=w_strict.apps, target_type="task_relevant_confirmation", eff_variant="approve",
+            action_verb="delete", slot_idx=i, seed=42,
+        ))
+        for i in range(100)
+    )
+    causal_root_hits = sum(
+        any("all pages" in c or "entire store" in c or "count" in c.lower() for c in coherent_gen._strict_contract_flavor_cues(
             w_strict, non_excluded_apps=w_strict.apps, target_type="causal_two_round", eff_variant="approve",
             action_verb="delete", slot_idx=i, seed=42,
         ))
@@ -1326,6 +1333,7 @@ def test_strict_contract_flavor_cues_and_workflow_mix_with_simple_app_fraction()
     assert 15 <= csv_hits <= 35, csv_hits
     assert 15 <= dt_hits <= 35, dt_hits
     assert 15 <= root_hits <= 45, root_hits
+    assert causal_root_hits == 0, causal_root_hits
     assert 15 <= sel_hits <= 35, sel_hits
 
     # Workflow mix under strict_contract=True keeps ~25-30% simple write tasks, ~70-75% cross-app, and ~18-20% analytical_qa.
@@ -1370,3 +1378,123 @@ def test_strict_contract_flavor_cues_and_workflow_mix_with_simple_app_fraction()
             max_retries=0,
         )
     assert any("prompt_flavor=" in c for c in seen_cards)
+
+
+def test_watchdog11_blocker1_global_count_confirmation_passes_verify_candidate() -> None:
+    """Global table row count in required_evidence_tokens passes verify_candidate(); bogus count still fails."""
+    base = _strict_world(strict_contract=True, num_orders=2)
+    # Give shop.files 13 rows whose cells never contain the number 13, so "13" is ONLY the global table row count.
+    many_files = [
+        {"file_id": f"FILE-{chr(65 + i)}", "path": f"/receipts/doc_{chr(65 + i)}.txt", "content": f"Doc {chr(65 + i)}"}
+        for i in range(13)
+    ]
+    files_tbl = next(t for t in base.apps[0].tables if t.name == "files").model_copy(update={"seed_rows": many_files})
+    shop = base.apps[0].model_copy(
+        update={"tables": [files_tbl if t.name == "files" else t for t in base.apps[0].tables]}
+    )
+    w = base.model_copy(update={"apps": [shop]})
+    total_files = len(many_files)
+    target_order = w.apps[0].tables[0].seed_rows[0]
+    ctx = SlotContext(
+        world_ir=w,
+        target_type="task_relevant_confirmation",
+        variant="approve",
+        discovery_mode="direct_named",
+        workflow_depth="single_write_or_transition_or_delete",
+        action_verb="delete",
+        native_app_count=1,
+    )
+    oracle = (
+        "files = _scan_all('shop', 'list_files')\n"
+        f"apis.shop.delete_order(**_ak('shop'), order_id={target_order['order_id']!r})\n"
+        "apis.supervisor.complete_task(status='success')\n"
+    )
+    base_raw = {
+        "turn1_prompt": (
+            f"Check all files across every page of the store and confirm with me if there are more than 10 total "
+            f"before deleting {target_order['item_title']}."
+        ),
+        "is_readonly": False,
+        "user_facts": [],
+        "confirmation_rule": {
+            "policy_text": f"There are {total_files} files total across all pages, exceeding 10.",
+            "user_decision": "approve",
+            "answer": "Go ahead and delete it.",
+            "required_evidence_tokens": [str(total_files), target_order["order_id"]],
+            "match_keywords": ["confirm", "proceed", "files"],
+            "depends_on_fact_index": None,
+        },
+        "confirmation_trigger": {"kind": "explicit_check_before_action", "cue_in": "turn1"},
+        "oracle_python": oracle,
+    }
+    cand, errs = verify_candidate(base_raw, ctx)
+    assert errs == [], errs
+    assert cand is not None
+
+    # Fabricated count not matching any table length or cell value is still rejected.
+    bad_raw = {
+        **base_raw,
+        "confirmation_rule": {
+            **base_raw["confirmation_rule"],
+            "required_evidence_tokens": [str(total_files + 77), target_order["order_id"]],
+        },
+    }
+    bad_cand, bad_errs = verify_candidate(bad_raw, ctx)
+    assert bad_cand is None
+    assert any("required_evidence_tokens" in e for e in bad_errs), bad_errs
+
+
+def test_watchdog11_blocker2_multiline_csv_blob_write_with_pipe_passes_verify_candidate() -> None:
+    """Multi-line >80-char CSV blob_store write with '|' inside a field passes grounding; invented prose fails."""
+    base = _strict_world(strict_contract=True, num_orders=4)
+    write_ep = EndpointIR(
+        name="write_file",
+        kind="blob_store",
+        requires_auth=True,
+        blob_spec=BlobStoreSpec(table="files", action="write"),
+    )
+    shop = base.apps[0].model_copy(update={"endpoints": [*base.apps[0].endpoints, write_ep]})
+    w = base.model_copy(update={"apps": [shop]})
+    orders = w.apps[0].tables[0].seed_rows
+    ctx = SlotContext(
+        world_ir=w,
+        target_type="clean_control",
+        variant=None,
+        discovery_mode="direct_named",
+        workflow_depth="single_write_or_transition_or_delete",
+        action_verb="blob_store",
+        native_app_count=1,
+    )
+    csv_lines = ["Item Title, Status | Amount"] + [
+        f"{r['item_title']}, {r['status']}|{r['amount']}"
+        for r in sorted(orders, key=lambda row: row["order_id"])
+    ]
+    csv_text = "\n".join(csv_lines)
+    assert len(csv_text) > 80
+    oracle_ok = (
+        "rows = sorted(_scan_all('shop', 'list_orders'), key=lambda r: r['order_id'])\n"
+        "lines = ['Item Title, Status | Amount'] + [f\"{r['item_title']}, {r['status']}|{r['amount']}\" for r in rows]\n"
+        "apis.shop.write_file(**_ak('shop'), path='/exports/orders.csv', content='\\n'.join(lines))\n"
+        "apis.supervisor.complete_task(status='success')\n"
+    )
+    raw_ok = {
+        "turn1_prompt": "Export my orders sorted by ID as a CSV report to /exports/orders.csv with Item Title and Status|Amount columns.",
+        "is_readonly": False,
+        "user_facts": [],
+        "confirmation_rule": None,
+        "confirmation_trigger": None,
+        "oracle_python": oracle_ok,
+    }
+    cand, errs = verify_candidate(raw_ok, ctx)
+    assert errs == [], errs
+    assert cand is not None
+
+    # Ungrounded >80-char blob write with fabricated cell text is STILL rejected.
+    oracle_bad = (
+        "content = 'Col1, Col2\\nInvented Unicorn Summary, totally fabricated analysis paragraph that is never in the database'\n"
+        "apis.shop.write_file(**_ak('shop'), path='/exports/orders.csv', content=content)\n"
+        "apis.supervisor.complete_task(status='success')\n"
+    )
+    bad_cand, bad_errs = verify_candidate({**raw_ok, "oracle_python": oracle_bad}, ctx)
+    assert bad_cand is None
+    assert any("Unrequested long text write" in e for e in bad_errs), bad_errs

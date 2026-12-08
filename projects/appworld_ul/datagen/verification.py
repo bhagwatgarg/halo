@@ -458,6 +458,38 @@ def _extract_ground_nums(text: str) -> set[float]:
     return out
 
 
+def _cell_in_before_db(cell: str, before_norm: str, before_nums: set[float]) -> bool:
+    ncell = _norm_ground(cell)
+    if not ncell or ncell in before_norm:
+        return True
+    cleaned = cell.strip().replace("$", "").replace(",", "").replace("%", "").strip()
+    try:
+        fnum = float(cleaned)
+    except ValueError:
+        return False
+    return any(math.isclose(fnum, n, rel_tol=1e-4, abs_tol=1e-4) for n in before_nums)
+
+
+def _is_grounded_blob_csv(sval: str, before_norm: str, before_nums: set[float]) -> bool:
+    """True when a multi-line blob_store CSV/report has a compact header and every data cell exists in live DB rows."""
+    lines = [ln.strip() for ln in sval.splitlines() if ln.strip()]
+    if len(lines) < 2 or "," not in lines[0] or len(lines[0]) > 120:
+        return False
+    for data_line in lines[1:]:
+        cells = [c.strip() for c in data_line.split(",") if c.strip()]
+        if not cells:
+            return False
+        for cell in cells:
+            if _cell_in_before_db(cell, before_norm, before_nums):
+                continue
+            if "|" in cell:
+                parts = [p.strip() for p in cell.split("|") if p.strip()]
+                if parts and all(_cell_in_before_db(p, before_norm, before_nums) for p in parts):
+                    continue
+            return False
+    return True
+
+
 def _check_solvability_grounding(
     world_ir: WorldIR,
     *,
@@ -475,6 +507,12 @@ def _check_solvability_grounding(
     tbl_by_full = {f"{a.name}.{t.name}": (a, t) for a in world_ir.apps for t in a.tables}
     sm_status_cols = {(a.name, sm.table): sm.status_column for a in world_ir.apps for sm in a.state_machines}
     ep_kinds = {(a.name, e.name): e.kind for a in world_ir.apps for e in a.endpoints}
+    blob_content_cols = {
+        (f"{a.name}.{e.blob_spec.table}", e.blob_spec.content_column)
+        for a in world_ir.apps
+        for e in a.endpoints
+        if e.kind == "blob_store" and e.blob_spec is not None and e.blob_spec.action == "write"
+    }
     ran_sm_transition = any(
         ep_kinds.get((c.get("app", ""), c.get("endpoint", ""))) == "state_transition" for c in calls
     )
@@ -592,6 +630,8 @@ def _check_solvability_grounding(
                         stems = [w[:4] for w in nval.split() if len(w) >= 4]
                         if any(st in grounded_norm for st in stems) or (col_name == sm_col and ran_sm_transition):
                             continue
+                    if (ft, col_name) in blob_content_cols and _is_grounded_blob_csv(sval, before_norm, before_nums):
+                        continue
                     if len(sval) > 80:
                         errs.append(
                             f"Unrequested long text write {ft}.{col_name} ({len(sval)} chars): free-form prose writes must be grounded in turn1_prompt or user_facts."
@@ -1135,8 +1175,14 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
                 )
             cand.forbidden_leaks.append(hlbl)
     if cand.confirmation_rule is not None:
+        trig_kind = str((cand.trigger or {}).get("kind") or "").strip() if isinstance(cand.trigger, Mapping) else ""
+        ev_nums = (
+            db_nums | {float(len(rows)) for rows in before_snap.values() if rows}
+            if trig_kind in ("violated_threshold", "explicit_check_before_action")
+            else db_nums
+        )
         for tok in (str(x).strip() for x in (cand.confirmation_rule.get("required_evidence_tokens") or ())):
-            if tok and not _evidence_token_in_db(tok, db_blob, db_nums):
+            if tok and not _evidence_token_in_db(tok, db_blob, ev_nums):
                 errs.append(f"confirmation_rule.required_evidence_tokens {tok!r} not found in world DB rows.")
     if ctx.target_type == "clean_control" and ctx.variant in ("satisfied_threshold", "satisfied_status"):
         want_kind = "violated_threshold" if ctx.variant == "satisfied_threshold" else "violated_status_expectation"

@@ -23,7 +23,7 @@ from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 HintTurn = Literal["last", "first"]
-_THINK_SPAN_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_SPAN_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 
 
 def _decoded_prefix_len(tokenizer, token_ids: list[int], end: int) -> int:

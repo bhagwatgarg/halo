@@ -724,3 +724,127 @@ def test_four_pillar_replay_train_only_token_caps_compositional_cap_and_pillar_p
         "allenai/tulu-3-sft-personas-instruction-following",
     }
     assert abs(sum(p["token_pct"] for p in pillars.values()) - 100.0) <= 0.1
+
+
+def test_ultrachat_oversampling_fills_exact_target_and_mix_strict_platinum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 80 long UltraChat rows (>1024) precede 12 short ones (<=1024); need=5 must oversample past the 80 long rows!
+    uc_pool = [
+        {"id": f"uc_long_{i}", "messages": [{"role": "user", "content": "u"}, {"role": "assistant", "content": "y" * 1500}]}
+        for i in range(80)
+    ] + [
+        {"id": f"uc_short_{i}", "messages": [{"role": "user", "content": f"hi {i}"}, {"role": "assistant", "content": f"ok {i}"}]}
+        for i in range(12)
+    ]
+    monkeypatch.setattr(build_train_mix, "fetch_replay", lambda replay, count: uc_pool[:count])
+
+    clean_ul = [
+        {**_row(f"u{i}", f"home_w{100 + 101 * (i % 3)}", clean=True, passing=True, prompt=f"clean task {i}"), "category": "underspecified"}
+        for i in range(10)
+    ]
+    dirty_ul = {
+        **_row("u_dirty", "home_w100", clean=True, passing=True, prompt="dirty task"),
+        "category": "underspecified",
+        "messages": [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "dirty task"},
+            {"role": "assistant", "content": '<think>ok</think>\nCall.\n```python\ntok = "tok_shop_1234abcd"\n```'},
+        ],
+    }
+    cfg = _config(tmp_path, [("run_a", 100, [*clean_ul, dirty_ul])], fraction=0.25)
+    out_dir = tmp_path / "mix_oversample"
+    build_train_mix.main([
+        "--config", str(cfg),
+        "--out", str(out_dir),
+        "--ultrachat-max-tokens", "1024",
+        "--strict-platinum",
+    ])
+    final_rows = _train_rows(out_dir)
+    ul_ids = {r["task_id"] for r in final_rows if r["source"] == "appworld_ul"}
+    assert "u_dirty" not in ul_ids
+    assert len(ul_ids) == 10
+    uc_rows = [r for r in final_rows if r["source"] == "org/chat"]
+    # target = round(0.25 / 0.75 * 10) = 3 exact short UltraChat rows (NEVER under-filled to 0!)
+    assert len(uc_rows) == 3
+    assert all(r["task_id"].startswith("uc_short_") for r in uc_rows)
+    manifest = json.loads((out_dir / build_train_mix.MANIFEST_FILE).read_text())
+    assert manifest["stages"]["dropped"]["ul:strict_platinum:hardcoded_token"] == 1
+
+    # When source truly lacks enough fitting rows, raise instead of silently under-filling.
+    monkeypatch.setattr(build_train_mix, "fetch_replay", lambda replay, count: uc_pool[:81][:count])
+    with pytest.raises(SystemExit, match="within 1024 tokens"):
+        build_train_mix.main(["--config", str(cfg), "--out", str(tmp_path / "mix_short"), "--ultrachat-max-tokens", "1024"])
+
+
+def test_from_train_jsonl_wires_ultrachat_cap_extra_replay_counts_and_strict_platinum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gsm8k_pool = [{"question": f"What is {i}+1?", "answer": f"Compute.\n#### {i + 1}"} for i in range(6)]
+    tulu_pool = [
+        {"id": f"t_{i}", "messages": [{"role": "user", "content": f"q {i}"}, {"role": "assistant", "content": f"a {i}"}]}
+        for i in range(6)
+    ]
+
+    def _fake_load(source: dict[str, Any]) -> list[dict[str, Any]]:
+        if source["dataset"] == "openai/gsm8k":
+            return gsm8k_pool
+        return tulu_pool
+
+    monkeypatch.setattr(build_train_mix, "_load_pinned", _fake_load)
+    ul_ok = {
+        "category": "underspecified",
+        "messages": [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "clean task"},
+            {"role": "assistant", "content": "<think>ok</think>\nRun.\n```python\nprint(1)\n```"},
+        ],
+        "source": "appworld_ul",
+        "task_id": "ul_ok",
+        "world_id": "home_w100",
+    }
+    ul_dirty = {
+        **ul_ok,
+        "task_id": "ul_dirty",
+        "messages": [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "dirty task"},
+            {"role": "assistant", "content": "<think>ok</think>\nRun.\n```python\napis.shop.list(page_limit=50)\n```"},
+        ],
+    }
+    uc_short = {
+        "category": "general_replay",
+        "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "short"}],
+        "source": "org/chat",
+        "task_id": "uc_short",
+        "world_id": "",
+    }
+    uc_long = {
+        "category": "general_replay",
+        "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "z" * 1500}],
+        "source": "org/chat",
+        "task_id": "uc_long",
+        "world_id": "",
+    }
+    src = tmp_path / "in.jsonl"
+    src.write_text("".join(json.dumps(r) + "\n" for r in [ul_ok, ul_dirty, uc_short, uc_long]), encoding="utf-8")
+    cfg = _config(tmp_path, [("run_a", 100, [_row("t0", "home_w100", clean=True, passing=True)])])
+    out = tmp_path / "out/train.jsonl"
+    build_train_mix.main([
+        "--config", str(cfg),
+        "--from-train-jsonl", str(src),
+        "--out", str(out),
+        "--ultrachat-max-tokens", "1024",
+        "--gsm8k-rows", "2",
+        "--tulu-if-rows", "2",
+        "--strict-platinum",
+    ])
+    rows = [json.loads(ln) for ln in out.read_text().splitlines() if ln.strip()]
+    ids = {r["task_id"] for r in rows}
+    assert "ul_ok" in ids and "ul_dirty" not in ids
+    assert "uc_short" in ids and "uc_long" not in ids
+    manifest = json.loads(out.with_name("manifest.json").read_text())
+    assert manifest["stages"]["gsm8k"] == 2
+    assert manifest["stages"]["tulu_if"] == 2
+    assert manifest["stages"]["dropped"]["ul:strict_platinum:page_limit_gt_20"] == 1
+    assert [d["id"] for d in manifest["length_rule"]["dropped_replay_candidates"]] == ["uc_long"]

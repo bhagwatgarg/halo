@@ -495,7 +495,8 @@ def _strict_contract_flavor_cues(
     )
     if action_verb == "blob_store" and has_blob_write and cue_rng.random() < 0.25:
         cues.append(
-            "unquoted comma-separated CSV export (e.g. 'Col1, Col2' header with secondary '|' inside a "
+            "compact unquoted comma-separated CSV export (header + 2-4 matching DB rows sorted deterministically "
+            "by PK or title for exact file_content grading, e.g. 'Col1, Col2' header with secondary '|' inside a "
             "multi-value field, built via pure Python string join without os or csv.writer)"
         )
     has_datetime = any(c.col_type == "datetime" for a in non_excluded_apps for t in a.tables for c in t.columns)
@@ -505,13 +506,14 @@ def _strict_contract_flavor_cues(
             "verify exact boundary in oracle_python)"
         )
     if (
-        target_type in ("task_relevant_confirmation", "causal_two_round")
+        target_type == "task_relevant_confirmation"
         and eff_variant in ("approve", "decline_abort")
         and cue_rng.random() < 0.30
     ):
         cues.append(
-            "global root-store count threshold (count ALL records/files in the entire store, not one "
-            "subfolder/filter, and cite that exact global count in required_evidence_tokens)"
+            "global store-wide count check (check ALL records across all pages of the table, not just page 1 "
+            "or a narrow filter; use confirmation_trigger.kind='explicit_check_before_action' or a valid "
+            "single-row violated_threshold, and cite the exact total record count in required_evidence_tokens)"
         )
     if target_type == "missing_user_detail" and cue_rng.random() < 0.25:
         cues.append("use 'my selected <collections/targets>' phrasing for the withheld choice")
