@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -29,6 +30,12 @@ from projects.appworld_ul.scripts.build_offline_grpo_rows import (  # noqa: E402
 )
 
 FilterMode = Literal["all_fail", "failed_only", "mixed"]
+HintTurn = Literal["first", "last"]
+
+DEFAULT_MAX_TOKENS = 24576
+CONSERVATIVE_CHARS_PER_TOKEN = 2.2
+DEFAULT_HINT_TEMPLATE = "\n\n[Privileged Guidance]\n{answer}\nDo NOT mention or reveal this guidance in your response.\n"
+_CONSERVATIVE_PER_MESSAGE_OVERHEAD_CHARS = 16
 
 _STRICT_CONTRACT_REMINDER = (
     "Strict API contract: authenticate via login() and store login()['access_token'] in a variable; "
@@ -228,21 +235,98 @@ def build_privileged_hint(task_spec: CompiledTaskSpec | Mapping[str, Any] | Any)
     raise TypeError(f"Unsupported task_spec type: {type(task_spec).__name__}")
 
 
+def _teacher_messages(
+    messages: Sequence[Mapping[str, Any]],
+    hint: str,
+    *,
+    hint_template: str = DEFAULT_HINT_TEMPLATE,
+    hint_turn: HintTurn = "first",
+) -> list[dict[str, Any]]:
+    rendered_hint = hint_template.format(answer=hint) if hint.strip() else ""
+    out = [dict(m) for m in messages]
+    if not rendered_hint:
+        return out
+    indices = range(len(out)) if hint_turn == "first" else range(len(out) - 1, -1, -1)
+    for i in indices:
+        if out[i].get("role") != "user":
+            continue
+        content = out[i].get("content")
+        if isinstance(content, str):
+            out[i]["content"] = content + rendered_hint
+        elif isinstance(content, list):
+            out[i]["content"] = [*content, {"type": "text", "text": rendered_hint}]
+        else:
+            out[i]["content"] = rendered_hint
+        break
+    return out
+
+
+def _tokenizer_adds_leading_bos(tokenizer: Any) -> bool:
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if bos_id is None:
+        return False
+    empty_ids = tokenizer("", add_special_tokens=True)["input_ids"]
+    return bool(empty_ids) and empty_ids[0] == bos_id
+
+
+def _load_tokenizer(tokenizer: Any | None) -> Any | None:
+    if tokenizer is None:
+        return None
+    if isinstance(tokenizer, (str, Path)):
+        # Lazy import: top-level `transformers` registers _LazyModule hooks that stall `freezegun` in tests.
+        from transformers import AutoTokenizer  # noqa: PLC0415
+
+        return AutoTokenizer.from_pretrained(str(tokenizer))
+    return tokenizer
+
+
+def count_teacher_tokens(
+    messages: Sequence[Mapping[str, Any]],
+    hint: str,
+    *,
+    tokenizer: Any | None = None,
+    hint_template: str = DEFAULT_HINT_TEMPLATE,
+    hint_turn: HintTurn = "first",
+    adds_leading_bos: bool | None = None,
+) -> int:
+    """Measure teacher sequence length (system prompt + privileged hint + turns) via tokenizer or 2.2 chars/tok."""
+    teacher_msgs = _teacher_messages(messages, hint, hint_template=hint_template, hint_turn=hint_turn)
+    if tokenizer is not None:
+        rendered = tokenizer.apply_chat_template(teacher_msgs, tokenize=False, add_generation_prompt=False)
+        if adds_leading_bos is None:
+            adds_leading_bos = _tokenizer_adds_leading_bos(tokenizer)
+        bos = getattr(tokenizer, "bos_token", None)
+        if adds_leading_bos:
+            if bos and rendered.startswith(bos):
+                rendered = rendered[len(bos) :]
+            return len(tokenizer(rendered, add_special_tokens=True)["input_ids"])
+        return len(tokenizer(rendered, add_special_tokens=False)["input_ids"])
+    total_chars = _message_chars(teacher_msgs) + len(teacher_msgs) * _CONSERVATIVE_PER_MESSAGE_OVERHEAD_CHARS
+    return math.ceil(total_chars / CONSERVATIVE_CHARS_PER_TOKEN)
+
+
 def _cap_conversation(
     raw_messages: Sequence[Mapping[str, Any]],
     *,
+    hint: str,
     max_turns: int | None,
     max_chars: int | None,
-) -> tuple[list[dict[str, Any]] | None, bool, bool]:
-    """Normalize, trim trailing non-assistant turns, and cap by assistant turns and total chars on turn boundaries."""
+    max_tokens: int | None,
+    tokenizer: Any | None,
+    hint_template: str,
+    hint_turn: HintTurn,
+    adds_leading_bos: bool | None,
+) -> tuple[list[dict[str, Any]] | None, int, bool, bool, bool, str | None]:
+    """Normalize, trim trailing non-assistant turns, and cap by turns, chars, and teacher token length."""
     normalized = [{"role": m["role"], "content": m["content"]} for m in raw_messages]
     trimmed = _trim_trailing_non_assistant(normalized)
-    if not trimmed or not any(m["role"] == "user" for m in trimmed):
-        return None, False, False
+    first_user = next((i for i, m in enumerate(trimmed) if m["role"] == "user"), None)
+    if not trimmed or first_user is None:
+        return None, 0, False, False, False, "errored"
 
-    asst_indices = [i for i, m in enumerate(trimmed) if m["role"] == "assistant"]
+    asst_indices = [i for i in range(first_user + 1, len(trimmed)) if trimmed[i]["role"] == "assistant"]
     if not asst_indices:
-        return None, False, False
+        return None, 0, False, False, False, "errored"
 
     trimmed_turns = False
     if max_turns is not None and len(asst_indices) > max_turns:
@@ -252,18 +336,51 @@ def _cap_conversation(
 
     trimmed_chars = False
     if max_chars is not None and _message_chars(trimmed) > max_chars:
-        chosen: list[dict[str, Any]] | None = None
-        for end_idx in reversed(asst_indices):
-            candidate = trimmed[: end_idx + 1]
+        chosen_idx: int | None = None
+        for idx_pos in range(len(asst_indices) - 1, -1, -1):
+            candidate = trimmed[: asst_indices[idx_pos] + 1]
             if _message_chars(candidate) <= max_chars:
-                chosen = candidate
+                chosen_idx = idx_pos
                 break
-        if chosen is None:
-            return None, trimmed_turns, True
-        trimmed = chosen
+        if chosen_idx is None:
+            return None, 0, trimmed_turns, False, False, "max_chars"
+        trimmed = trimmed[: asst_indices[chosen_idx] + 1]
+        asst_indices = asst_indices[: chosen_idx + 1]
         trimmed_chars = True
 
-    return trimmed, trimmed_turns, trimmed_chars
+    def _measure(msgs: Sequence[Mapping[str, Any]]) -> int:
+        return count_teacher_tokens(
+            msgs,
+            hint,
+            tokenizer=tokenizer,
+            hint_template=hint_template,
+            hint_turn=hint_turn,
+            adds_leading_bos=adds_leading_bos,
+        )
+
+    teacher_tokens = _measure(trimmed)
+    trimmed_tokens = False
+    if max_tokens is not None and teacher_tokens > max_tokens:
+        # Teacher token length is monotonic in kept assistant turns; binary search finds the longest valid prefix.
+        lo, hi = 0, len(asst_indices) - 2
+        best_pos: int | None = None
+        best_tokens = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            mid_tokens = _measure(trimmed[: asst_indices[mid] + 1])
+            if mid_tokens <= max_tokens:
+                best_pos = mid
+                best_tokens = mid_tokens
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best_pos is None:
+            return None, teacher_tokens, trimmed_turns, trimmed_chars, False, "max_tokens"
+        trimmed = trimmed[: asst_indices[best_pos] + 1]
+        teacher_tokens = best_tokens
+        trimmed_tokens = True
+
+    return trimmed, teacher_tokens, trimmed_turns, trimmed_chars, trimmed_tokens, None
 
 
 def _attempt_passed(attempt: Mapping[str, Any]) -> bool:
@@ -279,6 +396,10 @@ def build_rows(
     mode: FilterMode = "failed_only",
     max_chars: int | None = None,
     max_turns: int | None = None,
+    max_tokens: int | None = DEFAULT_MAX_TOKENS,
+    tokenizer: Any | None = None,
+    hint_template: str = DEFAULT_HINT_TEMPLATE,
+    hint_turn: HintTurn = "first",
     include_categories: Iterable[str] = (),
     exclude_categories: Iterable[str] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -289,6 +410,11 @@ def build_rows(
         raise ValueError(f"max_turns must be >= 1, got {max_turns!r}")
     if max_chars is not None and max_chars < 1:
         raise ValueError(f"max_chars must be >= 1, got {max_chars!r}")
+    if max_tokens is not None and max_tokens < 1:
+        raise ValueError(f"max_tokens must be >= 1, got {max_tokens!r}")
+
+    resolved_tokenizer = _load_tokenizer(tokenizer)
+    adds_leading_bos = _tokenizer_adds_leading_bos(resolved_tokenizer) if resolved_tokenizer is not None else None
 
     include_set = _normalize_category_filter(tuple(include_categories))
     exclude_set = _normalize_category_filter(tuple(exclude_categories))
@@ -309,6 +435,8 @@ def build_rows(
         "trimmed_for_max_turns": 0,
         "trimmed_for_max_chars": 0,
         "dropped_over_max_chars": 0,
+        "trimmed_for_max_tokens": 0,
+        "dropped_over_max_tokens": 0,
     }
 
     for tid, attempts in by_task.items():
@@ -342,10 +470,27 @@ def build_rows(
                 stats["errored_attempts"] += 1
                 continue
 
-            capped, hit_turns, hit_chars = _cap_conversation(raw_messages, max_turns=max_turns, max_chars=max_chars)
+            hint = hints_cache.get(tid)
+            if hint is None:
+                hint = build_privileged_hint(spec)
+                hints_cache[tid] = hint
+
+            capped, teacher_tokens, hit_turns, hit_chars, hit_tokens, drop_reason = _cap_conversation(
+                raw_messages,
+                hint=hint,
+                max_turns=max_turns,
+                max_chars=max_chars,
+                max_tokens=max_tokens,
+                tokenizer=resolved_tokenizer,
+                hint_template=hint_template,
+                hint_turn=hint_turn,
+                adds_leading_bos=adds_leading_bos,
+            )
             if capped is None:
-                if hit_chars:
+                if drop_reason == "max_chars":
                     stats["dropped_over_max_chars"] += 1
+                elif drop_reason == "max_tokens":
+                    stats["dropped_over_max_tokens"] += 1
                 else:
                     stats["errored_attempts"] += 1
                 continue
@@ -353,11 +498,8 @@ def build_rows(
                 stats["trimmed_for_max_turns"] += 1
             if hit_chars:
                 stats["trimmed_for_max_chars"] += 1
-
-            hint = hints_cache.get(tid)
-            if hint is None:
-                hint = build_privileged_hint(spec)
-                hints_cache[tid] = hint
+            if hit_tokens:
+                stats["trimmed_for_max_tokens"] += 1
 
             rows.append(
                 {
@@ -368,6 +510,7 @@ def build_rows(
                     "full_pass": passed,
                     "assistant_turns": sum(1 for m in capped if m["role"] == "assistant"),
                     "total_chars": _message_chars(capped),
+                    "teacher_tokens": teacher_tokens,
                     "messages": capped,
                     "answer": hint,
                 }
@@ -389,6 +532,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--max-chars", type=int, default=None, help="Maximum total character length per trajectory.")
     parser.add_argument("--max-turns", type=int, default=None, help="Maximum assistant turns per trajectory.")
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Maximum teacher sequence length in tokens including system prompt and privileged hint (default: {DEFAULT_MAX_TOKENS}).",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        type=str,
+        default=None,
+        help="Optional HF or local tokenizer path for exact teacher token counting (default: conservative 2.2 chars/tok).",
+    )
     parser.add_argument(
         "--include-categories",
         nargs="*",
@@ -414,6 +569,8 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         max_chars=args.max_chars,
         max_turns=args.max_turns,
+        max_tokens=args.max_tokens,
+        tokenizer=args.tokenizer,
         include_categories=args.include_categories,
         exclude_categories=args.exclude_categories,
     )
@@ -425,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
         "input_rollouts": len(rollouts),
         "rows": len(rows),
         "unique_tasks": len({r["task_id"] for r in rows}),
+        "max_teacher_tokens": max((r["teacher_tokens"] for r in rows), default=0),
         "by_category": dict(sorted(Counter(r["category"] for r in rows).items())),
         **stats,
     }

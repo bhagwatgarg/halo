@@ -58,12 +58,13 @@ class _PositionTable(nn.Module):
         return types.SimpleNamespace(logits=self.table[key])
 
 
-def _trainer(*, confidence_weight_opd=True, opd_exclude_eos=True, reference_kl_coef=ALPHA):
+def _trainer(*, confidence_weight_opd=True, opd_exclude_eos=True, reference_kl_coef=ALPHA, sft_loss_coef=1.0):
     trainer = object.__new__(DistributedSelfDistillationTrainer)
     trainer.model = _PositionTable(seed=0)
     trainer._reference_model = _PositionTable(seed=1)
     trainer.sdpg = SDPGArguments(sdpg_beta_base=BETA, sdpg_temperature=TEMPERATURE)
     trainer.sdpg_loss_fn = reverse_kl_loss
+    trainer.sft_loss_coef = sft_loss_coef
     trainer.reference_kl_coef = reference_kl_coef
     trainer.reference_kl_loss_fn = unnormalized_kl_loss
     trainer._reference_vocab_width = None
@@ -209,6 +210,42 @@ def test_the_anchor_is_off_at_a_zero_coefficient():
     expected, _, _, _ = _oracle(reference_kl_coef=0.0)
     torch.testing.assert_close(trainer.compute_loss(trainer.model, _inputs()).detach(), expected)
     assert "reference_kl" not in _stored(trainer)
+
+
+def test_sft_loss_coef_zero_trains_pure_opd_with_zero_sft_gradient():
+    """sft_loss_coef=1.0 preserves legacy loss = sft_loss + beta * opd_loss; sft_loss_coef=0.0 trains
+    pure beta * opd_loss with zero SFT gradient while still logging sft_loss accurately."""
+    _, sft, opd, _ = _oracle(reference_kl_coef=0.0)
+
+    legacy = _trainer(reference_kl_coef=0.0, sft_loss_coef=1.0)
+    legacy_loss = legacy.compute_loss(legacy.model, _inputs())
+    torch.testing.assert_close(legacy_loss.detach(), sft + BETA * opd)
+
+    pure_opd = _trainer(reference_kl_coef=0.0, sft_loss_coef=0.0)
+    pure_loss = pure_opd.compute_loss(pure_opd.model, _inputs())
+    torch.testing.assert_close(pure_loss.detach(), BETA * opd)
+    stored = _stored(pure_opd)
+    torch.testing.assert_close(stored["sft_loss"], sft)
+    torch.testing.assert_close(stored["opd_loss"], opd)
+
+    # Zero SFT gradient on failed tokens: when beta == 0 and sft_loss_coef == 0, opd_term is 0 * opd_loss -> zero grad.
+    pure_loss.backward()
+    pure_grad = pure_opd.model.table.grad.clone()
+
+    # Compare against pure OPD gradient computed directly from _response_divergence.
+    ref_trainer = _trainer(reference_kl_coef=0.0, sft_loss_coef=0.0)
+    inp = _inputs()
+    student_logits = ref_trainer.model(inp["input_ids"], inp["attention_mask"]).logits
+    with torch.no_grad():
+        teacher_logits = ref_trainer.model(inp["teacher_input_ids"], inp["teacher_attention_mask"]).logits
+    direct_opd = BETA * _opd(
+        ref_trainer, student_logits, inp["labels"], teacher_logits, inp["teacher_labels"], inp["confidence_weights"]
+    )
+    direct_opd.backward()
+    torch.testing.assert_close(pure_grad, ref_trainer.model.table.grad)
+
+    legacy_loss.backward()
+    assert not torch.allclose(legacy.model.table.grad, pure_grad)
 
 
 def _opd(trainer, student_logits, student_labels, teacher_logits, teacher_labels, weights):

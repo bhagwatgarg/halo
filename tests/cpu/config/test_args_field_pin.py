@@ -209,6 +209,7 @@ _EXPECTED = {
         "sdpg_jsd_beta": "0.5",
         "sdpg_loss": "'reverse_kl'",
         "sdpg_temperature": "1.0",
+        "sft_loss_coef": "1.0",
         "system_prompt": "None",
         "train_on_completions_only": "True",
         "use_chunked_distillation_loss": "False",

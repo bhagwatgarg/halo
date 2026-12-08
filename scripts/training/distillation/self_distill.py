@@ -399,6 +399,7 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
         **args.build_sdpg_kwargs(),
+        sft_loss_coef=args.sft_loss_coef,
         reference_model=reference_model,
         reference_kl_coef=args.reference_kl_coef,
         reference_kl_loss=args.reference_kl_loss,

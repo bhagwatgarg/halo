@@ -272,5 +272,16 @@ def test_self_distillation_hint_turn_defaults_to_last_and_rejects_invalid_values
         SelfDistillScriptArguments(hint_turn="middle")
 
 
+def test_self_distillation_sft_loss_coef_defaults_to_one_and_validates():
+    assert SelfDistillScriptArguments().sft_loss_coef == 1.0
+    assert SelfDistillScriptArguments(sft_loss_coef=0.0).sft_loss_coef == 0.0
+    assert SelfDistillScriptArguments(sft_loss_coef=0.5).sft_loss_coef == 0.5
+    for bad in (-0.1, math.nan, math.inf):
+        with pytest.raises(ValueError, match="sft_loss_coef"):
+            SelfDistillScriptArguments(sft_loss_coef=bad)
+    with pytest.raises(ValueError, match="sft_loss_coef"):
+        SelfDistillScriptArguments(sft_loss_coef=0.0, sdpg_beta_base=0.0, reference_kl_coef=0.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

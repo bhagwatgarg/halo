@@ -570,6 +570,35 @@ def _merge_adapter_and_preserve_mistral_files(
     }
 
 
+def _ensure_merged_adapter(
+    *,
+    start_adapter: str,
+    merged_dir: str,
+    base_model_dir: str = "",
+    on_merged: Any = None,
+) -> dict[str, Any] | None:
+    """Merge ``start_adapter`` into ``merged_dir`` if absent, or verify an existing merge matches it."""
+    source = Path(merged_dir) / MERGED_FROM_FILE
+    if not (Path(merged_dir) / "config.json").is_file():
+        merge = _merge_adapter_and_preserve_mistral_files(
+            adapter_dir=start_adapter,
+            output_dir=merged_dir,
+            base_model_dir=base_model_dir,
+        )
+        source.write_text(start_adapter + "\n", encoding="utf-8")
+        if on_merged is not None:
+            on_merged()
+        return merge
+    if source.is_file():
+        recorded = source.read_text(encoding="utf-8").strip()
+        if recorded != start_adapter:
+            raise ValueError(
+                f"{merged_dir} merges {recorded}, not {start_adapter}; "
+                "pass a --merged-dir of its own for this adapter"
+            )
+    return None
+
+
 COLLECTOR_API_ENV_VARS: tuple[str, ...] = ("NEBIUS_API_KEY", "OPENROUTER_API_KEY", "JARVISLABS_API_KEY")
 
 
@@ -1232,21 +1261,12 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         Trains a new adapter on ``start_adapter`` merged into the base at ``merged_dir``, merging it first when that
         directory holds no model yet."""
         volume.reload()
-        merge = None
-        source = Path(merged_dir) / MERGED_FROM_FILE
-        if not (Path(merged_dir) / "config.json").is_file():
-            merge = _merge_adapter_and_preserve_mistral_files(
-                adapter_dir=start_adapter,
-                output_dir=merged_dir,
-                base_model_dir=base_model_dir,
-            )
-            source.write_text(start_adapter + "\n", encoding="utf-8")
-            volume.commit()
-        elif source.is_file() and source.read_text(encoding="utf-8").strip() != start_adapter:
-            raise ValueError(
-                f"{merged_dir} merges {source.read_text(encoding='utf-8').strip()}, not {start_adapter}; "
-                "pass a --merged-dir of its own for this adapter"
-            )
+        merge = _ensure_merged_adapter(
+            start_adapter=start_adapter,
+            merged_dir=merged_dir,
+            base_model_dir=base_model_dir,
+            on_merged=volume.commit,
+        )
         overrides: dict[str, Any] = {}
         if max_steps is not None:
             overrides["max_steps"] = int(max_steps)
@@ -1299,20 +1319,12 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         if start_adapter.strip():
             if not merged_dir.strip():
                 raise ValueError("merged_dir is required when start_adapter is set for train_opsd_offline")
-            source = Path(merged_dir) / MERGED_FROM_FILE
-            if not (Path(merged_dir) / "config.json").is_file():
-                merge = _merge_adapter_and_preserve_mistral_files(
-                    adapter_dir=start_adapter,
-                    output_dir=merged_dir,
-                    base_model_dir=base_model_dir,
-                )
-                source.write_text(start_adapter + "\n", encoding="utf-8")
-                volume.commit()
-            elif source.is_file() and source.read_text(encoding="utf-8").strip() != start_adapter:
-                raise ValueError(
-                    f"{merged_dir} merges {source.read_text(encoding='utf-8').strip()}, not {start_adapter}; "
-                    "pass a --merged-dir of its own for this adapter"
-                )
+            merge = _ensure_merged_adapter(
+                start_adapter=start_adapter,
+                merged_dir=merged_dir,
+                base_model_dir=base_model_dir,
+                on_merged=volume.commit,
+            )
             resolved_model = merged_dir
         else:
             base_cfg = yaml.safe_load(Path(config_remote).read_text(encoding="utf-8"))

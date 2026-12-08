@@ -181,6 +181,13 @@ class SelfDistillScriptArguments(
             "or 'first' (first user turn before any assistant turn, conditioning multi-turn trajectories across all turns)."
         },
     )
+    sft_loss_coef: float = field(
+        default=1.0,
+        metadata={
+            "help": "Weight on the supervised cross-entropy term (finite, >= 0; default 1.0). Set 0.0 for pure "
+            "OPD reverse-KL distillation without supervised imitation (sft_loss is still logged, not trained)."
+        },
+    )
     reference_kl_coef: float = field(
         default=0.0,
         metadata={
@@ -233,8 +240,15 @@ class SelfDistillScriptArguments(
         super()._validate_fields()
         if self.hint_turn not in get_args(HintTurn):
             raise ValueError(f"hint_turn must be one of {get_args(HintTurn)}, got {self.hint_turn!r}")
-        # A NaN coefficient NaNs every loss; a negative one pushes the student away from the anchor.
-        require_finite(type(self).__name__, ge=0, reference_kl_coef=self.reference_kl_coef)
+        # A NaN coefficient NaNs every loss; a negative one pushes the student away from the anchor or targets.
+        require_finite(
+            type(self).__name__, ge=0, sft_loss_coef=self.sft_loss_coef, reference_kl_coef=self.reference_kl_coef
+        )
+        if self.sft_loss_coef == 0.0 and self.sdpg_beta_base == 0.0 and self.reference_kl_coef == 0.0:
+            raise ValueError(
+                "sft_loss_coef, sdpg_beta_base, and reference_kl_coef cannot all be 0: "
+                "at least one loss term must be active."
+            )
         # p <= 0 inverts or flattens the weighting, and a zero confidence then divides by zero.
         require_finite(type(self).__name__, gt=0, confidence_power=self.confidence_power)
         unfilled = sorted(

@@ -99,6 +99,7 @@ def _trainer(
     sdpg_loss: str = "reverse_kl",
     sdpg_jsd_beta: float = 0.5,
     beta: float = BETA,
+    sft_loss_coef: float = 1.0,
     reference: nn.Module | None = None,
     reference_kl_loss: str = "unnormalized_kl",
     confidence_weight_opd: bool = True,
@@ -111,6 +112,7 @@ def _trainer(
         sdpg_loss=sdpg_loss, sdpg_jsd_beta=sdpg_jsd_beta, sdpg_beta_base=beta, sdpg_temperature=TEMPERATURE
     )
     trainer.sdpg_loss_fn = require_divergence(sdpg_loss, jsd_beta=sdpg_jsd_beta)
+    trainer.sft_loss_coef = sft_loss_coef
     trainer.reference_kl_coef = ALPHA if reference is not None else 0.0
     trainer.reference_kl_loss_fn = require_divergence(reference_kl_loss) if reference is not None else None
     trainer._reference_model = reference
@@ -217,6 +219,22 @@ def test_the_cross_entropy_alone_matches_without_confidence_weights():
     batch = {key: value for key, value in _batch(weights=False).items() if not key.startswith("teacher_")}
     _, metrics = _assert_paths_agree(trainer, batch)
     assert metrics.keys() == {"sft_loss"}
+
+
+def test_sft_loss_coef_zero_matches_full_logits_and_drops_ce_gradient():
+    """Chunked path with sft_loss_coef=0.0 passes trains_cross_entropy=False and matches full-logits gradients."""
+    trainer = _trainer(_student(peft=True), sft_loss_coef=0.0)
+    grads, metrics = _assert_paths_agree(trainer, _batch())
+    assert {"sft_loss", "opd_loss", "opd_beta"} <= metrics.keys()
+
+    # Pure OPD loss must equal beta * opd_loss (no sft_loss term).
+    loss, _, _ = _step(trainer, _batch(), chunked=True)
+    torch.testing.assert_close(loss, BETA * metrics["opd_loss"], rtol=FP32_RTOL, atol=1e-9)
+
+    # Gradients differ from legacy sft_loss_coef=1.0 because CE gradient is absent.
+    legacy = _trainer(_student(peft=True), sft_loss_coef=1.0)
+    _, legacy_grads, _ = _step(legacy, _batch(), chunked=True)
+    assert any(not torch.allclose(grads[k], legacy_grads[k]) for k in grads if grads[k] is not None)
 
 
 def test_a_full_fine_tune_matches_the_full_logits_path():

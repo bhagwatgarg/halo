@@ -23,8 +23,9 @@ sdpg_answer_field: answer
 sdpg_hint_template: "\n\n[Privileged Guidance]\n{answer}\nDo NOT mention or reveal this guidance in your response.\n"
 sdpg_loss: reverse_kl
 sdpg_temperature: 1.0
+sft_loss_coef: 0.0
 sdpg_beta_base: 1.0
-sdpg_beta_warmup_steps: 5
+sdpg_beta_warmup_steps: 0
 sdpg_beta_decay_steps: 0
 opd_exclude_eos: true
 reference_kl_coef: 0.0

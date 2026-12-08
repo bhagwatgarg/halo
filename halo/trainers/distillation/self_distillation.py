@@ -1,6 +1,6 @@
 """Offline privileged-context self-distillation, the offline approximation of SDPG. One model scores the fixed response
 as student ``pi(. | x, y_<t)`` and, no-grad, as teacher ``pi(. | c, x, y_<t)`` (``c`` = gold-answer hint), with
-``L = L_sft + beta(k) * L_OPD + alpha * L_ref``."""
+``L = sft_loss_coef * L_sft + beta(k) * L_OPD + alpha * L_ref``."""
 
 import functools
 import logging
@@ -96,6 +96,7 @@ class DistributedSelfDistillationTrainer(
     LOSS_READS_LOGITS = True
     # Its loss stores its terms through StoredMetricsMixin and records none of the SFT loss metrics.
     RECORDS_LOSS_METRICS = False
+    sft_loss_coef: float = 1.0
     _chunked_loss_modules: _ChunkedLossModules | None = None
     PP_REFUSAL = (
         "the privileged-teacher term needs a second, no-grad forward of the WHOLE model per batch on "
@@ -115,6 +116,7 @@ class DistributedSelfDistillationTrainer(
         confidence_weight_opd: bool,
         opd_exclude_eos: bool,
         use_chunked_distillation_loss: bool,
+        sft_loss_coef: float = 1.0,
         reference_model: torch.nn.Module | None = None,
         **kwargs,
     ):
@@ -127,6 +129,7 @@ class DistributedSelfDistillationTrainer(
             )
         # The dataset-side fields stay with the script, which bakes the hint into the teacher prompts.
         self._adopt_sdpg_arguments(kwargs, exclude=SelfDistillScriptArguments.DATASET_SIDE_SDPG_FIELDS)
+        self.sft_loss_coef = sft_loss_coef
         self.reference_kl_coef = reference_kl_coef
         self.reference_kl_loss_fn = require_divergence(reference_kl_loss) if reference_kl_coef > 0 else None
         self.confidence_weight_opd = confidence_weight_opd
@@ -233,15 +236,19 @@ class DistributedSelfDistillationTrainer(
                 model, model_inputs, labels, teacher, real, confidence_weights, reuse
             )
 
-        loss = sft_loss
+        loss = self.sft_loss_coef * sft_loss if self.sft_loss_coef > 0.0 else None
         metrics = {"sft_loss": sft_loss.detach()}
         if opd_loss is not None:
             beta = self._opd_beta()
-            loss = loss + beta * opd_loss
+            opd_term = beta * opd_loss
+            loss = opd_term if loss is None else loss + opd_term
             metrics.update(self._opd_metrics(opd_loss, beta))
         if ref_loss is not None:
-            loss = loss + self.reference_kl_coef * ref_loss
+            ref_term = self.reference_kl_coef * ref_loss
+            loss = ref_term if loss is None else loss + ref_term
             metrics["reference_kl"] = ref_loss.detach()
+        if loss is None:
+            loss = sft_loss.new_zeros(())
 
         self.store_batch_metrics(metrics, "train" if self.model.training else "eval", real)
 
@@ -256,7 +263,11 @@ class DistributedSelfDistillationTrainer(
         self._vision_record = False
         student_logits, labels = split_rows_head(student_outputs.logits, real), split_rows_head(labels, real)
 
-        sft_loss = self._weighted_cross_entropy(student_logits, labels, confidence_weights)
+        if self.sft_loss_coef > 0.0:
+            sft_loss = self._weighted_cross_entropy(student_logits, labels, confidence_weights)
+        else:
+            with torch.no_grad():
+                sft_loss = self._weighted_cross_entropy(student_logits, labels, confidence_weights)
 
         opd_loss = None
         # The teacher forward is a collective: config-gated, never batch-gated, so every rank enters it.
@@ -391,7 +402,7 @@ class DistributedSelfDistillationTrainer(
             hard_labels,
             self.sdpg.sdpg_temperature,
             vocab=head.width,
-            trains_cross_entropy=True,
+            trains_cross_entropy=self.sft_loss_coef > 0.0,
         )
 
     def _install_vision_reuse(self, model) -> bool:

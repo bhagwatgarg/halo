@@ -1,5 +1,5 @@
-"""The SDPG self-distillation collators, text and VLM: the student batch plus a ``teacher_*`` branch whose last user
-turn carries the privileged hint."""
+"""The SDPG self-distillation collators, text and VLM: the student batch plus a ``teacher_*`` branch whose selected
+user turn (``hint_turn='first'|'last'``) carries the privileged hint."""
 
 import math
 import string

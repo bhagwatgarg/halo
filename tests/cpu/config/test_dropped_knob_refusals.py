@@ -321,6 +321,7 @@ _OPD_KNOBS = {
     "sdpg_beta_decay_steps": 5,
     "sdpg_answer_field": "gold",
     "privileged_solution_field": "reference",
+    "hint_turn": "first",
     "opd_exclude_eos": "false",
 }
 

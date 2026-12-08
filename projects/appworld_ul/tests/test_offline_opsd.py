@@ -279,6 +279,8 @@ def test_opsd_v3_1_instruct_config_schema_and_invariants(tmp_path: Path) -> None
     assert not unknown, f"Undeclared Self-Distillation YAML keys: {sorted(unknown)}"
 
     assert cfg["hint_turn"] == "first"
+    assert cfg["sft_loss_coef"] == 0.0
+    assert cfg["sdpg_beta_warmup_steps"] == 0
     assert cfg["use_chunked_distillation_loss"] is True
     assert cfg["train_on_completions_only"] is True
     assert cfg["assistant_message_template"] == "[/INST]"
@@ -335,3 +337,141 @@ def test_modal_train_opsd_offline_entrypoint_contract() -> None:
     assert "scripts/training/distillation/self_distill.py" in fn_src
     assert 'action == "train_opsd_offline"' in src
     assert 'APP_NAME = os.environ.get("APPWORLD_MODAL_APP_NAME"' in src
+
+
+class _WhitespaceChatTokenizer:
+    """Minimal chat tokenizer (1 token per whitespace-separated word) for deterministic teacher-length tests."""
+
+    bos_token = "<s>"
+    bos_token_id = 1
+
+    def apply_chat_template(
+        self, messages: list[dict[str, Any]], *, tokenize: bool = False, add_generation_prompt: bool = False
+    ) -> str:
+        assert not tokenize and not add_generation_prompt
+        parts = ["<s>"]
+        for m in messages:
+            parts.append(f"<{m['role']}> {m['content']} </{m['role']}>")
+        return " ".join(parts)
+
+    def __call__(self, text: str, *, add_special_tokens: bool = False) -> dict[str, list[int]]:
+        tokens = text.split()
+        ids = [1] if (add_special_tokens and not text) else [i + 2 for i in range(len(tokens))]
+        if add_special_tokens and text:
+            ids = [1, *ids]
+        return {"input_ids": ids}
+
+
+def test_build_opsd_rows_max_tokens_exact_tokenizer_trims_and_drops() -> None:
+    task = compile_reference_suite(seed=42, split="train_synth")[0]
+    task_map = {task.task_id: task}
+    tok = _WhitespaceChatTokenizer()
+    three_turns = [
+        (" ".join(["a1"] * 10), " ".join(["o1"] * 10)),
+        (" ".join(["a2"] * 10), " ".join(["o2"] * 10)),
+        (" ".join(["a3"] * 10), " ".join(["o3"] * 10)),
+    ]
+    rollouts = [_make_attempt(task.task_id, 0, category=task.category, full_pass=False, turns=three_turns)]
+
+    # Measure Turn-1 + Turn-2 teacher length (including hint) so cap allows 2 turns but not 3.
+    hint = build_offline_opsd_rows.build_privileged_hint(task)
+    two_turn_msgs = [*_PROMPT, {"role": "assistant", "content": three_turns[0][0]}, {"role": "user", "content": three_turns[0][1]}, {"role": "assistant", "content": three_turns[1][0]}]
+    two_turn_tokens = build_offline_opsd_rows.count_teacher_tokens(two_turn_msgs, hint, tokenizer=tok)
+    one_turn_msgs = [*_PROMPT, {"role": "assistant", "content": three_turns[0][0]}]
+    one_turn_tokens = build_offline_opsd_rows.count_teacher_tokens(one_turn_msgs, hint, tokenizer=tok)
+
+    rows, stats = build_offline_opsd_rows.build_rows(
+        rollouts, task_map, mode="failed_only", max_tokens=two_turn_tokens, tokenizer=tok
+    )
+    assert len(rows) == 1
+    assert rows[0]["assistant_turns"] == 2
+    assert [m["role"] for m in rows[0]["messages"]] == ["system", "user", "assistant", "user", "assistant"]
+    assert rows[0]["teacher_tokens"] <= two_turn_tokens
+    assert stats["trimmed_for_max_tokens"] == 1
+    assert stats["dropped_over_max_tokens"] == 0
+
+    # If even Turn 1 + privileged hint exceeds max_tokens, drop the row.
+    dropped, drop_stats = build_offline_opsd_rows.build_rows(
+        rollouts, task_map, mode="failed_only", max_tokens=one_turn_tokens - 1, tokenizer=tok
+    )
+    assert dropped == []
+    assert drop_stats["dropped_over_max_tokens"] == 1
+    assert drop_stats["trimmed_for_max_tokens"] == 0
+
+
+def test_build_opsd_rows_max_tokens_conservative_fallback_includes_hint_overhead() -> None:
+    task = compile_reference_suite(seed=42, split="train_synth")[0]
+    task_map = {task.task_id: task}
+    turns = [
+        ("x" * 200, "o" * 200),
+        ("y" * 200, "p" * 200),
+        ("z" * 200, "q" * 200),
+    ]
+    rollouts = [_make_attempt(task.task_id, 0, category=task.category, full_pass=False, turns=turns)]
+
+    # CLI defaults: --max-tokens=24576, --tokenizer=None
+    parsed = build_offline_opsd_rows.parse_args(["--rollouts", "r.jsonl", "--tasks", "t.jsonl", "--output", "o.jsonl"])
+    assert parsed.max_tokens == 24576
+    assert parsed.tokenizer is None
+
+    hint = build_offline_opsd_rows.build_privileged_hint(task)
+    turn1_msgs = [*_PROMPT, {"role": "assistant", "content": turns[0][0]}]
+    turn1_est = build_offline_opsd_rows.count_teacher_tokens(turn1_msgs, hint, tokenizer=None)
+    # Estimate must include privileged hint overhead (strictly larger than student-only chars / 2.2).
+    student_only_est = sum(len(m["content"]) for m in turn1_msgs) / 2.2
+    assert turn1_est > student_only_est
+
+    # Cap at turn1_est trims 3-turn trajectory cleanly down to 1 assistant turn.
+    rows, stats = build_offline_opsd_rows.build_rows(
+        rollouts, task_map, mode="failed_only", max_tokens=turn1_est, tokenizer=None
+    )
+    assert len(rows) == 1
+    assert rows[0]["assistant_turns"] == 1
+    assert rows[0]["messages"][-1]["role"] == "assistant"
+    assert stats["trimmed_for_max_tokens"] == 1
+
+    # Cap below turn1_est drops the row.
+    dropped, drop_stats = build_offline_opsd_rows.build_rows(
+        rollouts, task_map, mode="failed_only", max_tokens=turn1_est - 1, tokenizer=None
+    )
+    assert dropped == []
+    assert drop_stats["dropped_over_max_tokens"] == 1
+
+
+def test_ensure_merged_adapter_reuses_verifies_and_merges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    merged_dir = tmp_path / "merged"
+    calls: list[dict[str, str]] = []
+    committed: list[bool] = []
+
+    def fake_merge(*, adapter_dir: str, output_dir: str, base_model_dir: str = "", dtype: str = "bfloat16"):
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        (Path(output_dir) / "config.json").write_text("{}", encoding="utf-8")
+        calls.append({"adapter_dir": adapter_dir, "output_dir": output_dir, "base_model_dir": base_model_dir})
+        return {"adapter_dir": adapter_dir, "output_dir": output_dir}
+
+    monkeypatch.setattr(modal_train_and_eval, "_merge_adapter_and_preserve_mistral_files", fake_merge)
+
+    # First call merges and records MERGED_FROM_FILE + commits.
+    res = modal_train_and_eval._ensure_merged_adapter(
+        start_adapter="/mnt/halo/runs/a1",
+        merged_dir=str(merged_dir),
+        base_model_dir="/mnt/halo/base",
+        on_merged=lambda: committed.append(True),
+    )
+    assert res is not None and len(calls) == 1 and committed == [True]
+    assert (merged_dir / modal_train_and_eval.MERGED_FROM_FILE).read_text(encoding="utf-8").strip() == "/mnt/halo/runs/a1"
+
+    # Second call with same adapter reuses without re-merging.
+    reuse = modal_train_and_eval._ensure_merged_adapter(
+        start_adapter="/mnt/halo/runs/a1",
+        merged_dir=str(merged_dir),
+        on_merged=lambda: committed.append(True),
+    )
+    assert reuse is None and len(calls) == 1 and committed == [True]
+
+    # Call with different adapter raises ValueError.
+    with pytest.raises(ValueError, match="merges /mnt/halo/runs/a1, not /mnt/halo/runs/a2"):
+        modal_train_and_eval._ensure_merged_adapter(
+            start_adapter="/mnt/halo/runs/a2",
+            merged_dir=str(merged_dir),
+        )
