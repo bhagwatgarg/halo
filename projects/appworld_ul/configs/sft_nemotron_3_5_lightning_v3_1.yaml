@@ -50,12 +50,12 @@ lora_target_modules:
   - down_proj
 merge_expert_lora_on_save: true
 
-# --- Optimization & Decay (matched to Ministral sft_v3_a) ---
-learning_rate: 1.0e-04
+# --- Optimization & Decay (effective scaling*lr = 5.66 * 3.5e-5 = 1.98e-4, matched to Halo's Nemotron LoRA recipe) ---
+learning_rate: 3.5e-05
 lr_scheduler_type: cosine_with_min_lr
 lr_scheduler_kwargs:
   min_lr_rate: 0.1
-warmup_steps: 0.05
+warmup_steps: 0.10
 weight_decay: 0.01
 adam_beta2: 0.95
 max_grad_norm: 1.0
