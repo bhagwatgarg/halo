@@ -1,0 +1,60 @@
+# Halo offline GRPO — grpo_v3_1_strict_clean_v2 (166 groups, 1,328 on-policy synthetic rollouts, error-aware gated-decay)
+# Ministral-3-14B from sft_v3_1_instruct_a merged checkpoint (ckpt-105), 1x B200.
+
+# --- Model ---
+model_name_or_path: /mnt/halo/checkpoints/appworld-v3-1-instruct-a-105-merged
+bf16: true
+use_liger_kernel: false
+
+# --- Dataset (modal_train_and_eval.py replaces this with the uploaded rows) ---
+dataset:
+  - /mnt/halo/datasets/appworld_ul/grpo_offline/grpo_v3_1_strict_clean_v2/rows.jsonl
+test_size: null
+
+# --- Objective ---
+assistant_message_template: "[/INST]"
+loss_type: dapo
+advantage_method: z_norm
+kl_beta: 0.05
+drop_degenerate_groups: true
+policy_gradient_formulation: prob_weighted
+
+# --- Sequence lengths ---
+max_prompt_length: 2048
+max_completion_length: 20480
+use_chunked_grpo_logprobs: true
+
+# --- rsLoRA, the SFT recipe's targets (language-model projections only) ---
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training: 8 completions (1 group) per optimizer step, 1 epoch (~166 steps) ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 4.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 0.05
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 0.5
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output ---
+output_dir: /mnt/halo/runs/grpo_v3_1_strict_clean_v2
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 83
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+remove_unused_columns: false
+seed: 42

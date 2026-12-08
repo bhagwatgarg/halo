@@ -1,0 +1,61 @@
+# Halo offline GRPO, round 1 — Ministral-3-14B from sft_v3_1_instruct_a merged checkpoint, 1x B200.
+#
+# Mirrors grpo_ministral3_14b_offline.yaml with kl_beta=0.02 (adapter-disabled PEFT reference, zero extra
+# model VRAM) to preserve general capabilities (BFCL / IFEval / MMLU) during offline GRPO.
+
+# --- Model ---
+model_name_or_path: /mnt/halo/checkpoints/appworld-v3-1-instruct-a-105-merged
+bf16: true
+use_liger_kernel: false
+
+# --- Dataset (train_grpo_offline.sh replaces this with the uploaded rows) ---
+dataset:
+  - /mnt/halo/datasets/appworld_ul/grpo_offline/rows.jsonl
+test_size: null
+
+# --- Objective ---
+assistant_message_template: "[/INST]"
+loss_type: dapo
+advantage_method: z_norm
+kl_beta: 0.04
+drop_degenerate_groups: true
+policy_gradient_formulation: prob_weighted
+
+# --- Sequence lengths ---
+max_prompt_length: 2048
+max_completion_length: 20480
+use_chunked_grpo_logprobs: true
+
+# --- rsLoRA, the SFT recipe's targets (language-model projections only) ---
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training: 8 completions (two groups) per optimizer step, one pass over the rows ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 5.0e-06
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 0.05
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output (train_grpo_offline.sh replaces output_dir) ---
+output_dir: /mnt/halo/runs/grpo_v3_1_instruct_r1
+eval_strategy: "no"
+save_strategy: epoch
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+remove_unused_columns: false
+seed: 42
