@@ -5,9 +5,12 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import pickle
 import py_compile
 import re
+import stat
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +18,8 @@ import pytest
 import yaml
 
 from projects.appworld_ul.eval.evaluator import evaluate_suite
-from projects.appworld_ul.llm.client import ChatResult
+from projects.appworld_ul.llm.client import ChatClient, ChatResult
+from projects.appworld_ul.scaffold import protocol
 from projects.appworld_ul.scaffold.repl import (
     CompletionRecord,
     EnvironmentEvalResult,
@@ -916,3 +920,536 @@ def test_a_hub_file_must_match_its_manifest(tmp_path: Path) -> None:
     data.write_text('{"messages": [1]}\n')
     with pytest.raises(ValueError, match="does not match"):
         mte.verify_hub_file(str(data), str(manifest), "data/sft/train.jsonl")
+
+
+def test_protocol_think_helpers_handle_angle_ci_and_bracket_cs() -> None:
+    assert protocol.strip_think_blocks("<THINK>upper</think>\nhi") == "hi"
+    assert protocol.strip_think_blocks("[THINK]reason[/THINK]\nhi") == "hi"
+    assert protocol.strip_think_blocks("[THINK]unclosed") == ""
+    assert protocol.strip_think_blocks("[think]keep lowercase[/think]") == "[think]keep lowercase[/think]"
+    assert protocol.extract_think_blocks("<Think>a</THINK> x [THINK]b[/THINK]") == ["a", "b"]
+    assert protocol.extract_code_block("[THINK]```python\nfake()\n```[/THINK]\n```python\nreal()\n```") == "real()"
+    assert protocol.has_unbalanced_think_tags("<think>ok</think>") is False
+    assert protocol.has_unbalanced_think_tags("[THINK]ok[/THINK]") is False
+    assert protocol.has_unbalanced_think_tags("[think]not a tag") is False
+    assert protocol.has_unbalanced_think_tags("<think>unclosed") is True
+    assert protocol.has_unbalanced_think_tags("[THINK]unclosed") is True
+    assert protocol.has_unbalanced_think_tags("extra</think>") is True
+    assert protocol.has_unbalanced_think_tags("extra[/THINK]") is True
+
+
+def test_runner_length_truncation_leaves_think_unclosed_and_guards_empty_stripped_turn() -> None:
+    captured: list[list[dict[str, str]]] = []
+
+    class _StubClient:
+        enable_thinking = True
+
+        def __init__(self, result: ChatResult) -> None:
+            self._result = result
+
+        def complete(self, messages: list[dict[str, str]], **_: Any) -> ChatResult:
+            captured.append(messages)
+            return self._result
+
+    # 1. finish_reason=="length" with empty visible content must NOT synthesize </think>.
+    trunc_policy = OpenAICompatiblePolicyBackend(provider="local_vllm", model="m", enable_thinking=True)
+    trunc_policy._client = _StubClient(  # type: ignore[assignment]
+        ChatResult(content="", reasoning_content="still reasoning", finish_reason="length")
+    )
+    out = trunc_policy.generate([{"role": "user", "content": "go"}])
+    assert out == "<think>\nstill reasoning"
+    assert "</think>" not in out
+
+    # 2. keep_think_history=False must never send content="" after stripping a think-only turn (angle or bracket).
+    strip_policy = OpenAICompatiblePolicyBackend(provider="local_vllm", model="m", keep_think_history=False)
+    strip_policy._client = _StubClient(ChatResult(content="```python\nprint(1)\n```", finish_reason="stop"))  # type: ignore[assignment]
+    for think_only in ("<think>truncated", "<think>only thought</think>", "[THINK]only thought[/THINK]"):
+        strip_policy.generate(
+            [
+                {"role": "user", "content": "task"},
+                {"role": "assistant", "content": think_only},
+                {"role": "user", "content": "Observation:\nNo valid code"},
+            ]
+        )
+        sent_asst = captured[-1][1]["content"]
+        assert sent_asst.strip() != "", think_only
+        assert "<think>" not in sent_asst and "[THINK]" not in sent_asst, think_only
+
+
+def test_vllm_reasoning_parser_and_eval_sweep_script_flags(tmp_path: Path) -> None:
+    cmd_none = mte.build_vllm_serve_command(model_path="/mnt/halo/hf/m")
+    assert "--reasoning-parser" not in cmd_none
+    cmd_rp = mte.build_vllm_serve_command(model_path="/mnt/halo/hf/m", reasoning_parser="mistral")
+    assert cmd_rp[cmd_rp.index("--reasoning-parser") + 1] == "mistral"
+
+    src = (_REPO_ROOT / "projects/appworld_ul/scripts/modal_train_and_eval.py").read_text(encoding="utf-8")
+    assert "APPWORLD_VLLM_REASONING_PARSER" in src
+
+    sweep = _REPO_ROOT / "projects/appworld_ul/scripts/run_modal_eval_sweep.sh"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    env_dump = tmp_path / "modal_env.txt"
+    fake_uvx = fake_bin / "uvx"
+    fake_uvx.write_text(
+        "#!/usr/bin/env bash\n"
+        f"if [[ \"$*\" == *deploy* ]]; then\n"
+        f"  printf 'RP=%s\\nLORA=%s\\n' \"${{APPWORLD_VLLM_REASONING_PARSER-<unset>}}\" \"${{APPWORLD_VLLM_LORA_MODULES-<unset>}}\" > {env_dump}\n"
+        "  exit 17\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uvx.chmod(fake_uvx.stat().st_mode | stat.S_IEXEC)
+
+    base_env = {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(tmp_path),
+        "MODAL_TOKEN_ID": "test_id",
+        "MODAL_TOKEN_SECRET": "test_secret",
+        "APPWORLD_VLLM_REASONING_PARSER": "mistral",
+    }
+
+    # Non-base model without --lora-modules is still rejected with exit 2.
+    bad_non_base = subprocess.run(
+        ["bash", str(sweep), "--mode", "general", "--models", "ckpt1"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_non_base.returncode == 2
+
+    # --models base without --lora-modules passes validation; --mode general exports APPWORLD_VLLM_REASONING_PARSER.
+    ok_general = subprocess.run(
+        [
+            "bash",
+            str(sweep),
+            "--mode",
+            "general",
+            "--models",
+            "base",
+            "--policy-max-tokens",
+            "4096",
+            "--output-root",
+            str(tmp_path / "out_gen"),
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_general.returncode == 17, ok_general.stderr
+    assert env_dump.read_text(encoding="utf-8") == "RP=mistral\nLORA=\n"
+
+    # --mode dev and --mode grpo_sort unset APPWORLD_VLLM_REASONING_PARSER.
+    for mode, extra in (("dev", ["--overlay-jsonl", "x.jsonl"]), ("grpo_sort", ["--tasks-jsonl", "t.jsonl"])):
+        env_dump.unlink()
+        proc = subprocess.run(
+            [
+                "bash",
+                str(sweep),
+                "--mode",
+                mode,
+                "--models",
+                "base",
+                "--policy-max-tokens",
+                "4096",
+                "--output-root",
+                str(tmp_path / f"out_{mode}"),
+                *extra,
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 17, (mode, proc.stderr)
+        assert env_dump.read_text(encoding="utf-8") == "RP=<unset>\nLORA=\n", mode
+
+    # Verify --policy-max-tokens defaults to 2048 and wires into run_eval invocations.
+    sweep_src = sweep.read_text(encoding="utf-8")
+    assert 'POLICY_MAX_TOKENS="2048"' in sweep_src
+    assert '--policy-max-tokens "${POLICY_MAX_TOKENS}"' in sweep_src
+    assert "--policy-max-tokens 2048" not in sweep_src
+
+
+def test_sft_v3_1_reasoning_config_and_model_resolution(tmp_path: Path) -> None:
+    cfg_path = _CONFIGS_DIR / "sft_v3_1_reasoning.yaml"
+    base_path = _CONFIGS_DIR / "sft_v3_a.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    base = yaml.safe_load(base_path.read_text(encoding="utf-8"))
+
+    dc_fields = _halo_config_fields()
+    allowed = (
+        dc_fields["SFTScriptArguments"]
+        | dc_fields["ModelArguments"]
+        | dc_fields["ParallelismArguments"]
+        | _HF_TRAINING_ARGS_FIELDS
+        | _TRL_MODEL_CONFIG_FIELDS
+        | _TRL_SFT_CONFIG_FIELDS
+    )
+    assert not (set(cfg) - allowed), f"Undeclared SFT YAML keys: {sorted(set(cfg) - allowed)}"
+
+    assert cfg["model_name_or_path"] == "/mnt/halo/hf/ministral3-14b-reasoning"
+    assert cfg["dataset"] == ["/mnt/halo/datasets/appworld_ul/sft_v3_1_reasoning/train.jsonl"]
+    assert cfg["output_dir"] == "/mnt/halo/checkpoints/appworld-v3-1-reasoning-a"
+    for key in set(base) - {"model_name_or_path", "dataset", "output_dir"}:
+        assert cfg[key] == base[key], f"Unexpected diff on key {key!r}"
+
+    # train_sft must honor config's non-default model_name_or_path instead of overwriting with Instruct cache.
+    fake_cache = tmp_path / "cached_instruct"
+    fake_cache.mkdir()
+    assert (
+        mte.resolve_train_model_path("", cfg["model_name_or_path"], default_cached_dir=str(fake_cache))
+        == "/mnt/halo/hf/ministral3-14b-reasoning"
+    )
+    assert (
+        mte.resolve_train_model_path("", mte.DEFAULT_MODEL_ID, default_cached_dir=str(fake_cache))
+        == str(fake_cache)
+    )
+    assert (
+        mte.resolve_train_model_path("/mnt/halo/hf/custom", cfg["model_name_or_path"], default_cached_dir=str(fake_cache))
+        == "/mnt/halo/hf/custom"
+    )
+
+
+def test_local_vllm_policy_preserves_reasoning_bracket_tags_and_strips_eos(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent_payloads: list[dict[str, Any]] = []
+    scripted_responses: list[dict[str, Any]] = [
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "[THINK]check profile[/THINK]\nInspecting.\n```python\nprint(1)\n```</s>",
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 12},
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "<think>instruct plan</think>\nRunning.\n```python\nprint(2)\n```</s>",
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {
+                        "role": "assistant",
+                        "content": "[THINK]still reasoning...\n```python\nfake()\n```",
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 2048},
+        },
+    ]
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_: Any) -> bool:
+            return False
+
+    def _fake_urlopen(req: Any, timeout: float = 30.0) -> _FakeResp:
+        del timeout
+        sent_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp(scripted_responses[len(sent_payloads) - 1])
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    policy = OpenAICompatiblePolicyBackend(
+        provider="local_vllm",
+        base_url="http://127.0.0.1:9/v1",
+        model="base",
+        keep_think_history=True,
+    )
+    user_sim = ChatClient(role="user_sim", provider="local_vllm", base_url="http://127.0.0.1:9/v1", model="u")
+    assert "skip_special_tokens" not in user_sim.request_extra
+
+    # 1. Balanced Reasoning-2512 [THINK]...[/THINK] preserved verbatim with trailing </s> stripped.
+    turn1 = policy.generate([{"role": "user", "content": "start"}])
+    assert sent_payloads[0].get("skip_special_tokens") is False
+    assert turn1 == "[THINK]check profile[/THINK]\nInspecting.\n```python\nprint(1)\n```"
+    assert protocol.has_unbalanced_think_tags(turn1) is False
+    assert protocol.extract_code_block(turn1) == "print(1)"
+
+    # 2. Instruct-2512 <think>...</think> preserved with trailing </s> stripped; turn 1 history keeps [THINK] intact.
+    turn2 = policy.generate(
+        [
+            {"role": "user", "content": "start"},
+            {"role": "assistant", "content": turn1},
+            {"role": "user", "content": "Observation:\n1"},
+        ]
+    )
+    assert sent_payloads[1]["messages"][1]["content"] == turn1
+    assert "</s>" not in sent_payloads[1]["messages"][1]["content"]
+    assert turn2 == "<think>instruct plan</think>\nRunning.\n```python\nprint(2)\n```"
+    assert protocol.extract_code_block(turn2) == "print(2)"
+
+    # 3. Truncated mid-thinking (finish_reason='length') stays unclosed and triggers runner loop abort.
+    turn3 = policy.generate([{"role": "user", "content": "hard"}])
+    assert turn3 == "[THINK]still reasoning...\n```python\nfake()\n```"
+    assert "[/THINK]" not in turn3
+    assert protocol.has_unbalanced_think_tags(turn3) is True
+    assert protocol.extract_code_block(turn3) is None
+    assert policy.last_finish_reason == "length"
+
+    # End-to-end runner abort on 3 consecutive truncated unclosed [THINK] turns with zero execute() calls.
+    scripted_responses.extend([scripted_responses[2]] * 3)
+
+    class _NoExecWorld:
+        task_id = "t_bracket_trunc"
+        scenario_id = "s_bracket_trunc"
+        instruction = "Do a hard task."
+        app_descriptions: dict[str, str] = {}
+        supervisor_profile: dict[str, Any] = {}
+
+        def __init__(self) -> None:
+            self.trace = EpisodeTrace()
+            self.exec_calls = 0
+
+        def execute(self, code: str) -> ExecutionResult:
+            self.exec_calls += 1
+            return ExecutionResult(stdout=code, error=None, completed=False, completion=None)
+
+        def evaluate_environment(self) -> EnvironmentEvalResult:
+            return EnvironmentEvalResult(passed=False, num_passed=0, num_total=1)
+
+    world = _NoExecWorld()
+    transcript = run_episode(world, policy, max_turns=6, max_consecutive_truncated_no_code=3)
+    assert transcript.turns_used == 3
+    assert transcript.truncated is True
+    assert transcript.truncated_loop_abort is True
+    assert transcript.completed is False
+    assert world.exec_calls == 0
+
+
+def test_merge_base_model_resolution_preserves_reasoning_and_instruct_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instruct_dir = tmp_path / "ministral3-14b-bf16"
+    reasoning_dir = tmp_path / "ministral3-14b-reasoning"
+    for d, tag in ((instruct_dir, "instruct"), (reasoning_dir, "reasoning")):
+        d.mkdir()
+        (d / "params.json").write_text(json.dumps({"variant": tag}), encoding="utf-8")
+        (d / "tekken.json").write_text(json.dumps({"variant": tag}), encoding="utf-8")
+        (d / "chat_template.jinja").write_text(f"{{# {tag} #}}", encoding="utf-8")
+
+    reasoning_adapter = tmp_path / "reasoning_adapter"
+    reasoning_adapter.mkdir()
+    (reasoning_adapter / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": str(reasoning_dir)}),
+        encoding="utf-8",
+    )
+
+    # 1. Reasoning adapter resolves to Reasoning base dir, never the Instruct default cache.
+    assert (
+        mte.resolve_merge_base_model_dir(reasoning_adapter, default_cached_dir=str(instruct_dir))
+        == str(reasoning_dir)
+    )
+
+    # 2. Reasoning Hub ID in adapter_config.json does NOT fall back to the Instruct default cache.
+    reasoning_hub_adapter = tmp_path / "reasoning_hub_adapter"
+    reasoning_hub_adapter.mkdir()
+    (reasoning_hub_adapter / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "mistralai/Ministral-3-14B-Reasoning-2512"}),
+        encoding="utf-8",
+    )
+    assert (
+        mte.resolve_merge_base_model_dir(reasoning_hub_adapter, default_cached_dir=str(instruct_dir))
+        == "mistralai/Ministral-3-14B-Reasoning-2512"
+    )
+
+    # 3. Explicit base_model_dir override wins.
+    assert (
+        mte.resolve_merge_base_model_dir(
+            reasoning_hub_adapter, base_model_dir=str(reasoning_dir), default_cached_dir=str(instruct_dir)
+        )
+        == str(reasoning_dir)
+    )
+
+    # 4. Instruct adapter (Hub ID or missing adapter_config.json) preserves Instruct cached dir default.
+    instruct_adapter = tmp_path / "instruct_adapter"
+    instruct_adapter.mkdir()
+    (instruct_adapter / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": mte.DEFAULT_MODEL_ID}),
+        encoding="utf-8",
+    )
+    assert (
+        mte.resolve_merge_base_model_dir(instruct_adapter, default_cached_dir=str(instruct_dir))
+        == str(instruct_dir)
+    )
+    empty_adapter = tmp_path / "empty_adapter"
+    empty_adapter.mkdir()
+    assert mte.resolve_merge_base_model_dir(empty_adapter, default_cached_dir=str(instruct_dir)) == str(instruct_dir)
+
+    # 5. _merge_adapter_and_preserve_mistral_files copies Reasoning serving files (never Instruct) without clobbering.
+    merged_out = tmp_path / "merged_reasoning"
+    monkeypatch.setattr(mte, "DEFAULT_CACHED_MODEL_DIR", str(instruct_dir))
+    monkeypatch.setattr(mte.os, "chdir", lambda _: None)
+    monkeypatch.setattr(mte, "log_halo_origin", lambda: None)
+    monkeypatch.setattr(mte.subprocess, "run", lambda cmd, check=True: merged_out.mkdir(parents=True, exist_ok=True))
+
+    res = mte._merge_adapter_and_preserve_mistral_files(
+        adapter_dir=str(reasoning_adapter),
+        output_dir=str(merged_out),
+    )
+    assert res["base_model_dir"] == str(reasoning_dir)
+    assert json.loads((merged_out / "params.json").read_text(encoding="utf-8")) == {"variant": "reasoning"}
+    assert json.loads((merged_out / "tekken.json").read_text(encoding="utf-8")) == {"variant": "reasoning"}
+    assert (merged_out / "chat_template.jinja").read_text(encoding="utf-8") == "{# reasoning #}"
+
+    # 6. Modal entrypoints no longer hardcode DEFAULT_CACHED_MODEL_DIR as merge_checkpoint's default.
+    src = (_REPO_ROOT / "projects/appworld_ul/scripts/modal_train_and_eval.py").read_text(encoding="utf-8")
+    assert "base_model_dir: str = DEFAULT_CACHED_MODEL_DIR" not in src
+    assert "base_model_dir=base_model_dir" in src
+
+
+def test_grpo_v3_1_instruct_r1_config_schema_and_invariants() -> None:
+    cfg_path = _CONFIGS_DIR / "grpo_v3_1_instruct_r1.yaml"
+    base_path = _CONFIGS_DIR / "grpo_ministral3_14b_offline.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    base = yaml.safe_load(base_path.read_text(encoding="utf-8"))
+    assert isinstance(cfg, dict)
+
+    dc_fields = _halo_config_fields()
+    allowed = (
+        dc_fields["OfflineGRPOScriptArguments"]
+        | dc_fields["OfflineGRPOConfig"]
+        | dc_fields["ModelArguments"]
+        | dc_fields["ParallelismArguments"]
+        | _HF_TRAINING_ARGS_FIELDS
+        | _TRL_MODEL_CONFIG_FIELDS
+        | {"use_liger_kernel"}
+    )
+    unknown = set(cfg) - allowed
+    assert not unknown, f"Undeclared Offline GRPO YAML keys: {sorted(unknown)}"
+
+    assert cfg["model_name_or_path"] == "/mnt/halo/checkpoints/appworld-v3-1-instruct-a-105-merged"
+    assert cfg["kl_beta"] == pytest.approx(0.02)
+    for key in set(base) - {"model_name_or_path", "kl_beta", "output_dir"}:
+        assert cfg[key] == base[key], f"Unexpected diff on key {key!r}"
+
+
+def test_modal_app_name_override_and_scoped_container_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib  # noqa: PLC0415
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.delenv("APPWORLD_MODAL_APP_NAME", raising=False)
+            assert importlib.reload(mte).APP_NAME == "halo-appworld-ul-ministral3-14b"
+
+            mp.setenv("APPWORLD_MODAL_APP_NAME", "")
+            assert importlib.reload(mte).APP_NAME == "halo-appworld-ul-ministral3-14b"
+
+            mp.setenv("APPWORLD_MODAL_APP_NAME", "halo-appworld-ul-shard-0")
+            assert importlib.reload(mte).APP_NAME == "halo-appworld-ul-shard-0"
+    finally:
+        importlib.reload(mte)
+
+    apps = [
+        {"app_id": "ap-other", "description": "halo-appworld-ul-shard-1", "state": "deployed"},
+        {"app_id": "ap-stopped", "description": "halo-appworld-ul-shard-0", "state": "stopped"},
+        {"app_id": "ap-mine", "description": "halo-appworld-ul-shard-0", "state": "deployed"},
+    ]
+    assert mte.find_deployed_app_id(apps, "halo-appworld-ul-shard-0") == "ap-mine"
+    assert mte.find_deployed_app_id(apps, "halo-appworld-ul-missing") == ""
+
+    containers = [
+        {"container_id": "ta-1", "app_id": "ap-other", "app_name": "halo-appworld-ul-shard-1"},
+        {"container_id": "ta-2", "app_id": "ap-other2", "app_name": "halo-appworld-ul-shard-2"},
+        {"container_id": "ta-3", "app_id": "ap-mine", "app_name": "halo-appworld-ul-shard-0"},
+    ]
+    assert mte.count_app_containers(containers, "halo-appworld-ul-shard-0", app_id="ap-mine") == 1
+    assert (
+        mte.count_app_containers(
+            [*containers, {"container_id": "ta-4", "app_id": "ap-mine", "app_name": "halo-appworld-ul-shard-0"}],
+            "halo-appworld-ul-shard-0",
+            app_id="ap-mine",
+        )
+        == 2
+    )
+
+    scripts_dir = _REPO_ROOT / "projects/appworld_ul/scripts"
+    for name in ("run_modal_eval_sweep.sh", "train_grpo_offline.sh", "train_sft_modal.sh", "merge_sft_modal.sh"):
+        text = (scripts_dir / name).read_text(encoding="utf-8")
+        assert 'APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"' in text, name
+
+    # Real shell invocation of run_modal_eval_sweep.sh honors APPWORLD_MODAL_APP_NAME in teardown.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    stop_log = tmp_path / "stop_calls.txt"
+    fake_uvx = fake_bin / "uvx"
+    fake_uvx.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == *deploy* ]]; then exit 17; fi\n'
+        f'if [[ "$*" == *"app stop"* ]]; then printf "%s\\n" "$*" >> {stop_log}; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uvx.chmod(fake_uvx.stat().st_mode | stat.S_IEXEC)
+
+    env = {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(tmp_path),
+        "MODAL_TOKEN_ID": "test_id",
+        "MODAL_TOKEN_SECRET": "test_secret",
+        "APPWORLD_MODAL_APP_NAME": "halo-appworld-ul-shard-2",
+    }
+    proc = subprocess.run(
+        [
+            "bash",
+            str(scripts_dir / "run_modal_eval_sweep.sh"),
+            "--mode",
+            "grpo_sort",
+            "--models",
+            "base",
+            "--tasks-jsonl",
+            "t.jsonl",
+            "--output-root",
+            str(tmp_path / "out"),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 17, proc.stderr
+    assert "halo-appworld-ul-shard-2" in stop_log.read_text(encoding="utf-8")
+
+
+def test_vllm_serve_command_passes_mistral_tokenizer_mode_for_merged_checkpoints() -> None:
+    # Merged checkpoints have HF-sharded weights (no consolidated*.safetensors), so vLLM's auto tokenizer mode
+    # falls back to HF and PixtralForConditionalGeneration fails unless --tokenizer-mode mistral is explicit.
+    cmd = mte.build_vllm_serve_command(
+        model_path="/mnt/halo/checkpoints/appworld-v3-1-instruct-a-105-merged",
+        served_model_name="base",
+    )
+    assert cmd[cmd.index("--config-format") + 1] == "mistral"
+    assert cmd[cmd.index("--tokenizer-mode") + 1] == "mistral"
+    assert cmd[cmd.index("--served-model-name") + 1] == "base"
+
+    override_cmd = mte.build_vllm_serve_command(
+        model_path="/mnt/halo/checkpoints/appworld-v3-1-instruct-a-105-merged",
+        config_format="hf",
+        tokenizer_mode="hf",
+    )
+    assert override_cmd[override_cmd.index("--config-format") + 1] == "hf"
+    assert override_cmd[override_cmd.index("--tokenizer-mode") + 1] == "hf"

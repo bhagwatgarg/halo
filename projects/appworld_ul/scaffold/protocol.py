@@ -9,9 +9,18 @@ from projects.appworld_ul.scaffold.repl import ExecutionResult
 
 DEFAULT_MAX_OBSERVATION_CHARS = 14000
 VALID_COMPLETION_STATUSES = frozenset({"success", "fail", "infeasible"})
+NO_VALID_CODE_OBSERVATION_MARKER = "No valid ```python"
 
 _FENCED_CODE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
-_THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.IGNORECASE | re.DOTALL)
+_THINK_BLOCK_RE = re.compile(
+    r"(?:(?i:<think>)(.*?)(?:(?i:</think>)|$)|\[THINK\](.*?)(?:\[/THINK\]|$))",
+    re.DOTALL,
+)
+_THINK_TAG_RE = re.compile(r"(?i:</?think>)|\[/?THINK\]")
+_THINK_DELIMITERS: dict[str, tuple[str, str]] = {
+    "angle": ("<think>", "</think>"),
+    "bracket": ("[THINK]", "[/THINK]"),
+}
 
 SYSTEM_PROMPT_TEMPLATE = """You are an interactive Code Agent operating inside a Python REPL with stateful application APIs.
 
@@ -68,10 +77,61 @@ def build_system_prompt(
 
 
 def strip_think_blocks(text: str) -> str:
-    """Remove ``<think>...</think>`` reasoning blocks (including unclosed trailing blocks)."""
+    """Remove ``<think>...</think>`` (case-insensitive) and ``[THINK]...[/THINK]`` (case-sensitive) blocks."""
     if not text:
         return ""
     return _THINK_BLOCK_RE.sub("", text).strip()
+
+
+def extract_think_blocks(text: str) -> list[str]:
+    """Return inner text of each ``<think>`` (case-insensitive) or ``[THINK]`` (case-sensitive) block."""
+    if not text:
+        return []
+    return [m.group(1) if m.group(1) is not None else m.group(2) for m in _THINK_BLOCK_RE.finditer(text)]
+
+
+def has_think_tags(text: str) -> bool:
+    """Return True if ``text`` contains any ``<think>``/``</think>`` or ``[THINK]``/``[/THINK]`` tag."""
+    return bool(text and _THINK_TAG_RE.search(text))
+
+
+def convert_think_tags(text: str, think_format: str) -> str:
+    """Rewrite think tags in ``text`` to ``angle`` (``<think>``) or ``bracket`` (``[THINK]``)."""
+    if think_format not in _THINK_DELIMITERS:
+        raise ValueError(
+            f"Unsupported think_format {think_format!r}; expected one of {sorted(_THINK_DELIMITERS)}."
+        )
+    if not text:
+        return text
+    opener, closer = _THINK_DELIMITERS[think_format]
+    return _THINK_TAG_RE.sub(lambda m: closer if m.group(0).startswith(("</", "[/")) else opener, text)
+
+
+def has_unbalanced_think_tags(text: str) -> bool:
+    """Return True if ``<think>``/``</think>`` (case-insensitive) or ``[THINK]``/``[/THINK]`` (case-sensitive) tags are unbalanced."""
+    if not text:
+        return False
+    stack: list[str] = []
+    for match in _THINK_TAG_RE.finditer(text):
+        tok = match.group(0)
+        low = tok.lower()
+        if low == "<think>":
+            if stack:
+                return True
+            stack.append("angle")
+        elif low == "</think>":
+            if not stack or stack[-1] != "angle":
+                return True
+            stack.pop()
+        elif tok == "[THINK]":
+            if stack:
+                return True
+            stack.append("bracket")
+        elif tok == "[/THINK]":
+            if not stack or stack[-1] != "bracket":
+                return True
+            stack.pop()
+    return bool(stack)
 
 
 def extract_code_block(text: str) -> str | None:

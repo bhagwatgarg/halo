@@ -443,6 +443,8 @@ class ChatClient:
             self.last_finish_reason = fr
         reasoning_content = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
         raw_content = str(msg.get("content") or "")
+        if payload.get("skip_special_tokens") is False and fr != "length":
+            raw_content = raw_content.removesuffix("</s>")
         content = raw_content if raw_content else reasoning_content
         if self.trace_path is not None:
             trace_rec: dict[str, Any] = {

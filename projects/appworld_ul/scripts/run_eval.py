@@ -56,6 +56,11 @@ from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     ScriptedPolicyBackend,
     run_episode,
 )
+from projects.appworld_ul.scripts._cli_common import (  # noqa: E402
+    APPWORLD_WORKER_RSS_MB,
+    COMPILED_WORKER_RSS_MB,
+    cap_worker_concurrency,
+)
 from projects.appworld_ul.user_sim.knowledge import ALL_PERTURBATION_CATEGORIES, PerturbedTaskSpec  # noqa: E402
 from projects.appworld_ul.user_sim.simulator import (  # noqa: E402
     DeterministicMockUserBackend,
@@ -648,15 +653,6 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
     if payload.suite == "compiled":
         assert payload.compiled_task_json is not None
         task_obj = CompiledTaskSpec.model_validate_json(payload.compiled_task_json)
-        world: CodeWorldBackend = build_compiled_world(task_obj, user_sim_backend=user_backend)
-    else:
-        assert payload.data_root is not None
-        world = AppWorldCodeBackend(
-            payload.spec,
-            KnowledgeBoundedUserSimulator(payload.spec, backend=user_backend),
-            data_root=Path(payload.data_root),
-            experiment_name=payload.experiment_name,
-        )
 
     policy: PolicyBackend
     if payload.policy_provider is not None:
@@ -681,6 +677,18 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
         policy = ScriptedPolicyBackend(task_obj.oracle_code_turns)
     else:
         policy = _make_mock_appworld_policy(payload.spec)
+
+    if payload.suite == "compiled":
+        assert task_obj is not None
+        world: CodeWorldBackend = build_compiled_world(task_obj, user_sim_backend=user_backend)
+    else:
+        assert payload.data_root is not None
+        world = AppWorldCodeBackend(
+            payload.spec,
+            KnowledgeBoundedUserSimulator(payload.spec, backend=user_backend),
+            data_root=Path(payload.data_root),
+            experiment_name=payload.experiment_name,
+        )
 
     try:
         transcript = run_episode(
@@ -889,7 +897,10 @@ def main(argv: list[str] | None = None) -> None:
     if user_cfg is not None and user_cfg.keyless:
         _preflight_openai_endpoint(args.user_sim_base_url or user_cfg.base_url, "User simulator")
 
-    if args.max_workers > 1:
+    worker_rss_mb = COMPILED_WORKER_RSS_MB if args.suite == "compiled" else APPWORLD_WORKER_RSS_MB
+    eff_max_workers = cap_worker_concurrency(args.max_workers, worker_rss_mb=worker_rss_mb, label=args.suite)
+
+    if eff_max_workers > 1:
         payloads = _build_worker_payloads(
             args,
             specs,
@@ -904,7 +915,7 @@ def main(argv: list[str] | None = None) -> None:
             _make_mock_appworld_policy,
             max_turns=args.max_turns,
             output_dir=args.output_dir,
-            max_workers=args.max_workers,
+            max_workers=eff_max_workers,
             worker_fn=_run_eval_worker,
             worker_payloads=payloads,
             max_consecutive_truncated_no_code=args.max_consecutive_truncated_no_code,

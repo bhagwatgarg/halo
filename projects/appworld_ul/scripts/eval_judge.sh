@@ -21,7 +21,7 @@ OUTPUT_DIR="/tmp/appworld_ul_judge_eval"
 USER_SIM_PROVIDER="nebius"
 USER_SIM_BASE_URL=""
 USER_SIM_MODEL=""
-MAX_WORKERS="45"
+MAX_WORKERS=""
 DATA_ROOT=""
 SECRETS_DIR=""
 KEEP_THINK_HISTORY="1"
@@ -62,6 +62,10 @@ if [[ -z "${PYTHON_BIN}" ]]; then
   else
     PYTHON_BIN="$(command -v python3 || command -v python)"
   fi
+fi
+
+if [[ -z "${MAX_WORKERS}" ]]; then
+  MAX_WORKERS="$("${PYTHON_BIN}" -c "import sys; sys.path.insert(0, '${REPO_ROOT}'); from projects.appworld_ul.scripts._cli_common import safe_max_workers; print(safe_max_workers())")"
 fi
 
 CMD=(

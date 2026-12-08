@@ -11,7 +11,7 @@ DATASET=""
 OUTPUT_DIR=""
 CONFIG="projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml"
 HF_ENV_FILE="${HF_ENV_FILE:-${HOME}/.config/secrets/halo/huggingface.env}"
-APP_NAME="halo-appworld-ul-ministral3-14b"
+APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dataset) DATASET="$2"; shift 2 ;;

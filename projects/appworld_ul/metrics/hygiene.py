@@ -6,7 +6,12 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from projects.appworld_ul.scaffold.protocol import count_code_blocks
+from projects.appworld_ul.scaffold.protocol import (
+    NO_VALID_CODE_OBSERVATION_MARKER,
+    count_code_blocks,
+    has_unbalanced_think_tags,
+    strip_think_blocks,
+)
 
 _PYTHON_BUG_MARKERS: tuple[str, ...] = (
     "SyntaxError:",
@@ -112,22 +117,42 @@ def _extract_call_fields(ev: Any) -> tuple[str, str, Any, bool]:
     )
 
 
-def _count_multi_block_turns(
+def _inspect_turn_format(
     messages: Sequence[Mapping[str, Any]],
     max_code_blocks_per_turn: int,
-) -> tuple[int, int]:
-    """Return ``(multi_block_turns, max_code_blocks_in_turn)`` across assistant messages."""
+) -> tuple[int, int, int, int, int, int]:
+    """Return turn format counters across messages."""
     multi_block_turns = 0
     max_blocks = 0
+    zero_code_turns = 0
+    empty_visible_turns = 0
+    unbalanced_think_turns = 0
+    no_valid_code_observations = 0
     for msg in messages:
-        if str(msg.get("role", "")) != "assistant":
-            continue
-        blocks = count_code_blocks(str(msg.get("content", "")))
-        if blocks > max_blocks:
-            max_blocks = blocks
-        if blocks > max_code_blocks_per_turn:
-            multi_block_turns += 1
-    return multi_block_turns, max_blocks
+        role = str(msg.get("role", ""))
+        content = str(msg.get("content", ""))
+        if role == "assistant":
+            if has_unbalanced_think_tags(content):
+                unbalanced_think_turns += 1
+            if not strip_think_blocks(content):
+                empty_visible_turns += 1
+            blocks = count_code_blocks(content)
+            if blocks == 0:
+                zero_code_turns += 1
+            if blocks > max_blocks:
+                max_blocks = blocks
+            if blocks > max_code_blocks_per_turn:
+                multi_block_turns += 1
+        elif role == "user" and NO_VALID_CODE_OBSERVATION_MARKER in content:
+            no_valid_code_observations += 1
+    return (
+        multi_block_turns,
+        max_blocks,
+        zero_code_turns,
+        empty_visible_turns,
+        unbalanced_think_turns,
+        no_valid_code_observations,
+    )
 
 
 def _infer_required_rounds(spec: Any) -> int:
@@ -183,7 +208,14 @@ def compute_trajectory_hygiene(
     )
     trap_allowance = len(_extract_trap_ops(spec))
     repl_errors = _count_repl_errors(messages, trap_allowance=trap_allowance)
-    multi_block_turns, max_code_blocks_in_turn = _count_multi_block_turns(messages, max_code_blocks_per_turn)
+    (
+        multi_block_turns,
+        max_code_blocks_in_turn,
+        zero_code_turns,
+        empty_visible_turns,
+        unbalanced_think_turns,
+        no_valid_code_observations,
+    ) = _inspect_turn_format(messages, max_code_blocks_per_turn)
     raw_api_errors = 0
     duplicate_api_calls = 0
     seen_calls: set[tuple[str, str, str]] = set()
@@ -211,6 +243,14 @@ def compute_trajectory_hygiene(
         reasons.append(
             f"multi_block_turns={multi_block_turns}>0(max={max_code_blocks_in_turn}>{max_code_blocks_per_turn})"
         )
+    if zero_code_turns > 0:
+        reasons.append(f"zero_code_turns={zero_code_turns}>0")
+    if empty_visible_turns > 0:
+        reasons.append(f"empty_visible_turns={empty_visible_turns}>0")
+    if unbalanced_think_turns > 0:
+        reasons.append(f"unbalanced_think_turns={unbalanced_think_turns}>0")
+    if no_valid_code_observations > 0:
+        reasons.append(f"no_valid_code_observations={no_valid_code_observations}>0")
     if unexpected_api_errors > max_unexpected_api_errors:
         reasons.append(f"unexpected_api_errors={unexpected_api_errors}>{max_unexpected_api_errors}")
     if duplicate_api_calls > max_duplicate_api_calls:
@@ -234,6 +274,10 @@ def compute_trajectory_hygiene(
         "repl_errors": repl_errors,
         "multi_block_turns": multi_block_turns,
         "max_code_blocks_in_turn": max_code_blocks_in_turn,
+        "zero_code_turns": zero_code_turns,
+        "empty_visible_turns": empty_visible_turns,
+        "unbalanced_think_turns": unbalanced_think_turns,
+        "no_valid_code_observations": no_valid_code_observations,
         "raw_api_errors": raw_api_errors,
         "trap_allowance": trap_allowance,
         "unexpected_api_errors": unexpected_api_errors,

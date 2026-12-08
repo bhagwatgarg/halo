@@ -587,26 +587,30 @@ class AppWorldCodeBackend(CodeWorldBackend):
         self._exp_dir = Path(path_store.experiment_outputs) / self._exp_name
 
         self._world = AppWorld(task_id=spec.base_task_id, experiment_name=self._exp_name)
-        self._mutating_by_app = self._build_mutating_map()
-        self._app_descriptions = list(self._world.apis.api_docs.show_app_descriptions())
-        self._supervisor_profile = dict(self._world.apis.supervisor.show_profile())
-        self._initial_db_snapshot = self.state_fingerprint()
+        try:
+            self._mutating_by_app = self._build_mutating_map()
+            self._app_descriptions = list(self._world.apis.api_docs.show_app_descriptions())
+            self._supervisor_profile = dict(self._world.apis.supervisor.show_profile())
+            self._initial_db_snapshot = self.state_fingerprint()
 
-        self._apis_proxy = _ApisProxy(
-            raw_apis=self._world.apis,
-            spec=spec,
-            mutating_by_app=self._mutating_by_app,
-            trace=self._trace,
-            user_sim=self._user_sim,
-            turn_calls=self._turn_calls,
-            turn_asks=self._turn_asks,
-            on_complete=self._mark_completed,
-            raw_world=self._world,
-            is_guard_active=lambda: self._in_execute,
-        )
-        if self._world.shell is not None:
-            self._world.shell.user_ns["apis"] = self._apis_proxy
-            self._world.shell.user_ns.pop("requester", None)
+            self._apis_proxy = _ApisProxy(
+                raw_apis=self._world.apis,
+                spec=spec,
+                mutating_by_app=self._mutating_by_app,
+                trace=self._trace,
+                user_sim=self._user_sim,
+                turn_calls=self._turn_calls,
+                turn_asks=self._turn_asks,
+                on_complete=self._mark_completed,
+                raw_world=self._world,
+                is_guard_active=lambda: self._in_execute,
+            )
+            if self._world.shell is not None:
+                self._world.shell.user_ns["apis"] = self._apis_proxy
+                self._world.shell.user_ns.pop("requester", None)
+        except Exception:
+            self.close()
+            raise
 
     def _mark_completed(self) -> None:
         self._completed = True
@@ -806,6 +810,11 @@ class AppWorldCodeBackend(CodeWorldBackend):
         )
 
     def close(self) -> None:
-        self._world.close()
+        world = self._world
+        if world is not None:
+            self._world = None
+            if getattr(world, "shell", None) is not None:
+                world.shell.user_ns.clear()
+            world.close()
         if self._cleanup_experiment_dir and self._exp_dir.exists():
             shutil.rmtree(self._exp_dir, ignore_errors=True)

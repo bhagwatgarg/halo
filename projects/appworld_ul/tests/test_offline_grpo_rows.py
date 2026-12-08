@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 from pathlib import Path
 
@@ -265,3 +267,119 @@ def test_collect_grpo_modal_rejects_bad_adapter_and_output_dir(tmp_path: Path) -
         check=False,
     )
     assert proc_out.returncode == 2 and "--output-dir must start with /mnt/halo/" in proc_out.stderr
+
+
+def test_train_grpo_offline_forwards_base_model_to_sweep_and_modal(tmp_path: Path) -> None:
+    script = _REPO / "projects/appworld_ul/scripts/train_grpo_offline.sh"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    capture_file = tmp_path / "captured.txt"
+    fake_uvx = fake_bin / "uvx"
+    fake_uvx.write_text(
+        "#!/usr/bin/env bash\n"
+        f"if [[ \"$*\" == *deploy* ]]; then\n"
+        f"  printf 'DEPLOY_BASE=%s\\n' \"${{APPWORLD_VLLM_MODEL-<unset>}}\" > {capture_file}\n"
+        "  exit 17\n"
+        "fi\n"
+        f"if [[ \"$*\" == *train_grpo_offline* ]]; then\n"
+        f"  printf '%s\\n' \"$@\" > {capture_file}\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uvx.chmod(fake_uvx.stat().st_mode | stat.S_IEXEC)
+
+    env = {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(tmp_path),
+        "MODAL_TOKEN_ID": "x",
+        "MODAL_TOKEN_SECRET": "y",
+    }
+    reasoning_base = "/mnt/halo/hf/ministral3-14b-reasoning"
+    adapter = "r=/mnt/halo/checkpoints/appworld-v3-1-reasoning-a/checkpoint-100"
+
+    # 1. Collection step forwards --base-model to run_modal_eval_sweep.sh (setting APPWORLD_VLLM_MODEL).
+    tasks_file = tmp_path / "tasks.jsonl"
+    tasks_file.write_text(json.dumps({"task_id": "t1"}) + "\n", encoding="utf-8")
+    proc_collect = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--tasks",
+            str(tasks_file),
+            "--out",
+            str(tmp_path / "out_collect"),
+            "--output-dir",
+            "/mnt/halo/runs/grpo_r",
+            "--start-adapter",
+            adapter,
+            "--base-model",
+            reasoning_base,
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_collect.returncode == 17, proc_collect.stderr
+    assert capture_file.read_text(encoding="utf-8").strip() == f"DEPLOY_BASE={reasoning_base}"
+
+    # 2. Training step forwards --base-model-dir to modal_train_and_eval.py --action train_grpo_offline.
+    rollouts_file = tmp_path / "rollouts.jsonl"
+    rollouts_file.write_text(
+        "\n".join(json.dumps(r) for r in (_attempt("t1", 0, 1.0, "right"), _attempt("t1", 1, 0.0, "wrong"))) + "\n",
+        encoding="utf-8",
+    )
+    capture_file.unlink()
+    proc_train = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--tasks",
+            str(tasks_file),
+            "--rollouts",
+            str(rollouts_file),
+            "--out",
+            str(tmp_path / "out_train"),
+            "--output-dir",
+            "/mnt/halo/runs/grpo_r",
+            "--start-adapter",
+            adapter,
+            "--base-model",
+            reasoning_base,
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_train.returncode == 0, proc_train.stderr
+    argv_lines = capture_file.read_text(encoding="utf-8").splitlines()
+    assert "--base-model-dir" in argv_lines
+    assert argv_lines[argv_lines.index("--base-model-dir") + 1] == reasoning_base
+
+    # 3. Without --base-model, --base-model-dir is omitted so Instruct/adapter_config defaults remain intact.
+    capture_file.unlink()
+    proc_default = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--tasks",
+            str(tasks_file),
+            "--rollouts",
+            str(rollouts_file),
+            "--out",
+            str(tmp_path / "out_default"),
+            "--output-dir",
+            "/mnt/halo/runs/grpo_i",
+            "--start-adapter",
+            adapter,
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc_default.returncode == 0, proc_default.stderr
+    assert "--base-model-dir" not in capture_file.read_text(encoding="utf-8").splitlines()

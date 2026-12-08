@@ -12,10 +12,10 @@
 # Usage:
 #   bash projects/appworld_ul/scripts/train_grpo_offline.sh --tasks <grpo_tasks.jsonl> --out <local dir outside the
 #     repo> --output-dir /mnt/halo/runs/<name> [--start-adapter name=/mnt/halo/checkpoints/<sft run>/checkpoint-<n>]
-#     [--merged-dir /mnt/halo/checkpoints/<merge>] [--attempts N] [--reuse-attempts DIR | --rollouts FILE]
-#     [--binarize-at FLOAT|none] [--learning-rate LR] [--max-steps N] [--save-strategy STR] [--save-steps N]
-#     [--no-stop-app] [--user-sim-provider P] [--budget-cap-usd X] [--max-workers N] [--data-root D] [--secrets-dir D]
-#     [--config FILE] [--collect-only]
+#     [--merged-dir /mnt/halo/checkpoints/<merge>] [--base-model /mnt/halo/hf/<base>] [--attempts N]
+#     [--reuse-attempts DIR | --rollouts FILE] [--binarize-at FLOAT|none] [--learning-rate LR] [--max-steps N]
+#     [--save-strategy STR] [--save-steps N] [--no-stop-app] [--user-sim-provider P] [--budget-cap-usd X]
+#     [--max-workers N] [--data-root D] [--secrets-dir D] [--config FILE] [--collect-only]
 #   --collect-only stops after step 2, to read the kept count before paying for training; rerun with --rollouts
 #   <out>/collect/kept_tasks.rollouts.jsonl --tasks <out>/collect/kept_tasks.jsonl to train.
 #   --start-adapter defaults to v3_a (/mnt/halo/checkpoints/appworld-v3-a/checkpoint-117); --merged-dir defaults to
@@ -32,6 +32,7 @@ OUT=""
 OUTPUT_DIR=""
 START_ADAPTER="v3_a=/mnt/halo/checkpoints/appworld-v3-a/checkpoint-117"
 MERGED_DIR=""
+BASE_MODEL=""
 ATTEMPTS=8
 BINARIZE_AT="0.9"
 LEARNING_RATE=""
@@ -42,7 +43,7 @@ STOP_APP=1
 COLLECT_ONLY=""
 CONFIG="projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml"
 COLLECT_ARGS=()
-APP_NAME="halo-appworld-ul-ministral3-14b"
+APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tasks) TASKS="$2"; shift 2 ;;
@@ -52,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     --start-adapter) START_ADAPTER="$2"; shift 2 ;;
     --merged-dir) MERGED_DIR="$2"; shift 2 ;;
+    --base-model) BASE_MODEL="$2"; shift 2 ;;
     --attempts) ATTEMPTS="$2"; shift 2 ;;
     --binarize-at) BINARIZE_AT="$2"; shift 2 ;;
     --learning-rate) LEARNING_RATE="$2"; shift 2 ;;
@@ -98,9 +100,13 @@ if [[ -z "${ROLLOUTS}" ]]; then
     echo "=== Reusing the sampled seeds of ${REUSE_ATTEMPTS}: $(cd "${OUT}/collect" && echo seed_*) ==="
   fi
   echo "=== 1. Collecting ${ATTEMPTS} attempts of ${START_ADAPTER} on ${TASKS} ==="
-  bash "${SCRIPT_DIR}/run_modal_eval_sweep.sh" --mode grpo_sort --tasks-jsonl "${TASKS}" \
-    --output-root "${OUT}/collect" --canary-limit 0 --attempts "${ATTEMPTS}" \
-    --lora-modules "${START_ADAPTER}" --models "${START_NAME}" "${COLLECT_ARGS[@]}"
+  SWEEP_ARGS=(
+    --mode grpo_sort --tasks-jsonl "${TASKS}" --output-root "${OUT}/collect"
+    --canary-limit 0 --attempts "${ATTEMPTS}" --lora-modules "${START_ADAPTER}" --models "${START_NAME}"
+  )
+  if [[ -n "${BASE_MODEL}" ]]; then SWEEP_ARGS+=(--base-model "${BASE_MODEL}"); fi
+  if [[ ${#COLLECT_ARGS[@]} -gt 0 ]]; then SWEEP_ARGS+=("${COLLECT_ARGS[@]}"); fi
+  bash "${SCRIPT_DIR}/run_modal_eval_sweep.sh" "${SWEEP_ARGS[@]}"
   ROLLOUTS="${OUT}/collect/kept_tasks.rollouts.jsonl"
   KEPT_TASKS="${OUT}/collect/kept_tasks.jsonl"
 fi
@@ -128,14 +134,17 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-TRAIN_ARGS=()
+TRAIN_ARGS=(
+  --action train_grpo_offline
+  --local-dataset "${OUT}/rows.jsonl" --local-config "${CONFIG}"
+  --remote-dataset-dir "/datasets/appworld_ul/grpo_offline/$(basename "${OUTPUT_DIR}")" --output-dir "${OUTPUT_DIR}"
+  --adapter-dir "${START_PATH}" --merged-output-dir "${MERGED_DIR}"
+)
 if [[ -n "${LEARNING_RATE}" ]]; then TRAIN_ARGS+=(--learning-rate "${LEARNING_RATE}"); fi
 if [[ -n "${MAX_STEPS}" ]]; then TRAIN_ARGS+=(--max-steps "${MAX_STEPS}"); fi
 if [[ -n "${SAVE_STRATEGY}" ]]; then TRAIN_ARGS+=(--save-strategy "${SAVE_STRATEGY}"); fi
 if [[ -n "${SAVE_STEPS}" ]]; then TRAIN_ARGS+=(--save-steps "${SAVE_STEPS}"); fi
+if [[ -n "${BASE_MODEL}" ]]; then TRAIN_ARGS+=(--base-model-dir "${BASE_MODEL}"); fi
 
 echo "=== 3. Training ${CONFIG} from ${MERGED_DIR} (${START_PATH} merged) -> ${OUTPUT_DIR} ==="
-"${MODAL_CMD[@]}" run "${SCRIPT_DIR}/modal_train_and_eval.py" --action train_grpo_offline \
-  --local-dataset "${OUT}/rows.jsonl" --local-config "${CONFIG}" \
-  --remote-dataset-dir "/datasets/appworld_ul/grpo_offline/$(basename "${OUTPUT_DIR}")" --output-dir "${OUTPUT_DIR}" \
-  --adapter-dir "${START_PATH}" --merged-output-dir "${MERGED_DIR}" "${TRAIN_ARGS[@]}" 2>&1 | tee "${OUT}/train.log"
+"${MODAL_CMD[@]}" run "${SCRIPT_DIR}/modal_train_and_eval.py" "${TRAIN_ARGS[@]}" 2>&1 | tee "${OUT}/train.log"

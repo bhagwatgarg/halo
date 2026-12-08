@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADAPTER_DIR=""
 OUTPUT_DIR=""
-APP_NAME="halo-appworld-ul-ministral3-14b"
+APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --adapter-dir) ADAPTER_DIR="$2"; shift 2 ;;

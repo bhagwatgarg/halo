@@ -21,12 +21,13 @@ OVERLAY_JSONL=""
 OUTPUT_ROOT="/tmp/appworld_ul_modal_sweep"
 DATA_ROOT="${APPWORLD_ROOT:-}"
 SECRETS_DIR="${SECRETS_DIR:-${HOME}/.config/secrets/halo}"
-APP_NAME="halo-appworld-ul-ministral3-14b"
+APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"
 SEED="42"
 SEEDS=""
-MAX_WORKERS="45"
+MAX_WORKERS=""
 # REPL turns per dev episode; the answer-format dev scores were measured at 30.
 MAX_TURNS="30"
+POLICY_MAX_TOKENS="2048"
 CANARY_LIMIT="5"
 BUDGET_CAP_USD="0.25"
 USER_SIM_PROVIDER="nebius"
@@ -59,6 +60,7 @@ while [[ $# -gt 0 ]]; do
     --seeds) SEEDS="${2//,/ }"; shift 2 ;;
     --max-workers) MAX_WORKERS="$2"; shift 2 ;;
     --max-turns) MAX_TURNS="$2"; shift 2 ;;
+    --policy-max-tokens) POLICY_MAX_TOKENS="$2"; shift 2 ;;
     --canary-limit) CANARY_LIMIT="$2"; shift 2 ;;
     --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
     --user-sim-provider) USER_SIM_PROVIDER="$2"; shift 2 ;;
@@ -75,9 +77,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${LORA_MODULES}" || -z "${MODELS}" ]] || [[ "${MODE}" == "dev" && -z "${OVERLAY_JSONL}" ]] \
+if [[ -z "${MODELS}" ]] || [[ -z "${LORA_MODULES}" && "${MODELS}" != "base" ]] \
+  || [[ "${MODE}" == "dev" && -z "${OVERLAY_JSONL}" ]] \
   || [[ "${MODE}" == "grpo_sort" && -z "${TASKS_JSONL}" ]]; then
-  echo "ERROR: --lora-modules and --models are required, --overlay-jsonl for --mode dev, --tasks-jsonl for grpo_sort" >&2
+  echo "ERROR: --models is required (--lora-modules unless --models base), --overlay-jsonl for --mode dev, --tasks-jsonl for grpo_sort" >&2
   exit 2
 fi
 if [[ "${MODE}" != "dev" && "${MODE}" != "general" && "${MODE}" != "grpo_sort" ]]; then
@@ -87,6 +90,11 @@ fi
 
 source "${SCRIPT_DIR}/modal_env.sh"
 
+if [[ -z "${MAX_WORKERS}" ]]; then
+  WORKER_RSS_MB=$([[ "${MODE}" == "grpo_sort" ]] && echo 250 || echo 700)
+  MAX_WORKERS="$("${PYTHON_BIN}" -c "import sys; sys.path.insert(0, '${REPO_ROOT}'); from projects.appworld_ul.scripts._cli_common import safe_max_workers; print(safe_max_workers(worker_rss_mb=${WORKER_RSS_MB}))")"
+fi
+
 export APPWORLD_VLLM_SERVED_NAME="base"
 export APPWORLD_VLLM_LORA_MODULES="${LORA_MODULES}"
 if [[ -n "${BASE_MODEL}" ]]; then export APPWORLD_VLLM_MODEL="${BASE_MODEL}"; fi
@@ -94,8 +102,13 @@ if [[ -n "${BASE_MODEL}" ]]; then export APPWORLD_VLLM_MODEL="${BASE_MODEL}"; fi
 # [TOOL_CALLS] format. The dev and grpo_sort agents write code, not tool calls, so their server runs without one.
 if [[ "${MODE}" == "general" ]]; then
   export APPWORLD_VLLM_TOOL_CALL_PARSER="${APPWORLD_VLLM_TOOL_CALL_PARSER:-mistral}"
+  if [[ -n "${APPWORLD_VLLM_REASONING_PARSER:-}" ]]; then
+    export APPWORLD_VLLM_REASONING_PARSER
+  else
+    unset APPWORLD_VLLM_REASONING_PARSER
+  fi
 else
-  unset APPWORLD_VLLM_TOOL_CALL_PARSER
+  unset APPWORLD_VLLM_TOOL_CALL_PARSER APPWORLD_VLLM_REASONING_PARSER
 fi
 
 mkdir -p "${OUTPUT_ROOT}"
@@ -133,8 +146,9 @@ PY
 VLLM_V1_URL="${VLLM_BASE_URL}/v1"
 echo "=== Live vLLM endpoint: ${VLLM_V1_URL} ==="
 
-# Capture active app ID for reliable teardown.
-DEPLOYED_APP_ID="$("${MODAL_CMD[@]}" app list 2>/dev/null | awk '/deployed/ {print $1; exit}' || true)"
+# Capture active app ID for this APP_NAME so teardown and container checks ignore parallel apps.
+APP_LIST_JSON="$("${MODAL_CMD[@]}" app list --json 2>/dev/null || echo '[]')"
+DEPLOYED_APP_ID="$("${PYTHON_BIN}" -c "import json, sys; sys.path.insert(0, '${REPO_ROOT}'); from projects.appworld_ul.scripts.modal_train_and_eval import find_deployed_app_id; print(find_deployed_app_id(json.loads(sys.argv[2] or '[]'), sys.argv[1]))" "${APP_NAME}" "${APP_LIST_JSON}")"
 echo "=== Deployed App ID: ${DEPLOYED_APP_ID:-${APP_NAME}} ==="
 
 echo "=== 2. Waiting for /v1/models ==="
@@ -163,18 +177,13 @@ while time.time() < deadline:
 raise SystemExit("Timed out waiting for /v1/models")
 PY
 
-echo "=== 3. Checking modal container list (must be <= 1 container) ==="
-CONT_OUT="$("${MODAL_CMD[@]}" container list 2>&1)"
-echo "${CONT_OUT}"
-CONT_COUNT="$("${PYTHON_BIN}" - "${CONT_OUT}" <<'PY'
-import re, sys
-ids = re.findall(r"\bta-[A-Za-z0-9]+\b", sys.argv[1])
-print(len(set(ids)))
-PY
-)"
-echo "Active container count: ${CONT_COUNT}"
+echo "=== 3. Checking modal container list for ${APP_NAME} (must be <= 1 container) ==="
+CONT_JSON="$("${MODAL_CMD[@]}" container list --json)"
+echo "${CONT_JSON}"
+CONT_COUNT="$("${PYTHON_BIN}" -c "import json, sys; sys.path.insert(0, '${REPO_ROOT}'); from projects.appworld_ul.scripts.modal_train_and_eval import count_app_containers; print(count_app_containers(json.loads(sys.argv[3] or '[]'), sys.argv[1], app_id=sys.argv[2]))" "${APP_NAME}" "${DEPLOYED_APP_ID}" "${CONT_JSON}")"
+echo "Active container count (${APP_NAME}): ${CONT_COUNT}"
 if [[ "${CONT_COUNT}" -gt 1 ]]; then
-  echo "ERROR: Expected <= 1 active container, found ${CONT_COUNT}!" >&2
+  echo "ERROR: Expected <= 1 active container for ${APP_NAME}, found ${CONT_COUNT}!" >&2
   exit 1
 fi
 
@@ -213,11 +222,11 @@ if [[ "${MODE}" == "dev" && "${CANARY_LIMIT}" -gt 0 ]]; then
     --policy-model "${FIRST_MODEL}"
     --policy-temperature 0.6
     --policy-top-p 0.95
-    --policy-max-tokens 2048
+    --policy-max-tokens "${POLICY_MAX_TOKENS}"
     --policy-keep-think-history
     --seed "${SEED}"
     --limit "${CANARY_LIMIT}"
-    --max-workers "${CANARY_LIMIT}"
+    --max-workers "$(( CANARY_LIMIT < MAX_WORKERS ? CANARY_LIMIT : MAX_WORKERS ))"
     --max-turns "${MAX_TURNS}"
     --max-consecutive-truncated-no-code 3
     --episode-timeout-s 600
@@ -295,7 +304,7 @@ for RUN_SEED in ${SEEDS:-${SEED}}; do
       --policy-model "${MODEL_NAME}"
       --policy-temperature 0.6
       --policy-top-p 0.95
-      --policy-max-tokens 2048
+      --policy-max-tokens "${POLICY_MAX_TOKENS}"
       --policy-keep-think-history
       --seed "${RUN_SEED}"
       --max-workers "${MAX_WORKERS}"

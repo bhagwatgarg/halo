@@ -34,7 +34,9 @@ from projects.appworld_ul.scaffold.runner import (  # noqa: E402
     run_episode,
 )
 from projects.appworld_ul.scripts._cli_common import (  # noqa: E402
+    COMPILED_WORKER_RSS_MB,
     add_provider_and_budget_args,
+    cap_worker_concurrency,
     load_budget_ledger,
     make_tracker_from_ledger,
 )
@@ -212,6 +214,7 @@ def _run_attempt(
             turn_check_fn=turn_check_fn,
             session_affinity=f"ep:{spec.task_id}:{arm}:{attempt_idx}",
             temperature=temperature,
+            max_consecutive_truncated_no_code=1,
         )
         env_eval = world.evaluate_environment(decision_gate=episode_gate)
         grade = world.grade(env_eval=env_eval)
@@ -556,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     errors_lock = threading.Lock()
     stop_event = threading.Event()
     pass_k = max(1, int(args.pass_k))
-    workers = max(1, int(args.workers))
+    workers = cap_worker_concurrency(args.workers, worker_rss_mb=COMPILED_WORKER_RSS_MB, label="rollout")
 
     def _run_primary_for_spec(spec: CompiledTaskSpec) -> None:
         recs = attempts_by_task[spec.task_id]

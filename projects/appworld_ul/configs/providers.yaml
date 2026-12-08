@@ -381,6 +381,10 @@ providers:
     api_key_env: ""
     secret_file: ""
     keyless: true
+    # Preserve special think tokens (e.g. Reasoning-2512 [THINK]/[/THINK]) when vLLM runs without a reasoning parser.
+    role_request_extra:
+      policy:
+        skip_special_tokens: false
     models:
       policy: "local-policy"
       user_sim: "local-user-sim"

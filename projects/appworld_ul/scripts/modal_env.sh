@@ -33,4 +33,4 @@ PY
   )
 fi
 export MODAL_IMAGE_BUILDER_VERSION="2025.06"
-MODAL_CMD=(uvx --from modal --with pyyaml --with huggingface_hub modal)
+MODAL_CMD=(uvx --python 3.12 --from modal --with pyyaml --with huggingface_hub --with pydantic modal)

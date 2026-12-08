@@ -17,7 +17,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from projects.appworld_ul.scaffold.protocol import count_code_blocks  # noqa: E402
+from projects.appworld_ul.scaffold.protocol import (  # noqa: E402
+    NO_VALID_CODE_OBSERVATION_MARKER,
+    count_code_blocks,
+    has_unbalanced_think_tags,
+    strip_think_blocks,
+)
 
 _VALID_ROLES = frozenset({"system", "user", "assistant"})
 _ROLE_ALIASES: dict[str, str] = {
@@ -44,6 +49,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--holdout-world-fraction", type=float, default=0.0)
     parser.add_argument("--holdout-out", type=Path, default=None)
     parser.add_argument("--max-normal-ratio", type=float, default=0.20)
+    parser.add_argument(
+        "--max-category-ratio",
+        action="append",
+        default=[],
+        help="Optional per-category share cap as category=ratio (e.g. compositional=0.25); repeatable.",
+    )
     parser.add_argument(
         "--max-domain-ratio",
         type=float,
@@ -155,8 +166,19 @@ def normalize_conversation(
             return None, "empty_or_non_string_content"
         if role == "assistant":
             has_assistant = True
-            if max_code_blocks_per_turn is not None and count_code_blocks(raw_content) > max_code_blocks_per_turn:
-                return None, "multi_block_assistant_turn"
+            if max_code_blocks_per_turn is not None:
+                if has_unbalanced_think_tags(raw_content):
+                    return None, "unbalanced_think_tags"
+                if not strip_think_blocks(raw_content):
+                    return None, "empty_visible_assistant_turn"
+                blocks = count_code_blocks(raw_content)
+                if blocks == 0:
+                    return None, "zero_code_block_assistant_turn"
+                if blocks > max_code_blocks_per_turn:
+                    return None, "multi_block_assistant_turn"
+        elif role == "user" and max_code_blocks_per_turn is not None:
+            if NO_VALID_CODE_OBSERVATION_MARKER in raw_content:
+                return None, "no_valid_code_observation"
         normalized.append({"role": role, "content": raw_content})
     if not has_assistant:
         return None, "missing_assistant_turn"
@@ -224,29 +246,60 @@ def _split_holdout_worlds(
     return train_recs, holdout_recs, holdout_worlds
 
 
-def _cap_normal_ratio(
+def _parse_category_ratios(raw_items: Sequence[str], *, max_normal_ratio: float) -> dict[str, float]:
+    caps: dict[str, float] = {"normal": float(max_normal_ratio)}
+    for item in raw_items:
+        cat, sep, val = str(item).partition("=")
+        cat = cat.strip()
+        if not sep or not cat:
+            raise ValueError(f"Invalid --max-category-ratio {item!r}; expected 'category=ratio'.")
+        ratio = float(val.strip())
+        if not (0.0 <= ratio <= 1.0):
+            raise ValueError(f"Category ratio for {cat!r} must be in [0, 1], got {ratio}.")
+        caps[cat] = ratio
+    return caps
+
+
+def _cap_category_ratios(
     records: Sequence[dict[str, Any]],
     *,
-    max_normal_ratio: float,
+    max_category_ratios: Mapping[str, float],
     seed: int,
-) -> tuple[list[dict[str, Any]], int]:
-    if max_normal_ratio >= 1.0 or not records:
-        return list(records), 0
-    normal_recs = [r for r in records if r["category"] == "normal"]
-    non_normal_recs = [r for r in records if r["category"] != "normal"]
-    if not normal_recs:
-        return list(records), 0
-    if max_normal_ratio <= 0.0:
-        return non_normal_recs, len(normal_recs)
-    max_normal = int(math.floor((max_normal_ratio / (1.0 - max_normal_ratio)) * len(non_normal_recs)))
-    if len(normal_recs) <= max_normal:
-        return list(records), 0
-    rng = random.Random(seed)
-    shuffled_normal = sorted(normal_recs, key=lambda r: str(r["task_id"]))
-    rng.shuffle(shuffled_normal)
-    kept_normal = shuffled_normal[:max_normal]
-    dropped = len(normal_recs) - len(kept_normal)
-    return non_normal_recs + kept_normal, dropped
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Cap each named category to at most its share of the remaining rows, iterating until every cap holds."""
+    caps = {str(cat): float(ratio) for cat, ratio in max_category_ratios.items() if float(ratio) < 1.0}
+    if not caps or not records:
+        return list(records), {}
+    uncapped = [r for r in records if r["category"] not in caps]
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for cat in sorted(caps):
+        cat_recs = sorted((r for r in records if r["category"] == cat), key=lambda r: str(r["task_id"]))
+        random.Random(seed).shuffle(cat_recs)
+        by_cat[cat] = cat_recs
+    dropped: dict[str, int] = {}
+    changed = True
+    while changed:
+        changed = False
+        for cat in sorted(caps):
+            cat_recs = by_cat[cat]
+            if not cat_recs:
+                continue
+            ratio = caps[cat]
+            if ratio <= 0.0:
+                limit = 0
+            else:
+                other = len(uncapped) + sum(len(v) for k, v in by_cat.items() if k != cat)
+                limit = int(math.floor((ratio / (1.0 - ratio)) * other))
+            if len(cat_recs) > limit:
+                dropped[cat] = dropped.get(cat, 0) + (len(cat_recs) - limit)
+                by_cat[cat] = cat_recs[:limit]
+                changed = True
+    if not dropped:
+        return list(records), {}
+    kept = list(uncapped)
+    for cat in sorted(by_cat):
+        kept.extend(by_cat[cat])
+    return kept, dropped
 
 
 def _domain_of(world_id: str) -> str:
@@ -438,24 +491,27 @@ def main(argv: list[str] | None = None) -> int:
         holdout_fraction=args.holdout_world_fraction,
         seed=args.seed,
     )
-    train_ul_capped, normal_dropped = _cap_normal_ratio(
+    category_caps = _parse_category_ratios(args.max_category_ratio, max_normal_ratio=args.max_normal_ratio)
+    train_ul_capped, cat_dropped = _cap_category_ratios(
         train_ul,
-        max_normal_ratio=args.max_normal_ratio,
+        max_category_ratios=category_caps,
         seed=args.seed,
     )
-    if normal_dropped:
-        dropped_reasons["normal_ratio_cap"] += normal_dropped
+    for cat, count in cat_dropped.items():
+        dropped_reasons[f"{cat}_ratio_cap"] += count
     train_ul_capped, domain_dropped = _cap_domain_ratio(
         train_ul_capped, max_domain_ratio=args.max_domain_ratio, seed=args.seed
     )
     if domain_dropped:
         dropped_reasons["domain_ratio_cap"] += domain_dropped
-        # Trimming domains can raise the normal share again, so the normal cap is re-applied.
-        train_ul_capped, renormal_dropped = _cap_normal_ratio(
-            train_ul_capped, max_normal_ratio=args.max_normal_ratio, seed=args.seed
+        # Trimming domains can raise capped category shares again, so category caps are re-applied.
+        train_ul_capped, recat_dropped = _cap_category_ratios(
+            train_ul_capped, max_category_ratios=category_caps, seed=args.seed
         )
-        normal_dropped += renormal_dropped
-        dropped_reasons["normal_ratio_cap"] += renormal_dropped
+        for cat, count in recat_dropped.items():
+            cat_dropped[cat] = cat_dropped.get(cat, 0) + count
+            dropped_reasons[f"{cat}_ratio_cap"] += count
+    normal_dropped = cat_dropped.get("normal", 0)
 
     replay_pool, replay_dropped = _load_replay_records(
         args.general_replay_jsonl,

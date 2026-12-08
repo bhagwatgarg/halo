@@ -18,7 +18,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,11 @@ if str(_REPO_ROOT) not in sys.path:
 
 from projects.appworld_ul.compiler.runtime import values_equal  # noqa: E402
 from projects.appworld_ul.compiler.schema_helpers import parse_iso_datetime  # noqa: E402
+from projects.appworld_ul.scaffold.protocol import (  # noqa: E402
+    convert_think_tags,
+    extract_think_blocks,
+    strip_think_blocks,
+)
 from projects.appworld_ul.scripts import format_sft  # noqa: E402
 from projects.appworld_ul.scripts.build_dataset import generator_hash  # noqa: E402
 from projects.appworld_ul.scripts.rollout import is_clean_pass, is_passing_episode  # noqa: E402
@@ -41,7 +46,6 @@ _EVAL_SPLITS = ("dev_ul_45", "test_ul_60")
 # Words in a row the eval prompts may not share: long enough that ordinary phrasing never collides.
 _OVERLAP_NGRAM = 8
 _WORLD_SEED_RE = re.compile(r"_w(\d+)$")
-_THINK_RE = re.compile(r"<think>(.*?)(?:</think>|$)", re.DOTALL)
 _FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
 # Training lengths whose row counts the manifest reports beside the one the rule applies.
 _REPORTED_LENGTHS = (16384, 20480, 24576, 32768)
@@ -59,6 +63,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--max-tokens", type=int, default=None, help="Drop rows longer than this many tokens (config default)."
+    )
+    parser.add_argument(
+        "--max-turn-tokens",
+        type=int,
+        default=None,
+        help="Drop appworld_ul rows with any assistant turn exceeding this many tokens (config default).",
+    )
+    parser.add_argument(
+        "--max-category-ratio",
+        action="append",
+        default=[],
+        help="Optional per-category share cap on appworld_ul rows as category=ratio (e.g. compositional=0.15).",
+    )
+    parser.add_argument(
+        "--from-train-jsonl",
+        type=Path,
+        default=None,
+        help="Filter/rewrite an existing combined train.jsonl instead of rebuilding from runs.",
+    )
+    parser.add_argument(
+        "--think-format",
+        choices=("angle", "bracket"),
+        default=None,
+        help="Rewrite think tags on appworld_ul assistant turns to angle (<think>) or bracket ([THINK]).",
+    )
+    parser.add_argument(
+        "--tokenizer",
+        default=None,
+        help="Optional HF tokenizer id/path overriding the config's sft_recipe tokenizer.",
     )
     return parser.parse_args(argv)
 
@@ -310,6 +343,8 @@ def load_chat_tokenizer(limit: dict[str, Any]) -> Any:
             "The length rule needs `transformers` and `jinja2` (in the Halo image, and pinned in "
             "requirements-appworld.txt): `uv pip install -r projects/appworld_ul/requirements-appworld.txt`."
         ) from exc
+    if limit.get("tokenizer"):
+        return AutoTokenizer.from_pretrained(limit["tokenizer"])
     recipe = yaml.safe_load((_REPO_ROOT / limit["sft_recipe"]).read_text(encoding="utf-8"))
     return AutoTokenizer.from_pretrained(recipe["model_name_or_path"], revision=limit["tokenizer_revision"])
 
@@ -328,26 +363,49 @@ def count_row_tokens(tokenizer: Any, row: Mapping[str, Any]) -> int:
     return len(enc["input_ids"] if isinstance(enc, Mapping) else enc)
 
 
+def max_assistant_turn_tokens(tokenizer: Any, messages: Sequence[Mapping[str, Any]]) -> int:
+    """Largest token count across assistant messages in ``messages``."""
+    return max(
+        (
+            len(tokenizer.encode(str(m.get("content") or ""), add_special_tokens=False))
+            for m in messages
+            if m.get("role") == "assistant"
+        ),
+        default=0,
+    )
+
+
 def split_by_length(
-    rows: list[dict[str, Any]], tokenizer: Any, max_tokens: int, *, id_field: str
+    rows: list[dict[str, Any]],
+    tokenizer: Any,
+    max_tokens: int,
+    *,
+    id_field: str,
+    max_turn_tokens: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
-    """Keep the rows whose rendered conversation fits ``max_tokens``; return kept, dropped and every row's count."""
+    """Keep the rows whose rendered conversation fits ``max_tokens`` (and optional ``max_turn_tokens`` per assistant turn)."""
     kept, dropped, counts = [], [], {}
     for row in rows:
         msgs, _ = format_sft.normalize_conversation(row["messages"], max_code_blocks_per_turn=None)
-        n = count_chat_tokens(tokenizer, msgs or row["messages"])
+        norm = msgs or row["messages"]
+        n = count_chat_tokens(tokenizer, norm)
         counts[str(row[id_field])] = n
-        if n <= max_tokens:
-            kept.append(row)
-        else:
+        if n > max_tokens:
             dropped.append({"id": str(row[id_field]), "tokens": n})
+            continue
+        if max_turn_tokens is not None:
+            turn_max = max_assistant_turn_tokens(tokenizer, norm)
+            if turn_max > max_turn_tokens:
+                dropped.append({"id": str(row[id_field]), "tokens": n, "max_turn_tokens": turn_max})
+                continue
+        kept.append(row)
     return kept, dropped, counts
 
 
 def split_assistant_tokens(tokenizer: Any, content: str) -> dict[str, int]:
-    """Tokens of one assistant message by part: ``<think>`` reasoning, fenced tool-call code, and the visible reply."""
-    think = "".join(_THINK_RE.findall(content))
-    rest = _THINK_RE.sub("", content)
+    """Tokens of one assistant message by part: reasoning, fenced tool-call code, and the visible reply."""
+    think = "".join(extract_think_blocks(content))
+    rest = strip_think_blocks(content)
     code = "".join(_FENCE_RE.findall(rest))
     visible = _FENCE_RE.sub("", rest)
     return {
@@ -518,9 +576,159 @@ def resolve_mix(
     return name, [runs_by_name[r] for r in mix["runs"]], replay, function_calling
 
 
+def _align_row_columns(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Unify row and message keys so Arrow infers a single schema across mixed tool-calling and plain chats."""
+    if not rows:
+        return []
+    columns = sorted({key for row in rows for key in row})
+    message_columns = sorted({key for row in rows for message in row["messages"] for key in message})
+    return [
+        {
+            **{key: row.get(key) for key in columns},
+            "messages": [{key: message.get(key) for key in message_columns} for message in row["messages"]],
+        }
+        for row in rows
+    ]
+
+
+def _rewrite_ul_think_format(rows: list[dict[str, Any]], think_format: str) -> list[dict[str, Any]]:
+    """Rewrite think tags on ``appworld_ul`` assistant messages, leaving replay rows untouched."""
+    rewritten: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("source", "appworld_ul") != "appworld_ul":
+            rewritten.append(row)
+            continue
+        msgs = [
+            {**m, "content": convert_think_tags(str(m.get("content") or ""), think_format)}
+            if m.get("role") == "assistant"
+            else m
+            for m in row["messages"]
+        ]
+        rewritten.append({**row, "messages": msgs})
+    return rewritten
+
+
+def _build_from_train_jsonl(
+    args: argparse.Namespace,
+    cfg: dict[str, Any],
+    limit: dict[str, Any],
+    max_tokens: int,
+    max_turn_tokens: int | None,
+) -> int:
+    """Filter/rewrite an existing combined ``train.jsonl`` (UL rows filtered, replay rows untouched)."""
+    if args.out is None:
+        raise SystemExit("--out is required with --from-train-jsonl.")
+    out = args.out.resolve()
+    if out.suffix == ".jsonl":
+        train_path, manifest_path = out, out.with_name("manifest.json")
+    else:
+        train_path, manifest_path = out / TRAIN_FILE, out / MANIFEST_FILE
+    train_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    raw_rows = _read_jsonl(args.from_train_jsonl)
+    ul_raw = [r for r in raw_rows if r.get("source") == "appworld_ul"]
+    fc_rows = [r for r in raw_rows if r.get("source") != "appworld_ul" and r.get("tools")]
+    chat_replay_rows = [r for r in raw_rows if r.get("source") != "appworld_ul" and not r.get("tools")]
+
+    dropped_reasons: Counter[str] = Counter()
+    ul_valid: list[dict[str, Any]] = []
+    for row in ul_raw:
+        norm_msgs, err = format_sft.normalize_conversation(row["messages"], max_code_blocks_per_turn=1)
+        if norm_msgs is None:
+            dropped_reasons[f"ul:{err}"] += 1
+            continue
+        ul_valid.append(row)
+
+    if args.think_format:
+        ul_valid = _rewrite_ul_think_format(ul_valid, args.think_format)
+
+    tokenizer = load_chat_tokenizer(limit)
+    ul_fitting, too_long, synth_tokens = split_by_length(
+        ul_valid, tokenizer, max_tokens, id_field="task_id", max_turn_tokens=max_turn_tokens
+    )
+    category_caps = format_sft._parse_category_ratios(args.max_category_ratio, max_normal_ratio=1.0)
+    seed = int(cfg["replay"]["seed"])
+    ul_capped, cat_dropped = format_sft._cap_category_ratios(
+        ul_fitting, max_category_ratios=category_caps, seed=seed
+    )
+    for cat, count in cat_dropped.items():
+        dropped_reasons[f"{cat}_ratio_cap"] += count
+
+    non_fc = [*ul_capped, *chat_replay_rows]
+    random.Random(seed + 1).shuffle(non_fc)
+    # Keep native tool-calling rows first so Arrow infers the tool_calls struct before null-only rows.
+    final_rows = _align_row_columns([*fc_rows, *non_fc])
+
+    eval_paths = [_REPO_ROOT / p for p in cfg.get("eval_jsonl", ()) if (_REPO_ROOT / p).is_file()]
+    eval_ids, eval_ngrams = _eval_ids_and_ngrams(eval_paths)
+    overlap = find_eval_overlap(final_rows, eval_ids, eval_ngrams)
+    if overlap:
+        raise SystemExit(f"{len(overlap)} training rows overlap the eval sets (ids or 8-word runs): {overlap[:10]}")
+
+    train_path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in final_rows), encoding="utf-8")
+
+    row_tokens = {row["task_id"]: count_row_tokens(tokenizer, row) for row in final_rows}
+    tokens: Counter[str] = Counter()
+    for row in final_rows:
+        tokens[row["source"]] += row_tokens[row["task_id"]]
+    by_source = Counter(row["source"] for row in final_rows)
+    manifest: dict[str, Any] = {
+        "source_train_jsonl": str(args.from_train_jsonl),
+        **({"think_format": args.think_format} if args.think_format else {}),
+        "built_at_commit": _git_head(),
+        "length_rule": {
+            **limit,
+            "max_tokens": max_tokens,
+            **({"max_turn_tokens": max_turn_tokens} if max_turn_tokens is not None else {}),
+            "dropped_synthetic": too_long,
+            "clean_rows_over": {str(n): sum(t > n for t in synth_tokens.values()) for n in _REPORTED_LENGTHS},
+        },
+        "stages": {
+            "input_total": len(raw_rows),
+            "input_ul": len(ul_raw),
+            "valid_ul": len(ul_valid),
+            "fit_max_tokens": len(ul_fitting),
+            "after_caps": len(ul_capped),
+            "dropped": dict(sorted(dropped_reasons.items())),
+            "replay": len(chat_replay_rows),
+            "function_calling": len(fc_rows),
+            "final": len(final_rows),
+        },
+        "final": {
+            "synthetic_rows": by_source.get("appworld_ul", 0),
+            "replay_rows": len(chat_replay_rows),
+            "function_calling_rows": len(fc_rows),
+            "by_source": dict(by_source),
+            "by_category": dict(Counter(row["category"] for row in final_rows).most_common()),
+            "ul_by_category": dict(Counter(row["category"] for row in ul_capped).most_common()),
+            "tokens": dict(tokens),
+            "max_assistant_turn_tokens_ul": max(
+                (max_assistant_turn_tokens(tokenizer, r["messages"]) for r in ul_capped), default=0
+            ),
+        },
+        "token_weights": token_weight_report(final_rows, tokenizer),
+        "row_tokens": row_tokens,
+        "eval_overlap": {"checked_against": [*_EVAL_SPLITS, *(str(p) for p in eval_paths)], "rows": 0},
+        "sha256": {train_path.name: _sha256(train_path)},
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _say(
+        f"[from-train-jsonl] {len(ul_raw)} UL -> {len(ul_valid)} valid -> {len(ul_fitting)} fit length -> "
+        f"{len(ul_capped)} after caps + {len(chat_replay_rows)} replay + {len(fc_rows)} fc = {len(final_rows)} rows"
+    )
+    _say(f"[out] {train_path} (manifest: {manifest_path})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    limit = {**cfg["length_limit"], **({"tokenizer": args.tokenizer} if args.tokenizer else {})}
+    if args.from_train_jsonl is not None:
+        max_tokens = int(limit["max_tokens"] if args.max_tokens is None else args.max_tokens)
+        return _build_from_train_jsonl(args, cfg, limit, max_tokens, args.max_turn_tokens)
+
     mix_name, run_cfgs, replay, function_calling = resolve_mix(cfg, args.mix)
     frac = replay["fraction"]
     fc_frac = function_calling["fraction"] if function_calling else 0.0
@@ -533,11 +741,21 @@ def main(argv: list[str] | None = None) -> int:
 
     runs = [load_run(r) for r in run_cfgs]
     reject_shared_worlds(runs)
-    limit = dict(cfg["length_limit"])
+    mix_cfg = cfg["mixes"][mix_name]
     max_tokens = int(limit["max_tokens"] if args.max_tokens is None else args.max_tokens)
+    raw_turn_cap = (
+        args.max_turn_tokens
+        if args.max_turn_tokens is not None
+        else mix_cfg.get("max_turn_tokens", limit.get("max_turn_tokens"))
+    )
+    max_turn_tokens = int(raw_turn_cap) if raw_turn_cap is not None else None
     tokenizer = load_chat_tokenizer(limit)
     clean_rows = [row for r in runs for row in r["clean_rows"]]
-    fitting, too_long, synth_tokens = split_by_length(clean_rows, tokenizer, max_tokens, id_field="task_id")
+    if args.think_format:
+        clean_rows = _rewrite_ul_think_format(clean_rows, args.think_format)
+    fitting, too_long, synth_tokens = split_by_length(
+        clean_rows, tokenizer, max_tokens, id_field="task_id", max_turn_tokens=max_turn_tokens
+    )
     clean_path = work / "clean_rows.jsonl"
     clean_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in fitting), encoding="utf-8")
 
@@ -562,6 +780,14 @@ def main(argv: list[str] | None = None) -> int:
             "--replay-source",
             replay["dataset"],
         ]
+    category_ratio_args: list[str] = []
+    raw_cat_ratios = {**(cfg.get("max_category_ratios") or {}), **(mix_cfg.get("max_category_ratios") or {})}
+    if args.max_category_ratio:
+        raw_cat_ratios.update(
+            format_sft._parse_category_ratios(args.max_category_ratio, max_normal_ratio=cfg["max_normal_ratio"])
+        )
+    for cat, ratio in sorted(raw_cat_ratios.items()):
+        category_ratio_args.extend(["--max-category-ratio", f"{cat}={ratio}"])
     train_path = out / TRAIN_FILE
     summary_path = work / "format_summary.json"
     with contextlib.redirect_stdout(io.StringIO()):
@@ -575,6 +801,7 @@ def main(argv: list[str] | None = None) -> int:
                 "messages",
                 "--max-normal-ratio",
                 str(cfg["max_normal_ratio"]),
+                *category_ratio_args,
                 "--seed",
                 str(replay["seed"]),
                 "--source-columns",
@@ -603,16 +830,7 @@ def main(argv: list[str] | None = None) -> int:
             for row in fc_rows
         ]
         # Infer native-call types in the first JSON reader batch, before rows with only null call fields.
-        final_rows = [*fc_rows, *final_rows]
-        columns = sorted({key for row in final_rows for key in row})
-        message_columns = sorted({key for row in final_rows for message in row["messages"] for key in message})
-        final_rows = [
-            {
-                **{key: row.get(key) for key in columns},
-                "messages": [{key: message.get(key) for key in message_columns} for message in row["messages"]],
-            }
-            for row in final_rows
-        ]
+        final_rows = _align_row_columns([*fc_rows, *final_rows])
         train_path.write_text(
             "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in final_rows), encoding="utf-8"
         )
@@ -636,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
         "length_rule": {
             **limit,
             "max_tokens": max_tokens,
+            **({"max_turn_tokens": max_turn_tokens} if max_turn_tokens is not None else {}),
             "dropped_synthetic": too_long,
             "dropped_replay_candidates": replay_too_long,
             **({"rejected_function_calling_candidates": fc_rejected} if function_calling else {}),

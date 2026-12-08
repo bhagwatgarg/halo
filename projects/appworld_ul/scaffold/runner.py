@@ -18,6 +18,7 @@ from projects.appworld_ul.scaffold.protocol import (
     count_code_blocks,
     extract_code_block,
     format_execution_observation,
+    has_think_tags,
     strip_think_blocks,
 )
 from projects.appworld_ul.scaffold.repl import (
@@ -26,6 +27,9 @@ from projects.appworld_ul.scaffold.repl import (
     EnvironmentEvalResult,
     EpisodeTrace,
 )
+
+# Mistral's chat template rejects an assistant turn with empty content and no tool_calls.
+_EMPTY_STRIPPED_ASSISTANT_PLACEHOLDER = "[no visible output]"
 
 
 class PolicyBackend(Protocol):
@@ -163,19 +167,23 @@ class OpenAICompatiblePolicyBackend:
         if self.keep_think_history:
             outgoing = [dict(m) for m in messages]
         else:
-            outgoing = [
-                {"role": m["role"], "content": strip_think_blocks(m.get("content", ""))}
-                if m.get("role") == "assistant" and "<think>" in str(m.get("content", ""))
-                else dict(m)
-                for m in messages
-            ]
+            outgoing = []
+            for m in messages:
+                content = str(m.get("content", ""))
+                if m.get("role") == "assistant" and has_think_tags(content):
+                    stripped = strip_think_blocks(content)
+                    outgoing.append({"role": m["role"], "content": stripped or _EMPTY_STRIPPED_ASSISTANT_PLACEHOLDER})
+                else:
+                    outgoing.append(dict(m))
         eff_affinity = getattr(self._affinity_local, "value", None)
         eff_temp = getattr(self._temp_local, "value", None)
         res = self._client.complete(outgoing, json_mode=False, temperature=eff_temp, session_affinity=eff_affinity)
         self._finish_reason_local.value = str(getattr(res, "finish_reason", "") or "")
-        if self._client.enable_thinking is True and res.reasoning_content and "<think>" not in res.content:
-            if res.content and res.content != res.reasoning_content:
+        if self._client.enable_thinking is True and res.reasoning_content and not has_think_tags(res.content):
+            if res.content and res.content.strip() and res.content != res.reasoning_content:
                 return f"<think>\n{res.reasoning_content}\n</think>\n{res.content}"
+            if self._finish_reason_local.value == "length":
+                return f"<think>\n{res.reasoning_content}"
             return f"<think>\n{res.reasoning_content}\n</think>"
         return res.content
 

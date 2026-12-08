@@ -11,11 +11,14 @@ from unittest.mock import patch
 
 import pytest
 
+from projects.appworld_ul.compiler.providers import CallBudgetTracker
 from projects.appworld_ul.compiler.runtime import CallEvent
 from projects.appworld_ul.llm.decision import DecisionGate
 from projects.appworld_ul.metrics.hygiene import compute_trajectory_hygiene
 from projects.appworld_ul.metrics.scoring import EpisodeScore
 from projects.appworld_ul.scripts import rollout
+from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
+from projects.appworld_ul.user_sim.simulator import DeterministicMockUserBackend
 
 
 def _clean_messages() -> list[dict[str, str]]:
@@ -389,3 +392,84 @@ def test_rollout_main_splits_sft_filtered_vs_review_and_retries_sloppy(tmp_path:
     stdout_json = json.loads(stdout_buf.getvalue())
     assert stdout_json["sft_passing"] == 2
     assert stdout_json["sft_review"] == 1
+
+
+def test_hygiene_rejects_zero_code_empty_visible_unbalanced_think_and_no_valid_obs() -> None:
+    spec = SimpleNamespace(perturbation=SimpleNamespace(ops=()))
+    base = _clean_messages()[:2]
+
+    zero_code = [*base, {"role": "assistant", "content": "I will inspect the order first."}]
+    r_zero = compute_trajectory_hygiene(spec, zero_code, [], interaction_f1=1.0, turns_used=1, silent_turns=0)
+    assert r_zero["hygiene_clean"] is False
+    assert r_zero["zero_code_turns"] == 1
+
+    empty_vis = [*base, {"role": "assistant", "content": "<think>just thinking</think>"}]
+    r_empty = compute_trajectory_hygiene(spec, empty_vis, [], interaction_f1=1.0, turns_used=1, silent_turns=0)
+    assert r_empty["hygiene_clean"] is False
+    assert r_empty["empty_visible_turns"] == 1
+
+    for bad_think in (
+        "<think>truncated thought",
+        "done</think>\n```python\nprint(1)\n```",
+        "[THINK]truncated bracket thought",
+        "done[/THINK]\n```python\nprint(1)\n```",
+    ):
+        r_unbal = compute_trajectory_hygiene(
+            spec,
+            [*base, {"role": "assistant", "content": bad_think}],
+            [],
+            interaction_f1=1.0,
+            turns_used=1,
+            silent_turns=0,
+        )
+        assert r_unbal["hygiene_clean"] is False, bad_think
+        assert r_unbal["unbalanced_think_turns"] == 1, bad_think
+
+    no_code_obs = [
+        *_clean_messages(),
+        {
+            "role": "user",
+            "content": "Observation:\nNo valid ```python ... ``` code block found in your response.",
+        },
+    ]
+    r_obs = compute_trajectory_hygiene(spec, no_code_obs, [], interaction_f1=1.0, turns_used=1, silent_turns=0)
+    assert r_obs["hygiene_clean"] is False
+    assert r_obs["no_valid_code_observations"] == 1
+
+    bracket_clean = [
+        *base,
+        {"role": "assistant", "content": "[THINK]plan[/THINK]\nChecking.\n```python\nprint(1)\n```"},
+        {"role": "user", "content": "Observation:\n1"},
+    ]
+    r_ok = compute_trajectory_hygiene(spec, bracket_clean, [], interaction_f1=1.0, turns_used=1, silent_turns=0)
+    assert r_ok["hygiene_clean"] is True
+
+
+def test_rollout_run_attempt_aborts_immediately_on_first_truncated_no_code_turn() -> None:
+    spec = compile_reference_suite()[0]
+
+    class _TruncatedPolicy:
+        model = "mock-trunc"
+        last_finish_reason = "length"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def generate(self, messages: list[dict[str, str]]) -> str:
+            del messages
+            self.calls += 1
+            return "<think>stuck thinking until token cap"
+
+    policy = _TruncatedPolicy()
+    rec = rollout._run_attempt(
+        spec,
+        policy=policy,
+        user_backend=DeterministicMockUserBackend(),
+        max_turns=6,
+        arm="primary",
+        attempt_idx=1,
+        tracker=CallBudgetTracker(),
+    )
+    assert policy.calls == 1
+    assert rec["turns_used"] == 1
+    assert rec["truncated"] is True

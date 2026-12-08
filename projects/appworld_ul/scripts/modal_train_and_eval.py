@@ -46,7 +46,7 @@ try:
 except ImportError:  # pragma: no cover - host unit-test venv without modal installed
     modal = None  # type: ignore[assignment]
 
-APP_NAME = "halo-appworld-ul-ministral3-14b"
+APP_NAME = os.environ.get("APPWORLD_MODAL_APP_NAME", "").strip() or "halo-appworld-ul-ministral3-14b"
 VOLUME_NAME = "halo-runs"
 # Written beside a merge train_grpo_offline makes, naming the adapter it merged.
 MERGED_FROM_FILE = "halo_merged_from.txt"
@@ -245,6 +245,48 @@ def resolve_sft_overrides(
     return overrides
 
 
+def resolve_train_model_path(
+    model_path: str | None,
+    cfg_model: str | None,
+    *,
+    default_cached_dir: str = DEFAULT_CACHED_MODEL_DIR,
+    default_model_id: str = DEFAULT_MODEL_ID,
+) -> str:
+    """Resolve the model path for ``train_sft``, honoring a recipe's non-default ``model_name_or_path``."""
+    explicit = (model_path or "").strip()
+    if explicit:
+        return explicit if explicit != default_cached_dir or Path(explicit).is_dir() else default_model_id
+    cfg = (cfg_model or "").strip()
+    if cfg and cfg != default_model_id:
+        return cfg
+    return default_cached_dir if Path(default_cached_dir).is_dir() else (cfg or default_model_id)
+
+
+def resolve_merge_base_model_dir(
+    adapter_dir: Path | str,
+    base_model_dir: str | None = None,
+    *,
+    default_cached_dir: str = DEFAULT_CACHED_MODEL_DIR,
+    default_model_id: str = DEFAULT_MODEL_ID,
+) -> str:
+    """Resolve the base model directory for Mistral serving-file preservation after PEFT merge."""
+    adapter_base: str | None = None
+    if not (base_model_dir or "").strip():
+        cfg_path = Path(adapter_dir) / "adapter_config.json"
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(cfg, Mapping):
+                raw_base = cfg.get("base_model_name_or_path")
+                if isinstance(raw_base, str) and raw_base.strip():
+                    adapter_base = raw_base.strip()
+    return resolve_train_model_path(
+        base_model_dir,
+        adapter_base,
+        default_cached_dir=default_cached_dir,
+        default_model_id=default_model_id,
+    )
+
+
 def build_runtime_sft_yaml(
     base_config_path: Path | str,
     *,
@@ -395,11 +437,13 @@ def build_vllm_serve_command(
     gpu_memory_utilization: float = 0.90,
     enable_prefix_caching: bool = True,
     config_format: str = "mistral",
+    tokenizer_mode: str = "mistral",
     lora_modules: Sequence[tuple[str, str]] = (),
     max_loras: int = 8,
     max_lora_rank: int = DEFAULT_VLLM_MAX_LORA_RANK,
     served_model_name: str | None = None,
     tool_call_parser: str | None = None,
+    reasoning_parser: str | None = None,
 ) -> list[str]:
     """Assemble the exact ``vllm serve`` command line for 128k BF16 Ministral-3 (+ optional Multi-LoRA).
 
@@ -415,6 +459,10 @@ def build_vllm_serve_command(
         str(int(port)),
         "--config-format",
         str(config_format),
+        # Explicit because vLLM's auto mode only picks mistral when consolidated*.safetensors exists,
+        # which merged HF-sharded checkpoints lack even when params.json and tekken.json are present.
+        "--tokenizer-mode",
+        str(tokenizer_mode),
         "--max-model-len",
         str(int(max_model_len)),
         "--gpu-memory-utilization",
@@ -426,6 +474,8 @@ def build_vllm_serve_command(
         cmd.extend(["--served-model-name", str(served_model_name)])
     if tool_call_parser:
         cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", str(tool_call_parser)])
+    if reasoning_parser:
+        cmd.extend(["--reasoning-parser", str(reasoning_parser)])
     if lora_modules:
         cmd.extend(
             [
@@ -487,7 +537,7 @@ def _merge_adapter_and_preserve_mistral_files(
     *,
     adapter_dir: str,
     output_dir: str,
-    base_model_dir: str = DEFAULT_CACHED_MODEL_DIR,
+    base_model_dir: str = "",
     dtype: str = "bfloat16",
 ) -> dict[str, Any]:
     """Run Halo's ``merge_peft_adapters.py`` and copy Mistral serving metadata into ``output_dir``."""
@@ -504,12 +554,18 @@ def _merge_adapter_and_preserve_mistral_files(
         str(dtype),
     ]
     subprocess.run(merge_cmd, check=True)
+    resolved_base = resolve_merge_base_model_dir(
+        adapter_dir,
+        base_model_dir,
+        default_cached_dir=DEFAULT_CACHED_MODEL_DIR,
+    )
     copied: list[str] = []
-    if Path(base_model_dir).is_dir():
-        copied = copy_mistral_serving_files(base_model_dir, output_dir, overwrite=True)
+    if Path(resolved_base).is_dir():
+        copied = copy_mistral_serving_files(resolved_base, output_dir, overwrite=True)
     return {
         "adapter_dir": str(adapter_dir),
         "output_dir": str(output_dir),
+        "base_model_dir": resolved_base,
         "copied_mistral_files": copied,
     }
 
@@ -556,6 +612,47 @@ def wait_for_vllm_model(
         return ids
 
 
+def find_deployed_app_id(apps: Sequence[Mapping[str, Any]], app_name: str) -> str:
+    """Return the active deployed ``app_id`` matching ``app_name``, or empty string."""
+    for item in apps:
+        if item.get("description") == app_name and item.get("state") == "deployed":
+            return str(item.get("app_id") or "")
+    return ""
+
+
+def count_app_containers(
+    containers: Sequence[Mapping[str, Any]],
+    app_name: str,
+    *,
+    app_id: str = "",
+) -> int:
+    """Count distinct active container IDs belonging to ``app_name`` (or ``app_id``)."""
+    return len(
+        {
+            str(c["container_id"])
+            for c in containers
+            if c.get("container_id") and ((app_id and c.get("app_id") == app_id) or c.get("app_name") == app_name)
+        }
+    )
+
+
+def _grpo_collect_pip_packages(checkout_root: Path) -> tuple[str, ...]:
+    """Read pinned AppWorld collector packages from ``requirements-appworld.txt`` (single source of truth)."""
+    req = checkout_root / "projects/appworld_ul/requirements-appworld.txt"
+    if not req.is_file():
+        return ()
+    skip = {"openai", "pytest", "pytest-xdist", "ruff", "datasets", "transformers", "tokenizers", "jinja2"}
+    pkgs: list[str] = []
+    for raw in req.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        name = line.split("@", 1)[0].split("=", 1)[0].split("<", 1)[0].split(">", 1)[0].strip().lower()
+        if name not in skip:
+            pkgs.append(line)
+    return tuple(pkgs)
+
+
 if modal is not None:  # pragma: no cover - requires Modal runtime
     app = modal.App(APP_NAME)
     volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
@@ -588,18 +685,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     grpo_collect_image = (
         modal.Image.debian_slim(python_version="3.12")
         .apt_install("git")
-        .pip_install(
-            "appworld @ git+https://github.com/StonyBrookNLP/appworld.git@42b5bcf3cd334fee33f0c37c02070a9f5807add5",
-            "sqlmodel==0.0.44",
-            "pydantic<2.14",
-            "pydantic-extra-types==2.11.1",
-            "fastapi<0.165",
-            "freezegun==1.5.1",
-            "sqlalchemy==2.0.58",
-            "sqlalchemy-utils==0.43.0",
-            "pyyaml",
-            "packaging",
-        )
+        .pip_install(*_grpo_collect_pip_packages(_checkout))
         .env({"PYTHONPATH": "/workspace", "PYTHONDONTWRITEBYTECODE": "1"})
         .add_local_dir(
             str(_checkout / "projects/appworld_ul"),
@@ -824,7 +910,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         dataset_remote: str = DEFAULT_REMOTE_DATASET,
         config_remote: str = DEFAULT_REMOTE_CONFIG,
         output_dir: str = DEFAULT_OUTPUT_DIR,
-        model_path: str = DEFAULT_CACHED_MODEL_DIR,
+        model_path: str = "",
         learning_rate: float | None = None,
         max_length: int | None = None,
         packing: bool | None = None,
@@ -848,9 +934,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             (Path(VOLUME_MOUNT) / subdir).mkdir(parents=True, exist_ok=True)
 
         dataset_list = [p.strip() for p in dataset_remote.split(",") if p.strip()]
-        resolved_model = model_path if Path(model_path).is_dir() else DEFAULT_MODEL_ID
-
         base_cfg = yaml.safe_load(Path(config_remote).read_text(encoding="utf-8"))
+        resolved_model = resolve_train_model_path(model_path, base_cfg.get("model_name_or_path"))
         conv_field = str(base_cfg.get("conversation_field", "messages"))
         base_max_len = int(base_cfg.get("max_length", DEFAULT_MAX_LENGTH))
 
@@ -1109,7 +1194,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     def merge_checkpoint(
         adapter_dir: str,
         output_dir: str,
-        base_model_dir: str = DEFAULT_CACHED_MODEL_DIR,
+        base_model_dir: str = "",
         dtype: str = "bfloat16",
     ) -> dict[str, Any]:
         """Standalone PEFT merge for any step checkpoint + Mistral ``params.json`` / tokenizer preservation."""
@@ -1140,6 +1225,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         max_steps: int | None = None,
         save_strategy: str = "",
         save_steps: int | None = None,
+        base_model_dir: str = "",
     ) -> dict[str, Any]:
         """Offline GRPO on 1x B200 with this checkout's Halo, from a recipe and grouped rows on the volume.
 
@@ -1149,7 +1235,11 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         merge = None
         source = Path(merged_dir) / MERGED_FROM_FILE
         if not (Path(merged_dir) / "config.json").is_file():
-            merge = _merge_adapter_and_preserve_mistral_files(adapter_dir=start_adapter, output_dir=merged_dir)
+            merge = _merge_adapter_and_preserve_mistral_files(
+                adapter_dir=start_adapter,
+                output_dir=merged_dir,
+                base_model_dir=base_model_dir,
+            )
             source.write_text(start_adapter + "\n", encoding="utf-8")
             volume.commit()
         elif source.is_file() and source.read_text(encoding="utf-8").strip() != start_adapter:
@@ -1347,10 +1437,12 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             gpu_memory_utilization=gpu_mem,
             enable_prefix_caching=True,
             config_format="mistral",
+            tokenizer_mode="mistral",
             lora_modules=lora_modules,
             max_lora_rank=max_lora_rank,
             served_model_name=served_name,
             tool_call_parser=os.environ.get("APPWORLD_VLLM_TOOL_CALL_PARSER", "").strip() or None,
+            reasoning_parser=os.environ.get("APPWORLD_VLLM_REASONING_PARSER", "").strip() or None,
         )
         sys.stdout.write("[serve_vllm_eval] Launching: " + " ".join(cmd) + "\n")
         sys.stdout.write(
@@ -1398,6 +1490,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         adapter_dir: str = "",
         adapter2_dir: str = "",
         merged_output_dir: str = "",
+        base_model_dir: str = "",
         merge_checkpoint_name: str = "",
         base_url: str = "",
         policy_model: str = "ckpt48",
@@ -1488,7 +1581,11 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 raise ValueError("--adapter-dir and --merged-output-dir are required for --action merge_checkpoint")
             sys.stdout.write(
                 json.dumps(
-                    merge_checkpoint.remote(adapter_dir=adapter_dir, output_dir=merged_output_dir),
+                    merge_checkpoint.remote(
+                        adapter_dir=adapter_dir,
+                        output_dir=merged_output_dir,
+                        base_model_dir=base_model_dir,
+                    ),
                     indent=2,
                 )
                 + "\n"
@@ -1557,6 +1654,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                         max_steps=max_steps,
                         save_strategy=save_strategy,
                         save_steps=save_steps,
+                        base_model_dir=base_model_dir,
                     ),
                     indent=2,
                 )

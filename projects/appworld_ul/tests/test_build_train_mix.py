@@ -12,6 +12,7 @@ import pytest
 import yaml
 from datasets import load_dataset
 
+from projects.appworld_ul.scaffold import protocol
 from projects.appworld_ul.scripts import build_dataset_all, build_train_mix, review_dataset
 
 _EVAL_PROMPT = "please tell me how many songs across my spotify song and album libraries came out last year"
@@ -399,3 +400,203 @@ def test_token_weights_count_assistant_parts_and_long_rows() -> None:
         "visible": round(40 / 130, 4),
     }
     assert tw["by_task_type"]["long"] == {"token_share": round(100 / 130, 4), "row_share": 0.25}
+
+
+def test_split_assistant_tokens_supports_bracket_think_case_sensitively() -> None:
+    upper = build_train_mix.split_assistant_tokens(
+        _CharTokenizer(), "[THINK]aaaaaa[/THINK]vvv```cccc```"
+    )
+    assert upper == {"thinking": 6, "code": 10, "visible": 3}
+    lower = build_train_mix.split_assistant_tokens(
+        _CharTokenizer(), "[think]aaaaaa[/think]vvv"
+    )
+    assert lower["thinking"] == 0 and lower["visible"] == len("[think]aaaaaa[/think]vvv")
+
+
+def test_max_turn_tokens_drops_long_assistant_turns_for_ul_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    short = _row("t_short", "home_w100", clean=True, passing=True)
+    long_turn = _row("t_long_turn", "home_w201", clean=True, passing=True)
+    long_turn["messages"] = [
+        {"role": "system", "content": "You are an agent."},
+        {"role": "user", "content": "archive my old grocery note"},
+        {
+            "role": "assistant",
+            "content": f"<think>{'z' * 300}</think>Checking.\n```python\nprint(1)\n```",
+        },
+    ]
+    replay_pool = [
+        {
+            "id": f"chat{i}",
+            "messages": [{"role": "user", "content": f"q {i}"}, {"role": "assistant", "content": "a" * 350}],
+        }
+        for i in range(20)
+    ]
+    monkeypatch.setattr(build_train_mix, "fetch_replay", lambda replay, count: replay_pool[:count])
+    cfg = _config(tmp_path, [("run_a", 100, [short, long_turn])], fraction=0.5)
+    build_train_mix.main(["--config", str(cfg), "--out", str(tmp_path / "mix"), "--max-turn-tokens", "150"])
+    rows = _train_rows(tmp_path / "mix")
+    assert [r["task_id"] for r in rows if r["source"] == "appworld_ul"] == ["t_short"]
+    assert any(r["source"] == "org/chat" for r in rows)
+    rule = json.loads((tmp_path / "mix" / build_train_mix.MANIFEST_FILE).read_text())["length_rule"]
+    assert rule["max_turn_tokens"] == 150
+    assert [d["id"] for d in rule["dropped_synthetic"]] == ["t_long_turn"]
+
+
+def test_build_train_mix_applies_max_category_ratios_from_config(tmp_path: Path) -> None:
+    rows = [
+        {**_row(f"c{i}", f"home_w{100 + 101 * (i % 3)}", clean=True, passing=True, prompt=f"comp {i}"), "category": "compositional"}
+        for i in range(8)
+    ] + [
+        {**_row(f"u{i}", f"home_w{100 + 101 * (i % 3)}", clean=True, passing=True, prompt=f"under {i}"), "category": "underspecified"}
+        for i in range(6)
+    ]
+    path = _config(tmp_path, [("run_a", 100, rows)])
+    cfg = yaml.safe_load(path.read_text())
+    cfg["max_category_ratios"] = {"compositional": 0.25}
+    path.write_text(yaml.safe_dump(cfg))
+    build_train_mix.main(["--config", str(path), "--out", str(tmp_path / "mix")])
+    final_rows = _train_rows(tmp_path / "mix")
+    counts = Counter(r["category"] for r in final_rows)
+    assert counts["compositional"] / len(final_rows) <= 0.25 + 1e-9
+    assert counts["underspecified"] == 6
+
+
+def test_convert_think_tags_rewrites_angle_and_bracket_cleanly() -> None:
+    assert protocol.convert_think_tags("<THINK>a</think>\nhi", "bracket") == "[THINK]a[/THINK]\nhi"
+    assert protocol.convert_think_tags("[THINK]a[/THINK]\nhi", "bracket") == "[THINK]a[/THINK]\nhi"
+    assert protocol.convert_think_tags("[think]lower[/think]", "bracket") == "[think]lower[/think]"
+    assert protocol.convert_think_tags("[THINK]a[/THINK]\nhi", "angle") == "<think>a</think>\nhi"
+    assert protocol.convert_think_tags("<Think>a</THINK>", "angle") == "<think>a</think>"
+    with pytest.raises(ValueError, match="think_format"):
+        protocol.convert_think_tags("hi", "curly")
+
+
+def test_from_train_jsonl_filters_ul_rewrites_think_and_preserves_replay(tmp_path: Path) -> None:
+    def _ul_row(tid: str, category: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "category": category,
+            "id": None,
+            "messages": [{**m, "tool_call_id": None, "tool_calls": None} for m in messages],
+            "source": "appworld_ul",
+            "task_id": tid,
+            "tools": None,
+            "world_id": "home_w100",
+        }
+
+    def _ok_msgs(prompt: str, think: str = "plan") -> list[dict[str, str]]:
+        return [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": prompt},
+            {
+                "role": "assistant",
+                "content": f"<think>{think}</think>Checking.\n```python\nprint(1)\n```",
+            },
+        ]
+
+    # 8 clean compositional + 6 clean underspecified (cap compositional=0.25 -> keeps <= 2 compositional + 6 underspecified)
+    ul_good = [_ul_row(f"c{i}", "compositional", _ok_msgs(f"comp {i}")) for i in range(8)] + [
+        _ul_row(f"u{i}", "underspecified", _ok_msgs(f"under {i}")) for i in range(6)
+    ]
+    ul_bad = [
+        _ul_row("bad_zero_code", "underspecified", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "<think>t</think>no code"}]),
+        _ul_row("bad_empty_vis", "underspecified", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "<think>only</think>"}]),
+        _ul_row("bad_unbal", "underspecified", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "<think>unclosed\n```python\nprint(1)\n```"}]),
+        _ul_row(
+            "bad_obs",
+            "underspecified",
+            [
+                *_ok_msgs("obs task"),
+                {"role": "user", "content": "Observation:\nNo valid ```python ... ``` code block found."},
+            ],
+        ),
+        _ul_row("bad_long_turn", "underspecified", _ok_msgs("long turn", think="z" * 300)),
+    ]
+    # Replay rows (UltraChat + Hermes) include <think> text and >150 char turns — MUST stay untouched!
+    chat_replay = {
+        "category": "general_replay",
+        "id": None,
+        "messages": [
+            {"role": "user", "content": "explain tags", "tool_call_id": None, "tool_calls": None},
+            {"role": "assistant", "content": "<think>literal</think>" + "x" * 250, "tool_call_id": None, "tool_calls": None},
+        ],
+        "source": "org/chat",
+        "task_id": "chat_1",
+        "tools": None,
+        "world_id": "",
+    }
+    hermes_native = build_train_mix.hermes_to_native(_hermes(_TWO_CALLS, _TWO_RESULTS, extra_turns=_ANSWER))
+    assert hermes_native is not None
+    hermes_replay = {
+        **hermes_native,
+        "category": "function_calling",
+        "source": "org/functions",
+        "task_id": "function_calling_h1",
+        "world_id": "function_calling",
+        "messages": [
+            {
+                "content": m.get("content"),
+                "role": m.get("role"),
+                "tool_call_id": m.get("tool_call_id"),
+                "tool_calls": m.get("tool_calls"),
+            }
+            for m in hermes_native["messages"]
+        ],
+    }
+
+    src_jsonl = tmp_path / "v3_train.jsonl"
+    all_in = [hermes_replay, chat_replay, *ul_good, *ul_bad]
+    src_jsonl.write_text("".join(json.dumps(r) + "\n" for r in all_in), encoding="utf-8")
+
+    cfg = _config(tmp_path, [("run_a", 100, [_row("t0", "home_w100", clean=True, passing=True)])])
+    out1 = tmp_path / "out1/train.jsonl"
+    out2 = tmp_path / "out2/train.jsonl"
+    argv = [
+        "--config",
+        str(cfg),
+        "--from-train-jsonl",
+        str(src_jsonl),
+        "--max-turn-tokens",
+        "150",
+        "--max-category-ratio",
+        "compositional=0.25",
+        "--think-format",
+        "bracket",
+    ]
+    assert build_train_mix.main([*argv, "--out", str(out1)]) == 0
+    assert build_train_mix.main([*argv, "--out", str(out2)]) == 0
+    assert out1.read_bytes() == out2.read_bytes()
+
+    rows = [json.loads(line) for line in out1.read_text().splitlines() if line.strip()]
+    ul_out = [r for r in rows if r["source"] == "appworld_ul"]
+    chat_out = [r for r in rows if r["source"] == "org/chat"]
+    fc_out = [r for r in rows if r["source"] == "org/functions"]
+
+    ul_ids = {r["task_id"] for r in ul_out}
+    for bad in ("bad_zero_code", "bad_empty_vis", "bad_unbal", "bad_obs", "bad_long_turn"):
+        assert bad not in ul_ids
+    cats = Counter(r["category"] for r in ul_out)
+    assert cats["underspecified"] == 6
+    assert cats["compositional"] / len(ul_out) <= 0.25 + 1e-9
+
+    # Bracket think rewrite applied to UL assistant turns only; replay rows completely untouched.
+    for r in ul_out:
+        asst = [m["content"] for m in r["messages"] if m["role"] == "assistant"]
+        assert all("[THINK]" in c and "[/THINK]" in c and "<think>" not in c.lower() for c in asst)
+    assert len(chat_out) == 1 and chat_out[0]["messages"] == chat_replay["messages"]
+    assert len(fc_out) == 1 and fc_out[0]["messages"] == hermes_replay["messages"]
+
+    # Arrow JSON reader still loads mixed UL + Hermes tool_calls rows cleanly.
+    loaded = load_dataset("json", data_files=str(out1), split="train", chunksize=1024)
+    assert len(loaded) == len(rows)
+
+    manifest = json.loads(out1.with_name("manifest.json").read_text())
+    assert manifest["think_format"] == "bracket"
+    assert manifest["stages"]["input_total"] == len(all_in)
+    assert manifest["stages"]["final"] == len(rows)
+    assert manifest["final"]["synthetic_rows"] == len(ul_out)
+    assert manifest["final"]["replay_rows"] == 1
+    assert manifest["final"]["function_calling_rows"] == 1
+    assert manifest["length_rule"]["max_turn_tokens"] == 150
+    assert [d["id"] for d in manifest["length_rule"]["dropped_synthetic"]] == ["bad_long_turn"]
