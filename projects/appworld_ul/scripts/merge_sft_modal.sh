@@ -48,4 +48,4 @@ cd "${REPO_ROOT}"
 EXTRA_ARGS=()
 if [[ -n "${BASE_MODEL}" ]]; then EXTRA_ARGS+=(--base-model-dir "${BASE_MODEL}"); fi
 "${MODAL_CMD[@]}" run "${SCRIPT_DIR}/modal_train_and_eval.py" --action merge_checkpoint \
-  --adapter-dir "${ADAPTER_DIR}" --merged-output-dir "${OUTPUT_DIR}" "${EXTRA_ARGS[@]}"
+  --adapter-dir "${ADAPTER_DIR}" --merged-output-dir "${OUTPUT_DIR}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

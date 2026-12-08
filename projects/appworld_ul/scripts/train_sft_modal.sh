@@ -70,4 +70,4 @@ if [[ -n "${SAVE_STEPS}" ]]; then EXTRA_ARGS+=(--save-steps "${SAVE_STEPS}"); fi
 if [[ -n "${TEST_SIZE}" ]]; then EXTRA_ARGS+=(--test-size "${TEST_SIZE}"); fi
 if [[ -n "${BASE_MODEL}" ]]; then EXTRA_ARGS+=(--base-model-dir "${BASE_MODEL}"); fi
 "${MODAL_CMD[@]}" run "${SCRIPT_DIR}/modal_train_and_eval.py" --action train_sft \
-  --dataset-remote "${DATASET}" --local-config "${CONFIG}" --output-dir "${OUTPUT_DIR}" "${EXTRA_ARGS[@]}"
+  --dataset-remote "${DATASET}" --local-config "${CONFIG}" --output-dir "${OUTPUT_DIR}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
