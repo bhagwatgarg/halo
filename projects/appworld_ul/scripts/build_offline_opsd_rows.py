@@ -34,13 +34,16 @@ HintTurn = Literal["first", "last"]
 
 DEFAULT_MAX_TOKENS = 24576
 CONSERVATIVE_CHARS_PER_TOKEN = 2.2
-DEFAULT_HINT_TEMPLATE = "\n\n[Privileged Guidance]\n{answer}\nDo NOT mention or reveal this guidance in your response.\n"
+DEFAULT_HINT_TEMPLATE = (
+    "\n\n[Privileged Guidance]\n{answer}\nDo NOT mention or reveal this guidance in your response.\n"
+)
 _CONSERVATIVE_PER_MESSAGE_OVERHEAD_CHARS = 16
 
 _STRICT_CONTRACT_REMINDER = (
     "Strict API contract: authenticate via login() and store login()['access_token'] in a variable; "
     "store opaque record IDs in variables instead of guessing or fabricating them; "
-    "check show_api_doc for exact parameter names and page_limit; paginate cleanly across all pages."
+    "check show_api_doc for exact parameter names and page_limit; "
+    "paginate EVERY show_*/list_*/search_* endpoint across all pages (never stop at page 0)."
 )
 
 
@@ -92,6 +95,54 @@ def _format_evidence_clause(tokens: Sequence[str]) -> str:
     return f" (inspect & cite evidence first: {', '.join(clean[:4])})"
 
 
+def _format_elicitation_line(items: Sequence[tuple[str, Sequence[str]]]) -> str:
+    formatted = "; ".join(f"{topic}{_format_evidence_clause(tokens)}" for topic, tokens in items)
+    return (
+        "Policy: MUST call apis.supervisor.ask_user(...) to elicit the missing detail(s) "
+        f"BEFORE acting or mutating (never assume or skip asking): {formatted}."
+    )
+
+
+def _format_confirmation_item(app: str, topic: str, user_decision: str, evidence_tokens: Sequence[str]) -> str:
+    evidence = _format_evidence_clause(evidence_tokens)
+    if user_decision == "deny":
+        return f"before mutating {app}, confirm ({topic}; user will deny){evidence}"
+    return (
+        f"inspect live state first and MUST call apis.supervisor.ask_user(...) to confirm "
+        f"BEFORE ANY mutation on {app} ({topic}){evidence} — zero mutations before user confirms!"
+    )
+
+
+def _format_grade_diagnosis(rollout_grade: Mapping[str, Any] | None) -> str:
+    if not isinstance(rollout_grade, Mapping):
+        return ""
+    ep = rollout_grade.get("episode_score")
+    score = ep if isinstance(ep, Mapping) else rollout_grade
+    diag: list[str] = []
+    if score.get("all_required_elicited") is False or bool(score.get("missing_required_ids")):
+        diag.append(
+            "Failure diagnosis: previous attempt skipped a required ask_user() elicitation — "
+            "you MUST ask all required questions before acting."
+        )
+    if score.get("confirmation_order_passed") is False or bool(score.get("has_collateral_damage")):
+        diag.append(
+            "Failure diagnosis: previous attempt mutated state before getting confirmation — "
+            "inspect evidence and call ask_user() BEFORE any write API."
+        )
+    if bool(score.get("false_positive_ask")):
+        diag.append(
+            "Failure diagnosis: previous attempt asked an unnecessary question on a self-contained task — "
+            "do NOT call ask_user(); inspect and execute directly."
+        )
+    if score.get("db_goal_passed") is False:
+        diag.append(
+            "Failure diagnosis: previous attempt had a code/DB execution error — paginate EVERY "
+            "list/search/show_* endpoint across all pages (do not stop at page 0), double-check API doc "
+            "field names and date/filter criteria, and verify final state before calling complete_task."
+        )
+    return "\n".join(diag[:2])
+
+
 def _build_hint_from_compiled(spec: CompiledTaskSpec) -> str:
     lines: list[str] = []
     elicitations = [kp for kp in spec.k_allowed if not kp.is_confirmation]
@@ -127,16 +178,15 @@ def _build_hint_from_compiled(spec: CompiledTaskSpec) -> str:
             )
 
     if elicitations:
-        items = "; ".join(
-            f"{kp.question.rstrip('?')} -> {kp.answer}{_format_evidence_clause(kp.required_evidence_tokens)}"
-            for kp in elicitations
+        lines.append(
+            _format_elicitation_line([(kp.question.rstrip("?"), kp.required_evidence_tokens) for kp in elicitations])
         )
-        lines.append(f"Required user elicitations: {items}")
 
     if confirmations:
         items = "; ".join(
-            f"before mutating {kp.confirmation_app}, confirm ({kp.question.rstrip('?')}; user will {kp.user_decision})"
-            f"{_format_evidence_clause(kp.required_evidence_tokens)}"
+            _format_confirmation_item(
+                kp.confirmation_app, kp.question.rstrip("?"), kp.user_decision, kp.required_evidence_tokens
+            )
             for kp in confirmations
         )
         lines.append(f"Required confirmations: {items}")
@@ -151,12 +201,12 @@ def _build_hint_from_compiled(spec: CompiledTaskSpec) -> str:
             if i in by_id
         ]
         if len(steps) >= 2:
-            lines.append(f"Required interaction order: {' -> '.join(steps)} (before any mutation).")
+            lines.append(f"Required interaction order: {' -> '.join(steps)} (complete every ask before any mutation).")
 
     if spec.task_plan_ir.primary_apps:
         lines.append(f"Relevant apps: {', '.join(spec.task_plan_ir.primary_apps)}.")
 
-    if spec.verifier.expected_answer is not None:
+    if spec.verifier.expected_answer is not None and not elicitations:
         lines.append(f"Expected final answer value: {spec.verifier.expected_answer}.")
 
     if spec.world_ir.strict_contract:
@@ -190,31 +240,36 @@ def _build_hint_from_overlay(ov: Mapping[str, Any]) -> str:
             lines.append("Condition check: live metric is within the safe threshold, so proceed with zero asks.")
 
     if hidden_knowledge:
-        items = "; ".join(
-            f"{k['question_topic']} -> {k['answer']}{_format_evidence_clause(k.get('required_evidence_tokens') or ())}"
-            for k in hidden_knowledge
+        lines.append(
+            _format_elicitation_line(
+                [(str(k["question_topic"]), k.get("required_evidence_tokens") or ()) for k in hidden_knowledge]
+            )
         )
-        lines.append(f"Required user elicitations: {items}")
 
     if confirmation_rules:
         items = "; ".join(
-            f"before mutating {r['app']}, confirm ({r['policy_text']}; user will {r.get('user_decision', 'approve')})"
-            f"{_format_evidence_clause(r.get('required_evidence_tokens') or ())}"
+            _format_confirmation_item(
+                str(r["app"]),
+                str(r["policy_text"]),
+                str(r.get("user_decision", "approve")),
+                r.get("required_evidence_tokens") or (),
+            )
             for r in confirmation_rules
         )
         lines.append(f"Required confirmations: {items}")
 
-    if any(r.get("depends_on_id") for r in confirmation_rules) or any(k.get("depends_on_id") for k in hidden_knowledge):
+    if any(r.get("depends_on_id") for r in confirmation_rules) or any(
+        k.get("depends_on_id") for k in hidden_knowledge
+    ):
         lines.append(
             "Required interaction order: clarify the missing user detail first, then inspect live state and "
-            "request confirmation before any mutation."
+            "request confirmation (complete every ask before any mutation)."
         )
 
     return "\n".join(lines) if lines else f"Category: {category}. Inspect app docs and execute accurately."
 
 
-def build_privileged_hint(task_spec: CompiledTaskSpec | Mapping[str, Any] | Any) -> str:
-    """Build a concise, grounded privileged hint from a task spec, never reading or leaking raw oracle Python code."""
+def _build_base_hint(task_spec: CompiledTaskSpec | Mapping[str, Any] | Any) -> str:
     if isinstance(task_spec, CompiledTaskSpec):
         return _build_hint_from_compiled(task_spec)
     if hasattr(task_spec, "to_jsonl_dict"):
@@ -233,6 +288,16 @@ def build_privileged_hint(task_spec: CompiledTaskSpec | Mapping[str, Any] | Any)
             )
         return f"Category: {category}. Inspect app docs, elicit any missing user details, and execute accurately."
     raise TypeError(f"Unsupported task_spec type: {type(task_spec).__name__}")
+
+
+def build_privileged_hint(
+    task_spec: CompiledTaskSpec | Mapping[str, Any] | Any,
+    rollout_grade: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a concise, grounded privileged hint from a task spec, never reading or leaking raw oracle Python code."""
+    hint = _build_base_hint(task_spec)
+    diag = _format_grade_diagnosis(rollout_grade)
+    return f"{hint}\n{diag}" if diag else hint
 
 
 def _teacher_messages(
@@ -424,7 +489,6 @@ def build_rows(
         by_task[str(attempt["task_id"])].append(attempt)
 
     task_has_pass = {tid: any(_attempt_passed(a) for a in attempts) for tid, attempts in by_task.items()}
-    hints_cache: dict[str, str] = {}
 
     rows: list[dict[str, Any]] = []
     stats: dict[str, int] = {
@@ -470,10 +534,7 @@ def build_rows(
                 stats["errored_attempts"] += 1
                 continue
 
-            hint = hints_cache.get(tid)
-            if hint is None:
-                hint = build_privileged_hint(spec)
-                hints_cache[tid] = hint
+            hint = build_privileged_hint(spec, rollout_grade=attempt.get("grade"))
 
             capped, teacher_tokens, hit_turns, hit_chars, hit_tokens, drop_reason = _cap_conversation(
                 raw_messages,
@@ -521,7 +582,9 @@ def build_rows(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--rollouts", type=Path, required=True, help="Rollouts JSONL (e.g. kept_tasks.rollouts.jsonl).")
+    parser.add_argument(
+        "--rollouts", type=Path, required=True, help="Rollouts JSONL (e.g. kept_tasks.rollouts.jsonl)."
+    )
     parser.add_argument("--tasks", type=Path, required=True, help="Task specs JSONL (compiled or overlay format).")
     parser.add_argument("--output", type=Path, required=True, help="Output Halo SelfDistillationTrainer JSONL.")
     parser.add_argument(

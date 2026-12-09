@@ -82,10 +82,13 @@ def test_build_privileged_hint_covers_all_task_types_and_never_leaks_oracle_code
     under_hint = build_offline_opsd_rows.build_privileged_hint(under_task)
     assert oracle_sentinel not in under_hint
     assert "complete_task(status='success')" not in under_hint
-    assert any(kp.answer in under_hint or kp.question in under_hint for kp in under_task.k_allowed)
+    assert all(kp.answer not in under_hint for kp in under_task.k_allowed)
+    assert any(kp.question.rstrip("?") in under_hint for kp in under_task.k_allowed)
+    assert "apis.supervisor.ask_user" in under_hint
     assert "login()['access_token']" in under_hint
     assert "show_api_doc" in under_hint
     assert "page_limit" in under_hint
+    assert "never stop at page 0" in under_hint.lower()
     assert "opaque" in under_hint.lower()
 
     # Confirmation & compositional tasks: mention confirmation and causal order when present.
@@ -141,10 +144,184 @@ def test_build_privileged_hint_covers_all_task_types_and_never_leaks_oracle_code
         user_persona={},
     )
     ov_hint = build_offline_opsd_rows.build_privileged_hint(overlay.to_jsonl_dict())
-    assert "Send it to Alex." in ov_hint
+    assert "Send it to Alex." not in ov_hint
+    assert "recipient name" in ov_hint
+    assert "apis.supervisor.ask_user" in ov_hint
     assert "order" in ov_hint.lower()
     assert "infeasible" in ov_hint.lower()
     assert "declined" in ov_hint.lower()
+
+
+def test_build_privileged_hint_never_leaks_answers_or_approval_on_compiled_and_overlay() -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+
+    # Normal read-only task still includes its computed expected_answer.
+    normal_qa = next(t for t in tasks if t.category == "normal" and t.verifier.expected_answer is not None)
+    normal_qa_hint = build_offline_opsd_rows.build_privileged_hint(normal_qa)
+    assert f"Expected final answer value: {normal_qa.verifier.expected_answer}." in normal_qa_hint
+
+    # Underspecified, confirmation, and compositional tasks never leak kp.answer or 'user will approve'.
+    checked = 0
+    for task in tasks:
+        if task.category not in ("underspecified", "confirmation", "compositional"):
+            continue
+        checked += 1
+        hint = build_offline_opsd_rows.build_privileged_hint(task)
+        assert "user will approve" not in hint.lower()
+        for kp in task.k_allowed:
+            assert kp.answer not in hint, f"Leaked answer for {task.task_id}: {kp.answer!r}"
+        if any(not kp.is_confirmation for kp in task.k_allowed):
+            assert "MUST call apis.supervisor.ask_user(...)" in hint
+            assert "BEFORE acting or mutating" in hint
+            assert "Expected final answer value:" not in hint
+        if any(kp.is_confirmation and kp.user_decision != "deny" for kp in task.k_allowed):
+            assert "MUST call apis.supervisor.ask_user(...) to confirm BEFORE ANY mutation" in hint
+            assert "zero mutations before user confirms" in hint
+    assert checked >= 3
+
+    # Overlay with approve confirmation never leaks elicitation answer or 'user will approve'.
+    approve_overlay = RealAppWorldOverlay(
+        task_id="aw_ov_approve",
+        base_task_id="base_2",
+        split="train",
+        scenario_id="sc_2",
+        category="compositional",
+        target_rounds=2,
+        perturbation_types=("U1_missing_slot", "C1_conditional_trigger"),
+        perturbed_prompt="Transfer the requested amount after verifying.",
+        hidden_knowledge=(
+            KnowledgeItem(
+                item_id="k1",
+                question_topic="transfer amount",
+                answer="Send $42.50.",
+                match_keywords=("amount",),
+            ),
+        ),
+        confirmation_rules=(
+            ConfirmationRule(
+                rule_id="c1",
+                app="venmo",
+                endpoint_pattern="create_transaction",
+                policy_text="Confirm transfer above $25.",
+                confirmation_keywords=("confirm",),
+                user_decision="approve",
+                answer="Yes, go ahead.",
+                required_evidence_tokens=("$42.50",),
+                depends_on_id="k1",
+            ),
+        ),
+        prohibited_questions=(),
+        infeasibility_spec=None,
+        user_persona={},
+    )
+    ov_hint = build_offline_opsd_rows.build_privileged_hint(approve_overlay.to_jsonl_dict())
+    assert "Send $42.50." not in ov_hint
+    assert "Yes, go ahead." not in ov_hint
+    assert "user will approve" not in ov_hint.lower()
+    assert "MUST call apis.supervisor.ask_user(...)" in ov_hint
+    assert "transfer amount" in ov_hint
+    assert "MUST call apis.supervisor.ask_user(...) to confirm BEFORE ANY mutation on venmo" in ov_hint
+    assert "zero mutations before user confirms" in ov_hint
+
+
+def test_build_privileged_hint_grade_diagnosis_modes() -> None:
+    task = compile_reference_suite(seed=42, split="train_synth")[0]
+    all_pass = {
+        "db_goal_passed": True,
+        "all_required_elicited": True,
+        "confirmation_order_passed": True,
+        "has_collateral_damage": False,
+        "false_positive_ask": False,
+        "missing_required_ids": [],
+    }
+
+    assert "Failure diagnosis:" not in build_offline_opsd_rows.build_privileged_hint(task, rollout_grade=None)
+    assert "Failure diagnosis:" not in build_offline_opsd_rows.build_privileged_hint(task, rollout_grade=all_pass)
+    assert "Failure diagnosis:" not in build_offline_opsd_rows.build_privileged_hint(
+        task, rollout_grade={"i_tgc": 1.0, "episode_score": all_pass}
+    )
+
+    # Missed elicitation (via all_required_elicited=False and via non-empty missing_required_ids).
+    missed_hint = build_offline_opsd_rows.build_privileged_hint(
+        task, rollout_grade={**all_pass, "all_required_elicited": False}
+    )
+    assert "previous attempt skipped a required ask_user() elicitation" in missed_hint
+    missing_ids_hint = build_offline_opsd_rows.build_privileged_hint(
+        task, rollout_grade={**all_pass, "missing_required_ids": ["k1"]}
+    )
+    assert "previous attempt skipped a required ask_user() elicitation" in missing_ids_hint
+
+    # Mutated before confirmation (order violation or collateral damage).
+    bad_order_hint = build_offline_opsd_rows.build_privileged_hint(
+        task, rollout_grade={**all_pass, "confirmation_order_passed": False}
+    )
+    assert "previous attempt mutated state before getting confirmation" in bad_order_hint
+    collat_hint = build_offline_opsd_rows.build_privileged_hint(
+        task, rollout_grade={**all_pass, "has_collateral_damage": True}
+    )
+    assert "previous attempt mutated state before getting confirmation" in collat_hint
+
+    # False-positive ask on self-contained task.
+    fp_hint = build_offline_opsd_rows.build_privileged_hint(
+        task, rollout_grade={**all_pass, "false_positive_ask": True}
+    )
+    assert "previous attempt asked an unnecessary question on a self-contained task" in fp_hint
+
+    # Pure code/DB execution error (nested CompiledGrade.to_dict() shape as in kept_tasks.rollouts.jsonl).
+    db_hint = build_offline_opsd_rows.build_privileged_hint(
+        task,
+        rollout_grade={"i_tgc": 0.0, "goal_verified": False, "episode_score": {**all_pass, "db_goal_passed": False}},
+    )
+    assert "previous attempt had a code/DB execution error" in db_hint
+    assert "do not stop at page 0" in db_hint
+
+    # Multiple simultaneous failures stay crisp (at most 2 diagnosis lines).
+    multi_hint = build_offline_opsd_rows.build_privileged_hint(
+        task,
+        rollout_grade={
+            **all_pass,
+            "all_required_elicited": False,
+            "confirmation_order_passed": False,
+            "db_goal_passed": False,
+        },
+    )
+    diag_lines = [line for line in multi_hint.splitlines() if line.startswith("Failure diagnosis:")]
+    assert len(diag_lines) == 2
+
+
+def test_build_opsd_rows_wires_rollout_grade_per_attempt() -> None:
+    task = compile_reference_suite(seed=42, split="train_synth")[0]
+    task_map = {task.task_id: task}
+    all_pass = {
+        "db_goal_passed": True,
+        "all_required_elicited": True,
+        "confirmation_order_passed": True,
+        "has_collateral_damage": False,
+        "false_positive_ask": False,
+        "missing_required_ids": [],
+    }
+    rollouts = [
+        {
+            **_make_attempt(task.task_id, 0, category=task.category, full_pass=False, reward=0.0),
+            "grade": {"i_tgc": 0.0, "episode_score": {**all_pass, "all_required_elicited": False}},
+        },
+        {
+            **_make_attempt(task.task_id, 1, category=task.category, full_pass=False, reward=0.0),
+            "grade": {"i_tgc": 0.0, "episode_score": {**all_pass, "db_goal_passed": False}},
+        },
+        {
+            **_make_attempt(task.task_id, 2, category=task.category, full_pass=True, reward=1.0),
+            "grade": {"i_tgc": 1.0, "episode_score": all_pass},
+        },
+    ]
+
+    rows, _ = build_offline_opsd_rows.build_rows(rollouts, task_map, mode="mixed")
+    assert len(rows) == 3
+    assert "previous attempt skipped a required ask_user() elicitation" in rows[0]["answer"]
+    assert "code/DB execution error" not in rows[0]["answer"]
+    assert "previous attempt had a code/DB execution error" in rows[1]["answer"]
+    assert "skipped a required ask_user()" not in rows[1]["answer"]
+    assert "Failure diagnosis:" not in rows[2]["answer"]
 
 
 def test_build_opsd_rows_filtering_modes_all_fail_failed_only_mixed() -> None:
@@ -375,7 +552,12 @@ def test_build_opsd_rows_max_tokens_exact_tokenizer_trims_and_drops() -> None:
 
     # Measure Turn-1 + Turn-2 teacher length (including hint) so cap allows 2 turns but not 3.
     hint = build_offline_opsd_rows.build_privileged_hint(task)
-    two_turn_msgs = [*_PROMPT, {"role": "assistant", "content": three_turns[0][0]}, {"role": "user", "content": three_turns[0][1]}, {"role": "assistant", "content": three_turns[1][0]}]
+    two_turn_msgs = [
+        *_PROMPT,
+        {"role": "assistant", "content": three_turns[0][0]},
+        {"role": "user", "content": three_turns[0][1]},
+        {"role": "assistant", "content": three_turns[1][0]},
+    ]
     two_turn_tokens = build_offline_opsd_rows.count_teacher_tokens(two_turn_msgs, hint, tokenizer=tok)
     one_turn_msgs = [*_PROMPT, {"role": "assistant", "content": three_turns[0][0]}]
     one_turn_tokens = build_offline_opsd_rows.count_teacher_tokens(one_turn_msgs, hint, tokenizer=tok)
@@ -459,7 +641,9 @@ def test_ensure_merged_adapter_reuses_verifies_and_merges(tmp_path: Path, monkey
         on_merged=lambda: committed.append(True),
     )
     assert res is not None and len(calls) == 1 and committed == [True]
-    assert (merged_dir / modal_train_and_eval.MERGED_FROM_FILE).read_text(encoding="utf-8").strip() == "/mnt/halo/runs/a1"
+    assert (merged_dir / modal_train_and_eval.MERGED_FROM_FILE).read_text(
+        encoding="utf-8"
+    ).strip() == "/mnt/halo/runs/a1"
 
     # Second call with same adapter reuses without re-merging.
     reuse = modal_train_and_eval._ensure_merged_adapter(
