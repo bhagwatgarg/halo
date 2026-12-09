@@ -102,6 +102,7 @@ class OpenAICompatiblePolicyBackend:
         reasoning_effort: str | None = None,
         session_affinity: str | None = None,
         keep_think_history: bool = False,
+        thinking_token_budget: int | None = None,
     ) -> None:
         self.keep_think_history = bool(keep_think_history)
         eff_max_tokens = max(int(max_tokens or 0), 4096) if enable_thinking is True else max_tokens
@@ -128,6 +129,7 @@ class OpenAICompatiblePolicyBackend:
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             session_affinity=session_affinity,
+            thinking_token_budget=thinking_token_budget,
         )
         self._affinity_local = threading.local()
         self._temp_local = threading.local()

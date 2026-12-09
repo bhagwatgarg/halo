@@ -172,6 +172,7 @@ class ChatClient:
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         session_affinity: str | None = None,
+        thinking_token_budget: int | None = None,
     ) -> None:
         explicit_local = base_url is not None and provider is None
         r = resolve_provider_config(
@@ -194,6 +195,7 @@ class ChatClient:
         self.enable_thinking = enable_thinking if enable_thinking is not None else r.enable_thinking
         eff_reasoning = reasoning_effort.strip().lower() or None if isinstance(reasoning_effort, str) else None
         self._reasoning_effort = eff_reasoning
+        self._thinking_token_budget = int(thinking_token_budget) if thinking_token_budget else None
         self.reasoning_effort = eff_reasoning
         req_extra = _apply_thinking_extra(
             {} if explicit_local else r.request_extra,
@@ -203,6 +205,8 @@ class ChatClient:
         )
         if self._reasoning_effort:
             req_extra["reasoning_effort"] = self._reasoning_effort
+        if self._thinking_token_budget:
+            req_extra["thinking_token_budget"] = self._thinking_token_budget
         self.pricing, self.request_extra = r.pricing, req_extra
         self.budget, self.stage_name = budget, stage_name or role
         self._keyless = r.keyless or (base_url is not None and api_key is None)
@@ -239,6 +243,8 @@ class ChatClient:
             )
             if self._reasoning_effort:
                 fb_req_extra["reasoning_effort"] = self._reasoning_effort
+            if self._thinking_token_budget:
+                fb_req_extra["thinking_token_budget"] = self._thinking_token_budget
             self.pricing, self.request_extra, self._keyless, self._fallback_used = fb.pricing, fb_req_extra, fb.keyless, True
             self.failover_events.append({"from_provider": old_p, "to_provider": self.provider, "to_model": self.model, "reason": redact_secrets(reason[:300], [old_k, self.api_key])})
             return True

@@ -191,6 +191,7 @@ def build_eval_command(
     policy_temperature: float = 0.6,
     policy_top_p: float = 0.95,
     policy_keep_think_history: bool = True,
+    policy_thinking_budget: int = 0,
     max_turns: int = 30,
     seed: int = 42,
     user_sim_provider: str = "nebius",
@@ -239,6 +240,8 @@ def build_eval_command(
     ]
     if policy_keep_think_history:
         cmd.append("--policy-keep-think-history")
+    if policy_thinking_budget > 0:
+        cmd.extend(["--policy-thinking-budget", str(int(policy_thinking_budget))])
     if limit is not None:
         cmd.extend(["--limit", str(int(limit))])
     if resume:
@@ -457,6 +460,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         policy_temperature: float = 0.6,
         policy_top_p: float = 0.95,
         policy_keep_think_history: bool = True,
+        policy_thinking_budget: int = 0,
         max_turns: int = 30,
         seed: int = 42,
         user_sim_provider: str = "nebius",
@@ -479,6 +483,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             policy_temperature=policy_temperature,
             policy_top_p=policy_top_p,
             policy_keep_think_history=policy_keep_think_history,
+            policy_thinking_budget=policy_thinking_budget,
             max_turns=max_turns,
             seed=seed,
             user_sim_provider=user_sim_provider,
@@ -570,6 +575,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         policy_temperature: float = 0.6,
         policy_top_p: float = 0.95,
         policy_keep_think_history: bool = True,
+        policy_thinking_budget: int = 0,
         max_turns: int = 30,
         seed: int = 42,
         limit: int | None = None,
@@ -618,6 +624,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 policy_temperature=policy_temperature,
                 policy_top_p=policy_top_p,
                 policy_keep_think_history=policy_keep_think_history,
+                policy_thinking_budget=policy_thinking_budget,
                 max_turns=max_turns,
                 seed=seed,
                 user_sim_provider=user_sim_provider,

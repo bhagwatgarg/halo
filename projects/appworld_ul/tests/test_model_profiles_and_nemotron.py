@@ -6,8 +6,10 @@ import json
 import os
 import stat
 import subprocess
+import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import jinja2
 import pytest
@@ -15,9 +17,10 @@ import yaml
 
 from projects.appworld_ul.llm.client import ChatResult
 from projects.appworld_ul.scaffold.runner import OpenAICompatiblePolicyBackend
+from projects.appworld_ul.scripts import modal_cpu_eval as mce
 from projects.appworld_ul.scripts import modal_train_and_eval as mte
 from projects.appworld_ul.scripts import model_profiles as mp
-from projects.appworld_ul.scripts import rescore_gated
+from projects.appworld_ul.scripts import rescore_gated, run_eval
 from projects.appworld_ul.tests.test_sft_modal_pipeline import (
     _HF_TRAINING_ARGS_FIELDS,
     _TRL_MODEL_CONFIG_FIELDS,
@@ -391,3 +394,40 @@ def test_run_modal_eval_sweep_nemotron_profile_exports(tmp_path: Path) -> None:
         "TMPL=/templates/nemotron-3.5-preserve-thinking.jinja\n"
         "EXTRA=--mamba-ssm-cache-dtype float32\n"
     )
+
+
+def test_policy_thinking_budget_reaches_vllm_payload_and_eval_command() -> None:
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {"choices": [{"message": {"content": "```python\nprint(1)\n```"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+            ).encode()
+
+    sent: list[dict[str, Any]] = []
+
+    def _capture(req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
+        del timeout
+        sent.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
+
+    capped = OpenAICompatiblePolicyBackend(base_url="http://127.0.0.1:9/v1", model="base", thinking_token_budget=2500)
+    uncapped = OpenAICompatiblePolicyBackend(base_url="http://127.0.0.1:9/v1", model="base")
+    with patch("urllib.request.urlopen", side_effect=_capture):
+        capped.generate([{"role": "user", "content": "hi"}])
+        uncapped.generate([{"role": "user", "content": "hi"}])
+    assert sent[0]["thinking_token_budget"] == 2500
+    assert "thinking_token_budget" not in sent[1]
+
+    assert run_eval.parse_args(["--policy-thinking-budget", "2500"]).policy_thinking_budget == 2500
+    assert run_eval.parse_args([]).policy_thinking_budget is None
+
+    common = {"base_url": "http://x/v1", "model": "base", "overlay_jsonl": "o.jsonl", "remote_output_dir": "/out"}
+    with_budget = mce.build_eval_command(**common, policy_thinking_budget=2500)
+    assert with_budget[with_budget.index("--policy-thinking-budget") + 1] == "2500"
+    assert "--policy-thinking-budget" not in mce.build_eval_command(**common)
