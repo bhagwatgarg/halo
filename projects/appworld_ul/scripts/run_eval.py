@@ -158,6 +158,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Forward prior assistant <think>...</think> blocks intact (exact train/eval parity & append-only KV prefix caching).",
     )
     parser.add_argument(
+        "--policy-thinking-budget",
+        type=int,
+        default=None,
+        help="Per-turn reasoning cap sent as vLLM thinking_token_budget; the server closes the think block there.",
+    )
+    parser.add_argument(
         "--policy-temperature",
         type=float,
         default=None,
@@ -524,6 +530,7 @@ def _build_policy_client(
         enable_thinking=getattr(args, "policy_enable_thinking", None),
         reasoning_effort=getattr(args, "policy_reasoning_effort", None),
         keep_think_history=bool(getattr(args, "policy_keep_think_history", False)),
+        thinking_token_budget=getattr(args, "policy_thinking_budget", None),
     )
 
 
@@ -601,6 +608,7 @@ class _EvalWorkerPayload:
     budget_cap_usd: float | None
     policy_reasoning_effort: str | None = None
     policy_keep_think_history: bool = False
+    policy_thinking_budget: int | None = None
     policy_temperature: float | None = None
     policy_top_p: float | None = None
     policy_max_tokens: int | None = None
@@ -672,6 +680,7 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
             enable_thinking=payload.policy_enable_thinking,
             reasoning_effort=payload.policy_reasoning_effort,
             keep_think_history=bool(payload.policy_keep_think_history),
+            thinking_token_budget=payload.policy_thinking_budget,
         )
     elif task_obj is not None and task_obj.oracle_code_turns:
         policy = ScriptedPolicyBackend(task_obj.oracle_code_turns)
@@ -800,6 +809,7 @@ def _build_worker_payloads(
                 policy_enable_thinking=getattr(args, "policy_enable_thinking", None),
                 policy_reasoning_effort=getattr(args, "policy_reasoning_effort", None),
                 policy_keep_think_history=bool(getattr(args, "policy_keep_think_history", False)),
+                policy_thinking_budget=getattr(args, "policy_thinking_budget", None),
                 policy_temperature=getattr(args, "policy_temperature", None),
                 policy_top_p=getattr(args, "policy_top_p", None),
                 policy_max_tokens=getattr(args, "policy_max_tokens", None),

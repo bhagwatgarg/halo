@@ -9,11 +9,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADAPTER_DIR=""
 OUTPUT_DIR=""
+BASE_MODEL=""
+PROFILE="${APPWORLD_MODEL_PROFILE:-}"
 APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
     --adapter-dir) ADAPTER_DIR="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+    --base-model) BASE_MODEL="$2"; shift 2 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -22,6 +26,14 @@ if [[ -z "${ADAPTER_DIR}" || -z "${OUTPUT_DIR}" ]]; then
   exit 2
 fi
 source "${SCRIPT_DIR}/modal_env.sh"
+if [[ -n "${PROFILE}" ]]; then
+  eval "$("${PYTHON_BIN}" "${SCRIPT_DIR}/model_profiles.py" --profile "${PROFILE}" --mode train)"
+  export APPWORLD_MODEL_PROFILE="${PROFILE}"
+  if [[ -z "${APPWORLD_MODAL_APP_NAME:-}" ]]; then
+    APP_NAME="${PROFILE_MODAL_APP_NAME}"
+    export APPWORLD_MODAL_APP_NAME="${APP_NAME}"
+  fi
+fi
 
 cleanup() {
   local rc=$?
@@ -33,5 +45,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 cd "${REPO_ROOT}"
+EXTRA_ARGS=()
+if [[ -n "${BASE_MODEL}" ]]; then EXTRA_ARGS+=(--base-model-dir "${BASE_MODEL}"); fi
 "${MODAL_CMD[@]}" run "${SCRIPT_DIR}/modal_train_and_eval.py" --action merge_checkpoint \
-  --adapter-dir "${ADAPTER_DIR}" --merged-output-dir "${OUTPUT_DIR}"
+  --adapter-dir "${ADAPTER_DIR}" --merged-output-dir "${OUTPUT_DIR}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

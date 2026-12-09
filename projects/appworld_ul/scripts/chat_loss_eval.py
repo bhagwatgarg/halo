@@ -36,6 +36,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base-url", required=True, help="The vLLM server's OpenAI-compatible base URL, ending in /v1.")
     parser.add_argument("--models", required=True, help="Comma-separated served model names.")
     parser.add_argument("--config", type=Path, default=_PROJECT / "configs/sft_runs.yaml")
+    parser.add_argument("--tokenizer", default=None, help="Optional HF tokenizer id/path overriding --config.")
+    parser.add_argument("--chat-template", type=Path, default=None, help="Optional Jinja chat template file.")
     parser.add_argument("--split", default="test_sft")
     parser.add_argument("--rows", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
@@ -99,10 +101,15 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("chat_loss_eval needs `datasets` (pinned in requirements-appworld.txt).") from exc
     ds = load_dataset(replay["dataset"], split=args.split, revision=replay["revision"])
     picked = ds.select(sample_replay_indices(len(ds), args.rows, args.seed))
-    tokenizer = load_chat_tokenizer(cfg["length_limit"])
-    limit = int(cfg["length_limit"]["max_tokens"])
+    limit = {
+        **cfg["length_limit"],
+        **({"tokenizer": args.tokenizer} if args.tokenizer else {}),
+        **({"chat_template": str(args.chat_template)} if args.chat_template else {}),
+    }
+    tokenizer = load_chat_tokenizer(limit)
+    limit_max = int(limit["max_tokens"])
     rows = [assistant_mask(tokenizer, r["messages"]) for r in picked]
-    rows = [r for r in rows if len(r[0]) <= limit]
+    rows = [r for r in rows if len(r[0]) <= limit_max]
     report = {
         "dataset": replay["dataset"],
         "split": args.split,

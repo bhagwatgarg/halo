@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -46,31 +47,86 @@ try:
 except ImportError:  # pragma: no cover - host unit-test venv without modal installed
     modal = None  # type: ignore[assignment]
 
-APP_NAME = os.environ.get("APPWORLD_MODAL_APP_NAME", "").strip() or "halo-appworld-ul-ministral3-14b"
 VOLUME_NAME = "halo-runs"
 # Written beside a merge train_grpo_offline makes, naming the adapter it merged.
 MERGED_FROM_FILE = "halo_merged_from.txt"
 VOLUME_MOUNT = "/mnt/halo"
 
+_DEFAULT_PROFILE_FALLBACK: dict[str, Any] = {
+    "name": "ministral3_14b",
+    "model_id": "mistralai/Ministral-3-14B-Instruct-2512-BF16",
+    "cached_model_dir": f"{VOLUME_MOUNT}/hf/ministral3-14b-bf16",
+    "modal_app_name": "halo-appworld-ul-ministral3-14b",
+    "sft_config": "projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml",
+    "grpo_config": "projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml",
+    "sft_output_dir": f"{VOLUME_MOUNT}/checkpoints/sft-ministral3-14b-rslora",
+    "vllm_gpu": "H100",
+    "vllm_config_format": "mistral",
+    "vllm_tokenizer_mode": "mistral",
+    "vllm_max_model_len": 131072,
+    "vllm_general_max_model_len": 131072,
+    "vllm_dev_reasoning_parser": None,
+    "vllm_general_tool_call_parser": "mistral",
+    "vllm_general_reasoning_parser": None,
+    "vllm_extra_args": [],
+    "chat_template": None,
+    "is_mistral": True,
+    "supports_vllm_lora": True,
+}
+VLLM_TEMPLATES_REMOTE_DIR = "/templates"
+
+
+def _load_active_profile() -> dict[str, Any]:
+    """Load the active model profile from ``configs/model_profiles.yaml`` when the checkout is present."""
+    candidates = (
+        Path(__file__).resolve().parents[1] / "configs" / "model_profiles.yaml",
+        Path("/fork/projects/appworld_ul/configs/model_profiles.yaml"),
+    )
+    registry_path = next((p for p in candidates if p.is_file()), None)
+    if registry_path is None:
+        return dict(_DEFAULT_PROFILE_FALLBACK)
+    data = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
+    profiles = data.get("profiles") or {}
+    chosen = os.environ.get("APPWORLD_MODEL_PROFILE", "").strip() or str(data.get("default_profile", "ministral3_14b"))
+    if chosen not in profiles:
+        raise ValueError(f"Unknown APPWORLD_MODEL_PROFILE={chosen!r}; available: {sorted(profiles)}")
+    resolved = dict(_DEFAULT_PROFILE_FALLBACK)
+    resolved.update(profiles[chosen])
+    resolved["name"] = chosen
+    return resolved
+
+
+ACTIVE_PROFILE = _load_active_profile()
+APP_NAME = os.environ.get("APPWORLD_MODAL_APP_NAME", "").strip() or str(ACTIVE_PROFILE["modal_app_name"])
+
 HALO_BLACKWELL_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
 HALO_VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 WHITEHALO_SPEC = "whitehalo==1.3.0"
 
-DEFAULT_MODEL_ID = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
-DEFAULT_CACHED_MODEL_DIR = f"{VOLUME_MOUNT}/hf/ministral3-14b-bf16"
-DEFAULT_REMOTE_CONFIG = f"{VOLUME_MOUNT}/configs/sft_ministral3_14b_rslora.yaml"
+DEFAULT_MODEL_ID = str(ACTIVE_PROFILE["model_id"])
+DEFAULT_CACHED_MODEL_DIR = str(ACTIVE_PROFILE["cached_model_dir"])
+DEFAULT_LOCAL_CONFIG = str(ACTIVE_PROFILE["sft_config"])
+DEFAULT_REMOTE_CONFIG = f"{VOLUME_MOUNT}/configs/{Path(DEFAULT_LOCAL_CONFIG).name}"
 DEFAULT_REMOTE_DATASET = f"{VOLUME_MOUNT}/datasets/appworld_ul/sft_train.jsonl"
-DEFAULT_OUTPUT_DIR = f"{VOLUME_MOUNT}/checkpoints/sft-ministral3-14b-rslora"
+DEFAULT_OUTPUT_DIR = str(ACTIVE_PROFILE["sft_output_dir"])
+DEFAULT_IS_MISTRAL = bool(ACTIVE_PROFILE.get("is_mistral", True))
 
 DEFAULT_MAX_LENGTH = 16384
 DEFAULT_BUMP_MAX_LENGTH = 24576
 # The eval server's context (APPWORLD_VLLM_MAX_MODEL_LEN). A 30-turn dev episode can pass 64k, and vLLM refuses the
-# turn that does; Ministral 3 takes 262144 positions, and one 128k sequence needs about 20 GiB of bf16 KV cache.
-DEFAULT_VLLM_MAX_MODEL_LEN = 131072
+# turn that does; Ministral 3 and Nemotron 3.5 take 262144 positions, and 128k avoids mid-episode context overflow.
+DEFAULT_VLLM_MAX_MODEL_LEN = int(ACTIVE_PROFILE.get("vllm_max_model_len", 131072))
 DEFAULT_VLLM_MAX_LORA_RANK = 64
-# The eval server's GPU (APPWORLD_VLLM_GPU): the 14B bf16 model, its adapters and a 128k context fit one H100 80GB,
-# and an eval mostly waits on the local AppWorld workers. Training stays on B200.
-DEFAULT_VLLM_GPU = "H100"
+DEFAULT_VLLM_GPU = str(ACTIVE_PROFILE.get("vllm_gpu", "H100"))
+DEFAULT_VLLM_CONFIG_FORMAT = str(ACTIVE_PROFILE.get("vllm_config_format", "mistral"))
+DEFAULT_VLLM_TOKENIZER_MODE = str(ACTIVE_PROFILE.get("vllm_tokenizer_mode", "mistral"))
+DEFAULT_VLLM_CHAT_TEMPLATE = (
+    f"{VLLM_TEMPLATES_REMOTE_DIR}/{Path(str(ACTIVE_PROFILE['chat_template'])).name}"
+    if ACTIVE_PROFILE.get("chat_template")
+    else None
+)
+DEFAULT_VLLM_EXTRA_ARGS: tuple[str, ...] = tuple(str(x) for x in (ACTIVE_PROFILE.get("vllm_extra_args") or ()))
+DEFAULT_VLLM_DEV_REASONING_PARSER = str(ACTIVE_PROFILE.get("vllm_dev_reasoning_parser") or "") or None
 
 # Training runs this checkout's Halo, not the image's: a judge retraining from the fork mounts the checkout at
 # /workspace, so a fresh root here keeps no file the checkout deleted, and its path in the log tells the two apart.
@@ -213,6 +269,8 @@ def resolve_sft_overrides(
     per_device_train_batch_size: int | None = None,
     gradient_accumulation_steps: int | None = None,
     num_train_epochs: float | None = None,
+    max_steps: int | None = None,
+    save_strategy: str = "",
     save_steps: int | None = None,
     eval_steps: int | None = None,
     gradient_checkpointing: bool | None = None,
@@ -228,6 +286,10 @@ def resolve_sft_overrides(
         overrides["gradient_accumulation_steps"] = int(gradient_accumulation_steps)
     if num_train_epochs is not None:
         overrides["num_train_epochs"] = float(num_train_epochs)
+    if max_steps is not None:
+        overrides["max_steps"] = int(max_steps)
+    if save_strategy and save_strategy.strip():
+        overrides["save_strategy"] = save_strategy.strip()
     if save_steps is not None:
         overrides["save_steps"] = int(save_steps)
         if eval_steps is None:
@@ -444,8 +506,10 @@ def build_vllm_serve_command(
     served_model_name: str | None = None,
     tool_call_parser: str | None = None,
     reasoning_parser: str | None = None,
+    chat_template: str | None = None,
+    extra_args: Sequence[str] = (),
 ) -> list[str]:
-    """Assemble the exact ``vllm serve`` command line for 128k BF16 Ministral-3 (+ optional Multi-LoRA).
+    """Assemble the ``vllm serve`` command line for BF16 evaluation (+ optional Multi-LoRA / parsers / template).
 
     ``tool_call_parser`` turns on auto tool choice, so a request that passes ``tools`` gets ``message.tool_calls``
     back; without it a call stays in the reply text and the tool calls come back empty."""
@@ -472,6 +536,8 @@ def build_vllm_serve_command(
         cmd.append("--enable-prefix-caching")
     if served_model_name:
         cmd.extend(["--served-model-name", str(served_model_name)])
+    if chat_template:
+        cmd.extend(["--chat-template", str(chat_template)])
     if tool_call_parser:
         cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", str(tool_call_parser)])
     if reasoning_parser:
@@ -489,6 +555,8 @@ def build_vllm_serve_command(
         )
         for name, path in lora_modules:
             cmd.append(f"{name}={path}")
+    if extra_args:
+        cmd.extend(str(arg) for arg in extra_args)
     return cmd
 
 
@@ -560,7 +628,9 @@ def _merge_adapter_and_preserve_mistral_files(
         default_cached_dir=DEFAULT_CACHED_MODEL_DIR,
     )
     copied: list[str] = []
-    if Path(resolved_base).is_dir():
+    # Only copy Mistral serving metadata for Mistral checkpoints (which carry params.json); copying onto other
+    # families would overwrite custom tokenizer_config.json / chat_template.jinja exported by Halo.
+    if Path(resolved_base).is_dir() and (Path(resolved_base) / "params.json").is_file():
         copied = copy_mistral_serving_files(resolved_base, output_dir, overwrite=True)
     return {
         "adapter_dir": str(adapter_dir),
@@ -739,6 +809,9 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             }
         )
     )
+    _templates_local_dir = _checkout / "projects/appworld_ul/configs/templates"
+    if _templates_local_dir.is_dir():
+        vllm_image = vllm_image.add_local_dir(str(_templates_local_dir), remote_path=VLLM_TEMPLATES_REMOTE_DIR)
 
     def upload_data(
         local_datasets: Sequence[str],
@@ -781,8 +854,9 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     def precache_model(
         model_id: str = DEFAULT_MODEL_ID,
         local_dir: str = DEFAULT_CACHED_MODEL_DIR,
+        require_mistral_files: bool = DEFAULT_IS_MISTRAL,
     ) -> dict[str, Any]:
-        """Download Ministral-3-14B-Instruct-2512-BF16 on CPU and verify Mistral serving files."""
+        """Download a base model snapshot on CPU ($0 GPU) and verify serving files."""
         from huggingface_hub import snapshot_download  # noqa: PLC0415
 
         target = Path(local_dir)
@@ -793,17 +867,23 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             local_dir_use_symlinks=False,
         )
         has_params = (target / "params.json").is_file()
+        has_config = (target / "config.json").is_file()
         tokenizer_files = [
-            name for name in MISTRAL_SERVING_PATTERNS if name != "params.json" and (target / name).is_file()
+            name
+            for name in (*MISTRAL_SERVING_PATTERNS, "vocab.json")
+            if name != "params.json" and (target / name).is_file()
         ]
-        if not has_params:
+        if require_mistral_files and not has_params:
             raise FileNotFoundError(f"Missing params.json in downloaded snapshot {target}")
+        if not require_mistral_files and not has_config:
+            raise FileNotFoundError(f"Missing config.json in downloaded snapshot {target}")
         if not tokenizer_files:
-            raise FileNotFoundError(f"Missing Mistral tokenizer files (tekken.json / tokenizer*) in {target}")
+            raise FileNotFoundError(f"Missing tokenizer files in downloaded snapshot {target}")
         volume.commit()
         return {
             "model_id": model_id,
             "local_dir": str(target),
+            "config_json": has_config,
             "params_json": has_params,
             "tokenizer_files": tokenizer_files,
         }
@@ -973,6 +1053,13 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             from transformers import AutoTokenizer  # noqa: PLC0415
 
             tokenizer = AutoTokenizer.from_pretrained(resolved_model)
+            tmpl_spec = base_cfg.get("chat_template")
+            if isinstance(tmpl_spec, str) and tmpl_spec.strip():
+                tmpl_path = Path(tmpl_spec)
+                if not tmpl_path.is_absolute():
+                    tmpl_path = Path(FORK_ROOT) / tmpl_path
+                if tmpl_path.is_file():
+                    tokenizer.chat_template = tmpl_path.read_text(encoding="utf-8")
         except Exception as exc:
             sys.stdout.write(f"[preflight] Falling back to char/4 length estimate (tokenizer load failed: {exc})\n")
 
@@ -995,6 +1082,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             per_device_train_batch_size=per_device_train_batch_size,
             gradient_accumulation_steps=gradient_accumulation_steps,
             num_train_epochs=num_train_epochs,
+            max_steps=max_steps,
+            save_strategy=save_strategy,
             save_steps=save_steps,
             eval_steps=eval_steps,
             gradient_checkpointing=gradient_checkpointing,
@@ -1148,12 +1237,22 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             raise RuntimeError(f"No episode in {rows_remote} reached {min_tokens} tokens (best={len(picked_ids)})")
 
         def _score_model(base_path: str, adapter_path: str) -> list[float]:
-            base = AutoModelForImageTextToText.from_pretrained(
-                base_path,
-                dtype=torch.bfloat16,
-                attn_implementation="sdpa",
-                device_map="cuda",
-            )
+            from transformers import AutoModelForCausalLM  # noqa: PLC0415
+
+            try:
+                base = AutoModelForImageTextToText.from_pretrained(
+                    base_path,
+                    dtype=torch.bfloat16,
+                    attn_implementation="sdpa",
+                    device_map="cuda",
+                )
+            except ValueError:
+                base = AutoModelForCausalLM.from_pretrained(
+                    base_path,
+                    dtype=torch.bfloat16,
+                    attn_implementation="sdpa",
+                    device_map="cuda",
+                )
             model = PeftModel.from_pretrained(base, adapter_path)
             model.eval()
             input_ids = torch.tensor([picked_ids], dtype=torch.long, device="cuda")
@@ -1248,8 +1347,8 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         dataset_remote: str,
         config_remote: str,
         output_dir: str,
-        start_adapter: str,
-        merged_dir: str,
+        start_adapter: str = "",
+        merged_dir: str = "",
         learning_rate: float | None = None,
         max_steps: int | None = None,
         save_strategy: str = "",
@@ -1258,15 +1357,22 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     ) -> dict[str, Any]:
         """Offline GRPO on 1x B200 with this checkout's Halo, from a recipe and grouped rows on the volume.
 
-        Trains a new adapter on ``start_adapter`` merged into the base at ``merged_dir``, merging it first when that
-        directory holds no model yet."""
+        When ``start_adapter`` is supplied, trains a new adapter on ``start_adapter`` merged into the base at
+        ``merged_dir`` (merging it first when that directory holds no model yet). When ``start_adapter`` is empty,
+        trains directly from the already-merged model at ``merged_dir``."""
         volume.reload()
-        merge = _ensure_merged_adapter(
-            start_adapter=start_adapter,
-            merged_dir=merged_dir,
-            base_model_dir=base_model_dir,
-            on_merged=volume.commit,
-        )
+        merge = None
+        if start_adapter.strip():
+            merge = _ensure_merged_adapter(
+                start_adapter=start_adapter,
+                merged_dir=merged_dir,
+                base_model_dir=base_model_dir,
+                on_merged=volume.commit,
+            )
+        elif not merged_dir.strip() or not (Path(merged_dir) / "config.json").is_file():
+            raise ValueError(
+                f"train_grpo_offline with empty start_adapter requires an existing model at merged_dir={merged_dir!r}"
+            )
         overrides: dict[str, Any] = {}
         if max_steps is not None:
             overrides["max_steps"] = int(max_steps)
@@ -1484,7 +1590,23 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         volume.commit()
         return metadata
 
-    _vllm_runtime_env = {k: v for k, v in os.environ.items() if k.startswith("APPWORLD_VLLM_")}
+    _vllm_runtime_env: dict[str, str] = {
+        "APPWORLD_VLLM_MODEL": DEFAULT_CACHED_MODEL_DIR,
+        "APPWORLD_VLLM_MODEL_ID": DEFAULT_MODEL_ID,
+        "APPWORLD_VLLM_CONFIG_FORMAT": DEFAULT_VLLM_CONFIG_FORMAT,
+        "APPWORLD_VLLM_TOKENIZER_MODE": DEFAULT_VLLM_TOKENIZER_MODE,
+        "APPWORLD_VLLM_MAX_MODEL_LEN": str(DEFAULT_VLLM_MAX_MODEL_LEN),
+        **({"APPWORLD_VLLM_CHAT_TEMPLATE": DEFAULT_VLLM_CHAT_TEMPLATE} if DEFAULT_VLLM_CHAT_TEMPLATE else {}),
+        **({"APPWORLD_VLLM_EXTRA_ARGS": shlex.join(DEFAULT_VLLM_EXTRA_ARGS)} if DEFAULT_VLLM_EXTRA_ARGS else {}),
+        **(
+            {"APPWORLD_VLLM_REASONING_PARSER": DEFAULT_VLLM_DEV_REASONING_PARSER}
+            if DEFAULT_VLLM_DEV_REASONING_PARSER
+            else {}
+        ),
+    }
+    _vllm_runtime_env.update({k: v for k, v in os.environ.items() if k.startswith("APPWORLD_VLLM_")})
+    if os.environ.get("APPWORLD_MODEL_PROFILE", "").strip():
+        _vllm_runtime_env["APPWORLD_MODEL_PROFILE"] = os.environ["APPWORLD_MODEL_PROFILE"].strip()
 
     @app.function(
         image=vllm_image,
@@ -1501,19 +1623,34 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     @modal.concurrent(max_inputs=100)
     @modal.web_server(8000, startup_timeout=900)
     def serve_vllm_eval() -> None:
-        """Serve pure BF16 Ministral-3-14B at 128k context with optional multi-LoRA checkpoint switching."""
+        """Serve BF16 vLLM for the active model profile at 128k context with optional multi-LoRA switching."""
         volume.reload()
-        model_path = (
-            os.environ.get("APPWORLD_VLLM_MODEL", DEFAULT_CACHED_MODEL_DIR).strip() or DEFAULT_CACHED_MODEL_DIR
-        )
-        if not Path(model_path).is_dir() and model_path == DEFAULT_CACHED_MODEL_DIR:
-            model_path = DEFAULT_MODEL_ID
+        default_cached = os.environ.get("APPWORLD_VLLM_MODEL", DEFAULT_CACHED_MODEL_DIR).strip() or DEFAULT_CACHED_MODEL_DIR
+        fallback_hub_id = os.environ.get("APPWORLD_VLLM_MODEL_ID", DEFAULT_MODEL_ID).strip() or DEFAULT_MODEL_ID
+        model_path = default_cached
+        if not Path(model_path).is_dir() and model_path.startswith(f"{VOLUME_MOUNT}/hf/"):
+            model_path = fallback_hub_id
         max_model_len = int(os.environ.get("APPWORLD_VLLM_MAX_MODEL_LEN", str(DEFAULT_VLLM_MAX_MODEL_LEN)))
         max_lora_rank = int(os.environ.get("APPWORLD_VLLM_MAX_LORA_RANK", str(DEFAULT_VLLM_MAX_LORA_RANK)))
         gpu_mem = float(os.environ.get("APPWORLD_VLLM_GPU_MEM_UTIL", "0.90"))
         served_name = os.environ.get("APPWORLD_VLLM_SERVED_NAME", "").strip() or None
         lora_spec = os.environ.get("APPWORLD_VLLM_LORA_MODULES", "")
         lora_modules = parse_lora_modules_spec(lora_spec)
+        config_format = (
+            os.environ.get("APPWORLD_VLLM_CONFIG_FORMAT", DEFAULT_VLLM_CONFIG_FORMAT).strip()
+            or DEFAULT_VLLM_CONFIG_FORMAT
+        )
+        tokenizer_mode = (
+            os.environ.get("APPWORLD_VLLM_TOKENIZER_MODE", DEFAULT_VLLM_TOKENIZER_MODE).strip()
+            or DEFAULT_VLLM_TOKENIZER_MODE
+        )
+        chat_template = os.environ.get("APPWORLD_VLLM_CHAT_TEMPLATE", "").strip() or None
+        raw_rp = os.environ.get("APPWORLD_VLLM_REASONING_PARSER", "").strip()
+        reasoning_parser = None if not raw_rp or raw_rp.lower() == "none" else raw_rp
+        raw_tp = os.environ.get("APPWORLD_VLLM_TOOL_CALL_PARSER", "").strip()
+        tool_call_parser = None if not raw_tp or raw_tp.lower() == "none" else raw_tp
+        raw_extra = os.environ.get("APPWORLD_VLLM_EXTRA_ARGS", "").strip()
+        extra_args = tuple(shlex.split(raw_extra)) if raw_extra else ()
 
         cmd = build_vllm_serve_command(
             model_path=model_path,
@@ -1522,13 +1659,15 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             max_model_len=max_model_len,
             gpu_memory_utilization=gpu_mem,
             enable_prefix_caching=True,
-            config_format="mistral",
-            tokenizer_mode="mistral",
+            config_format=config_format,
+            tokenizer_mode=tokenizer_mode,
             lora_modules=lora_modules,
             max_lora_rank=max_lora_rank,
             served_model_name=served_name,
-            tool_call_parser=os.environ.get("APPWORLD_VLLM_TOOL_CALL_PARSER", "").strip() or None,
-            reasoning_parser=os.environ.get("APPWORLD_VLLM_REASONING_PARSER", "").strip() or None,
+            tool_call_parser=tool_call_parser,
+            reasoning_parser=reasoning_parser,
+            chat_template=chat_template,
+            extra_args=extra_args,
         )
         sys.stdout.write("[serve_vllm_eval] Launching: " + " ".join(cmd) + "\n")
         sys.stdout.write(
@@ -1545,7 +1684,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
     def main(
         action: str = "help",
         local_dataset: str = "",
-        local_config: str = "projects/appworld_ul/configs/sft_ministral3_14b_rslora.yaml",
+        local_config: str = DEFAULT_LOCAL_CONFIG,
         remote_dataset_dir: str = "/datasets/appworld_ul",
         dataset_remote: str = DEFAULT_REMOTE_DATASET,
         config_remote: str = DEFAULT_REMOTE_CONFIG,
@@ -1577,6 +1716,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         adapter2_dir: str = "",
         merged_output_dir: str = "",
         base_model_dir: str = "",
+        model_id: str = "",
         merge_checkpoint_name: str = "",
         base_url: str = "",
         policy_model: str = "ckpt48",
@@ -1617,7 +1757,19 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 + "\n"
             )
         elif action == "precache_model":
-            sys.stdout.write(json.dumps(precache_model.remote(), indent=2) + "\n")
+            target_model_id = model_id.strip() or DEFAULT_MODEL_ID
+            target_dir = base_model_dir.strip() or DEFAULT_CACHED_MODEL_DIR
+            sys.stdout.write(
+                json.dumps(
+                    precache_model.remote(
+                        model_id=target_model_id,
+                        local_dir=target_dir,
+                        require_mistral_files=DEFAULT_IS_MISTRAL if not model_id.strip() else ("mistral" in target_model_id.lower()),
+                    ),
+                    indent=2,
+                )
+                + "\n"
+            )
         elif action == "train_sft":
             staged = {}
             if dataset_remote.startswith("hf://"):
@@ -1645,12 +1797,15 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                         dataset_remote=dataset_remote,
                         config_remote=config_remote,
                         output_dir=output_dir,
+                        model_path=base_model_dir,
                         learning_rate=learning_rate,
                         max_length=max_length,
                         packing=packing,
                         per_device_train_batch_size=per_device_train_batch_size,
                         gradient_accumulation_steps=gradient_accumulation_steps,
                         num_train_epochs=num_train_epochs,
+                        max_steps=max_steps,
+                        save_strategy=save_strategy,
                         save_steps=save_steps,
                         eval_steps=eval_steps,
                         gradient_checkpointing=gradient_checkpointing,
@@ -1716,10 +1871,9 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
                 raise ValueError(
                     "--local-dataset, --local-config and --output-dir are required for train_grpo_offline"
                 )
-            if not adapter_dir or not merged_output_dir:
+            if not merged_output_dir:
                 raise ValueError(
-                    "--adapter-dir (the starting SFT adapter) and --merged-output-dir (its merge, the model trained) "
-                    "are required for train_grpo_offline"
+                    "--merged-output-dir (the standalone starting model or merge target) is required for train_grpo_offline"
                 )
             cfg_name = f"{Path(output_dir).name}_{Path(local_config).name}"
             uploaded = upload_data(

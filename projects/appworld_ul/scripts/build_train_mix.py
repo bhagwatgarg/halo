@@ -132,6 +132,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional HF tokenizer id/path overriding the config's sft_recipe tokenizer.",
     )
+    parser.add_argument(
+        "--chat-template",
+        type=Path,
+        default=None,
+        help="Optional Jinja chat template file overriding the tokenizer's default template for length counting.",
+    )
     return parser.parse_args(argv)
 
 
@@ -541,9 +547,42 @@ def load_chat_tokenizer(limit: dict[str, Any]) -> Any:
             "requirements-appworld.txt): `uv pip install -r projects/appworld_ul/requirements-appworld.txt`."
         ) from exc
     if limit.get("tokenizer"):
-        return AutoTokenizer.from_pretrained(limit["tokenizer"])
-    recipe = yaml.safe_load((_REPO_ROOT / limit["sft_recipe"]).read_text(encoding="utf-8"))
-    return AutoTokenizer.from_pretrained(recipe["model_name_or_path"], revision=limit["tokenizer_revision"])
+        tokenizer = AutoTokenizer.from_pretrained(limit["tokenizer"])
+    else:
+        recipe = yaml.safe_load((_REPO_ROOT / limit["sft_recipe"]).read_text(encoding="utf-8"))
+        tokenizer = AutoTokenizer.from_pretrained(recipe["model_name_or_path"], revision=limit["tokenizer_revision"])
+    template_path = limit.get("chat_template")
+    if template_path:
+        path = Path(template_path)
+        if not path.is_absolute():
+            path = _REPO_ROOT / path
+        if not path.is_file():
+            raise FileNotFoundError(f"Chat template file not found: {path}")
+        tokenizer.chat_template = path.read_text(encoding="utf-8")
+    return tokenizer
+
+
+def _parse_tool_call_arguments(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Convert wire-form JSON string tool-call arguments to mappings for templates that iterate ``arguments|items``."""
+    converted: list[dict[str, Any]] = []
+    for msg in messages:
+        row = dict(msg)
+        raw_calls = row.get("tool_calls")
+        if raw_calls:
+            parsed_calls = []
+            for call in raw_calls:
+                call_copy = dict(call)
+                fn = call_copy.get("function")
+                if isinstance(fn, Mapping):
+                    fn_copy = dict(fn)
+                    if isinstance(fn_copy.get("arguments"), str):
+                        with contextlib.suppress(ValueError):
+                            fn_copy["arguments"] = json.loads(fn_copy["arguments"])
+                    call_copy["function"] = fn_copy
+                parsed_calls.append(call_copy)
+            row["tool_calls"] = parsed_calls
+        converted.append(row)
+    return converted
 
 
 def count_chat_tokens(tokenizer: Any, messages: list[dict[str, str]]) -> int:
@@ -556,7 +595,11 @@ def count_row_tokens(tokenizer: Any, row: Mapping[str, Any]) -> int:
     """Tokens of a mix row rendered through the chat template, with its declared tools when it has them."""
     if not row.get("tools"):
         return count_chat_tokens(tokenizer, row["messages"])
-    enc = tokenizer.apply_chat_template(row["messages"], tools=json.loads(row["tools"]), tokenize=True)
+    tools = json.loads(row["tools"]) if isinstance(row["tools"], str) else row["tools"]
+    try:
+        enc = tokenizer.apply_chat_template(row["messages"], tools=tools, tokenize=True)
+    except Exception:
+        enc = tokenizer.apply_chat_template(_parse_tool_call_arguments(row["messages"]), tools=tools, tokenize=True)
     return len(enc["input_ids"] if isinstance(enc, Mapping) else enc)
 
 
@@ -963,7 +1006,11 @@ def _build_from_train_jsonl(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-    limit = {**cfg["length_limit"], **({"tokenizer": args.tokenizer} if args.tokenizer else {})}
+    limit = {
+        **cfg["length_limit"],
+        **({"tokenizer": args.tokenizer} if args.tokenizer else {}),
+        **({"chat_template": str(args.chat_template)} if args.chat_template else {}),
+    }
     if args.from_train_jsonl is not None:
         max_tokens = int(limit["max_tokens"] if args.max_tokens is None else args.max_tokens)
         return _build_from_train_jsonl(args, cfg, limit, max_tokens, args.max_turn_tokens)

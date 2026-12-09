@@ -102,6 +102,7 @@ class OpenAICompatiblePolicyBackend:
         reasoning_effort: str | None = None,
         session_affinity: str | None = None,
         keep_think_history: bool = False,
+        thinking_token_budget: int | None = None,
     ) -> None:
         self.keep_think_history = bool(keep_think_history)
         eff_max_tokens = max(int(max_tokens or 0), 4096) if enable_thinking is True else max_tokens
@@ -128,6 +129,7 @@ class OpenAICompatiblePolicyBackend:
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             session_affinity=session_affinity,
+            thinking_token_budget=thinking_token_budget,
         )
         self._affinity_local = threading.local()
         self._temp_local = threading.local()
@@ -179,7 +181,7 @@ class OpenAICompatiblePolicyBackend:
         eff_temp = getattr(self._temp_local, "value", None)
         res = self._client.complete(outgoing, json_mode=False, temperature=eff_temp, session_affinity=eff_affinity)
         self._finish_reason_local.value = str(getattr(res, "finish_reason", "") or "")
-        if self._client.enable_thinking is True and res.reasoning_content and not has_think_tags(res.content):
+        if self._client.enable_thinking is not False and res.reasoning_content and not has_think_tags(res.content):
             if res.content and res.content.strip() and res.content != res.reasoning_content:
                 return f"<think>\n{res.reasoning_content}\n</think>\n{res.content}"
             if self._finish_reason_local.value == "length":
