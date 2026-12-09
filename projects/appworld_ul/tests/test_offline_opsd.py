@@ -225,7 +225,7 @@ def test_build_privileged_hint_never_leaks_answers_or_approval_on_compiled_and_o
 
 
 def test_build_privileged_hint_grade_diagnosis_modes() -> None:
-    task = compile_reference_suite(seed=42, split="train_synth")[0]
+    task = next(t for t in compile_reference_suite(seed=42, split="train_synth") if t.category == "compositional")
     all_pass = {
         "db_goal_passed": True,
         "all_required_elicited": True,
@@ -289,8 +289,66 @@ def test_build_privileged_hint_grade_diagnosis_modes() -> None:
     assert len(diag_lines) == 2
 
 
+def test_build_privileged_hint_gates_diagnosis_on_task_elicitations_and_confirmations() -> None:
+    tasks = compile_reference_suite(seed=42, split="train_synth")
+    normal_task = next(t for t in tasks if t.category == "normal")
+    confirm_task = next(t for t in tasks if t.category == "confirmation")
+    under_task = next(t for t in tasks if t.category == "underspecified")
+
+    bad_grade = {
+        "i_tgc": 0.0,
+        "episode_score": {
+            "db_goal_passed": False,
+            "all_required_elicited": False,
+            "confirmation_order_passed": False,
+            "has_collateral_damage": False,
+            "false_positive_ask": False,
+            "missing_required_ids": [],
+        },
+    }
+
+    # Normal task has zero elicitations/confirmations: only code/DB execution diagnosis fires (not displaced).
+    normal_hint = build_offline_opsd_rows.build_privileged_hint(normal_task, rollout_grade=bad_grade)
+    assert "mutated state before getting confirmation" not in normal_hint
+    assert "skipped a required ask_user()" not in normal_hint
+    assert "previous attempt had a code/DB execution error" in normal_hint
+
+    # Normal task still emits false_positive_ask alongside db_goal_passed=False.
+    normal_fp_hint = build_offline_opsd_rows.build_privileged_hint(
+        normal_task,
+        rollout_grade={"episode_score": {**bad_grade["episode_score"], "false_positive_ask": True}},
+    )
+    assert "previous attempt asked an unnecessary question on a self-contained task" in normal_fp_hint
+    assert "previous attempt had a code/DB execution error" in normal_fp_hint
+
+    # Normal overlay dict with empty hidden_knowledge & confirmation_rules behaves identically.
+    normal_overlay = {
+        "task_id": "ov_norm",
+        "category": "normal",
+        "hidden_knowledge": [],
+        "confirmation_rules": [],
+        "infeasibility_spec": None,
+    }
+    ov_normal_hint = build_offline_opsd_rows.build_privileged_hint(normal_overlay, rollout_grade=bad_grade)
+    assert "mutated state before getting confirmation" not in ov_normal_hint
+    assert "skipped a required ask_user()" not in ov_normal_hint
+    assert "previous attempt had a code/DB execution error" in ov_normal_hint
+
+    # Confirmation-only task (has_confirmations=True, has_elicitations=False) emits confirmation diagnosis only.
+    confirm_hint = build_offline_opsd_rows.build_privileged_hint(confirm_task, rollout_grade=bad_grade)
+    assert "mutated state before getting confirmation" in confirm_hint
+    assert "skipped a required ask_user()" not in confirm_hint
+    assert "previous attempt had a code/DB execution error" in confirm_hint
+
+    # Underspecified-only task (has_elicitations=True, has_confirmations=False) emits elicitation diagnosis only.
+    under_hint = build_offline_opsd_rows.build_privileged_hint(under_task, rollout_grade=bad_grade)
+    assert "skipped a required ask_user()" in under_hint
+    assert "mutated state before getting confirmation" not in under_hint
+    assert "previous attempt had a code/DB execution error" in under_hint
+
+
 def test_build_opsd_rows_wires_rollout_grade_per_attempt() -> None:
-    task = compile_reference_suite(seed=42, split="train_synth")[0]
+    task = next(t for t in compile_reference_suite(seed=42, split="train_synth") if t.category == "underspecified")
     task_map = {task.task_id: task}
     all_pass = {
         "db_goal_passed": True,

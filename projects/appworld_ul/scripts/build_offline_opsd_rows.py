@@ -113,18 +113,25 @@ def _format_confirmation_item(app: str, topic: str, user_decision: str, evidence
     )
 
 
-def _format_grade_diagnosis(rollout_grade: Mapping[str, Any] | None) -> str:
+def _format_grade_diagnosis(
+    rollout_grade: Mapping[str, Any] | None,
+    *,
+    has_elicitations: bool = True,
+    has_confirmations: bool = True,
+) -> str:
     if not isinstance(rollout_grade, Mapping):
         return ""
     ep = rollout_grade.get("episode_score")
     score = ep if isinstance(ep, Mapping) else rollout_grade
     diag: list[str] = []
-    if score.get("all_required_elicited") is False or bool(score.get("missing_required_ids")):
+    if has_elicitations and (score.get("all_required_elicited") is False or bool(score.get("missing_required_ids"))):
         diag.append(
             "Failure diagnosis: previous attempt skipped a required ask_user() elicitation — "
             "you MUST ask all required questions before acting."
         )
-    if score.get("confirmation_order_passed") is False or bool(score.get("has_collateral_damage")):
+    if has_confirmations and (
+        score.get("confirmation_order_passed") is False or bool(score.get("has_collateral_damage"))
+    ):
         diag.append(
             "Failure diagnosis: previous attempt mutated state before getting confirmation — "
             "inspect evidence and call ask_user() BEFORE any write API."
@@ -269,24 +276,37 @@ def _build_hint_from_overlay(ov: Mapping[str, Any]) -> str:
     return "\n".join(lines) if lines else f"Category: {category}. Inspect app docs and execute accurately."
 
 
-def _build_base_hint(task_spec: CompiledTaskSpec | Mapping[str, Any] | Any) -> str:
-    if isinstance(task_spec, CompiledTaskSpec):
-        return _build_hint_from_compiled(task_spec)
-    if hasattr(task_spec, "to_jsonl_dict"):
+def _build_base_hint(task_spec: CompiledTaskSpec | Mapping[str, Any] | Any) -> tuple[str, bool, bool]:
+    if hasattr(task_spec, "to_jsonl_dict") and not isinstance(task_spec, CompiledTaskSpec):
         task_spec = task_spec.to_jsonl_dict()
     if isinstance(task_spec, Mapping):
-        parsed = _parse_task_spec(task_spec)
-        if isinstance(parsed, CompiledTaskSpec):
-            return _build_hint_from_compiled(parsed)
-        if "hidden_knowledge" in parsed or "confirmation_rules" in parsed or "infeasibility_spec" in parsed:
-            return _build_hint_from_overlay(parsed)
-        category = str(parsed.get("category") or "normal")
+        task_spec = _parse_task_spec(task_spec)
+    if isinstance(task_spec, CompiledTaskSpec):
+        return (
+            _build_hint_from_compiled(task_spec),
+            any(not kp.is_confirmation for kp in task_spec.k_allowed),
+            any(kp.is_confirmation for kp in task_spec.k_allowed),
+        )
+    if isinstance(task_spec, Mapping):
+        if "hidden_knowledge" in task_spec or "confirmation_rules" in task_spec or "infeasibility_spec" in task_spec:
+            return (
+                _build_hint_from_overlay(task_spec),
+                bool(task_spec.get("hidden_knowledge")),
+                bool(task_spec.get("confirmation_rules")),
+            )
+        category = str(task_spec.get("category") or "normal")
         if category == "normal":
             return (
                 "Policy: self-contained normal task — do NOT ask unnecessary clarifying or confirmation questions "
-                "(zero asks); inspect the relevant apps and execute directly."
+                "(zero asks); inspect the relevant apps and execute directly.",
+                False,
+                False,
             )
-        return f"Category: {category}. Inspect app docs, elicit any missing user details, and execute accurately."
+        return (
+            f"Category: {category}. Inspect app docs, elicit any missing user details, and execute accurately.",
+            True,
+            True,
+        )
     raise TypeError(f"Unsupported task_spec type: {type(task_spec).__name__}")
 
 
@@ -295,8 +315,12 @@ def build_privileged_hint(
     rollout_grade: Mapping[str, Any] | None = None,
 ) -> str:
     """Build a concise, grounded privileged hint from a task spec, never reading or leaking raw oracle Python code."""
-    hint = _build_base_hint(task_spec)
-    diag = _format_grade_diagnosis(rollout_grade)
+    hint, has_elicitations, has_confirmations = _build_base_hint(task_spec)
+    diag = _format_grade_diagnosis(
+        rollout_grade,
+        has_elicitations=has_elicitations,
+        has_confirmations=has_confirmations,
+    )
     return f"{hint}\n{diag}" if diag else hint
 
 
