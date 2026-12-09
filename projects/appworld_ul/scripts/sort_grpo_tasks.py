@@ -39,6 +39,8 @@ from projects.appworld_ul.compiler.schema import CompiledTaskSpec  # noqa: E402
 from projects.appworld_ul.eval.evaluator import (  # noqa: E402
     _load_resumed_episodes,
     make_error_episode_score,
+    read_jsonl_checkpoint,
+    write_jsonl_atomic,
 )
 from projects.appworld_ul.halo_env import GRPO_RECIPE, RewardTiers, load_reward_tiers  # noqa: E402
 from projects.appworld_ul.metrics.scoring import EpisodeScore, aggregate_scores  # noqa: E402
@@ -62,7 +64,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="compiled",
         help="Suite to sample: compiled synthetic worlds or real AppWorld overlays.",
     )
-    parser.add_argument("--tasks", type=Path, default=None, help="GRPO tasks JSONL (or overlay JSONL for appworld_ul).")
+    parser.add_argument(
+        "--tasks", type=Path, default=None, help="GRPO tasks JSONL (or overlay JSONL for appworld_ul)."
+    )
     parser.add_argument("--overlay-jsonl", type=Path, default=None, help="Alias for --tasks when --suite appworld_ul.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--eval-root", type=Path, required=True, help="Holds seed_<n>/eval_v2_<model> per attempt.")
@@ -77,10 +81,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--budget-cap-usd", type=float, required=True, help="API cap for each attempt's user sim.")
     parser.add_argument("--data-root", type=Path, default=None)
     parser.add_argument("--secrets-dir", type=Path, default=None)
+    parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
     if args.overlay_jsonl is None and args.tasks is None:
         parser.error("one of --tasks or --overlay-jsonl is required")
     return args
+
+
+def _seed_is_complete(episodes_path: Path, expected_task_ids: set[str]) -> bool:
+    records, had_truncated_tail = read_jsonl_checkpoint(episodes_path)
+    if had_truncated_tail:
+        return False
+    present = {str((r.get("spec") or {}).get("task_id") or "") for r in records}
+    return expected_task_ids.issubset(present)
 
 
 def _run_flat_attempts(
@@ -129,7 +142,9 @@ def _run_flat_attempts(
     seed_dirs = {seed: args.eval_root / f"seed_{seed}" / f"eval_v2_{args.policy_model}" for seed in pending_seeds}
     for out_dir in seed_dirs.values():
         out_dir.mkdir(parents=True, exist_ok=True)
-    resumed_by_seed = {seed: _load_resumed_episodes(d / "episodes.jsonl") for seed, d in seed_dirs.items()}
+    resumed_by_seed = {
+        seed: (_load_resumed_episodes(d / "episodes.jsonl") if args.resume else {}) for seed, d in seed_dirs.items()
+    }
     seed_results = {seed: dict(resumed) for seed, resumed in resumed_by_seed.items()}
 
     # Order by (spec, seed) so concurrent attempts of the same task share vLLM Turn-1 KV prefixes.
@@ -174,6 +189,9 @@ def _run_flat_attempts(
                 )
             )
 
+    for seed in pending_seeds:
+        if resumed_by_seed[seed]:
+            write_jsonl_atomic(seed_dirs[seed] / "episodes.jsonl", [rec for _, rec in resumed_by_seed[seed].values()])
     ep_files = {
         seed: (seed_dirs[seed] / "episodes.jsonl").open("a" if resumed_by_seed[seed] else "w", encoding="utf-8")
         for seed in pending_seeds
@@ -235,6 +253,7 @@ def _run_flat_attempts(
 
     for seed in pending_seeds:
         ordered = [seed_results[seed][s.task_id] for s in specs if s.task_id in seed_results[seed]]
+        write_jsonl_atomic(seed_dirs[seed] / "episodes.jsonl", [rec for _, rec in ordered])
         report = {
             "metrics": aggregate_scores([sc for sc, _ in ordered]).to_dict(),
             "episodes": [rec["score"] for _, rec in ordered],
@@ -261,14 +280,19 @@ def main(argv: list[str] | None = None) -> int:
         *(["--data-root", str(args.data_root)] if args.data_root else []),
         *(["--secrets-dir", str(args.secrets_dir)] if args.secrets_dir else []),
     ]
-    pending_seeds = [
-        seed
-        for seed in range(args.attempts)
-        if not (
-            (ep := args.eval_root / f"seed_{seed}" / f"eval_v2_{args.policy_model}" / "episodes.jsonl").is_file()
-            and len(ep.read_text(encoding="utf-8").splitlines()) >= len(rows)
-        )
-    ]
+    expected_task_ids = {str(r["task_id"]) for r in rows}
+    pending_seeds = (
+        [
+            seed
+            for seed in range(args.attempts)
+            if not _seed_is_complete(
+                args.eval_root / f"seed_{seed}" / f"eval_v2_{args.policy_model}" / "episodes.jsonl",
+                expected_task_ids,
+            )
+        ]
+        if args.resume
+        else list(range(args.attempts))
+    )
     if len(pending_seeds) > 1:
         _run_flat_attempts(
             args,
@@ -292,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
                 # run_eval takes two tasks unless told how many.
                 "--max-tasks",
                 str(len(rows)),
-                "--resume",
+                *(["--resume"] if args.resume else []),
                 "--policy-provider",
                 "local_vllm",
                 "--policy-base-url",

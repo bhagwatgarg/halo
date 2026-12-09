@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -54,6 +55,8 @@ DEFAULT_GRPO_TASKS_PATH = f"{VOLUME_MOUNT}/datasets/appworld_ul/grpo_tasks/tasks
 DEFAULT_SECRETS_DIR = Path.home() / ".config" / "secrets" / "halo"
 DEFAULT_EVAL_WORKERS = 16
 DEFAULT_GRPO_SORT_WORKERS = 24
+DEFAULT_COMMIT_INTERVAL_S = 30.0
+DEFAULT_COMMIT_EVERY_TASKS = 4
 
 # Dev/training-only packages in requirements-appworld.txt that the CPU eval/sort driver does not need.
 _IMAGE_SKIP_PACKAGES: frozenset[str] = frozenset(
@@ -196,7 +199,7 @@ def build_eval_command(
     user_sim_provider: str = "nebius",
     budget_cap_usd: float = 5.0,
     limit: int | None = None,
-    resume: bool = False,
+    resume: bool = True,
     data_root: str = LOCAL_APPWORLD_WORK_ROOT,
     repo_root: Path | str = WORKSPACE_ROOT,
 ) -> list[str]:
@@ -268,13 +271,14 @@ def build_grpo_sort_command(
     user_sim_provider: str = "nebius",
     budget_cap_usd: float = 5.0,
     suite: str = "compiled",
+    resume: bool = True,
     data_root: str = LOCAL_APPWORLD_WORK_ROOT,
     repo_root: Path | str = WORKSPACE_ROOT,
 ) -> list[str]:
     """Build the ``sort_grpo_tasks.py`` subprocess command for the CPU container."""
     default_grpo_sort_workers(suite)
     out_dir = remote_output_dir.rstrip("/")
-    return [
+    cmd = [
         sys.executable,
         str(Path(repo_root) / "projects/appworld_ul/scripts/sort_grpo_tasks.py"),
         "--suite",
@@ -303,6 +307,9 @@ def build_grpo_sort_command(
         "--data-root",
         data_root,
     ]
+    if not resume:
+        cmd.append("--no-resume")
+    return cmd
 
 
 def load_appworld_image_spec(project_dir: Path | None = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -354,12 +361,75 @@ def load_appworld_image_spec(project_dir: Path | None = None) -> tuple[tuple[str
     return tuple(packages), hydrate_commands
 
 
-def _run_and_commit(cmd: Sequence[str], *, commit_fn: Any, cwd: str | Path = WORKSPACE_ROOT) -> None:
-    """Run ``cmd`` and commit the volume in ``finally`` so partial progress persists on error."""
+def _checkpoint_progress(watch_dir: Path) -> tuple[int, int]:
+    """Return ``(completed_lines, total_bytes)`` across all ``episodes.jsonl`` files under ``watch_dir``."""
+    if not watch_dir.is_dir():
+        return 0, 0
+    lines = 0
+    total_bytes = 0
+    for ep_path in watch_dir.rglob("episodes.jsonl"):
+        if not ep_path.is_file():
+            continue
+        raw = ep_path.read_bytes()
+        total_bytes += len(raw)
+        lines += raw.count(b"\n")
+    return lines, total_bytes
+
+
+def _run_and_commit(
+    cmd: Sequence[str],
+    *,
+    commit_fn: Any,
+    cwd: str | Path = WORKSPACE_ROOT,
+    watch_dir: Path | str | None = None,
+    commit_interval_s: float = DEFAULT_COMMIT_INTERVAL_S,
+    commit_every_tasks: int = DEFAULT_COMMIT_EVERY_TASKS,
+    poll_interval_s: float = 1.0,
+) -> None:
+    """Run ``cmd``, committing volume checkpoints periodically without blocking workers, and always commit in ``finally``."""
+    commit_lock = threading.Lock()
+    stop_event = threading.Event()
+    watcher: threading.Thread | None = None
+
+    def _locked_commit() -> None:
+        with commit_lock:
+            commit_fn()
+
+    if watch_dir is not None:
+        watch_path = Path(watch_dir)
+        last_lines, last_bytes = _checkpoint_progress(watch_path)
+        last_commit_t = time.monotonic()
+
+        def _watch_loop() -> None:
+            nonlocal last_lines, last_bytes, last_commit_t
+            while not stop_event.wait(poll_interval_s):
+                cur_lines, cur_bytes = _checkpoint_progress(watch_path)
+                if cur_lines < last_lines:
+                    last_lines = cur_lines
+                new_tasks = cur_lines - last_lines
+                changed = cur_lines != last_lines or cur_bytes != last_bytes
+                if new_tasks >= commit_every_tasks or (
+                    changed and time.monotonic() - last_commit_t >= commit_interval_s
+                ):
+                    try:
+                        _locked_commit()
+                    except Exception as exc:
+                        sys.stderr.write(f"[modal_cpu_eval] periodic volume commit failed: {exc}\n")
+                        sys.stderr.flush()
+                    else:
+                        last_lines, last_bytes = cur_lines, cur_bytes
+                        last_commit_t = time.monotonic()
+
+        watcher = threading.Thread(target=_watch_loop, name="volume-checkpoint-committer", daemon=True)
+        watcher.start()
+
     try:
         subprocess.run(cmd, cwd=cwd, check=True)
     finally:
-        commit_fn()
+        stop_event.set()
+        if watcher is not None:
+            watcher.join(timeout=max(5.0, poll_interval_s * 2))
+        _locked_commit()
 
 
 if modal is not None:  # pragma: no cover - requires Modal runtime
@@ -420,7 +490,9 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
 
         expected_ram = CONTAINER_MEMORY_MB * 1024 * 1024
         if cgroup_bytes != expected_ram or eff_ram_bytes != expected_ram:
-            raise RuntimeError(f"Expected 32 GiB cgroup RAM ({expected_ram}), got cgroup={cgroup_bytes} eff={eff_ram_bytes}")
+            raise RuntimeError(
+                f"Expected 32 GiB cgroup RAM ({expected_ram}), got cgroup={cgroup_bytes} eff={eff_ram_bytes}"
+            )
         if cap_aw_16 != 16 or cap_comp_24 != 24 or cap_aw_100 >= 100:
             raise RuntimeError(f"Unexpected worker caps: aw16={cap_aw_16}, comp24={cap_comp_24}, aw100={cap_aw_100}")
 
@@ -462,7 +534,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         user_sim_provider: str = "nebius",
         budget_cap_usd: float = 5.0,
         limit: int | None = None,
-        resume: bool = False,
+        resume: bool = True,
     ) -> dict[str, Any]:
         """Run ``run_eval.py`` on the CPU container with local-SSD AppWorld workers and commit results to volume."""
         volume.reload()
@@ -487,7 +559,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             resume=resume,
             data_root=str(work_root),
         )
-        _run_and_commit(cmd, commit_fn=volume.commit)
+        _run_and_commit(cmd, commit_fn=volume.commit, watch_dir=out_dir)
 
         report_path = out_dir / "eval_report.json"
         metrics = json.loads(report_path.read_text(encoding="utf-8")).get("metrics") if report_path.is_file() else None
@@ -514,6 +586,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         user_sim_provider: str = "nebius",
         budget_cap_usd: float = 5.0,
         suite: str = "compiled",
+        resume: bool = True,
     ) -> dict[str, Any]:
         """Run ``sort_grpo_tasks.py`` on the CPU container and commit kept tasks + rollouts to volume."""
         volume.reload()
@@ -532,9 +605,10 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             user_sim_provider=user_sim_provider,
             budget_cap_usd=budget_cap_usd,
             suite=suite,
+            resume=resume,
             data_root=str(work_root),
         )
-        _run_and_commit(cmd, commit_fn=volume.commit)
+        _run_and_commit(cmd, commit_fn=volume.commit, watch_dir=out_dir)
 
         summary_path = out_dir / "kept_tasks.summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else None
@@ -573,7 +647,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         max_turns: int = 30,
         seed: int = 42,
         limit: int | None = None,
-        resume: bool = False,
+        resume: bool = True,
         num_rollouts: int = 4,
         user_sim_provider: str = "nebius",
         budget_cap_usd: float = 5.0,
@@ -598,7 +672,9 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
         ephemeral_secrets = [modal.Secret.from_dict(secret_env)] if secret_env else []
 
         tag = run_name.strip() or f"{mode}_{model}_{time.strftime('%Y%m%d_%H%M%S')}"
-        local_out = Path(output_dir).expanduser().resolve() if output_dir.strip() else Path("/tmp/modal_cpu_eval") / tag
+        local_out = (
+            Path(output_dir).expanduser().resolve() if output_dir.strip() else Path("/tmp/modal_cpu_eval") / tag
+        )
 
         if mode == "eval":
             remote_out = f"{VOLUME_MOUNT}/evals/{tag}"
@@ -650,6 +726,7 @@ if modal is not None:  # pragma: no cover - requires Modal runtime
             user_sim_provider=user_sim_provider,
             budget_cap_usd=budget_cap_usd,
             suite=suite,
+            resume=resume,
         )
         wanted = [
             f

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 import pickle
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -138,20 +139,44 @@ def make_error_episode_score(spec: PerturbedTaskSpec) -> EpisodeScore:
     )
 
 
+def read_jsonl_checkpoint(path: Path) -> tuple[list[dict[str, Any]], bool]:
+    """Read JSONL checkpoint records, ignoring only a truncated trailing line from a mid-write crash."""
+    if not path.is_file():
+        return [], False
+    raw_lines = [ln for ln in path.read_bytes().splitlines() if ln.strip()]
+    records: list[dict[str, Any]] = []
+    had_truncated_tail = False
+    last_idx = len(raw_lines) - 1
+    for idx, raw in enumerate(raw_lines):
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            if idx == last_idx:
+                had_truncated_tail = True
+                break
+            raise
+        if isinstance(rec, dict):
+            records.append(rec)
+    return records, had_truncated_tail
+
+
+def write_jsonl_atomic(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
+    """Atomically write JSONL records via temp file + ``os.replace`` in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        fh.flush()
+    os.replace(tmp_path, path)
+
+
 def _load_resumed_episodes(episodes_path: Path) -> dict[str, tuple[EpisodeScore, dict[str, Any]]]:
     """Load completed non-error episodes from an existing ``episodes.jsonl`` keyed by ``task_id``."""
     loaded: dict[str, tuple[EpisodeScore, dict[str, Any]]] = {}
-    if not episodes_path.is_file():
-        return loaded
-    for raw in episodes_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict) or rec.get("error"):
+    records, _ = read_jsonl_checkpoint(episodes_path)
+    for rec in records:
+        if rec.get("error"):
             continue
         spec_d = rec.get("spec")
         score_d = rec.get("score")
@@ -160,10 +185,7 @@ def _load_resumed_episodes(episodes_path: Path) -> dict[str, tuple[EpisodeScore,
         tid = str(spec_d.get("task_id") or score_d.get("task_id") or "").strip()
         if not tid:
             continue
-        try:
-            loaded[tid] = (EpisodeScore.from_dict(score_d), rec)
-        except Exception:
-            continue
+        loaded[tid] = (EpisodeScore.from_dict(score_d), rec)
     return loaded
 
 
@@ -273,6 +295,9 @@ def evaluate_suite(
 
     if out_path is not None:
         out_path.mkdir(parents=True, exist_ok=True)
+    if resume and resumed_by_tid and episodes_path is not None:
+        # Sanitize before opening in append mode so a truncated trailing line cannot corrupt new writes.
+        write_jsonl_atomic(episodes_path, [rec for _, rec in resumed_by_tid.values()])
     ep_mode = "a" if (resume and resumed_by_tid) else "w"
 
     def _spec_from_payload(payload: Any) -> PerturbedTaskSpec | None:
@@ -484,6 +509,8 @@ def evaluate_suite(
     }
 
     if out_path is not None:
+        assert episodes_path is not None
+        write_jsonl_atomic(episodes_path, episode_records)
         (out_path / "eval_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return report

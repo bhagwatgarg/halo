@@ -304,7 +304,9 @@ def test_cgroup_memory_limit_parsing_handles_finite_max_and_missing(tmp_path: Pa
 
 
 def test_host_total_ram_bytes_prefers_smaller_cgroup_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_cli_common.os, "sysconf", lambda name: 4096 if name == "SC_PAGE_SIZE" else 64 * 1024**3 // 4096)
+    monkeypatch.setattr(
+        _cli_common.os, "sysconf", lambda name: 4096 if name == "SC_PAGE_SIZE" else 64 * 1024**3 // 4096
+    )
     monkeypatch.setattr(_cli_common, "cgroup_memory_limit_bytes", lambda: 32 * 1024**3)
     assert _cli_common.host_total_ram_bytes() == 32 * 1024**3
 
@@ -504,7 +506,7 @@ def test_modal_cpu_eval_commits_volume_on_success_and_error(tmp_path: Path) -> N
     assert commits == ["ok", "err"]
 
     src = (Path(__file__).resolve().parents[1] / "scripts" / "modal_cpu_eval.py").read_text(encoding="utf-8")
-    assert src.count("_run_and_commit(cmd, commit_fn=volume.commit)") == 2
+    assert src.count("_run_and_commit(cmd, commit_fn=volume.commit, watch_dir=out_dir)") == 2
 
 
 def test_modal_cpu_eval_grpo_sort_sharded_flags_and_budget() -> None:
@@ -659,7 +661,11 @@ def test_grpo_sort_appworld_ul_score_conversion_and_mixed_offline_grpo_staging(t
             "full_pass": False,
             "reward": 0.0,
             "messages": [*compiled_prompt, {"role": "assistant", "content": "bad"}],
-            "grade": {"i_tgc": 0.0, "goal_verified": False, "episode_score": _episode_score_dict("comp_1", i_tgc=False)},
+            "grade": {
+                "i_tgc": 0.0,
+                "goal_verified": False,
+                "episode_score": _episode_score_dict("comp_1", i_tgc=False),
+            },
             "error": None,
         },
     ]
@@ -670,10 +676,14 @@ def test_grpo_sort_appworld_ul_score_conversion_and_mixed_offline_grpo_staging(t
     assert rows[1]["rewards"] == [1.0, 0.0, 1.0]
 
 
-def test_grpo_sort_appworld_ul_caps_workers_using_appworld_rss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_grpo_sort_appworld_ul_caps_workers_using_appworld_rss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _graded_episodes(tmp_path / "evals", "pol", {t: v[:3] for t, v in _SOLVES.items()})
     tasks = tmp_path / "overlays.jsonl"
-    tasks.write_text("".join(json.dumps({"task_id": t, "category": "normal"}) + "\n" for t in _SOLVES), encoding="utf-8")
+    tasks.write_text(
+        "".join(json.dumps({"task_id": t, "category": "normal"}) + "\n" for t in _SOLVES), encoding="utf-8"
+    )
     calls: list[list[str]] = []
 
     def _fake_run(cmd: list[str], check: bool) -> None:
@@ -744,7 +754,11 @@ def test_grpo_sort_flattened_pool_unique_experiment_names_and_aggregation(
 
     monkeypatch.setattr(run_eval, "_preflight_openai_endpoint", lambda *_a, **_kw: None)
     monkeypatch.setattr(run_eval, "_run_eval_worker", _fake_worker)
-    monkeypatch.setattr(sort_grpo_tasks.subprocess, "run", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should use flat pool")))
+    monkeypatch.setattr(
+        sort_grpo_tasks.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should use flat pool")),
+    )
 
     out_kept = tmp_path / "kept.jsonl"
     sort_grpo_tasks.main(
