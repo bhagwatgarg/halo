@@ -1,0 +1,77 @@
+# Halo offline GRPO (compiled gated-decay) — NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16, 1x B200.
+#
+# Starts from the SFT folded BF16 checkpoint (sft_nemotron_3_5_lightning_v3_1 with merge_expert_lora_on_save: true).
+# Adapts attention + Mamba projections (q/k/v/o/in/out_proj) via rsLoRA so kl_beta=0.04 uses the adapter-disabled
+# PEFT reference with zero extra base VRAM and merges cleanly via Halo's merge_peft_adapters.py.
+
+# --- Model ---
+model_name_or_path: /mnt/halo/checkpoints/nemotron-lightning-v3-1-a-merged
+bf16: true
+use_liger_kernel: false
+moe_balancing: none
+expert_parallel_size: 1
+use_grouped_gemm: true
+
+# --- Dataset (train_grpo_offline.sh replaces this with the uploaded rows) ---
+dataset:
+  - /mnt/halo/datasets/appworld_ul/grpo_offline/nemotron_lightning_compiled_gated/rows.jsonl
+test_size: null
+
+# --- Tokens & Chat Template ---
+pad_token: "<unk>"
+chat_template: projects/appworld_ul/configs/templates/nemotron-3.5-preserve-thinking.jinja
+force_chat_template: true
+
+# --- Objective (matched to Ministral grpo_v3_1_compiled_gated) ---
+assistant_message_template: "<|im_start|>assistant\n"
+loss_type: dapo
+advantage_method: z_norm
+kl_beta: 0.04
+drop_degenerate_groups: true
+policy_gradient_formulation: prob_weighted
+
+# --- Sequence lengths ---
+max_prompt_length: 2048
+max_completion_length: 20480
+use_chunked_grpo_logprobs: true
+
+# --- rsLoRA (attention + Mamba projections; zero extra KL ref VRAM, clean merge_peft_adapters.py) ---
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - in_proj
+  - out_proj
+
+# --- Training: 8 completions (one group) per optimizer step, one pass over the rows ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 5.0e-06
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 0.05
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Output (train_grpo_offline.sh replaces output_dir) ---
+output_dir: /mnt/halo/runs/grpo_nemotron_lightning_compiled_gated
+eval_strategy: "no"
+save_strategy: epoch
+save_total_limit: 1
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+remove_unused_columns: false
+seed: 42

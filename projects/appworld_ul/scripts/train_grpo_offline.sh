@@ -31,8 +31,10 @@ REUSE_ATTEMPTS=""
 OUT=""
 OUTPUT_DIR=""
 START_ADAPTER="v3_a=/mnt/halo/checkpoints/appworld-v3-a/checkpoint-117"
+START_ADAPTER_EXPLICIT=0
 MERGED_DIR=""
 BASE_MODEL=""
+PROFILE="${APPWORLD_MODEL_PROFILE:-}"
 ATTEMPTS=8
 BINARIZE_AT="0.9"
 LEARNING_RATE=""
@@ -42,16 +44,18 @@ SAVE_STEPS=""
 STOP_APP=1
 COLLECT_ONLY=""
 CONFIG="projects/appworld_ul/configs/grpo_ministral3_14b_offline.yaml"
+CONFIG_EXPLICIT=0
 COLLECT_ARGS=()
 APP_NAME="${APPWORLD_MODAL_APP_NAME:-halo-appworld-ul-ministral3-14b}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
     --tasks) TASKS="$2"; shift 2 ;;
     --rollouts) ROLLOUTS="$2"; shift 2 ;;
     --reuse-attempts) REUSE_ATTEMPTS="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
-    --start-adapter) START_ADAPTER="$2"; shift 2 ;;
+    --start-adapter) START_ADAPTER="$2"; START_ADAPTER_EXPLICIT=1; shift 2 ;;
     --merged-dir) MERGED_DIR="$2"; shift 2 ;;
     --base-model) BASE_MODEL="$2"; shift 2 ;;
     --attempts) ATTEMPTS="$2"; shift 2 ;;
@@ -61,7 +65,7 @@ while [[ $# -gt 0 ]]; do
     --save-strategy) SAVE_STRATEGY="$2"; shift 2 ;;
     --save-steps) SAVE_STEPS="$2"; shift 2 ;;
     --no-stop-app) STOP_APP=0; shift ;;
-    --config) CONFIG="$2"; shift 2 ;;
+    --config) CONFIG="$2"; CONFIG_EXPLICIT=1; shift 2 ;;
     --collect-only) COLLECT_ONLY=1; shift ;;
     --user-sim-provider|--budget-cap-usd|--max-workers|--data-root|--secrets-dir) COLLECT_ARGS+=("$1" "$2"); shift 2 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
@@ -71,16 +75,37 @@ if [[ -z "${TASKS}" || -z "${OUT}" || -z "${OUTPUT_DIR}" ]]; then
   echo "ERROR: --tasks, --out and --output-dir are required" >&2
   exit 2
 fi
-START_NAME="${START_ADAPTER%%=*}"
-START_PATH="${START_ADAPTER#*=}"
-if [[ "${START_ADAPTER}" != *=* || -z "${START_NAME}" || "${START_PATH}" != /mnt/halo/*/checkpoint-* ]]; then
-  echo "ERROR: --start-adapter is name=/mnt/halo/<dir>/<run>/checkpoint-<n>, got ${START_ADAPTER}" >&2
+source "${SCRIPT_DIR}/modal_env.sh"
+if [[ -n "${PROFILE}" ]]; then
+  eval "$("${PYTHON_BIN}" "${SCRIPT_DIR}/model_profiles.py" --profile "${PROFILE}" --mode train)"
+  export APPWORLD_MODEL_PROFILE="${PROFILE}"
+  if [[ -z "${APPWORLD_MODAL_APP_NAME:-}" ]]; then
+    APP_NAME="${PROFILE_MODAL_APP_NAME}"
+    export APPWORLD_MODAL_APP_NAME="${APP_NAME}"
+  fi
+  if [[ "${CONFIG_EXPLICIT}" == "0" ]]; then
+    CONFIG="${PROFILE_GRPO_CONFIG}"
+  fi
+  if [[ "${START_ADAPTER_EXPLICIT}" == "0" && "${PROFILE_SUPPORTS_VLLM_LORA}" == "0" ]]; then
+    START_ADAPTER=""
+  fi
+fi
+START_NAME=""
+START_PATH=""
+if [[ -n "${START_ADAPTER}" ]]; then
+  START_NAME="${START_ADAPTER%%=*}"
+  START_PATH="${START_ADAPTER#*=}"
+  if [[ "${START_ADAPTER}" != *=* || -z "${START_NAME}" || "${START_PATH}" != /mnt/halo/*/checkpoint-* ]]; then
+    echo "ERROR: --start-adapter is name=/mnt/halo/<dir>/<run>/checkpoint-<n>, got ${START_ADAPTER}" >&2
+    exit 2
+  fi
+  if [[ -z "${MERGED_DIR}" ]]; then
+    MERGED_DIR="/mnt/halo/checkpoints/$(basename "$(dirname "${START_PATH}")")-${START_PATH##*checkpoint-}-merged"
+  fi
+elif [[ -z "${MERGED_DIR}" ]]; then
+  echo "ERROR: --merged-dir is required when --start-adapter is empty" >&2
   exit 2
 fi
-if [[ -z "${MERGED_DIR}" ]]; then
-  MERGED_DIR="/mnt/halo/checkpoints/$(basename "$(dirname "${START_PATH}")")-${START_PATH##*checkpoint-}-merged"
-fi
-source "${SCRIPT_DIR}/modal_env.sh"
 OUT="$("${PYTHON_BIN}" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${OUT}")"
 case "${OUT}/" in
   "${REPO_ROOT}/"*) echo "ERROR: --out must be outside the checkout (${REPO_ROOT})" >&2; exit 2 ;;
@@ -99,12 +124,18 @@ if [[ -z "${ROLLOUTS}" ]]; then
     cp -r "${REUSE_ATTEMPTS}"/seed_* "${OUT}/collect/"
     echo "=== Reusing the sampled seeds of ${REUSE_ATTEMPTS}: $(cd "${OUT}/collect" && echo seed_*) ==="
   fi
-  echo "=== 1. Collecting ${ATTEMPTS} attempts of ${START_ADAPTER} on ${TASKS} ==="
+  echo "=== 1. Collecting ${ATTEMPTS} attempts of ${START_ADAPTER:-${MERGED_DIR}} on ${TASKS} ==="
   SWEEP_ARGS=(
     --mode grpo_sort --tasks-jsonl "${TASKS}" --output-root "${OUT}/collect"
-    --canary-limit 0 --attempts "${ATTEMPTS}" --lora-modules "${START_ADAPTER}" --models "${START_NAME}"
+    --canary-limit 0 --attempts "${ATTEMPTS}"
   )
-  if [[ -n "${BASE_MODEL}" ]]; then SWEEP_ARGS+=(--base-model "${BASE_MODEL}"); fi
+  if [[ -n "${PROFILE}" ]]; then SWEEP_ARGS+=(--profile "${PROFILE}"); fi
+  if [[ -n "${START_ADAPTER}" ]]; then
+    SWEEP_ARGS+=(--lora-modules "${START_ADAPTER}" --models "${START_NAME}")
+    if [[ -n "${BASE_MODEL}" ]]; then SWEEP_ARGS+=(--base-model "${BASE_MODEL}"); fi
+  else
+    SWEEP_ARGS+=(--models base --base-model "${BASE_MODEL:-${MERGED_DIR}}")
+  fi
   if [[ ${#COLLECT_ARGS[@]} -gt 0 ]]; then SWEEP_ARGS+=("${COLLECT_ARGS[@]}"); fi
   bash "${SCRIPT_DIR}/run_modal_eval_sweep.sh" "${SWEEP_ARGS[@]}"
   ROLLOUTS="${OUT}/collect/kept_tasks.rollouts.jsonl"
@@ -138,8 +169,9 @@ TRAIN_ARGS=(
   --action train_grpo_offline
   --local-dataset "${OUT}/rows.jsonl" --local-config "${CONFIG}"
   --remote-dataset-dir "/datasets/appworld_ul/grpo_offline/$(basename "${OUTPUT_DIR}")" --output-dir "${OUTPUT_DIR}"
-  --adapter-dir "${START_PATH}" --merged-output-dir "${MERGED_DIR}"
+  --merged-output-dir "${MERGED_DIR}"
 )
+if [[ -n "${START_PATH}" ]]; then TRAIN_ARGS+=(--adapter-dir "${START_PATH}"); fi
 if [[ -n "${LEARNING_RATE}" ]]; then TRAIN_ARGS+=(--learning-rate "${LEARNING_RATE}"); fi
 if [[ -n "${MAX_STEPS}" ]]; then TRAIN_ARGS+=(--max-steps "${MAX_STEPS}"); fi
 if [[ -n "${SAVE_STRATEGY}" ]]; then TRAIN_ARGS+=(--save-strategy "${SAVE_STRATEGY}"); fi
