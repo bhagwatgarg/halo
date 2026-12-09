@@ -184,6 +184,7 @@ _WORLD_SYSTEM_PROMPT = (
     "5. Keep all historical dates (created_at, updated_at, sent_at) <= world_now, created_at <= updated_at <= scheduled_at. "
     "If require_temporal_columns is true, include a future datetime column (e.g. scheduled_at/due_at) with >= 1 future seed row (> world_now) and an update endpoint.\n"
     "6. If require_container_endpoint is true, include a dedicated blob_store table (list_path/read/write endpoints) OR a 2-FK collection_membership join table with a dedicated primary_key (e.g. link_id/membership_id) PLUS two distinct non-PK FK columns for container_fk and member_fk (neither equal to primary_key; list_paginated + add/remove endpoints).\n"
+    "6b. If require_blob_store is true, include a dedicated blob_store table with path and content string columns plus list_path, read, and write blob_store endpoints (collection_membership alone does not satisfy require_blob_store).\n"
     "7. If require_prose_embedded is true, include 1 note/comment table with BOTH a read endpoint ('list_paginated', 'search', or 'get_by_id') AND an 'update' or 'state_transition' endpoint, prose_columns=['body'], prose_target_column='body', "
     "prose_embedded_fields=[1-2 hidden column names], and write COMPLETE natural domain prose directly in seed_rows['body'] that already contains those hidden field values (NEVER output '<FILL_PROSE>' or '<FILL_BG_PROSE>'); "
     "when target_num_apps >= 2, also naturally reference real primary-key identifiers from another app's seed rows inside several prose rows so cross-app prose-clue discovery is grounded in DB state.\n"
@@ -1056,6 +1057,15 @@ def missing_feature_issues(world_ir: WorldIR, features: Mapping[str, bool]) -> l
             "MISSING_CONTAINER_ENDPOINT: require_container_endpoint is true; include >= 1 "
             "collection_membership (list + add/remove) or blob_store (list_path + write/read) endpoint."
         )
+    if features.get("require_blob_store") and not any(
+        e.kind == "blob_store" and e.blob_spec and e.blob_spec.action == "write"
+        for a in world_ir.apps
+        for e in a.endpoints
+    ):
+        issues.append(
+            "MISSING_BLOB_STORE: require_blob_store is true; include >= 1 dedicated blob_store table "
+            "with list_path, read, and write endpoints (blob_spec.action='write')."
+        )
     if features.get("require_delete_endpoint") and not any(e.kind == "delete" for a in world_ir.apps for e in a.endpoints):
         issues.append("MISSING_DELETE_ENDPOINT: require_delete_endpoint is true; include >= 1 'delete' endpoint on a primary domain table.")
     if features.get("require_summary_detail_api") and not any(
@@ -1089,7 +1099,14 @@ def generate_world(
     world_id = f"{dom['domain_id']}_w{seed}"
     if cache_dir is not None:
         cached = load_cached_world(cache_dir, world_id)
-        if cached is not None and cached[0].strict_contract == strict_contract:
+        if (
+            cached is not None
+            and cached[0].strict_contract == strict_contract
+            and not (
+                (features or {}).get("require_blob_store")
+                and missing_feature_issues(cached[0], {"require_blob_store": True})
+            )
+        ):
             return cached
     prof = persona or sample_persona(seed, str(dom.get("domain_hint", "")))
     feat = dict(features or {})

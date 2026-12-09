@@ -87,8 +87,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional fraction (0..1) of simpler single-app write shapes; defaults to 0.28 when --strict-contract is set.",
     )
+    parser.add_argument(
+        "--blob-store-fraction",
+        type=float,
+        default=0.0,
+        help="Deterministic fraction (0..1) of worlds requiring a blob_store table for CSV/text export coverage.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
+
+
+def should_require_blob_store(world_idx: int, blob_store_fraction: float) -> bool:
+    """Deterministically decide whether world ``world_idx`` requires a blob_store table."""
+    if not (0.0 <= blob_store_fraction <= 1.0):
+        raise ValueError(f"blob_store_fraction must be in [0, 1], got {blob_store_fraction}")
+    if blob_store_fraction == 0.0:
+        return False
+    if blob_store_fraction == 1.0:
+        return True
+    return ((world_idx * 0.6180339887498949) % 1.0) < blob_store_fraction
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -173,6 +190,8 @@ def _generate_one_world(
         "require_search_and_date": True,
         "require_summary_detail_api": bool(getattr(args, "strict_contract", False)),
     }
+    if should_require_blob_store(world_idx, float(getattr(args, "blob_store_fraction", 0.0))):
+        features["require_blob_store"] = True
     world_id = f"{dom['domain_id']}_w{w_seed}"
     was_cached = load_cached_world(world_cache_dir, world_id) is not None
     t_w0 = time.monotonic()
@@ -255,6 +274,7 @@ def _verify_halo_env_rows(rows: list[ArrowTaskRow]) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    should_require_blob_store(0, args.blob_store_fraction)
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = out_dir / "worlds"

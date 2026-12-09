@@ -32,10 +32,13 @@ from projects.appworld_ul.datagen.coherent_gen import (
 )
 from projects.appworld_ul.datagen.verification import SlotContext, verify_candidate
 from projects.appworld_ul.datagen.world_gen import (
+    build_world_system_prompt,
     generate_world,
+    missing_feature_issues,
     normalize_summary_detail_endpoints,
 )
 from projects.appworld_ul.llm.decision import _COHERENT_SCENARIO_QUESTIONS
+from projects.appworld_ul.scripts import generate as generate_script
 
 
 def _clinic_world(*, strict_contract: bool = True, num_visits: int = 8) -> WorldIR:
@@ -354,7 +357,7 @@ def test_primitive2_discovered_round2_safety_gate_in_causal_two_round() -> None:
         if any("discovered_high_impact_action" in c for c in cues):
             disc_hits += 1
         assert not any("all pages" in c or "entire store" in c or "count" in c.lower() for c in cues), cues
-    assert 20 <= disc_hits <= 60, disc_hits
+    assert 50 <= disc_hits <= 80, disc_hits
 
     # Verify a discovered Round-2 bulk-mutation safety gate where Round 1 gives ONLY the clinic filter (no check-with-me cue!).
     ctx = SlotContext(
@@ -600,3 +603,64 @@ def test_primitive4_compound_partial_infeasibility_flavor_and_grading() -> None:
         assert rt.grade().order_ok is False
     finally:
         rt.close()
+
+
+# ---------------------------------------------------------------------------
+# Watchdog 12 Polish: --blob-store-fraction Determinism & Emission
+# ---------------------------------------------------------------------------
+
+
+def test_blob_store_fraction_determinism_and_world_gen_emission() -> None:
+    # Default 0.0 preserves full backward compatibility; explicit flag parses float cleanly.
+    assert generate_script.parse_args([]).blob_store_fraction == 0.0
+    assert generate_script.parse_args(["--blob-store-fraction", "0.45"]).blob_store_fraction == 0.45
+
+    # Deterministic selection: exact boundary counts, repeatable, decorrelated from world_idx % 2.
+    assert sum(generate_script.should_require_blob_store(i, 0.0) for i in range(72)) == 0
+    assert sum(generate_script.should_require_blob_store(i, 1.0) for i in range(72)) == 72
+    picks_a = [generate_script.should_require_blob_store(i, 0.45) for i in range(72)]
+    picks_b = [generate_script.should_require_blob_store(i, 0.45) for i in range(72)]
+    assert picks_a == picks_b
+    assert 31 <= sum(picks_a) <= 34
+    assert any(picks_a[i] for i in range(0, 72, 2)) and any(picks_a[i] for i in range(1, 72, 2))
+    for bad_frac in (-0.1, 1.1):
+        with pytest.raises(ValueError):
+            generate_script.should_require_blob_store(0, bad_frac)
+
+    # WorldGen prompt & missing_feature_issues enforce a dedicated writable blob_store table when requested.
+    assert "require_blob_store" in build_world_system_prompt(2, strict_contract=True)
+    with_blob = _clinic_world(strict_contract=True, num_visits=4)
+    no_blob = with_blob.model_copy(update={"apps": [with_blob.apps[0]]})
+    assert missing_feature_issues(with_blob, {"require_blob_store": True}) == []
+    issues = missing_feature_issues(no_blob, {"require_blob_store": True})
+    assert any("MISSING_BLOB_STORE" in iss for iss in issues), issues
+
+    # generate_world retries with MISSING_BLOB_STORE when attempt 1 omits blob_store, then emits blob_store world.
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _RetryBlobClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete_json(self, messages: list[dict[str, str]], **kwargs: Any) -> tuple[dict[str, Any], None]:
+            del kwargs
+            seen_payloads.append(json.loads(messages[1]["content"]))
+            self.calls += 1
+            return (no_blob.model_dump() if self.calls == 1 else with_blob.model_dump()), None
+
+    built, _ = generate_world(
+        _RetryBlobClient(),  # type: ignore[arg-type]
+        seed=17,
+        target_num_apps=2,
+        distractor_count=0,
+        features={"require_blob_store": True},
+        strict_contract=True,
+    )
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0]["world_features"].get("require_blob_store") is True
+    assert any("MISSING_BLOB_STORE" in iss for iss in seen_payloads[1].get("fix_validation_issues", []))
+    assert any(
+        e.kind == "blob_store" and e.blob_spec is not None and e.blob_spec.action == "write"
+        for a in built.apps
+        for e in a.endpoints
+    )
