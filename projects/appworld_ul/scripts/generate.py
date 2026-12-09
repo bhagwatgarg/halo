@@ -171,6 +171,7 @@ def _generate_one_world(
         "require_container_endpoint": True,
         "require_delete_endpoint": True,
         "require_search_and_date": True,
+        "require_summary_detail_api": bool(getattr(args, "strict_contract", False)),
     }
     world_id = f"{dom['domain_id']}_w{w_seed}"
     was_cached = load_cached_world(world_cache_dir, world_id) is not None

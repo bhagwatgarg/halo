@@ -212,6 +212,8 @@ def _check_read_visibility(world_ir: WorldIR, report: ValidationReport) -> None:
         for ep in app.endpoints:
             if ep.kind in ("list_paginated", "search", "get_by_id") and (tbl := tmap.get((app.name, ep.table))):
                 cols = {c.name for c in tbl.columns} - (set(tbl.prose_embedded_fields) if ep.hide_prose_embedded else set())
+                if ep.kind in ("list_paginated", "search") and ep.summary_fields:
+                    cols &= {tbl.primary_key, *ep.summary_fields}
                 readable[(app.name, tbl.name)].update(cols)
                 if tbl.prose_embedded_fields and tbl.prose_target_column in cols:
                     readable[(app.name, tbl.name)].update(tbl.prose_embedded_fields)
@@ -563,6 +565,20 @@ def _check_endpoint_wiring(world_ir: WorldIR, app: AppIR, report: ValidationRepo
                         report.add("CRUD_CREATE_BYPASSES_STATE_MACHINE", path, f"Create {ep.name!r} exposes {ep.table}.{sm.status_column} without initial_states guard.")
                 elif tbl and (sc := next((c for c in tbl.columns if c.name == sm.status_column), None)) and sc.default is not None and str(sc.default) not in sm.initial_states:
                     report.add("CRUD_CREATE_BAD_INITIAL_STATE", path, f"Create {ep.name!r} defaults {sm.status_column} to {sc.default!r} outside initial_states.")
+        if ep.summary_fields:
+            if ep.kind not in ("list_paginated", "search"):
+                report.add("INVALID_SUMMARY_ENDPOINT", path, f"Endpoint {ep.name!r} of kind {ep.kind!r} cannot declare summary_fields.")
+            elif ep.table in tables:
+                tbl = tables[ep.table]
+                col_set = {c.name for c in tbl.columns}
+                if bad := [f for f in ep.summary_fields if f not in col_set]:
+                    report.add("INVALID_SUMMARY_FIELD", path, f"summary_fields {bad} do not exist in table {ep.table!r}.")
+                if not any(e.kind == "get_by_id" and e.table == ep.table for e in app.endpoints):
+                    report.add(
+                        "SUMMARY_WITHOUT_DETAIL_ENDPOINT",
+                        path,
+                        f"Endpoint {ep.name!r} uses summary_fields on {ep.table!r} without a paired get_by_id endpoint.",
+                    )
         if ep.kind == "state_transition":
             sm = find_state_machine(app, ep)
             if sm is None or (ep.action_name and ep.action_name not in {tr.action_name for tr in sm.transitions}):

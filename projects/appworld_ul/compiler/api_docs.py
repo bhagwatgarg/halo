@@ -250,6 +250,12 @@ def build_endpoint_aliases(
     return aliases
 
 
+def _endpoint_returned_fields(tbl: TableIR, ep: EndpointIR) -> list[str]:
+    hidden = set(tbl.prose_embedded_fields) if ep.hide_prose_embedded else set()
+    summary = {tbl.primary_key, *ep.summary_fields} if ep.summary_fields else None
+    return [c.name for c in tbl.columns if c.name not in hidden and (summary is None or c.name in summary)]
+
+
 def build_api_doc(
     world_ir: WorldIR,
     app_ir: AppIR,
@@ -388,6 +394,34 @@ def build_api_doc(
                 ptype, constraints = _col_param_schema(col_map.get(target))
                 params.append({"name": alias, "type": ptype, "required": False, "description": f"Legacy alias for {target}.", "default": None, "constraints": constraints})
 
+    resp_extra: dict[str, Any] = {}
+    if ep.table and (tbl := table_map.get((app_ir.name, ep.table))) is not None:
+        if ep.kind in ("list_paginated", "search") and ep.summary_fields:
+            returned = _endpoint_returned_fields(tbl, ep)
+            detail_ep = next((e for e in app_ir.endpoints if e.kind == "get_by_id" and e.table == ep.table), None)
+            full_cols = _endpoint_returned_fields(tbl, detail_ep) if detail_ep is not None else [
+                c.name for c in tbl.columns if not (ep.hide_prose_embedded and c.name in tbl.prose_embedded_fields)
+            ]
+            detail_only = [c for c in full_cols if c not in set(returned)]
+            resp_extra["returned_fields"] = returned
+            if detail_only:
+                resp_extra["detail_only_fields"] = detail_only
+                if detail_ep is not None:
+                    resp_extra["detail_endpoint"] = detail_ep.name
+                    note = f"Returns summary fields only ({', '.join(returned)}); call {detail_ep.name} for full details ({', '.join(detail_only)})."
+                else:
+                    note = f"Returns summary fields only ({', '.join(returned)})."
+                if note not in ep_desc:
+                    ep_desc = f"{ep_desc.rstrip()} {note}".strip()
+        elif ep.kind == "get_by_id" and any(
+            e.kind in ("list_paginated", "search") and e.table == ep.table and e.summary_fields for e in app_ir.endpoints
+        ):
+            full_cols = _endpoint_returned_fields(tbl, ep)
+            resp_extra["returned_fields"] = full_cols
+            note = f"Returns full record details ({', '.join(full_cols)})."
+            if note not in ep_desc:
+                ep_desc = f"{ep_desc.rstrip()} {note}".strip()
+
     return {
         "app_name": app_ir.name, "api_name": ep.name, "path": f"/{app_ir.name}/{ep.name}",
         "method": method, "description": ep_desc, "parameters": params,
@@ -395,6 +429,7 @@ def build_api_doc(
             "dialect": app_opt(world_ir, app_ir, "response_dialect"),
             "error_dialect": app_opt(world_ir, app_ir, "error_dialect"),
             "page_size": app_ps, "is_mutating": is_mutating,
+            **resp_extra,
         },
     }
 

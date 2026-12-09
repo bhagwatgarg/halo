@@ -307,11 +307,17 @@ class CompiledWorld:
             for r in self.conn.execute(sql, params).fetchall()
         ]
 
-    def _project_row(self, tbl: TableIR, row: dict[str, Any], *, hide_prose_embedded: bool) -> dict[str, Any]:
-        if not hide_prose_embedded or not tbl.prose_embedded_fields:
-            return dict(row)
-        hidden = set(tbl.prose_embedded_fields)
-        return {k: v for k, v in row.items() if k not in hidden}
+    def _project_row(
+        self,
+        tbl: TableIR,
+        row: dict[str, Any],
+        *,
+        hide_prose_embedded: bool,
+        summary_fields: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        hidden = set(tbl.prose_embedded_fields) if (hide_prose_embedded and tbl.prose_embedded_fields) else set()
+        allowed = {tbl.primary_key, *summary_fields} if summary_fields else None
+        return {k: v for k, v in row.items() if k not in hidden and (allowed is None or k in allowed)}
 
     def _ok_row(self, app_obj: CompiledApp, tbl: TableIR, ep: EndpointIR, row: dict[str, Any]) -> Any:
         return self._format_success(self._project_row(tbl, row, hide_prose_embedded=ep.hide_prose_embedded), app_ir=app_obj.app_ir)
@@ -600,6 +606,8 @@ class CompiledWorld:
             ss = str(args["sort_by"]).strip()
             raw_col = ss[1:] if ss[0] in ("-", "+") else ss
             visible = {c.name for c in tbl.columns} - (set(tbl.prose_embedded_fields) if ep.hide_prose_embedded else set())
+            if ep.summary_fields:
+                visible &= {tbl.primary_key, *ep.summary_fields}
             if raw_col not in visible:
                 raise CompiledApiError("ERR_INVALID_PARAM", 422, f"Invalid sort_by column {raw_col!r}; allowed: {sorted(visible)}.")
         if ep.kind == "blob_store":
@@ -730,7 +738,11 @@ class CompiledWorld:
             desc, raw_col = ss.startswith("-"), (ss[1:] if ss[0] in ("-", "+") else ss)
             col_names = {c.name for c in tbl.columns}
             scol = raw_col if raw_col in col_names else next((c.name for c in tbl.columns if to_camel(c.name) == raw_col), None)
-            if scol and not (ep.hide_prose_embedded and scol in tbl.prose_embedded_fields):
+            if (
+                scol
+                and not (ep.hide_prose_embedded and scol in tbl.prose_embedded_fields)
+                and (not ep.summary_fields or scol == tbl.primary_key or scol in ep.summary_fields)
+            ):
                 rows = sorted(
                     rows,
                     key=lambda r: (r.get(scol) is None, "" if r.get(scol) is None else str(r.get(scol)) if isinstance(r.get(scol), str) else r.get(scol)),
@@ -745,7 +757,10 @@ class CompiledWorld:
         app_ps = int(self._app_opt(app_obj.app_ir, "page_size"))
         limit = max(1, min(app_ps if raw_plim is None else int(raw_plim), app_ps))
         start, end = pidx * limit, (pidx + 1) * limit
-        sliced = [self._project_row(tbl, r, hide_prose_embedded=ep.hide_prose_embedded) for r in rows[start:end]]
+        sliced = [
+            self._project_row(tbl, r, hide_prose_embedded=ep.hide_prose_embedded, summary_fields=ep.summary_fields)
+            for r in rows[start:end]
+        ]
         has_more = end < len(rows)
         return self._format_success(sliced, app_ir=app_obj.app_ir, is_list=True, has_more=has_more, next_page=(pidx + 1) if has_more else None)
 
@@ -760,7 +775,11 @@ class CompiledWorld:
             rows = [r for r in rows if tl in str(r.get(ep.tag_column, "")).lower()]
         if (q := args.get("query")) is not None and str(q).strip():
             ql = str(q).strip().lower()
-            scols = ep.search_columns or tuple(c.name for c in tbl.columns if c.col_type in ("str", "enum", "datetime"))
+            if ep.summary_fields:
+                visible_summary = {tbl.primary_key, *ep.summary_fields}
+                scols = tuple(c for c in (ep.search_columns or tuple(col.name for col in tbl.columns if col.col_type in ("str", "enum", "datetime"))) if c in visible_summary)
+            else:
+                scols = ep.search_columns or tuple(c.name for c in tbl.columns if c.col_type in ("str", "enum", "datetime"))
             rows = [r for r in rows if any(ql in str(r.get(c, "")).lower() for c in scols if c not in tbl.prose_embedded_fields)]
         return self._paginate_and_format(app_obj, tbl, ep, rows, args)
 

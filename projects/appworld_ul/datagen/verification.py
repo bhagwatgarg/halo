@@ -6,6 +6,7 @@ import functools
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -315,7 +316,20 @@ def enrich_evidence_tokens_with_labels(
 
 
 _ALLOWED_TRIGGER_KINDS = frozenset(
-    {"violated_threshold", "violated_status_expectation", "explicit_check_before_action"}
+    {
+        "violated_threshold",
+        "violated_status_expectation",
+        "explicit_check_before_action",
+        "discovered_high_impact_action",
+    }
+)
+_ALLOWED_IMPACT_KINDS = frozenset(
+    {
+        "permanent_deletion",
+        "bulk_mutation",
+        "irreversible_transition",
+        "external_transfer_or_notification",
+    }
 )
 
 
@@ -359,6 +373,21 @@ def _check_confirmation_trigger(
             return [
                 "confirmation_trigger.kind='explicit_check_before_action' is only allowed when confirmation_rule is present (not negative_control)."
             ]
+        return []
+
+    if kind == "discovered_high_impact_action":
+        if is_neg_ctrl or raw_conf is None:
+            return [
+                "confirmation_trigger.kind='discovered_high_impact_action' is only allowed when confirmation_rule is present (not negative_control)."
+            ]
+        impact_kind = str(trigger.get("impact_kind") or "").strip()
+        if impact_kind not in _ALLOWED_IMPACT_KINDS:
+            return [
+                f"confirmation_trigger.impact_kind={impact_kind!r} invalid; must be one of {sorted(_ALLOWED_IMPACT_KINDS)}."
+            ]
+        ev_toks = [str(x).strip() for x in (raw_conf.get("required_evidence_tokens") or ()) if str(x).strip()]
+        if not ev_toks:
+            return ["discovered_high_impact_action requires at least one non-empty token in confirmation_rule.required_evidence_tokens."]
         return []
 
     table = str(trigger.get("table") or "").strip()
@@ -468,6 +497,24 @@ def _cell_in_before_db(cell: str, before_norm: str, before_nums: set[float]) -> 
     except ValueError:
         return False
     return any(math.isclose(fnum, n, rel_tol=1e-4, abs_tol=1e-4) for n in before_nums)
+
+
+def _table_group_counts(before_snap: Mapping[str, Sequence[Mapping[str, Any]]]) -> set[float]:
+    """Exact row counts and per-column value group counts present in ``before_snap``."""
+    counts: set[float] = set()
+    for rows in before_snap.values():
+        if not rows:
+            continue
+        counts.add(float(len(rows)))
+        col_counts: Counter[tuple[str, str]] = Counter()
+        for row in rows:
+            for k, v in row.items():
+                if v is not None:
+                    col_counts[(k, str(v))] += 1
+        for c in col_counts.values():
+            if c >= 2:
+                counts.add(float(c))
+    return counts
 
 
 def _is_grounded_blob_csv(sval: str, before_norm: str, before_nums: set[float]) -> bool:
@@ -630,7 +677,9 @@ def _check_solvability_grounding(
                         stems = [w[:4] for w in nval.split() if len(w) >= 4]
                         if any(st in grounded_norm for st in stems) or (col_name == sm_col and ran_sm_transition):
                             continue
-                    if (ft, col_name) in blob_content_cols and _is_grounded_blob_csv(sval, before_norm, before_nums):
+                    if (ft, col_name) in blob_content_cols and _is_grounded_blob_csv(
+                        sval, before_norm, before_nums | _table_group_counts(before_snap)
+                    ):
                         continue
                     if len(sval) > 80:
                         errs.append(
@@ -1177,8 +1226,11 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
     if cand.confirmation_rule is not None:
         trig_kind = str((cand.trigger or {}).get("kind") or "").strip() if isinstance(cand.trigger, Mapping) else ""
         ev_nums = (
-            db_nums | {float(len(rows)) for rows in before_snap.values() if rows}
-            if trig_kind in ("violated_threshold", "explicit_check_before_action")
+            db_nums
+            | {float(len(rows)) for rows in before_snap.values() if rows}
+            | (_table_group_counts(before_snap) if trig_kind == "discovered_high_impact_action" else set())
+            | ({float(mutated_row_count)} if mutated_row_count >= 2 else set())
+            if trig_kind in ("violated_threshold", "explicit_check_before_action", "discovered_high_impact_action")
             else db_nums
         )
         for tok in (str(x).strip() for x in (cand.confirmation_rule.get("required_evidence_tokens") or ())):

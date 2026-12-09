@@ -22,6 +22,7 @@ from projects.appworld_ul.compiler.schema import (
     ALL_RESPONSE_DIALECTS,
     AppIR,
     BlobStoreSpec,
+    EndpointIR,
     OwnerProfileIR,
     StateMachineIR,
     TableIR,
@@ -202,7 +203,9 @@ def build_world_system_prompt(target_num_apps: int, *, strict_contract: bool = F
         prompt += (
             "\n11. STRICT CONTRACT: set requires_login=true and include a 'login' endpoint (kind='login', table='', requires_auth=false) "
             "on at least 80% of native apps, with requires_auth=true on their non-login endpoints; you may set AppIR.login_identifier "
-            "to 'email' or 'phone_number'."
+            "to 'email' or 'phone_number'. On primary domain tables with quantitative/temporal columns, pair a 'get_by_id' endpoint "
+            "with a normalized 'list_paginated' endpoint whose summary_fields keep core id/label/status/FK columns while detail metrics "
+            "and timestamps are returned only by get_by_id."
         )
     return prompt
 
@@ -962,6 +965,79 @@ def load_cached_world(cache_dir: Path | str, world_id: str) -> tuple[WorldIR, tu
         return None
 
 
+def normalize_summary_detail_endpoints(world_ir: WorldIR, *, max_tables_per_app: int = 1) -> WorldIR:
+    """Split primary domain tables' list/search endpoints into summary fields paired with full get_by_id detail endpoints."""
+    copied = world_ir.model_copy(deep=True)
+    for app in copied.apps:
+        skip_tables = {
+            ep.blob_spec.table for ep in app.endpoints if ep.blob_spec
+        } | {
+            ep.membership_spec.table for ep in app.endpoints if ep.membership_spec
+        }
+        sm_status_cols = {sm.table: sm.status_column for sm in app.state_machines}
+        ep_names = {e.name for e in app.endpoints}
+        normalized_count = 0
+
+        for tbl in app.tables:
+            if normalized_count >= max_tables_per_app:
+                break
+            if tbl.name in skip_tables or tbl.prose_columns or tbl.prose_embedded_fields:
+                continue
+            list_eps = [e for e in app.endpoints if e.table == tbl.name and e.kind in ("list_paginated", "search")]
+            if not any(e.kind == "list_paginated" for e in list_eps):
+                continue
+
+            sm_col = sm_status_cols.get(tbl.name)
+            summary_cols: list[str] = [tbl.primary_key]
+            label_added = 0
+            for col in tbl.columns:
+                if col.name in (tbl.primary_key, tbl.owner_column):
+                    continue
+                words = set(humanize_identifier(col.name).split())
+                is_label = (
+                    col.col_type == "str"
+                    and not col.foreign_key
+                    and not (words & _PROSE_COL_HINT)
+                    and not (words & _METRIC_COL_HINT)
+                    and ((words & _TITLE_COL_HINT) or is_person_label_col(col.name, tbl.name))
+                )
+                if col.foreign_key or col.name == sm_col or col.col_type == "enum":
+                    summary_cols.append(col.name)
+                elif is_label and label_added < 2:
+                    summary_cols.append(col.name)
+                    label_added += 1
+
+            summary_set = set(summary_cols)
+            detail_cols = [c for c in tbl.columns if c.name not in summary_set and c.name != tbl.owner_column]
+            has_detail_attr = any(c.col_type in ("int", "float", "datetime") for c in detail_cols)
+            if len(summary_cols) < 2 or not has_detail_attr:
+                continue
+
+            if not any(e.kind == "get_by_id" and e.table == tbl.name for e in app.endpoints):
+                sing = _singularize_entity_noun(tbl.name).replace(" ", "_")
+                det_name = f"get_{sing}" if f"get_{sing}" not in ep_names else f"get_{tbl.name}_detail"
+                ep_names.add(det_name)
+                app.endpoints.append(
+                    EndpointIR(
+                        name=det_name,
+                        kind="get_by_id",
+                        description=f"Retrieve full details for one {humanize_identifier(sing)} record.",
+                        table=tbl.name,
+                        requires_auth=bool(app.requires_login),
+                    )
+                )
+
+            summary_tuple = tuple(dict.fromkeys(summary_cols))
+            for ep in list_eps:
+                ep.summary_fields = summary_tuple
+                ep.filterable_columns = tuple(c for c in ep.filterable_columns if c in summary_set)
+                ep.search_columns = tuple(c for c in ep.search_columns if c in summary_set)
+                if ep.date_column and ep.date_column not in summary_set:
+                    ep.date_column = None
+            normalized_count += 1
+    return copied
+
+
 def missing_feature_issues(world_ir: WorldIR, features: Mapping[str, bool]) -> list[str]:
     """Return a retry message for each requested world feature the built world lacks."""
     issues: list[str] = []
@@ -982,6 +1058,13 @@ def missing_feature_issues(world_ir: WorldIR, features: Mapping[str, bool]) -> l
         )
     if features.get("require_delete_endpoint") and not any(e.kind == "delete" for a in world_ir.apps for e in a.endpoints):
         issues.append("MISSING_DELETE_ENDPOINT: require_delete_endpoint is true; include >= 1 'delete' endpoint on a primary domain table.")
+    if features.get("require_summary_detail_api") and not any(
+        e.summary_fields for a in world_ir.apps for e in a.endpoints
+    ):
+        issues.append(
+            "MISSING_SUMMARY_DETAIL_API: require_summary_detail_api is true; include >= 1 primary domain table with "
+            "both a list_paginated endpoint, a get_by_id endpoint, and quantitative/temporal columns."
+        )
     return issues
 
 
@@ -1287,6 +1370,10 @@ def generate_world(
             seed=seed + attempt,
             locale=prof.region.faker_locale,
         )
+        if strict_contract and feat.get("require_summary_detail_api") and not any(
+            e.summary_fields for a in world_ir.apps for e in a.endpoints
+        ):
+            world_ir = normalize_summary_detail_endpoints(world_ir)
 
         report = validate_world_ir(world_ir, min_apps=1, max_apps=5, run_runtime_smoke=True)
         extra_issues = missing_feature_issues(world_ir, feat) if attempt < max_attempts - 1 else []

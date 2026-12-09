@@ -415,6 +415,7 @@ class EndpointIR(_StrictModel):
     requires_auth: bool = True
     is_decoy: bool = False
     hide_prose_embedded: bool = True
+    summary_fields: tuple[str, ...] = ()
     filterable_columns: tuple[str, ...] = ()
     search_columns: tuple[str, ...] = ()
     tag_column: str | None = None
