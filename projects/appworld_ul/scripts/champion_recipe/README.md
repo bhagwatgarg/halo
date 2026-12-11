@@ -1,0 +1,43 @@
+# AppWorld-UL Champion Recipe Scripts (`rft_v3_8_tgc` + `step_smpo_v3_12`)
+
+Packaged entry points for the 5 missing stages of the champion post-training pipeline (see `projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md` for full hyperparameters and stage gates).
+
+## Index of Requested Components
+
+| # | Component | Script(s) | Exact Entry Point |
+|---|---|---|---|
+| **1 & 4** | **ProRL Pass@8 Rollout Driver + Hard `<think>` Gate + Training** | `prorl_rollout_round.py`, `rescore_prorl_think_gate.py`, `prorl_train_round.py`, `build_round_shards.py`, `merge_utils.py` | `python3 projects/appworld_ul/scripts/champion_recipe/prorl_rollout_round.py --round {1,2,3} --workers 24`<br>`python3 projects/appworld_ul/scripts/champion_recipe/rescore_prorl_think_gate.py --tasks <tasks.jsonl> --rollouts <rollouts.jsonl> --out-dir <out>`<br>`python3 projects/appworld_ul/scripts/champion_recipe/prorl_train_round.py --round {1,2,3}`<br>`python3 projects/appworld_ul/scripts/champion_recipe/build_round_shards.py --out-dir <out>` |
+| **2** | **Targeted Teacher-RFT Mix Builder + Teacher Rollout Driver** | `build_rft_v38_mix.py`, `rft_v38_teacher_rollout.py` | `python3 projects/appworld_ul/scripts/champion_recipe/rft_v38_teacher_rollout.py`<br>`python3 projects/appworld_ul/scripts/champion_recipe/build_rft_v38_mix.py --work-dir <dir> --tokenizer <hf_id_or_path>` |
+| **3** | **Turn-Level Shared-Prefix Step-SMPO Pair Builder + Trainer** | `build_step_smpo_pairs.py`, `train_step_smpo_v312.py` | `python3 projects/appworld_ul/scripts/champion_recipe/build_step_smpo_pairs.py --raw-dir <rollouts_dir> --out-dir <out>`<br>`python3 projects/appworld_ul/scripts/champion_recipe/train_step_smpo_v312.py` |
+| **5** | **General Eval Driver (BFCL+GSM8K+MMLU+IFEval + UltraChat NLL/PPL)** | `eval_general_driver.py` | `python3 projects/appworld_ul/scripts/champion_recipe/eval_general_driver.py --ckpt-dir <merged_model> --out-dir <out> --served-model <name>` |
+
+## Exact Hard `<think>` Gate & Ratio-Balancing Line Numbers
+
+- **Standalone offline rescorer (`rescore_prorl_think_gate.py`):**
+  - Lines `149–161`: hard `<think>` gate — any rollout with `unbal_think_turns > 0` OR `max_turn_think_chars > 5000` is demoted to `reward = 0.0`.
+  - Lines `172–184`: concise-`<think>` / error-aware penalty formula clamped to `[0.35, 1.00]`.
+  - Lines `62–63`, `395–437`: greedy subset balancer enforcing `pos_neg_turn_avg_think_ratio <= 0.80`, `pos_neg_ep_avg_think_ratio <= 0.80`, and `fail_pass_char_ratio <= 1.45` (plus `pos_adv_unbal_think_turns == 0`).
+- **Inline live rollout rescorer (`prorl_rollout_round.py`):**
+  - Lines `290–303`: same hard `<think>` gate (`unbal_think_turns == 0 and max_turn_think_chars <= 5000`, else `0.0`).
+  - Lines `76–77`, `622–657`: iterative outlier trimming and hard guardrail assertions (`<= 0.80` pos/neg think ratios, `<= 1.45` fail/pass char ratio).
+
+## Exact 2-Command General Eval (Against Any Running vLLM Server)
+
+Serve the merged checkpoint on `127.0.0.1:8000` (with `--enable-auto-tool-choice --tool-call-parser <family-parser>` enabled for BFCL tool-calling), then run:
+
+```bash
+# 1. BFCL + GSM8K + MMLU + IFEval (seed 42, 16 workers)
+python projects/appworld_ul/scripts/general_canary.py run \
+  --provider local_vllm --base-url http://127.0.0.1:8000/v1 \
+  --model <served-name> --seed 42 --workers 16 --output-dir <out>/general
+
+# 2. Held-out UltraChat test_sft NLL / Perplexity (seed 42)
+python projects/appworld_ul/scripts/chat_loss_eval.py \
+  --base-url http://127.0.0.1:8000/v1 \
+  --models <served-name> --seed 42 --output <out>/chat_loss.json
+```
+
+## Portability Notes (Porting to Nemotron / Qwen / Llama)
+
+- All bucket/work/repo/tokenizer paths accept environment overrides (`HALO_WORK_DIR`, `HALO_BUCKET_ROOT`, `HALO_BASE_MODEL_DIR`, `HALO_TOKENIZER`, `HALO_ADAPTERS_REPO`, `HALO_TRAIN_REPO`, `HALO_EVALS_REPO`) or CLI flags.
+- Remove Ministral-specific vLLM flags (`--config-format mistral --tokenizer-mode mistral`) and update `lora_target_modules`, `assistant_message_template`, and `MISTRAL_SERVING_FILES` / `280`-module assertions when targeting non-Ministral architectures.

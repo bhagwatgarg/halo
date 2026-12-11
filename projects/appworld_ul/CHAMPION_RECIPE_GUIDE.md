@@ -89,10 +89,11 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
 - **Why Stage 2 MUST come before Stage 3 OPSD (Proven Causal Ablation):** Skipping Stage 2 RL and running OPSD directly on SFT (`opsd_v3_2_from_sft`) collapsed to `18/45` with **`6` loop aborts** and `1,229c` `<think>`. Running RL first preconditions reasoning stability & interaction discipline (`0` loop aborts, `~350c` `<think>`).
 - **Rollouts (`Pass@8` on-policy with your Stage-1 merged model):**
   - Tasks: `v3_2_v3_3/grpo_v3_3_tasks/all_300.jsonl` (or `2 × 75` balanced unseen hard tasks covering **all 6 behaviors**: ~`12%` normal, `25%` underspecified, `20%` confirmation, `15%` infeasible, `10%` decline_abort, `18%` compositional).
-  - Serve merged Stage-1 model on localhost vLLM (`--max-model-len 131072 --enable-prefix-caching`, `--workers 24–32`, `temp=0.6, top_p=0.95, max_tokens=4096`).
-  - **CRITICAL `<think>` Conciseness Gate (`rescore_and_filter.py`):**
+  - Serve merged Stage-1 model on localhost vLLM (`--max-model-len 131072 --enable-prefix-caching`, `--workers 24–32`, `max_tokens=4096`).
+  - **Rollout vs. Inference Temperature Note:** Use `temperature = 0.8–1.0` for training rollout exploration (`sort_grpo_tasks.py` / `rollout_temperature: 0.8`) vs `temperature = 0.6, top_p = 0.95` locked for `<think>` evaluation/inference.
+  - **CRITICAL `<think>` Conciseness Gate (`projects/appworld_ul/scripts/champion_recipe/rescore_prorl_think_gate.py`, also inline in `projects/appworld_ul/scripts/champion_recipe/prorl_rollout_round.py`):**
     - Assign hard **`reward = 0.0`** to ANY rollout with `unbalanced <think> > 0` OR `max_turn_think > 5000` chars!
-    - Verify guardrail: `POS_ADV unbal_think == 0` (zero positive-advantage rollouts with runaway `<think>`!).
+    - Verify guardrail: `POS_ADV unbal_think == 0` (zero positive-advantage rollouts with runaway `<think>`!) and `pos/neg avg <think> ratio <= 0.80`.
     - Keep only **informative groups** (`1/8` to `7/8` pass rate — drop `0/8` and `8/8`; save `0/8` task IDs for Stage 3 OPSD & Stage 5 RFT!).
 - **Halo script:** `scripts/training/grpo/offline_grpo.py`
 - **Exact Hyperparameters:**
@@ -115,6 +116,7 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
   - **CRITICAL HYGIENE RULES (DO NOT VIOLATE!):**
     1. **Failure-ONLY (NO passing anchors!):** Our A/B test (`opsd_v3_3_r2_anchored`) proved adding 30% passing anchors caused premature `complete_task` stopping and crashed `23/45 → 15/45`!
     2. **ZERO Answer / Approval Leakage in the Privileged Hint:** Strip ground-truth answers (`-> {kp.answer}`) and `; user will approve`, AND gate confirmation-order diagnosis on `has_confirmations` (otherwise `normal` tasks get false confirmation diagnoses!).
+       - *Code status note:* Commits `d4fc2174` + `8abaf330` fixed `-> {kp.answer}`, `; user will approve`, and normal-task false diagnosis, **however** `projects/appworld_ul/scripts/build_offline_opsd_rows.py` STILL retains `Expected final answer value` (lines 216–217, when `not elicitations`) and `; user will deny` / `once the user declines` (lines 108–109, 160–170). Strip those remaining lines too before running fresh Nemotron OPSD!
     3. **Mask `<think>` tokens to `-100` (`mask_think: true`):** Lets OPSD fix ~2,000 dense code/API tokens per episode without corrupting the model's reasoning style!
 - **Halo script:** `scripts/training/distillation/self_distill.py`
 - **Exact Hyperparameters:**
@@ -130,11 +132,11 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
 ### Stage 4: 3-Round Mini-Online ProRL (`prorl_v3_4_r1 → r2 → r3`)
 > **Why ProRL after OPSD explodes performance (`23 → 27/45`):** OPSD teaches new DB/safety fixes at the token level, leaving a slightly cautious policy (`5–7` `MAX_TURNS`). Running **2–3 short mini-online ProRL rounds** with **Reference Policy & AdamW Reset** each round converts those newly unlocked skills into fast, decisive multi-turn execution!
 
-- **Task Shards:** `3` disjoint balanced shards of `60–75` unseen hard tasks (`v3_2_v3_3/prorl_v3_4/tasks/round_{1,2,3}.jsonl`), ensuring **ALL 6 behaviors** are present in EVERY round's filtered informative groups (check bucket counts before training so `char_outlier` doesn't accidentally drop all `normal` tasks!).
+- **Task Shards:** `3` disjoint balanced shards of `60–75` unseen hard tasks (`v3_2_v3_3/prorl_v3_4/tasks/round_{1,2,3}.jsonl`, built by `projects/appworld_ul/scripts/champion_recipe/build_round_shards.py`), ensuring **ALL 6 behaviors** are present in EVERY round's filtered informative groups (check bucket counts before training so `char_outlier` doesn't accidentally drop all `normal` tasks!).
 - **Per-Round Loop (Repeat `R = 1, 2, 3` — STOP EARLY if stopping signals trigger!):**
-  1. **Fold/Merge** previous round's LoRA into base weights → this becomes BOTH the new policy init AND the **fresh reference policy `π_ref`**!
-  2. **Live `Pass@8` rollouts** (`60–75 × 8 = 480–600` eps on `1× H200`, `workers=32`, `~28–32 min`) → apply `<think>` conciseness gate (`unbal==0`, `max_turn_think<=5000`) → keep `~25–45` informative groups.
-  3. **Train 1 epoch (`scripts/training/grpo/offline_grpo.py`)** with **fresh AdamW**:
+  1. **Fold/Merge** previous round's LoRA into base weights (`projects/appworld_ul/scripts/champion_recipe/merge_utils.py`) → this becomes BOTH the new policy init AND the **fresh reference policy `π_ref`**!
+  2. **Live `Pass@8` rollouts** (`projects/appworld_ul/scripts/champion_recipe/prorl_rollout_round.py`, `60–75 × 8 = 480–600` eps on `1× H200`, `workers=32`, `~28–32 min`) → apply `<think>` conciseness gate (`unbal==0`, `max_turn_think<=5000`, standalone rescorer at `projects/appworld_ul/scripts/champion_recipe/rescore_prorl_think_gate.py`) → keep `~25–45` informative groups.
+  3. **Train 1 epoch (`projects/appworld_ul/scripts/champion_recipe/prorl_train_round.py` → `scripts/training/grpo/offline.py`)** with **fresh AdamW**:
      - `loss_type: grpo`, `advantage_weighting: prob_weighted`, `best_completion_emphasis: auto`
      - `kl_beta: 0.05`, `learning_rate: 3.5e-6` (`R1–R2`), `3.0e-6` (`R3`), `rsLoRA r=32, alpha=32`, `report_to: none`
   4. **Eval `dev_ul_45` after each round** and check the **Early Stopping Rules** below!
@@ -150,8 +152,8 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
 
 - **Dataset Construction (or reuse `v3_2_v3_3/rft_v3_8_tgc_mix.jsonl` directly!):**
   1. Collect `~150–180` hard pure-synthetic tasks where your Stage-4 checkpoint failed `0/8` (mostly multi-app DB / compositional / confirmation tasks).
-  2. Run `Pass@2` with your strong teacher (`DeepSeek-V4.1-Flash-1017` on Nebius, `~$3.50` total with prompt caching!).
-  3. **Strict Platinum Filter:** Keep ONLY spotless passes (`I-TGC=1, TGC=1`, `0` or `≤1` REPL errs, `0` HTTP 401/422, balanced `<think>` `~400–600c`, `≤18` turns) → `~80` Platinum UL traces (`~57%` assistant tokens).
+  2. Run `Pass@2` with your strong teacher (`projects/appworld_ul/scripts/champion_recipe/rft_v38_teacher_rollout.py`, `DeepSeek-V4.1-Flash-1017` on Nebius, `~$3.50` total with prompt caching!).
+  3. **Strict Platinum Filter + Mix Builder (`projects/appworld_ul/scripts/champion_recipe/build_rft_v38_mix.py`):** Keep ONLY spotless passes (`I-TGC=1, TGC=1`, `0` or `≤1` REPL errs, `0` HTTP 401/422, balanced `<think>` `~400–600c`, `≤18` turns) → `~80` Platinum UL traces (`~57%` assistant tokens).
   4. **General Replay Anchor:** Mix with `~990` 4-pillar General replay rows (`~43%` assistant tokens) — critical to prevent General forgetting!
 - **Halo script:** `scripts/training/sft/sft.py`
 - **Exact Hyperparameters:**
@@ -164,8 +166,8 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
 
 ### [Optional Stage 6] Turn-Level Shared-Prefix Step-SMPO (`step_smpo_v3_12`)
 > **Bonus Polish (Under 3-Seed Evaluation):** If your Stage-5 model still has recurring localized mistakes (FP-asks on normal tasks, confirmation-order flips, or single-turn API errors), **DO NOT** run full-trajectory DPO/SMPO (`19–25/45` — 10k-token sequences dilute gradients). Instead, run **Turn-Level Shared-Prefix Halo SMPO**:
-- **Dataset:** Pair **ONLY the single divergent assistant turn `t`** (`~200–600` tokens) on the **exact identical shared conversation prefix `[sys, user, turn_1 .. obs_{t-1}]`** (`~180–250` verified `50/50` DB + interaction pairs, `ast.parse` verified, `0` meta-leaks, `~$0.50` Nebius!).
-- **Halo script:** `scripts/training/preference/smpo.py`
+- **Dataset (`projects/appworld_ul/scripts/champion_recipe/build_step_smpo_pairs.py`):** Pair **ONLY the single divergent assistant turn `t`** (`~200–600` tokens) on the **exact identical shared conversation prefix `[sys, user, turn_1 .. obs_{t-1}]`** (`~180–250` verified `50/50` DB + interaction pairs, `ast.parse` verified, `0` meta-leaks, `~$0.50` Nebius!).
+- **Halo script:** `scripts/training/preference/smpo.py` (launcher: `projects/appworld_ul/scripts/champion_recipe/train_step_smpo_v312.py`)
 - **CRITICAL SMPO HYPERPARAMETERS (Saves 2 Hours of Debugging!):**
   - `attn_implementation: flash_attention_2` + **`padding_free: true`** (2.5× faster!)
   - `loss_type: smooth_lower_bound` (length-normalized mean-token log-probs + squared hinge — zero length bias, zero log-prob collapse!)
@@ -198,7 +200,7 @@ If you're running this exact recipe on **Qwen3 / Qwen3.5, Llama 3/4, Gemma 3/4, 
    - **Smaller (4B–8B):** Keep LRs at `1.0–1.3×`, watch General replay closely (`40–45%` tokens).
 5. **Preserve General Capabilities (`38–45%` 4-pillar replay):**
    - Never train SFT or RFT on 100% AppWorld-UL — always mix **`~38–45%` assistant tokens** of 4-pillar General replay (`BFCL`, `GSM8K`, `MMLU`, `IFEval`, UltraChat-safe).
-   - Monitor `--mode general` (`seed 42`) after every stage; if UltraChat PPL climbs `> +0.03` or General drops `> 3pp`, lower LR or raise General replay share.
+   - Monitor General Capabilities (`general_canary.py run` + `chat_loss_eval.py`, `seed 42`, or `projects/appworld_ul/scripts/champion_recipe/eval_general_driver.py`) after every stage; if UltraChat PPL climbs `> +0.03` or General drops `> 3pp`, lower LR or raise General replay share.
 
 ---
 
@@ -237,12 +239,18 @@ python projects/appworld_ul/scripts/run_eval.py \
   --user-sim-provider nebius --budget-cap-usd 0.60 \
   --output-dir /path/to/eval_out/dev45_seed0
 
-# 3. General Capabilities + UltraChat NLL/PPL (seed 42)
-python projects/appworld_ul/scripts/run_eval.py \
-  --mode general --seed 42 \
-  --policy-provider local_vllm --policy-base-url http://127.0.0.1:8000/v1 \
-  --policy-model /path/to/merged_model \
-  --output-dir /path/to/eval_out/general
+# 3. General Capabilities (BFCL+GSM8K+MMLU+IFEval) + UltraChat NLL/PPL (seed 42)
+#    (Wrapped end-to-end in projects/appworld_ul/scripts/champion_recipe/eval_general_driver.py;
+#     enable --enable-auto-tool-choice --tool-call-parser <parser> on vLLM for BFCL tool calls.)
+python projects/appworld_ul/scripts/general_canary.py run \
+  --provider local_vllm --base-url http://127.0.0.1:8000/v1 \
+  --model <served-name> --seed 42 --workers 16 \
+  --output-dir <out>/general
+
+python projects/appworld_ul/scripts/chat_loss_eval.py \
+  --base-url http://127.0.0.1:8000/v1 \
+  --models <served-name> --seed 42 \
+  --output <out>/chat_loss.json
 
 # 4. Blind test_ul_60 (FINAL REPORTING ONLY — run seeds 0, 1, 2!)
 # Same command as #2 with --overlay-jsonl /path/to/test_ul_60.jsonl --seed {0,1,2}
