@@ -39,7 +39,7 @@ This command needs 1x H200 and takes about 25 minutes for 3 seeds across both sp
 
 ## Limits
 
-GSM8K accuracy dropped from 94.0% to 82.0% and BFCL dipped from 96.0% to 94.0% on the 50-item general canary. Collateral damage on `dev_ul_45` rose from 7.41% to 11.11% because the base model aborted 43.3% of normal tasks before writing state. Exact headline numbers use Nebius `DeepSeek-V4.1-Flash-1017` as the user simulator; without API keys, `reproduce_eval.sh` falls back to keyless `local_vllm`.
+GSM8K accuracy dropped from 94.0% to 82.0% and BFCL dipped from 96.0% to 94.0% on the 50-item general canary. Collateral damage on `dev_ul_45` rose from 7.41% to 11.11% because the base model aborted 43.3% of normal tasks before writing state. Exact headline numbers use `--user-sim-provider nebius` with Nebius `DeepSeek-V4.1-Flash-1017` as the user simulator; by default with zero API keys, `reproduce_eval.sh` launches a fixed local `Qwen/Qwen3-14B` user-sim server on port 8001 with `--no-decision-gate-turns` so base and candidate are judged identically.
 
 ## Acknowledgment
 

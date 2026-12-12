@@ -461,6 +461,81 @@ def test_multi_dir_secrets_search_and_nebius_to_jarvislabs_failover(
     assert "deepseek-v4.1-flash-1017" in recorded_models
 
 
+def test_user_backend_respond_and_failover_never_call_expanduser_in_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Matching AppWorld SafetyGuard: blocking Path.expanduser after init must not break ask_user() or failover."""
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "nebius.key").write_text("nb-sandbox-token-1111\n", encoding="utf-8")
+    (secrets_dir / "jarvislabs.key").write_text("jl-sandbox-token-2222\n", encoding="utf-8")
+    monkeypatch.delenv("NEBIUS_API_KEY", raising=False)
+    monkeypatch.delenv("JARVISLABS_API_KEY", raising=False)
+
+    backend = OpenAICompatibleUserBackend(
+        provider="nebius",
+        secrets_dir=secrets_dir,
+        max_retries=0,
+        require_api_key=True,
+    )
+
+    recorded_auth: list[str] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _MockFailoverHTTPResponse:
+        del timeout
+        recorded_auth.append(str(req.get_header("Authorization") or ""))
+        if "tokenfactory.nebius.com" in req.full_url:
+            raise urllib.error.HTTPError(
+                url=req.full_url,
+                code=429,
+                msg="Rate Limited",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "rate limit"}'),
+            )
+        return _MockFailoverHTTPResponse(
+            {
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "matched_item_ids": [],
+                                    "matched_rule_ids": [],
+                                    "matched_prohibited_ids": [],
+                                    "out_of_scope": True,
+                                    "response": "Out of scope.",
+                                }
+                            )
+                        },
+                    }
+                ],
+            }
+        )
+
+    def _blocked_expanduser(self: Path) -> Path:
+        raise PermissionError(f"AppWorld sandbox blocked pathlib.Path.expanduser on {self}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(Path, "expanduser", _blocked_expanduser)
+
+    spec = PerturbedTaskSpec(
+        task_id="sb_t1",
+        base_task_id="sb_t1",
+        scenario_id="sb_s1",
+        split="live_val",
+        category="normal",
+        sub_categories=("normal",),
+        original_instruction="Do work.",
+        perturbed_instruction="Do work.",
+    )
+    resp = backend.respond("Anything else?", spec, frozenset())
+    assert resp.out_of_scope is True
+    assert backend.provider == "jarvislabs"
+    assert recorded_auth == ["Bearer nb-sandbox-token-1111", "Bearer jl-sandbox-token-2222"]
+
+
 def test_reserved_calls_cannot_together_overshoot_the_usd_cap() -> None:
     tracker = CallBudgetTracker(max_cost_usd=0.10)
     pricing = ModelPricing(input_usd_per_1m=0.0, output_usd_per_1m=1_000_000.0)

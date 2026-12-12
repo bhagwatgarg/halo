@@ -7,6 +7,7 @@ import argparse
 import re
 import shlex
 import sys
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -78,9 +79,29 @@ _SECRET_RE = re.compile(
 )
 _PRIVATE_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/bhagwat/)")
 _PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|TBD_[A-Z0-9_]+|FIXME)\b|\[PLACEHOLDER\]|\[WRITEUP_URL\]|<!--")
-_X_POST_RE = re.compile(r"^https://(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d+/?$")
-_HTTPS_URL_RE = re.compile(r"^https://[^\s]+$")
+_X_STATUS_PATH_RE = re.compile(r"^/[A-Za-z0-9_]+/status/\d+/?$")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+
+
+def _is_https_url(val: Any) -> bool:
+    if not isinstance(val, str) or any(ch.isspace() for ch in val):
+        return False
+    parsed = urllib.parse.urlparse(val)
+    return parsed.scheme == "https" and bool(parsed.netloc)
+
+
+def _is_hf_url(val: Any) -> bool:
+    if not _is_https_url(val):
+        return False
+    parsed = urllib.parse.urlparse(val)
+    return parsed.netloc == "huggingface.co" and len(parsed.path.strip("/")) > 0
+
+
+def _is_x_post_url(val: Any) -> bool:
+    if not _is_https_url(val):
+        return False
+    parsed = urllib.parse.urlparse(val)
+    return parsed.netloc in {"x.com", "twitter.com"} and bool(_X_STATUS_PATH_RE.match(parsed.path))
 
 
 @dataclass
@@ -272,25 +293,25 @@ def _validate_finetune_and_partners(
 
         for hf_field in ("checkpoint", "dataset", "eval_data"):
             val = ft.get(hf_field)
-            is_live_hf = isinstance(val, str) and val.startswith("https://huggingface.co/") and not _PLACEHOLDER_RE.search(val)
+            is_live_hf = _is_hf_url(val) and not _PLACEHOLDER_RE.search(str(val))
             if mode == "final":
                 if not is_live_hf:
                     errors.append(
-                        f"finetune.{hf_field}: final mode requires a public https://huggingface.co/... URL, got {val!r}"
+                        f"finetune.{hf_field}: final mode requires a public HuggingFace HTTPS URL, got {val!r}"
                     )
             elif not is_live_hf:
                 checklist.append(f"Set public HuggingFace URL for finetune.{hf_field} (currently {val!r})")
 
         post = ft.get("post")
-        is_live_post = isinstance(post, str) and bool(_X_POST_RE.match(post))
+        is_live_post = _is_x_post_url(post)
         if mode == "final":
             if not is_live_post:
-                errors.append(f"finetune.post: final mode requires a live X post URL (https://x.com/<handle>/status/<id>), got {post!r}")
+                errors.append(f"finetune.post: final mode requires a live X post status URL, got {post!r}")
         elif not is_live_post:
             checklist.append("Publish X post linking writeup and set finetune.post")
 
     writeup_url = data.get("writeup")
-    is_live_writeup = isinstance(writeup_url, str) and bool(_HTTPS_URL_RE.match(writeup_url)) and not _PLACEHOLDER_RE.search(writeup_url)
+    is_live_writeup = _is_https_url(writeup_url) and not _PLACEHOLDER_RE.search(str(writeup_url))
     if mode == "final":
         if not data.get("final_review"):
             errors.append("final_review: must be true in final mode")

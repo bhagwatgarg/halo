@@ -363,3 +363,19 @@ def test_repo_competition_bundle_passes_draft_mode() -> None:
     )
     assert report.ok, report.errors
 
+
+def test_reproduce_eval_sh_uses_fixed_keyless_user_sim_and_disables_decision_gate() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    script_text = (repo_root / "projects" / "appworld_ul" / "scripts" / "reproduce_eval.sh").read_text(encoding="utf-8")
+    assert "--no-decision-gate-turns" in script_text
+    assert 'USER_SIM_MODEL="${USER_SIM_MODEL:-Qwen/Qwen3-14B}"' in script_text
+    assert 'USER_SIM_PORT="${USER_SIM_PORT:-8001}"' in script_text
+    assert 'POLICY_GPU_MEM_UTIL="${POLICY_GPU_MEM_UTIL:-0.45}"' in script_text
+    assert 'USER_SIM_GPU_MEM_UTIL="${USER_SIM_GPU_MEM_UTIL:-0.45}"' in script_text
+    assert 'terminate_pid "${USER_SIM_VLLM_PID}"' in script_text
+    assert 'terminate_pid "${POLICY_VLLM_PID}"' in script_text
+    # Ensure we never reuse the policy's SERVED_MODEL as the user simulator (which would bias Base vs Candidate).
+    assert 'USER_SIM_MODEL="${USER_SIM_MODEL:-${SERVED_MODEL}}"' not in script_text
+    assert 'USER_SIM_BASE_URL="${USER_SIM_BASE_URL:-${VLLM_URL}}"' not in script_text
+
+

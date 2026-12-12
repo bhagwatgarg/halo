@@ -8,7 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from projects.appworld_ul.compiler.runtime import WorldRuntime, export_arrow_jsonl, load_arrow_jsonl
+from projects.appworld_ul.compiler.runtime import (
+    WorldRuntime,
+    _answer_to_text,
+    answers_equal,
+    export_arrow_jsonl,
+    load_arrow_jsonl,
+)
 from projects.appworld_ul.compiler.schema import ArrowTaskRow
 from projects.appworld_ul.halo_env import AppWorldULStepDriver, AppWorldULSyntheticEnvironment, load_reward_tiers
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
@@ -210,3 +216,104 @@ def test_generate_and_rollout_cli_help_smoke() -> None:
             check=False,
         )
         assert proc.returncode == 0, proc.stderr
+
+
+def test_answers_equal_pure_python_without_appworld_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Block every appworld import path to simulate halo-trainer's container environment.
+    for mod_name in list(sys.modules):
+        if mod_name == "appworld" or mod_name.startswith("appworld."):
+            monkeypatch.setitem(sys.modules, mod_name, None)
+    monkeypatch.setitem(sys.modules, "appworld", None)
+    monkeypatch.setitem(sys.modules, "appworld.common", None)
+    monkeypatch.setitem(sys.modules, "appworld.common.evaluation", None)
+
+    assert answers_equal(None, None) is True
+    assert answers_equal("", None) is True
+    assert answers_equal("   ", None) is True
+    assert answers_equal(None, "null") is True
+    assert answers_equal(True, 1) is True
+    assert answers_equal(False, 0) is True
+    assert answers_equal(1, 1.0) is True
+    assert answers_equal(1, "1") is True
+    assert answers_equal(1.0, '"1.0"') is True
+    assert answers_equal(1, "'1'") is True
+    assert answers_equal(1, "one") is True
+    assert answers_equal(0, "zero") is True
+    assert answers_equal(21, "twenty-one") is True
+    assert answers_equal(21, "Twenty One") is True
+    assert answers_equal(123, "one hundred and twenty-three") is True
+    assert answers_equal(2500, "two thousand five hundred") is True
+    assert answers_equal(1_000_000, "million") is True
+    assert answers_equal(1.234, 1.23) is True
+    assert answers_equal(1.236, "1.24") is True
+    assert answers_equal("  Hello   World  ", "hello world") is True
+    assert answers_equal("'hello'", '"HELLO"') is True
+    assert answers_equal([2, 1], ("1.0", "two")) is True
+    assert answers_equal({"a": 1}, {"a": 1}) is True
+    assert answers_equal({"a": 1}, {"a": 2}) is False
+    assert answers_equal(1, 2) is False
+    assert answers_equal("foo", "bar") is False
+
+
+def test_answer_to_text_matches_upstream_appworld_bit_for_bit() -> None:
+    appworld_eval = pytest.importorskip("appworld.common.evaluation")
+    cases = [
+        None,
+        "",
+        "   ",
+        True,
+        False,
+        0,
+        1,
+        1.0,
+        1.234,
+        1.236,
+        -5,
+        -5.0,
+        "1",
+        "1.0",
+        '"1"',
+        "'1.0'",
+        "  Hello   World  ",
+        "'hello'",
+        '"hello"',
+        "zero",
+        "one",
+        "ten",
+        "nineteen",
+        "twenty",
+        "twenty-one",
+        "twenty one",
+        "Twenty One",
+        "hundred",
+        "one hundred",
+        "one hundred and twenty-three",
+        "two thousand five hundred",
+        "three thousand and one",
+        "million",
+        "one million",
+        "two billion",
+        "two hundred thousand",
+        "one million two hundred thirty-four thousand five hundred sixty-seven",
+        "a hundred",
+        "minus five",
+        "and",
+        "one two",
+        "twenty thirty",
+        [2, 1],
+        ("2", 1.0),
+        [],
+        {},
+        {"a": 1},
+        {"b": 2, "a": 1},
+        float("inf"),
+        float("nan"),
+        "3.14159",
+        "  -0.0  ",
+        "True",
+        "False",
+        "null",
+        "None",
+    ]
+    for value in cases:
+        assert _answer_to_text(value) == appworld_eval.answer_to_text(value), f"Mismatch for {value!r}"

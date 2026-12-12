@@ -156,8 +156,10 @@ limitations: >-
   GSM8K accuracy dropped from 94.0% to 82.0% (-12.0pp) and BFCL dipped from 96.0% to 94.0% (-2.0pp) on the
   50-item general canary (mean 82.0% -> 81.5%). On dev_ul_45, collateral damage rose from 7.41% to 11.11% because
   the base model frequently refused or aborted before mutating state (43.3% false-positive refusal rate on normal
-  tasks vs 3.3% for rft_v3_8_tgc). Exact headline reproduction requires NEBIUS_API_KEY for the
-  DeepSeek-V4.1-Flash-1017 user simulator; without API keys, reproduce_eval.sh falls back to keyless local_vllm.
+  tasks vs 3.3% for rft_v3_8_tgc). Exact headline reproduction uses --user-sim-provider nebius with NEBIUS_API_KEY
+  for the DeepSeek-V4.1-Flash-1017 user simulator; by default with zero API keys, reproduce_eval.sh launches a fixed
+  local Qwen/Qwen3-14B user-simulator vLLM server on port 8001 with --no-decision-gate-turns so base and candidate
+  are judged identically without tokens.
 extra:
   model: "mistralai/Ministral-3-14B-Instruct-2512-BF16"
   champion_stage: "rft_v3_8_tgc"
