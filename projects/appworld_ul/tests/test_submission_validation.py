@@ -379,3 +379,12 @@ def test_reproduce_eval_sh_uses_fixed_keyless_user_sim_and_disables_decision_gat
     assert 'USER_SIM_BASE_URL="${USER_SIM_BASE_URL:-${VLLM_URL}}"' not in script_text
 
 
+
+
+def test_reproduce_eval_sh_exposes_small_gpu_knobs_for_policy_context_and_user_sim_concurrency() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    script_text = (repo_root / "projects" / "appworld_ul" / "scripts" / "reproduce_eval.sh").read_text(encoding="utf-8")
+    assert '--max-model-len "${POLICY_MAX_MODEL_LEN:-131072}"' in script_text
+    assert "--max-model-len 131072" not in script_text
+    assert 'USER_SIM_VLLM_CMD+=(--max-num-seqs "${USER_SIM_MAX_NUM_SEQS}")' in script_text
+    assert '[[ -n "${USER_SIM_MAX_NUM_SEQS:-}" ]]' in script_text

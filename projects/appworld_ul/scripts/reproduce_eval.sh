@@ -12,6 +12,8 @@
 #   NEBIUS_API_KEY=... bash projects/appworld_ul/scripts/reproduce_eval.sh \
 #     --model livingweights/ministral-3-14b-appworld-ul \
 #     --user-sim-provider nebius --seeds 0,1,2 --output-dir /tmp/appworld_ul_repro --report_to=none
+# Small-GPU knobs (e.g. 48 GB L40S): POLICY_MAX_MODEL_LEN (default 131072) caps the policy context;
+# USER_SIM_MAX_NUM_SEQS (default: vLLM's) caps the local user-sim batch.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -204,7 +206,7 @@ if [[ "${SKIP_POLICY_VLLM_LAUNCH}" == "0" ]]; then
     vllm serve "${MODEL}"
     --host 127.0.0.1
     --port "${VLLM_PORT}"
-    --max-model-len 131072
+    --max-model-len "${POLICY_MAX_MODEL_LEN:-131072}"
     --gpu-memory-utilization "${POLICY_GPU_MEM_UTIL}"
     --enable-prefix-caching
     --served-model-name "${SERVED_MODEL}"
@@ -231,6 +233,9 @@ if [[ "${LAUNCH_USER_SIM_VLLM}" == "1" ]]; then
     --enable-prefix-caching
     --served-model-name "${USER_SIM_MODEL}"
   )
+  if [[ -n "${USER_SIM_MAX_NUM_SEQS:-}" ]]; then
+    USER_SIM_VLLM_CMD+=(--max-num-seqs "${USER_SIM_MAX_NUM_SEQS}")
+  fi
   echo "[reproduce_eval] Starting fixed keyless User-Sim vLLM (gpu_mem=${USER_SIM_GPU_MEM_UTIL}): ${USER_SIM_VLLM_CMD[*]}"
   echo "[reproduce_eval] NOTE: Keyless judge mode uses fixed local ${USER_SIM_MODEL} user simulator; pass --user-sim-provider nebius for exact headline parity." >&2
   if [[ -n "${USER_SIM_CUDA_DEV}" ]]; then
