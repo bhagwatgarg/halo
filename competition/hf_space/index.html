@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AppWorld-UL: Pure-Synthetic 5-Stage Post-Training of Ministral-3-14B with Halo</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --surface: #121722;
+    --surface-2: #171e2c;
+    --border: #253047;
+    --text: #e8edf5;
+    --muted: #9aa7bd;
+    --accent: #5aa9ff;
+    --good: #34d399;
+    --warn: #f59e0b;
+    --bad: #f87171;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.6;
+  }
+  main {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 40px 24px 80px;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 24px;
+    margin-bottom: 32px;
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 8px;
+  }
+  h1 {
+    font-size: clamp(26px, 4vw, 36px);
+    line-height: 1.2;
+    margin: 0 0 12px;
+    font-weight: 700;
+  }
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    font-size: 14px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .meta strong { color: var(--text); }
+  h2 {
+    font-size: 22px;
+    margin: 40px 0 14px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  h3 { font-size: 17px; margin: 24px 0 10px; color: var(--accent); }
+  p { margin: 0 0 14px; }
+  ul, ol { margin: 0 0 16px; padding-left: 22px; }
+  li { margin-bottom: 8px; }
+  code {
+    font-family: var(--mono);
+    font-size: 0.9em;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 5px;
+  }
+  pre {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  pre code { background: none; border: none; padding: 0; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 14px;
+    margin: 24px 0 32px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi-val { font-size: 28px; font-weight: 700; margin: 4px 0; color: var(--good); font-family: var(--mono); }
+  .kpi-sub { font-size: 13px; color: var(--muted); }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+    margin: 18px 0;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 16px 0 24px;
+    font-size: 14px;
+  }
+  th, td {
+    text-align: left;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  th { color: var(--muted); font-weight: 600; background: var(--surface); }
+  td.num, th.num { text-align: right; font-family: var(--mono); }
+  .good { color: var(--good); font-weight: 600; }
+  .warn { color: var(--warn); }
+  .bad { color: var(--bad); }
+  .chart-wrap {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    margin: 20px 0;
+  }
+  .chart-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin-bottom: 10px;
+    color: var(--text);
+  }
+  footer {
+    margin-top: 48px;
+    padding-top: 20px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">White Circle Halo Competition · Post-Training Track (ft-mistral)</div>
+    <h1>Pure-Synthetic Five-Stage Post-Training of Ministral-3-14B for Interactive Tool Use Under Uncertainty</h1>
+    <div class="meta">
+      <span><strong>Team lead:</strong> @bhagwatgarg</span>
+      <span><strong>Base model:</strong> mistralai/Ministral-3-14B-Instruct-2512-BF16</span>
+      <span><strong>Champion:</strong> rft_v3_8_tgc</span>
+      <span><strong>Framework:</strong> Halo 1.3.0</span>
+    </div>
+  </header>
+
+  <section class="kpi-grid" aria-label="Headline 3-seed metrics">
+    <div class="kpi">
+      <div class="kpi-label">Combined 105 I-TGC (3 seeds)</div>
+      <div class="kpi-val">40.00%</div>
+      <div class="kpi-sub">vs 5.08% base (+34.92pp, 7.88x; gpt-5.5: 39.05%)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">dev_ul_45 I-TGC (3 seeds)</div>
+      <div class="kpi-val">57.04%</div>
+      <div class="kpi-sub">vs 6.67% base (+50.37pp, 8.55x; I-SGC 62.16%)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Blind test_ul_60 I-TGC (3 seeds)</div>
+      <div class="kpi-val">27.22%</div>
+      <div class="kpi-sub">vs 3.89% base (+23.33pp, 7.00x; 0 errors)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">General 4-Pillar Mean</div>
+      <div class="kpi-val" style="color: var(--accent);">81.5%</div>
+      <div class="kpi-sub">vs 82.0% base (UltraChat PPL 3.919 &rarr; 2.505)</div>
+    </div>
+  </section>
+
+  <h2>1. What we built and why</h2>
+  <p>
+    Real tool-use agents rarely receive complete instructions. Users omit identifiers, request destructive mutations that require confirmation after inspection, or rely on false assumptions contradicted by database state. Across 105 real AppWorld tasks augmented with these interactive constraints (AppWorld-UL: <code>dev_ul_45</code> and strictly held-out <code>test_ul_60</code>), base <code>mistralai/Ministral-3-14B-Instruct-2512-BF16</code> achieves only <strong>5.08%</strong> Interaction-Aware Task Goal Completion (I-TGC, mean across 3 seeds). It asks unnecessary questions on clear tasks (80.0% false-positive ask rate on normal <code>dev_ul_45</code> tasks), refuses solvable tasks (43.3% normal false-positive refusal rate), or executes unverified writes.
+  </p>
+  <p>
+    We post-trained <code>Ministral-3-14B-Instruct-2512-BF16</code> with Halo 1.3.0 using <strong>zero AppWorld training data</strong>. Every training world, SQLite schema, REST endpoint, and trajectory comes from our clean-room synthetic compiler (<code>projects/appworld_ul/</code>), mixed with 4-pillar general replay. Our locked 5-stage champion <code>rft_v3_8_tgc</code> lifts 3-seed combined I-TGC from 5.08% to <strong>40.00%</strong> (7.88x) across 630 evaluation episodes with zero errors and zero loop aborts, matching <code>gpt-5.5</code> (39.05% single seed) at 14B parameters.
+  </p>
+
+  <h2>2. Halo extensions and five-stage method</h2>
+  <div class="card">
+    <p><strong>Minimal Halo 1.3.0 extensions (10 files, +313 / -27 lines over <code>f08583f6</code>):</strong></p>
+    <ul>
+      <li><code>OfflineGRPOConfig.assistant_message_template</code>: masks multi-turn offline GRPO loss and normalizers strictly to assistant turns (<code>[/INST]</code>), keeping Python REPL observations and simulated user replies in context with zero loss.</li>
+      <li><code>SelfDistillScriptArguments.{hint_turn, mask_think_tokens, sft_loss_coef}</code>: injects a leak-free failure diagnosis into Turn 1 for the teacher forward pass and applies Generalized JSD (<code>beta = 0.5</code>) only on visible code/action tokens while masking <code>&lt;think&gt;</code> spans to <code>-100</code>.</li>
+    </ul>
+  </div>
+  <ol>
+    <li><strong>Stage 1 &mdash; Platinum SFT + 4-pillar general replay (<code>sft_v3_3</code>):</strong> 72 synthetic worlds built around four domain-agnostic primitives (2-hop <code>list_* &rarr; get_*</code> discovery, discovered Round-2 safety confirmation, cross-app aggregation + CSV export, and ask-first partial infeasibility). 3,997 rows (535 Platinum UL = 61.6% assistant tokens + 3,462 general replay = 38.4% tokens), 1 epoch, <code>lr=2e-5</code>, BF16 rsLoRA <code>r=32, alpha=32</code>.</li>
+    <li><strong>Stage 2 &mdash; Concise-<code>&lt;think&gt;</code> offline GRPO (<code>grpo_v3_3_r1</code>):</strong> Pass@8 rollouts across 300 unseen synthetic tasks &rarr; 168 informative groups (1/8 to 7/8). Hard <code>reward = 0.0</code> gate on unbalanced <code>&lt;think&gt;</code> or any turn &gt; 5,000 thinking chars. 168 steps, <code>kl_beta=0.05</code>, <code>lr=4e-6</code>.</li>
+    <li><strong>Stage 3 &mdash; Masked-<code>&lt;think&gt;</code> Generalized JSD OPSD (<code>opsd_v3_3_r1_jsd</code>):</strong> 365 clean failed rollouts across 216 unseen tasks (including all 58 <code>0/8</code> Stage 2 failures). Leak-free grade-grounded diagnosis hint at Turn 1, <code>jensen_shannon</code> (<code>beta=0.5</code>), <code>mask_think_tokens=true</code>, <code>reference_kl_coef=0.08</code>, 46 steps at <code>lr=3e-6</code>.</li>
+    <li><strong>Stage 4 &mdash; Three-round mini-online ProRL (<code>prorl_v3_4_r1..r3</code>):</strong> Three disjoint shards of 60 balanced synthetic tasks (1,440 live Pass@8 episodes), folding adapters and resetting both reference policy and AdamW optimizer state after each round (<code>loss_type=grpo</code>, <code>kl_beta=0.05</code>, <code>lr=3.5e-6</code> / <code>3.0e-6</code>).</li>
+    <li><strong>Stage 5 &mdash; Targeted Teacher-RFT on 0/8 hard failures (<code>rft_v3_8_tgc</code>):</strong> 81 spotless <code>DeepSeek-V4.1-Flash-1017</code> recoveries on Stage 4's <code>0/8</code> hard synthetic failures (57.4% tokens) + 990 4-pillar general replay rows (42.6% tokens), 134 gentle SFT steps at <code>lr=5e-6</code>. Restored mean <code>&lt;think&gt;</code> depth from 254c to 543c and lifted blind <code>test_ul_60</code> from 16/60 to 19/60 on seed 0.</li>
+  </ol>
+
+  <h2>3. Verified results and slowdowns</h2>
+
+  <div class="chart-wrap">
+    <div class="chart-title">3-Seed Mean I-TGC (%) &mdash; Base Ministral-3-14B vs rft_v3_8_tgc vs gpt-5.5 (seed 0)</div>
+    <svg viewBox="0 0 760 220" width="100%" role="img" aria-label="Bar chart comparing 3-seed I-TGC across Combined 105, dev_ul_45, and blind test_ul_60">
+      <line x1="150" y1="20" x2="150" y2="180" stroke="#253047" />
+      <line x1="150" y1="180" x2="720" y2="180" stroke="#253047" />
+      <!-- Grid 0%, 20%, 40%, 60% -->
+      <text x="150" y="198" fill="#9aa7bd" font-size="11" font-family="monospace">0%</text>
+      <line x1="340" y1="20" x2="340" y2="180" stroke="#1e2738" stroke-dasharray="3,3" />
+      <text x="330" y="198" fill="#9aa7bd" font-size="11" font-family="monospace">20%</text>
+      <line x1="530" y1="20" x2="530" y2="180" stroke="#1e2738" stroke-dasharray="3,3" />
+      <text x="520" y="198" fill="#9aa7bd" font-size="11" font-family="monospace">40%</text>
+      <line x1="720" y1="20" x2="720" y2="180" stroke="#1e2738" stroke-dasharray="3,3" />
+      <text x="700" y="198" fill="#9aa7bd" font-size="11" font-family="monospace">60%</text>
+
+      <!-- Row 1: Combined 105 (scale: 9.5px per 1%) -->
+      <text x="12" y="47" fill="#e8edf5" font-size="13" font-weight="600">Combined 105</text>
+      <rect x="150" y="26" width="48.3" height="12" rx="3" fill="#64748b" />
+      <text x="204" y="36" fill="#9aa7bd" font-size="11" font-family="monospace">Base 5.08%</text>
+      <rect x="150" y="40" width="380.0" height="12" rx="3" fill="#34d399" />
+      <text x="536" y="50" fill="#34d399" font-size="11" font-family="monospace">rft_v3_8_tgc 40.00%</text>
+      <rect x="150" y="54" width="371.0" height="10" rx="3" fill="#5aa9ff" opacity="0.85" />
+      <text x="527" y="63" fill="#5aa9ff" font-size="11" font-family="monospace">gpt-5.5 39.05%</text>
+
+      <!-- Row 2: dev_ul_45 -->
+      <text x="12" y="102" fill="#e8edf5" font-size="13" font-weight="600">dev_ul_45 (45)</text>
+      <rect x="150" y="81" width="63.4" height="12" rx="3" fill="#64748b" />
+      <text x="219" y="91" fill="#9aa7bd" font-size="11" font-family="monospace">Base 6.67%</text>
+      <rect x="150" y="95" width="541.9" height="12" rx="3" fill="#34d399" />
+      <text x="696" y="105" fill="#34d399" font-size="11" font-family="monospace">57.04%</text>
+      <rect x="150" y="109" width="506.6" height="10" rx="3" fill="#5aa9ff" opacity="0.85" />
+      <text x="662" y="118" fill="#5aa9ff" font-size="11" font-family="monospace">53.33%</text>
+
+      <!-- Row 3: test_ul_60 -->
+      <text x="12" y="157" fill="#e8edf5" font-size="13" font-weight="600">Blind test_ul_60</text>
+      <rect x="150" y="136" width="37.0" height="12" rx="3" fill="#64748b" />
+      <text x="193" y="146" fill="#9aa7bd" font-size="11" font-family="monospace">Base 3.89%</text>
+      <rect x="150" y="150" width="258.6" height="12" rx="3" fill="#34d399" />
+      <text x="415" y="160" fill="#34d399" font-size="11" font-family="monospace">rft_v3_8_tgc 27.22%</text>
+      <rect x="150" y="164" width="269.1" height="10" rx="3" fill="#5aa9ff" opacity="0.85" />
+      <text x="425" y="173" fill="#5aa9ff" font-size="11" font-family="monospace">gpt-5.5 28.33%</text>
+    </svg>
+  </div>
+
+  <h3>Official 3-seed AppWorld-UL comparison (1x H200, seeds 0/1/2)</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Split and metric</th>
+        <th class="num">Base Ministral-3-14B</th>
+        <th class="num">rft_v3_8_tgc</th>
+        <th class="num">Delta</th>
+        <th class="num">gpt-5.5 (seed 0)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>Combined 105 tasks I-TGC</td><td class="num">5.08% &plusmn; 2.40%</td><td class="num good">40.00% &plusmn; 3.43%</td><td class="num good">+34.92pp (7.88x)</td><td class="num">39.05%</td></tr>
+      <tr><td>Combined 105 tasks TGC</td><td class="num">8.25%</td><td class="num good">44.13%</td><td class="num good">+35.88pp</td><td class="num">50.48%</td></tr>
+      <tr><td>dev_ul_45 I-TGC (45 tasks)</td><td class="num">6.67% &plusmn; 2.22%</td><td class="num good">57.04% &plusmn; 3.39%</td><td class="num good">+50.37pp (8.55x)</td><td class="num">53.33%</td></tr>
+      <tr><td>dev_ul_45 I-SGC (37 scenarios)</td><td class="num">7.21%</td><td class="num good">62.16%</td><td class="num good">+54.95pp</td><td class="num">51.35%</td></tr>
+      <tr><td>dev_ul_45 collateral damage (lower is better)</td><td class="num">7.41%</td><td class="num warn">11.11%</td><td class="num warn">+3.70pp (slowdown)</td><td class="num">&mdash;</td></tr>
+      <tr><td>Blind test_ul_60 I-TGC (60 tasks)</td><td class="num">3.89% &plusmn; 2.55%</td><td class="num good">27.22% &plusmn; 5.09%</td><td class="num good">+23.33pp (7.00x)</td><td class="num">28.33%</td></tr>
+      <tr><td>Blind test_ul_60 TGC</td><td class="num">6.67%</td><td class="num good">32.22%</td><td class="num good">+25.55pp</td><td class="num">45.00%</td></tr>
+      <tr><td>Blind test_ul_60 collateral damage (lower is better)</td><td class="num">15.56%</td><td class="num good">13.33%</td><td class="num good">-2.23pp</td><td class="num">11.67%</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Stage-by-stage progression (seed 0) and General 4-pillar check (seed 42)</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>Checkpoint</th>
+        <th class="num">dev_ul_45 I-TGC</th>
+        <th class="num">dev_ul_45 I-SGC</th>
+        <th class="num">test_ul_60 I-TGC</th>
+        <th class="num">General mean</th>
+        <th class="num">UltraChat PPL</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>Base</td><td><code>Ministral-3-14B</code></td><td class="num">4/45 (8.9%)</td><td class="num">4/37 (10.8%)</td><td class="num">4/60 (6.7%)</td><td class="num">0.820</td><td class="num">3.919</td></tr>
+      <tr><td>Stage 1</td><td><code>sft_v3_3</code></td><td class="num">20/45 (44.4%)</td><td class="num">20/37 (54.1%)</td><td class="num">&mdash;</td><td class="num">0.825</td><td class="num">2.474</td></tr>
+      <tr><td>Stage 2</td><td><code>grpo_v3_3_r1</code></td><td class="num">22/45 (48.9%)</td><td class="num">20/37 (54.1%)</td><td class="num">&mdash;</td><td class="num">0.815</td><td class="num">2.495</td></tr>
+      <tr><td>Stage 3</td><td><code>opsd_v3_3_r1_jsd</code></td><td class="num">23/45 (51.1%)</td><td class="num">19/37 (51.4%)</td><td class="num">&mdash;</td><td class="num">0.840</td><td class="num">2.497</td></tr>
+      <tr><td>Stage 4</td><td><code>prorl_v3_4_r3</code></td><td class="num">27/45 (60.0%)</td><td class="num">24/37 (64.9%)</td><td class="num">16/60 (26.7%)</td><td class="num">0.815</td><td class="num">2.485</td></tr>
+      <tr><td>Stage 5</td><td><strong><code>rft_v3_8_tgc</code></strong></td><td class="num good">27/45 (60.0%)</td><td class="num good">25/37 (67.6%)</td><td class="num good">19/60 (31.7%)</td><td class="num">0.815</td><td class="num">2.505</td></tr>
+    </tbody>
+  </table>
+
+  <p>
+    <strong>Honest general-capability breakdown (seed 42, 4x50 items):</strong> IFEval <code>64.0% &rarr; 74.0%</code> (+10.0pp), MMLU <code>74.0% &rarr; 76.0%</code> (+2.0pp), <span class="warn">BFCL <code>96.0% &rarr; 94.0%</code> (-2.0pp slowdown)</span>, <span class="bad">GSM8K <code>94.0% &rarr; 82.0%</code> (-12.0pp slowdown)</span>; UltraChat <code>test_sft</code> perplexity improved from <code>3.919</code> to <code>2.505</code>.
+  </p>
+
+  <h2>4. Key ablations and independent replication</h2>
+  <ul>
+    <li><strong>GRPO before OPSD is causally required:</strong> Skipping Stage 2 RL (<code>opsd_v3_2_from_sft</code>) stalled at 18/45 with 6 loop aborts and 1,229c <code>&lt;think&gt;</code>; running RL first (<code>opsd_v3_2_r1</code>) reached 22/45 with 0 loop aborts and 326c <code>&lt;think&gt;</code>.</li>
+    <li><strong>Failure-only OPSD beats anchored OPSD:</strong> Adding 30% passing anchors (<code>opsd_v3_3_r2_anchored</code>) caused premature <code>complete_task</code> stopping and fell from 23/45 to 15/45.</li>
+    <li><strong>Independent <code>v4_clean</code> replication confirms the round-5 RL compression cliff:</strong> Rebuilding from base (<code>Base 4/45 &rarr; sft_v4 18/45 &rarr; v4_prorl_r2 21/45 &rarr; v4_opsd_jsd 22/45 &rarr; v4_opsd_prorl_r1 23/45 &rarr; v4_opsd_prorl_r3 19/45</code>) hit the exact same <code>~250c &lt;think&gt;</code> cliff at cumulative RL round 5, proving why Stage 5 gentle Teacher-RFT is necessary.</li>
+    <li><strong>Turn-level Step-SMPO beats full-trajectory SMPO:</strong> Full-trajectory <code>smpo_v3_11</code> fell to 19/45, while turn-level shared-prefix <code>step_smpo_v3_12</code> achieved 56.30% &plusmn; 2.57% on 3-seed <code>dev_ul_45</code> and 38.10% &plusmn; 0.95% combined.</li>
+  </ul>
+
+  <h2>5. How to reproduce</h2>
+  <p>Run our single-command 3-seed evaluation wrapper from the root of the fork on 1x H200 (about 25 minutes per model; writes all environments and artifacts outside the repo under <code>/tmp</code>):</p>
+<pre><code># Post-trained champion
+bash projects/appworld_ul/scripts/reproduce_eval.sh \
+  --model livingweights/ministral-3-14b-appworld-ul \
+  --seeds 0,1,2 --splits dev_ul_45,test_ul_60 \
+  --output-dir /tmp/appworld_ul_repro_champ --report_to=none
+
+# Untrained base model
+bash projects/appworld_ul/scripts/reproduce_eval.sh \
+  --model mistralai/Ministral-3-14B-Instruct-2512-BF16 \
+  --seeds 0,1,2 --splits dev_ul_45,test_ul_60 \
+  --output-dir /tmp/appworld_ul_repro_base --report_to=none</code></pre>
+  <p>Pass <code>--user-sim-provider nebius</code> with <code>NEBIUS_API_KEY</code> for exact parity with the <code>DeepSeek-V4.1-Flash-1017</code> user simulator; by default with zero API keys, the wrapper launches a fixed local <code>Qwen/Qwen3.8-27B-FP8</code> user-simulator server on port 8001 with <code>--no-decision-gate-turns</code> so base and candidate are scored by the exact same user simulator. Full training scripts live in <code>projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md</code>.</p>
+
+  <h2>6. Third-party materials</h2>
+  <ul>
+    <li>Base model: <code>mistralai/Ministral-3-14B-Instruct-2512-BF16</code> (Apache-2.0)</li>
+    <li>Training framework: White Circle Halo 1.3.0 (<code>whitecircle/halo</code>, base commit <code>f08583f65e4bb927f0f3d61d6d16daaa01ef7824</code>)</li>
+    <li>Evaluation environment: AppWorld 0.2.0.dev0 (<code>StonyBrookNLP/appworld</code>, commit <code>42b5bcf3cd334fee33f0c37c02070a9f5807add5</code>, Apache-2.0)</li>
+    <li>General replay and perplexity datasets: <code>HuggingFaceH4/ultrachat_200k</code> (MIT, revision <code>8049631c405ae6576f93f445c6b8166f76f5505a</code>), <code>NousResearch/hermes-function-calling-v1</code> (Apache-2.0), plus IFEval, MMLU, GSM8K, and BFCL canary items.</li>
+  </ul>
+
+  <h2>7. Platforms used</h2>
+  <ul>
+    <li><strong>Nebius Token Factory (<code>nebius</code>):</strong> Synthetic world/task compiler, Platinum teacher rollouts (<code>deepseek-ai/DeepSeek-V4.1-Flash-1017</code>: $33.48 for Stage 1 <code>sft_v3_3</code>, $3.54 for Stage 5 <code>rft_v3_8_tgc</code>, $0.52 for <code>step_smpo_v3_12</code>), and the evaluation user simulator (~$0.05 per 60-task split).</li>
+    <li><strong>Modal (<code>modal</code>):</strong> Stage 1 to Stage 3 Halo 1.3.0 training on 1x B200 plus 1x H100 vLLM evaluation servers and preemption-resumable parallel CPU AppWorld evaluation workers.</li>
+    <li><strong>Baseten (<code>baseten</code>):</strong> Frontier baseline evaluations (<code>DeepSeek-V4-Pro</code>, <code>gpt-oss-120b</code>, <code>GLM-5.4</code>, <code>Kimi-K3.1-Pro</code>), <code>luffy_pro_v3_19</code> preflight, and high-throughput <code>DeepSeek-V4.1-Flash-1017-Fast</code> / <code>DeepSeek-V4-Pro-0813</code> rollouts ($5.02).</li>
+    <li><strong>OpenRouter (<code>openrouter</code>):</strong> <code>liquid/d1.3-ultra</code> Stage-2 <code>DecisionGate</code> for user-simulator turn verification and per-turn rollout gating during data generation.</li>
+    <li><strong>Firecrawl (<code>firecrawl</code>):</strong> Scraped 25 public enterprise API docs and policy runbooks (22 API docs, 3 runbooks; telemetry in <code>configs/domain_blueprints_v1.json</code>) to ground our synthetic compiler's pagination, auth, and validation-error idioms.</li>
+  </ul>
+
+  <footer>
+    Team lead: @bhagwatgarg &middot; White Circle Halo Competition (<code>ft-mistral</code>) &middot; Public writeup (no sign-in required).
+  </footer>
+</main>
+</body>
+</html>

@@ -17,6 +17,7 @@ from typing import Any
 
 from projects.appworld_ul.compiler.providers import (
     CallBudgetTracker,
+    ResolvedEndpointConfig,
     estimate_cost_usd,
     resolve_provider_config,
     should_failover_http,
@@ -212,6 +213,19 @@ class ChatClient:
         self._keyless = r.keyless or (base_url is not None and api_key is None)
         self.fallback_provider = None if (explicit_local and fallback_provider is None) else (r.fallback_provider if fallback_provider is None else (fallback_provider.strip() or None))
         self.fallback_model, self._fallback_used = fallback_model, False
+        # Pre-resolve fallback config/secret at init time so failover inside AppWorld's sandbox never calls Path.expanduser().
+        self._fallback_config: ResolvedEndpointConfig | None = (
+            resolve_provider_config(
+                self.role,
+                provider=self.fallback_provider,
+                model=self.fallback_model,
+                config_path=self.config_path,
+                secrets_dir=self.secrets_dir,
+                require_api_key=False,
+            )
+            if self.fallback_provider and self.fallback_provider != self.provider
+            else None
+        )
         self.failover_events: list[dict[str, str]] = []
         self.last_usage = {
             "prompt_tokens": 0,
@@ -229,8 +243,8 @@ class ChatClient:
         with self._state_lock:
             if self._fallback_used or not self.fallback_provider or self.fallback_provider == self.provider:
                 return False
-            fb = resolve_provider_config(self.role, provider=self.fallback_provider, model=self.fallback_model, config_path=self.config_path, secrets_dir=self.secrets_dir, require_api_key=False)
-            if not fb.keyless and not fb.api_key:
+            fb = self._fallback_config
+            if fb is None or (not fb.keyless and not fb.api_key):
                 return False
             old_p, old_k = self.provider, self.api_key
             self.provider, self.base_url, self.model, self.api_key_env = fb.provider, fb.base_url.rstrip("/"), fb.model, fb.api_key_env

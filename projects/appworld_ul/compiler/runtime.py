@@ -724,14 +724,147 @@ def values_equal(actual: Any, expected: Any, *, local_tz: tzinfo | None = None) 
     return (actual is expected) if (actual is None or expected is None) else (actual == expected)
 
 
+_EN_UNITS: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+}
+_EN_TEENS: dict[str, int] = {
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+_EN_TENS: dict[str, int] = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+_EN_SCALES: dict[str, int] = {
+    "thousand": 10**3,
+    "million": 10**6,
+    "billion": 10**9,
+    "trillion": 10**12,
+}
+
+
+def _english_text_to_int(text: str) -> int | None:
+    """Pure-Python English cardinal parser matching ``text_to_num.text2num(s, 'en')``."""
+    stripped = text.strip().lower()
+    if not stripped:
+        return None
+    tokens = [tok for tok in re.split(r"[\s-]+", stripped) if tok]
+    if not tokens:
+        return None
+    if tokens == ["zero"]:
+        return 0
+    if tokens[0] == "and" or tokens[-1] == "and":
+        return None
+
+    total = 0
+    current = 0
+    last_scale = float("inf")
+    prev_was_and = False
+    has_units = False
+    has_tens = False
+    has_hundred = False
+
+    for tok in tokens:
+        if tok == "and":
+            if prev_was_and or (current == 0 and total == 0):
+                return None
+            prev_was_and = True
+            continue
+        prev_was_and = False
+
+        if tok in _EN_UNITS:
+            if has_units:
+                return None
+            current += _EN_UNITS[tok]
+            has_units = True
+        elif tok in _EN_TEENS:
+            if has_units or has_tens:
+                return None
+            current += _EN_TEENS[tok]
+            has_units = True
+            has_tens = True
+        elif tok in _EN_TENS:
+            if has_units or has_tens:
+                return None
+            current += _EN_TENS[tok]
+            has_tens = True
+        elif tok == "hundred":
+            if has_hundred or current >= 100 or has_tens:
+                return None
+            current = (current or 1) * 100
+            has_hundred = True
+            has_units = False
+        elif tok in _EN_SCALES:
+            scale = _EN_SCALES[tok]
+            if scale >= last_scale:
+                return None
+            if current == 0:
+                if total != 0:
+                    return None
+                current = 1
+            total += current * scale
+            current = 0
+            last_scale = scale
+            has_units = False
+            has_tens = False
+            has_hundred = False
+        else:
+            return None
+
+    return total + current
+
+
+def _answer_to_text(answer: Any) -> str:
+    """Pure-Python equivalent of AppWorld's ``answer_to_text`` (pinned commit 42b5bcf3) with zero appworld import."""
+    if isinstance(answer, str) and not answer.strip():
+        return "null"
+    if answer is None:
+        return "null"
+    if isinstance(answer, (list, tuple)):
+        return " | ".join(sorted(_answer_to_text(v) for v in answer))
+    if isinstance(answer, str):
+        answer = answer.strip()
+        if (answer.startswith('"') and answer.endswith('"')) or (answer.startswith("'") and answer.endswith("'")):
+            answer = answer[1:-1]
+        parsed_num = _english_text_to_int(answer)
+        if parsed_num is not None:
+            answer = parsed_num
+    try:
+        num = float(answer)
+        answer = int(num) if num.is_integer() else round(num, 2)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    answer_text = str(answer).strip().lower()
+    return " ".join(answer_text.split())
+
+
 def answers_equal(actual: Any, expected: Any) -> bool:
     """Whether ``actual`` is ``expected`` once both are normalized as AppWorld does; no expected answer needs none."""
     if actual is None and expected is None:
         return True
-    # Dataset mixing uses the DB comparator in an image without AppWorld.
-    from appworld.common.evaluation import answer_to_text  # noqa: PLC0415
-
-    return answer_to_text(actual) == answer_to_text(expected)
+    return _answer_to_text(actual) == _answer_to_text(expected)
 
 
 class WorldRuntime(CodeWorldBackend):

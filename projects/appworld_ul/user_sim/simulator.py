@@ -510,10 +510,37 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
             thinking=thinking,
         )
 
+    def _use_json_mode(self) -> bool:
+        """Disable vLLM response_format=json_object on local_vllm and Qwen models where guided decoding emits '{}'."""
+        if str(getattr(self._client, "provider", "") or "").lower() == "local_vllm":
+            return False
+        return "qwen" not in str(getattr(self._client, "model", "") or "").lower()
+
+    def _complete_user_turn(
+        self,
+        msgs: Sequence[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        trace_meta: dict[str, Any] | None = None,
+    ) -> Any:
+        use_json = self._use_json_mode()
+        res = self._client.complete(msgs, json_mode=use_json, temperature=temperature, trace_meta=trace_meta)
+        if use_json:
+            cleaned, _ = _extract_and_strip_thinking(
+                res.content,
+                provider_reasoning=str(getattr(res, "reasoning_content", "") or ""),
+                unwrap_json=False,
+            )
+            parsed = extract_json_dict(cleaned) if cleaned else extract_json_dict(res.content)
+            if parsed == {}:
+                retry_meta = {**(trace_meta or {}), "empty_json_retry": True}
+                res = self._client.complete(msgs, json_mode=False, temperature=temperature, trace_meta=retry_meta)
+        return res
+
     def respond(self, question: str, spec: PerturbedTaskSpec, already_elicited: frozenset[str], history: Sequence[tuple[str, str]] = ()) -> UserSimResponse:
         """Query Option A LLM, enforce deterministic safety kernel, and optionally run Stage 2 DecisionGate (+1 retry)."""
         msgs = self._build_messages(question, spec, already_elicited, history)
-        res = self._client.complete(msgs, json_mode=True, trace_meta={"task_id": spec.task_id, "question": question})
+        res = self._complete_user_turn(msgs, trace_meta={"task_id": spec.task_id, "question": question})
         resp = self._apply_guardrails(
             res.content,
             question=question,
@@ -549,7 +576,7 @@ class OpenAICompatibleUserBackend(UserSimulatorBackend):
                     f"Fix: {' | '.join(d_rep.failure_guidance())}"
                 )
                 fix_msgs = [*retry_msgs, {"role": "assistant", "content": res.content}, {"role": "user", "content": "Rewrite your JSON reply cleanly in character."}]
-                res2 = self._client.complete(fix_msgs, json_mode=True, temperature=0.45, trace_meta={"task_id": spec.task_id, "question": question, "stage2_retry": True})
+                res2 = self._complete_user_turn(fix_msgs, temperature=0.45, trace_meta={"task_id": spec.task_id, "question": question, "stage2_retry": True})
                 resp = self._apply_guardrails(
                     res2.content,
                     question=question,

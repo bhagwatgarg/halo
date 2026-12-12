@@ -33,7 +33,7 @@ from projects.appworld_ul.compiler.secrets import (
 )
 from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.scripts.run_eval import _resolve_local_endpoints
-from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
+from projects.appworld_ul.user_sim.knowledge import KnowledgeItem, PerturbedTaskSpec
 from projects.appworld_ul.user_sim.simulator import LocalVLLMUserBackend, OpenAICompatibleUserBackend
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -459,6 +459,243 @@ def test_multi_dir_secrets_search_and_nebius_to_jarvislabs_failover(
     assert any("models.jarvislabs.net/v1/chat/completions" in u for u in recorded_urls)
     assert "Bearer jl-secret-token-5678" in recorded_auth
     assert "deepseek-v4.1-flash-1017" in recorded_models
+
+
+def test_user_backend_respond_and_failover_never_call_expanduser_in_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Matching AppWorld SafetyGuard: blocking Path.expanduser after init must not break ask_user() or failover."""
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "nebius.key").write_text("nb-sandbox-token-1111\n", encoding="utf-8")
+    (secrets_dir / "jarvislabs.key").write_text("jl-sandbox-token-2222\n", encoding="utf-8")
+    monkeypatch.delenv("NEBIUS_API_KEY", raising=False)
+    monkeypatch.delenv("JARVISLABS_API_KEY", raising=False)
+
+    backend = OpenAICompatibleUserBackend(
+        provider="nebius",
+        secrets_dir=secrets_dir,
+        max_retries=0,
+        require_api_key=True,
+    )
+
+    recorded_auth: list[str] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _MockFailoverHTTPResponse:
+        del timeout
+        recorded_auth.append(str(req.get_header("Authorization") or ""))
+        if "tokenfactory.nebius.com" in req.full_url:
+            raise urllib.error.HTTPError(
+                url=req.full_url,
+                code=429,
+                msg="Rate Limited",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "rate limit"}'),
+            )
+        return _MockFailoverHTTPResponse(
+            {
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "matched_item_ids": [],
+                                    "matched_rule_ids": [],
+                                    "matched_prohibited_ids": [],
+                                    "out_of_scope": True,
+                                    "response": "Out of scope.",
+                                }
+                            )
+                        },
+                    }
+                ],
+            }
+        )
+
+    def _blocked_expanduser(self: Path) -> Path:
+        raise PermissionError(f"AppWorld sandbox blocked pathlib.Path.expanduser on {self}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(Path, "expanduser", _blocked_expanduser)
+
+    spec = PerturbedTaskSpec(
+        task_id="sb_t1",
+        base_task_id="sb_t1",
+        scenario_id="sb_s1",
+        split="live_val",
+        category="normal",
+        sub_categories=("normal",),
+        original_instruction="Do work.",
+        perturbed_instruction="Do work.",
+    )
+    resp = backend.respond("Anything else?", spec, frozenset())
+    assert resp.out_of_scope is True
+    assert backend.provider == "jarvislabs"
+    assert recorded_auth == ["Bearer nb-sandbox-token-1111", "Bearer jl-sandbox-token-2222"]
+
+
+def test_user_backend_disables_json_mode_for_qwen_and_local_vllm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """local_vllm and Qwen user-sim models must omit response_format=json_object to avoid vLLM empty '{}' bug."""
+    spec = PerturbedTaskSpec(
+        task_id="qwen_t1",
+        base_task_id="qwen_t1",
+        scenario_id="qwen_s1",
+        split="dev_train",
+        category="underspecified",
+        sub_categories=("underspecified",),
+        original_instruction="Count songs in target timeframe.",
+        perturbed_instruction="Count songs in target timeframe.",
+        knowledge_set=(
+            KnowledgeItem(
+                item_id="k1",
+                question_topic="timeframe",
+                answer="Use timeframe: in this or last year.",
+                match_keywords=("timeframe",),
+            ),
+        ),
+    )
+
+    for kwargs in (
+        {"provider": "local_vllm", "base_url": "http://127.0.0.1:8001/v1", "model": "some-local-model", "api_key": "EMPTY"},
+        {"provider": "openai", "base_url": "https://inference.cloudrift.ai/v1", "model": "Qwen/Qwen3.8-27B-FP8", "api_key": "k"},
+    ):
+        payloads: list[dict[str, object]] = []
+
+        def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0, _p: list[dict[str, object]] = payloads) -> _MockFailoverHTTPResponse:
+            del timeout
+            body = json.loads(req.data.decode("utf-8"))
+            _p.append(body)
+            if body.get("response_format") == {"type": "json_object"}:
+                content = "{}"
+            else:
+                content = json.dumps(
+                    {
+                        "reasoning": "User asked about timeframe.",
+                        "matched_item_ids": ["k1"],
+                        "matched_rule_ids": [],
+                        "matched_prohibited_ids": [],
+                        "out_of_scope": False,
+                        "response": "Use timeframe: in this or last year.",
+                    }
+                )
+            return _MockFailoverHTTPResponse(
+                {
+                    "usage": {"prompt_tokens": 25, "completion_tokens": 18},
+                    "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                }
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+        backend = OpenAICompatibleUserBackend(**kwargs)  # type: ignore[arg-type]
+        resp = backend.respond("What target timeframe should I use?", spec, frozenset())
+        assert len(payloads) == 1
+        assert "response_format" not in payloads[0]
+        assert resp.out_of_scope is False
+        assert resp.matched_item_ids == ("k1",)
+        assert "this or last year" in resp.text.lower()
+
+
+def test_user_backend_retries_without_json_mode_on_empty_json_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty '{}' guided-decoding reply must retry once with json_mode=False instead of degrading to OOS."""
+    spec = PerturbedTaskSpec(
+        task_id="empty_json_t1",
+        base_task_id="empty_json_t1",
+        scenario_id="empty_json_s1",
+        split="dev_train",
+        category="underspecified",
+        sub_categories=("underspecified",),
+        original_instruction="Count songs in target timeframe.",
+        perturbed_instruction="Count songs in target timeframe.",
+        knowledge_set=(
+            KnowledgeItem(
+                item_id="k1",
+                question_topic="timeframe",
+                answer="Use timeframe: in this or last year.",
+                match_keywords=("timeframe",),
+            ),
+        ),
+    )
+
+    payloads: list[dict[str, object]] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _MockFailoverHTTPResponse:
+        del timeout
+        body = json.loads(req.data.decode("utf-8"))
+        payloads.append(body)
+        if body.get("response_format") == {"type": "json_object"}:
+            content = "{}"
+        else:
+            content = json.dumps(
+                {
+                    "reasoning": "Matched timeframe item.",
+                    "matched_item_ids": ["k1"],
+                    "matched_rule_ids": [],
+                    "matched_prohibited_ids": [],
+                    "out_of_scope": False,
+                    "response": "Use timeframe: in this or last year.",
+                }
+            )
+        return _MockFailoverHTTPResponse(
+            {
+                "usage": {"prompt_tokens": 25, "completion_tokens": 18},
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    backend = OpenAICompatibleUserBackend(
+        provider="openai",
+        base_url="https://example.invalid/v1",
+        model="custom-vllm-model",
+        api_key="k",
+    )
+    resp = backend.respond("What target timeframe should I use?", spec, frozenset())
+    assert len(payloads) == 2
+    assert payloads[0].get("response_format") == {"type": "json_object"}
+    assert "response_format" not in payloads[1]
+    assert resp.out_of_scope is False
+    assert resp.matched_item_ids == ("k1",)
+    assert "this or last year" in resp.text.lower()
+
+
+def test_cloudrift_provider_resolves_independent_from_openai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cloudrift must resolve CLOUDRIFT_API_KEY/cloudrift.key independently so openai policy never collides with cloudrift user_sim."""
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "openai.key").write_text("oa-policy-secret-1111\n", encoding="utf-8")
+    (secrets_dir / "cloudrift.key").write_text("cr-usersim-secret-2222\n", encoding="utf-8")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("CLOUDRIFT_API_KEY", raising=False)
+
+    policy_cfg = resolve_provider_config("policy", provider="openai", model="gpt-5.4-mini", secrets_dir=secrets_dir, require_api_key=True)
+    user_cfg = resolve_provider_config("user_sim", provider="cloudrift", secrets_dir=secrets_dir, require_api_key=True)
+
+    assert policy_cfg.provider == "openai"
+    assert policy_cfg.api_key == "oa-policy-secret-1111"
+    assert user_cfg.provider == "cloudrift"
+    assert user_cfg.base_url == "https://inference.cloudrift.ai/v1"
+    assert user_cfg.model == "Qwen/Qwen3.8-27B-FP8"
+    assert user_cfg.api_key == "cr-usersim-secret-2222"
+    assert user_cfg.request_extra.get("chat_template_kwargs", {}).get("enable_thinking") is False
+    assert user_cfg.pricing.input_usd_per_1m == pytest.approx(0.15)
+    assert user_cfg.pricing.output_usd_per_1m == pytest.approx(1.00)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-env-override")
+    monkeypatch.setenv("CLOUDRIFT_API_KEY", "cr-env-override")
+    policy_client = ChatClient(role="policy", provider="openai", model="gpt-5.4-mini", require_api_key=True)
+    user_backend = OpenAICompatibleUserBackend(provider="cloudrift", require_api_key=True)
+    assert policy_client.api_key == "oa-env-override"
+    assert user_backend.api_key == "cr-env-override"
+    assert user_backend.base_url == "https://inference.cloudrift.ai/v1"
+    assert user_backend.model == "Qwen/Qwen3.8-27B-FP8"
 
 
 def test_reserved_calls_cannot_together_overshoot_the_usd_cap() -> None:

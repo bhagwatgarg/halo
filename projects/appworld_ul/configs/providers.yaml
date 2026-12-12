@@ -151,6 +151,35 @@ providers:
         input: 0.15
         output: 0.45
 
+  cloudrift:
+    kind: openai_compatible
+    base_url: "https://inference.cloudrift.ai/v1"
+    api_key_env: "CLOUDRIFT_API_KEY"
+    secret_file: "cloudrift.key"
+    keyless: false
+    defaults:
+      timeout_s: 120.0
+    request_extra:
+      chat_template_kwargs:
+        enable_thinking: false
+    available_models:
+      - "Qwen/Qwen3.8-27B-FP8"
+      - "Inferact/Qwen3.8-27B-NVFP4"
+    models:
+      user_sim: "Qwen/Qwen3.8-27B-FP8"
+      policy: "Qwen/Qwen3.8-27B-FP8"
+      open_baseline: "Qwen/Qwen3.8-27B-FP8"
+    pricing_usd_per_1m:
+      "Qwen/Qwen3.8-27B-FP8":
+        input: 0.15
+        output: 1.00
+      "Inferact/Qwen3.8-27B-NVFP4":
+        input: 0.15
+        output: 1.00
+      default:
+        input: 0.15
+        output: 1.00
+
   baseten:
     kind: openai_compatible
     base_url: "https://inference.baseten.co/v1"

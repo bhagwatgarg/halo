@@ -127,7 +127,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--policy-provider",
         default=None,
-        help="Optional provider name from configs/providers.yaml for policy (e.g. local_vllm, mistral, nebius, openai, openrouter).",
+        help="Optional provider name from configs/providers.yaml for policy (e.g. local_vllm, baseten, cloudrift, mistral, nebius, openai, openrouter).",
     )
     parser.add_argument(
         "--policy-base-url",
@@ -214,7 +214,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--user-sim-provider",
         default=None,
-        help="Optional provider name from configs/providers.yaml for user simulator (e.g. local_vllm, mistral, nebius, openai, openrouter).",
+        help="Optional provider name from configs/providers.yaml for user simulator (e.g. local_vllm, cloudrift, baseten, mistral, nebius, openai, openrouter).",
     )
     parser.add_argument(
         "--user-sim-base-url",
