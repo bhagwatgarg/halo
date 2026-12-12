@@ -664,6 +664,40 @@ def test_user_backend_retries_without_json_mode_on_empty_json_object(
     assert "this or last year" in resp.text.lower()
 
 
+def test_cloudrift_provider_resolves_independent_from_openai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cloudrift must resolve CLOUDRIFT_API_KEY/cloudrift.key independently so openai policy never collides with cloudrift user_sim."""
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "openai.key").write_text("oa-policy-secret-1111\n", encoding="utf-8")
+    (secrets_dir / "cloudrift.key").write_text("cr-usersim-secret-2222\n", encoding="utf-8")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("CLOUDRIFT_API_KEY", raising=False)
+
+    policy_cfg = resolve_provider_config("policy", provider="openai", model="gpt-5.4-mini", secrets_dir=secrets_dir, require_api_key=True)
+    user_cfg = resolve_provider_config("user_sim", provider="cloudrift", secrets_dir=secrets_dir, require_api_key=True)
+
+    assert policy_cfg.provider == "openai"
+    assert policy_cfg.api_key == "oa-policy-secret-1111"
+    assert user_cfg.provider == "cloudrift"
+    assert user_cfg.base_url == "https://inference.cloudrift.ai/v1"
+    assert user_cfg.model == "Qwen/Qwen3.8-27B-FP8"
+    assert user_cfg.api_key == "cr-usersim-secret-2222"
+    assert user_cfg.request_extra.get("chat_template_kwargs", {}).get("enable_thinking") is False
+    assert user_cfg.pricing.input_usd_per_1m == pytest.approx(0.15)
+    assert user_cfg.pricing.output_usd_per_1m == pytest.approx(1.00)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-env-override")
+    monkeypatch.setenv("CLOUDRIFT_API_KEY", "cr-env-override")
+    policy_client = ChatClient(role="policy", provider="openai", model="gpt-5.4-mini", require_api_key=True)
+    user_backend = OpenAICompatibleUserBackend(provider="cloudrift", require_api_key=True)
+    assert policy_client.api_key == "oa-env-override"
+    assert user_backend.api_key == "cr-env-override"
+    assert user_backend.base_url == "https://inference.cloudrift.ai/v1"
+    assert user_backend.model == "Qwen/Qwen3.8-27B-FP8"
+
+
 def test_reserved_calls_cannot_together_overshoot_the_usd_cap() -> None:
     tracker = CallBudgetTracker(max_cost_usd=0.10)
     pricing = ModelPricing(input_usd_per_1m=0.0, output_usd_per_1m=1_000_000.0)
