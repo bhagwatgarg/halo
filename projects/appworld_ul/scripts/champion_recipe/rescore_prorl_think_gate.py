@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Standalone offline ProRL rescorer + hard `<think>` gate + greedy POS/NEG think-ratio balancer.
+"""Standalone offline ProRL rescorer + balanced `<think>` gate + neutral anti-bloat guardrail.
 
-Builds GRPO `rows.jsonl` + `summary.json` from live on-policy Pass@8 rollouts using the exact
-Concise-`<think>` Error-Aware reward:
-  - Hard `<think>` gate: unbalanced `<think>` OR `max_turn_think_chars > 5000` -> `reward = 0.0`
-  - Error/verbosity penalties clamped to `[0.35, 1.00]` for valid passes
-  - Greedy subset maximization enforcing `pos/neg avg <think> ratio <= 0.80` and `fail/pass chars <= 1.45`
+Builds GRPO `rows.jsonl` + `summary.json` from live on-policy Pass@8 rollouts:
+  - Hard `<think>` gate: unbalanced `<think>` OR `max_turn_think_chars > 10000` -> `reward = 0.0`
+  - Reward mode: `binary` (default: 1.0 valid pass, 0.0 fail) or `shaped` (recalibrated gentle shaping, floor >= 0.85,
+    strictly guaranteeing positive group advantage for every valid pass)
+  - Drops all `0/8` and `8/8` groups strictly by binary pass count (`1 <= n_orig_pass <= n - 1`)
+  - Neutral anti-bloat guardrail (`pos/neg turn avg <think> ratio <= 1.15`, `pos avg <think> <= 950`, `fail/pass chars <= 1.45`)
 """
 
 from __future__ import annotations
@@ -59,8 +60,11 @@ PAGE_LIMIT_RE = re.compile(r"(?:\b|['\"])(?:page_limit|pageLimit)['\"]?\s*[:=]\s
 
 MAX_FAIL_ASST_CHARS = 45000
 MAX_PASS_ASST_CHARS = 28000
-MAX_POS_NEG_AVG_THINK_RATIO = 0.80
+MAX_TURN_THINK_CHARS = 10000
+MAX_POS_NEG_AVG_THINK_RATIO = 1.15
+MAX_POS_ADV_TURN_AVG_THINK_CHARS = 950.0
 MAX_FAIL_PASS_CHAR_RATIO = 1.45
+SHAPED_REWARD_FLOOR = 0.85
 
 DEFAULT_TASKS_PATH = Path(os.environ.get("HALO_PRORL_TASKS", "/tmp/prorl_v3_4/tasks/round_3.jsonl"))
 DEFAULT_ROLLOUTS_PATH = Path(os.environ.get("HALO_PRORL_ROLLOUTS", "/tmp/prorl_v3_4/r3_kept_tasks.rollouts.jsonl"))
@@ -133,26 +137,45 @@ def extract_think_stats(row: dict[str, Any]) -> dict[str, Any]:
         "unbal_think_turns": unbal,
         "max_turn_think_chars": max(lens) if lens else 0,
         "avg_think_chars": statistics.mean(lens) if lens else 0.0,
+        "n_think_gt4500": sum(1 for x in lens if x > 4500),
         "n_think_gt2500": sum(1 for x in lens if x > 2500),
         "n_think_1500_2500": sum(1 for x in lens if 1500 < x <= 2500),
         "turn_think_lens": lens,
     }
 
 
-def compute_reward(row: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+def compute_reward(row: dict[str, Any], *, reward_mode: str = "binary") -> tuple[float, dict[str, Any]]:
+    if reward_mode not in ("binary", "shaped"):
+        raise ValueError(f"Unsupported reward_mode={reward_mode!r}; expected 'binary' or 'shaped'.")
     grade = row.get("grade") or {}
-    orig_pass = bool(row.get("full_pass")) and bool(grade.get("i_tgc")) and not bool(row.get("error"))
+    orig_pass = (
+        bool(row.get("full_pass"))
+        and bool(grade.get("i_tgc"))
+        and bool(grade.get("tgc", True))
+        and not bool(row.get("error"))
+    )
     ts = extract_think_stats(row)
     n_401 = count_401_422(row)
     n_py = count_py_err(row)
     tpl, _, jwt, _ = has_tok_pl(row)
-    # Hard <think> gate: unbalanced <think> or max_turn_think_chars > 5000 -> reward 0.0
-    if not (orig_pass and ts["unbal_think_turns"] == 0 and ts["max_turn_think_chars"] <= 5000):
+    # Hard <think> gate: unbalanced <think> or runaway single-turn think > MAX_TURN_THINK_CHARS -> reward 0.0
+    if not (orig_pass and ts["unbal_think_turns"] == 0 and ts["max_turn_think_chars"] <= MAX_TURN_THINK_CHARS):
         return 0.0, {
             "passed": False,
             "orig_pass": orig_pass,
             "demoted_unbal": orig_pass and ts["unbal_think_turns"] > 0,
-            "demoted_max5000": orig_pass and ts["max_turn_think_chars"] > 5000,
+            "demoted_max_think": orig_pass and ts["max_turn_think_chars"] > MAX_TURN_THINK_CHARS,
+            "num_401_422_errors": n_401,
+            "num_python_error_turns": n_py,
+            "has_jwt": jwt,
+            "ts": ts,
+        }
+    if reward_mode == "binary":
+        return 1.0, {
+            "passed": True,
+            "orig_pass": True,
+            "demoted_unbal": False,
+            "demoted_max_think": False,
             "num_401_422_errors": n_401,
             "num_python_error_turns": n_py,
             "has_jwt": jwt,
@@ -160,7 +183,7 @@ def compute_reward(row: dict[str, Any]) -> tuple[float, dict[str, Any]]:
         }
     ep = grade.get("episode_score") or {}
     irr = int(ep.get("num_irrelevant_asks", 0) or 0)
-    ex = max(0, ts["turns"] - 14)
+    ex = max(0, ts["turns"] - 20)
     hyg = any(
         has_unbalanced_think_tags(m.get("content") or "")
         or count_code_blocks(m.get("content") or "") == 0
@@ -172,20 +195,18 @@ def compute_reward(row: dict[str, Any]) -> tuple[float, dict[str, Any]]:
     raw = (
         1.0
         - 0.10 * irr
-        - 0.02 * ex
+        - 0.015 * ex
         - (0.10 if hyg else 0.0)
         - 0.05 * n_401
-        - 0.03 * n_py
+        - 0.03 * max(0, n_py - 1)
         - (0.05 if tpl else 0.0)
-        - 0.15 * ts["n_think_gt2500"]
-        - 0.06 * ts["n_think_1500_2500"]
-        - (0.08 if ts["avg_think_chars"] > 700 else 0.0)
+        - 0.05 * ts["n_think_gt4500"]
     )
-    return round(max(0.35, min(1.00, raw)), 6), {
+    return round(max(SHAPED_REWARD_FLOOR, min(1.00, raw)), 6), {
         "passed": True,
         "orig_pass": True,
         "demoted_unbal": False,
-        "demoted_max5000": False,
+        "demoted_max_think": False,
         "num_401_422_errors": n_401,
         "num_python_error_turns": n_py,
         "has_jwt": jwt,
@@ -193,13 +214,37 @@ def compute_reward(row: dict[str, Any]) -> tuple[float, dict[str, Any]]:
     }
 
 
+def enforce_positive_pass_advantages(group: list[dict[str, Any]]) -> None:
+    """Ensure every valid passing rollout in a partial group has strictly positive advantage (reward > group_mean)."""
+    pass_rows = [x for x in group if float(x["reward"]) > 0.0]
+    k = len(pass_rows)
+    if k == 0 or k == len(group):
+        return
+    gm = statistics.mean(float(x["reward"]) for x in group)
+    if all(float(x["reward"]) > gm + 1e-9 for x in pass_rows):
+        return
+    # For k passes in a group of size n, m > ((k-1)*1.0 + m)/n holds whenever m > (k-1)/(n-1); rescale into [safe_floor, 1.0].
+    n = len(group)
+    safe_floor = min(0.99, max(SHAPED_REWARD_FLOOR, (k - 1) / max(1, n - 1) + 0.02))
+    lo = min(float(x["reward"]) for x in pass_rows)
+    hi = max(float(x["reward"]) for x in pass_rows)
+    span = hi - lo
+    for x in pass_rows:
+        old_r = float(x["reward"])
+        new_r = round(safe_floor + (1.0 - safe_floor) * ((old_r - lo) / span), 6) if span > 1e-12 else 1.0
+        x["reward"] = new_r
+        if isinstance(x.get("grade"), dict):
+            x["grade"]["reward"] = new_r
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Offline ProRL rescorer with hard <think> gate and ratio balancing.")
+    parser = argparse.ArgumentParser(description="Offline ProRL rescorer with balanced <think> gate and anti-bloat guard.")
     parser.add_argument("--tasks", type=Path, default=DEFAULT_TASKS_PATH)
     parser.add_argument("--rollouts", type=Path, default=DEFAULT_ROLLOUTS_PATH)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--round", type=int, default=3)
     parser.add_argument("--min-groups", type=int, default=30)
+    parser.add_argument("--reward-mode", choices=("binary", "shaped"), default="binary")
     parser.add_argument("--policy-checkpoint", default="/mnt/halo/checkpoints/prorl_v3_4/round_2_merged")
     return parser.parse_args()
 
@@ -215,11 +260,11 @@ def main() -> None:
     ts_cache: dict[tuple[str, int], dict[str, Any]] = {}
     raw_orig_passes: Counter[str] = Counter()
     raw_valid_passes: Counter[str] = Counter()
-    demoted_unbal = demoted_max5000 = raw_py_pass = raw_401_pass = 0
+    demoted_unbal = demoted_max_think = raw_py_pass = raw_401_pass = 0
 
     for r in all_rolls:
         rc = dict(r)
-        new_r, diag = compute_reward(rc)
+        new_r, diag = compute_reward(rc, reward_mode=args.reward_mode)
         rc["reward"] = new_r
         if isinstance(rc.get("grade"), dict):
             rc["grade"] = dict(rc["grade"])
@@ -234,11 +279,13 @@ def main() -> None:
             raw_401_pass += diag["num_401_422_errors"]
         if diag["demoted_unbal"]:
             demoted_unbal += 1
-        if diag["demoted_max5000"]:
-            demoted_max5000 += 1
+        if diag["demoted_max_think"]:
+            demoted_max_think += 1
         by_task[tid].append(rc)
     for tid in by_task:
         by_task[tid].sort(key=lambda x: x["attempt"])
+        if args.reward_mode == "shaped":
+            enforce_positive_pass_advantages(by_task[tid])
 
     # Raw Pass@1/4/8 stats
     p1s, p4s, p8s = [], [], []
@@ -271,7 +318,7 @@ def main() -> None:
         "orig_pass_rollouts": sum(raw_orig_passes.values()),
         "valid_pass_rollouts": sum(raw_valid_passes.values()),
         "demoted_unbal_think": demoted_unbal,
-        "demoted_max_think_gt5000": demoted_max5000,
+        "demoted_max_think_gt10000": demoted_max_think,
         "pass_at_1": round(statistics.mean(p1s), 4),
         "pass_at_4": round(statistics.mean(p4s), 4),
         "pass_at_8": round(statistics.mean(p8s), 4),
@@ -294,19 +341,34 @@ def main() -> None:
         },
     }
 
-    # Filter valid candidate groups
+    # Filter valid candidate groups: strictly partial binary pass counts (1 <= n_orig_pass <= n - 1)
     valid_cands = []
     dropped_log = []
     for t in all_tasks:
         tid, cat = str(t["task_id"]), str(t["category"])
         grp = by_task[tid]
-        rews = [float(x["reward"]) for x in grp]
-        gm = statistics.mean(rews)
+        n_grp = len(grp)
+        n_orig = raw_orig_passes[tid]
+        n_valid = raw_valid_passes[tid]
+        if n_grp < 2:
+            dropped_log.append({"task_id": tid, "category": cat, "reason": f"n_rollouts={n_grp}"})
+            continue
         if any(x.get("error") for x in grp):
             dropped_log.append({"task_id": tid, "category": cat, "reason": "error"})
             continue
+        if n_orig == 0 or n_orig == n_grp:
+            dropped_log.append({"task_id": tid, "category": cat, "reason": f"non_partial_orig_pass_{n_orig}_of_{n_grp}"})
+            continue
+        if n_valid == 0 or n_valid == n_grp:
+            dropped_log.append({"task_id": tid, "category": cat, "reason": f"non_partial_valid_pass_{n_valid}_of_{n_grp}"})
+            continue
+        rews = [float(x["reward"]) for x in grp]
+        gm = statistics.mean(rews)
         if statistics.pstdev(rews) <= 1e-6:
             dropped_log.append({"task_id": tid, "category": cat, "reason": "degenerate_std<=1e-6"})
+            continue
+        if not all(r > gm + 1e-9 for r in rews if r > 0.0):
+            dropped_log.append({"task_id": tid, "category": cat, "reason": "non_positive_pass_advantage"})
             continue
         p_ch = [assistant_char_len(x) for x in grp if float(x["reward"]) > 0.0]
         f_ch = [assistant_char_len(x) for x in grp if float(x["reward"]) == 0.0]
@@ -389,38 +451,28 @@ def main() -> None:
             "pos_adv_hardcoded_jwt_rollouts": pos_jwt,
         }
 
-    # Greedy maximize kept groups strictly satisfying <=0.80x turn & ep think ratio AND <=1.45x fail/pass chars
-    rem = list(valid_cands)
-    rem.sort(
-        key=lambda t: max(
-            compute_metrics([t])["pos_neg_turn_avg_think_ratio"],
-            compute_metrics([t])["pos_neg_ep_avg_think_ratio"],
-        )
-    )
-    pooled_tasks = [rem.pop(0)]
-    while rem:
-        best = min(
-            rem,
-            key=lambda t: max(
-                compute_metrics(pooled_tasks + [t])["pos_neg_turn_avg_think_ratio"],
-                compute_metrics(pooled_tasks + [t])["pos_neg_ep_avg_think_ratio"],
-            ),
-        )
-        m_try = compute_metrics(pooled_tasks + [best])
-        if (
-            m_try["pos_neg_turn_avg_think_ratio"] <= MAX_POS_NEG_AVG_THINK_RATIO
-            and m_try["pos_neg_ep_avg_think_ratio"] <= MAX_POS_NEG_AVG_THINK_RATIO
-            and m_try["fail_pass_char_ratio"] <= MAX_FAIL_PASS_CHAR_RATIO
-        ):
-            pooled_tasks.append(best)
-            rem.remove(best)
+    # Neutral anti-bloat guardrail: keep all valid partial groups without shortest-think sorting;
+    # trim only extreme outliers if the pool breaches anti-bloat ceilings.
+    pooled_tasks = list(valid_cands)
+    trimmed_groups: list[dict[str, Any]] = []
+    metrics = compute_metrics(pooled_tasks) if pooled_tasks else {}
+    while len(pooled_tasks) > args.min_groups and (
+        metrics["pos_neg_turn_avg_think_ratio"] > MAX_POS_NEG_AVG_THINK_RATIO
+        or metrics["pos_adv_turn_avg_think_chars"] > MAX_POS_ADV_TURN_AVG_THINK_CHARS
+        or metrics["fail_pass_char_ratio"] > MAX_FAIL_PASS_CHAR_RATIO
+    ):
+        if metrics["fail_pass_char_ratio"] > MAX_FAIL_PASS_CHAR_RATIO:
+            worst = max(pooled_tasks, key=lambda t: compute_metrics([t])["fail_pass_char_ratio"])
+            reason = "guardrail_outlier_fail_pass_ratio"
+        elif metrics["pos_adv_turn_avg_think_chars"] > MAX_POS_ADV_TURN_AVG_THINK_CHARS:
+            worst = max(pooled_tasks, key=lambda t: compute_metrics([t])["pos_adv_turn_avg_think_chars"])
+            reason = "guardrail_outlier_pos_think_chars"
         else:
-            break
-
-    trimmed_groups = [
-        {"task_id": t["task_id"], "category": t["category"], "reason": "guardrail_think_ratio_greedy_cap"}
-        for t in rem
-    ]
+            worst = max(pooled_tasks, key=lambda t: compute_metrics([t])["pos_neg_turn_avg_think_ratio"])
+            reason = "guardrail_outlier_think_ratio"
+        pooled_tasks.remove(worst)
+        trimmed_groups.append({"task_id": worst["task_id"], "category": worst["category"], "reason": reason})
+        metrics = compute_metrics(pooled_tasks)
 
     rng = random.Random(42 + args.round)
     rng.shuffle(pooled_tasks)
@@ -432,10 +484,14 @@ def main() -> None:
     assert metrics["errors"] == 0
     assert metrics["pos_adv_unbal_think_turns"] == 0
     assert metrics["pos_neg_turn_avg_think_ratio"] <= MAX_POS_NEG_AVG_THINK_RATIO
-    assert metrics["pos_neg_ep_avg_think_ratio"] <= MAX_POS_NEG_AVG_THINK_RATIO
+    assert metrics["pos_adv_turn_avg_think_chars"] <= MAX_POS_ADV_TURN_AVG_THINK_CHARS
     assert metrics["fail_pass_char_ratio"] <= MAX_FAIL_PASS_CHAR_RATIO
     assert metrics["bracket_leaks"] == 0
     assert metrics["pos_adv_hardcoded_jwt_rollouts"] == 0
+    for t in pooled_tasks:
+        rews = [float(x["reward"]) for x in by_task[str(t["task_id"])]]
+        gm = statistics.mean(rews)
+        assert all(r > gm + 1e-9 for r in rews if r > 0.0), f"Non-positive pass advantage in {t['task_id']}: {rews}"
 
     pooled_rollouts = [r for t in pooled_tasks for r in by_task[str(t["task_id"])]]
     tids = [str(t["task_id"]) for t in pooled_tasks]
@@ -444,12 +500,14 @@ def main() -> None:
     assert all(max(r["rewards"]) > min(r["rewards"]) for r in rows)
 
     all8_cnt = sum(1 for t in pooled_tasks if all(float(x["reward"]) > 0.0 for x in by_task[str(t["task_id"])]))
+    assert all8_cnt == 0
     write_jsonl(args.out_dir / "selected_tasks.jsonl", pooled_tasks)
     write_jsonl(args.out_dir / "selected_rollouts.jsonl", pooled_rollouts)
     write_jsonl(args.out_dir / "rows.jsonl", rows)
 
     summary = {
         "round": args.round,
+        "reward_mode": args.reward_mode,
         "policy_checkpoint": args.policy_checkpoint,
         "raw_pass_summary": raw_pass_summary,
         "dynamic_sampling": {

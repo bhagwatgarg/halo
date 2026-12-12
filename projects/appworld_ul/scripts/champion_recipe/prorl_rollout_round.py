@@ -73,8 +73,11 @@ PAGE_LIMIT_RE = re.compile(r"(?:\b|['\"])(?:page_limit|pageLimit)['\"]?\s*[:=]\s
 
 MAX_FAIL_ASST_CHARS = 45000
 MAX_PASS_ASST_CHARS = 28000
-MAX_POS_NEG_AVG_THINK_RATIO = 0.80
+MAX_TURN_THINK_CHARS = 10000
+MAX_POS_NEG_AVG_THINK_RATIO = 1.15
+MAX_POS_ADV_TURN_AVG_THINK_CHARS = 950.0
 MAX_FAIL_PASS_CHAR_RATIO = 1.45
+SHAPED_REWARD_FLOOR = 0.85
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
@@ -202,6 +205,7 @@ def build_round_grpo_dataset(
     rollouts_path: Path,
     out_dir: Path,
     fork_dir: Path,
+    reward_mode: str = "binary",
 ) -> dict[str, Any]:
     """Rescore live rollouts, apply ProRL Dynamic Sampling & Hard Guardrails, write rows.jsonl + summary.json."""
     sys.path.insert(0, str(fork_dir))
@@ -274,27 +278,53 @@ def build_round_grpo_dataset(
             "unbal_think_turns": unbal,
             "max_turn_think_chars": max(lens) if lens else 0,
             "avg_think_chars": statistics.mean(lens) if lens else 0.0,
+            "n_think_gt4500": sum(1 for x in lens if x > 4500),
             "n_think_gt2500": sum(1 for x in lens if x > 2500),
             "n_think_1500_2500": sum(1 for x in lens if 1500 < x <= 2500),
             "turn_think_lens": lens,
         }
 
     def compute_reward(row: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+        if reward_mode not in ("binary", "shaped"):
+            raise ValueError(f"Unsupported reward_mode={reward_mode!r}; expected 'binary' or 'shaped'.")
         grade = row.get("grade") or {}
-        orig_pass = bool(row.get("full_pass")) and bool(grade.get("i_tgc")) and not bool(row.get("error"))
+        orig_pass = (
+            bool(row.get("full_pass"))
+            and bool(grade.get("i_tgc"))
+            and bool(grade.get("tgc", True))
+            and not bool(row.get("error"))
+        )
         ts = extract_think_stats(row)
         n_401_422 = count_401_422_errors(row)
         n_py_err = count_python_error_turns(row)
         tok_or_pl, _has_tok, has_jwt, _has_pl = has_hardcoded_token_or_pl_gt20(row)
 
-        # Hard <think> gate: unbalanced <think> or any single-turn think > 5000 chars -> reward 0.0
-        is_valid_pass = orig_pass and ts["unbal_think_turns"] == 0 and ts["max_turn_think_chars"] <= 5000
+        # Hard <think> gate: unbalanced <think> or runaway single-turn think > MAX_TURN_THINK_CHARS -> reward 0.0
+        is_valid_pass = (
+            orig_pass and ts["unbal_think_turns"] == 0 and ts["max_turn_think_chars"] <= MAX_TURN_THINK_CHARS
+        )
         if not is_valid_pass:
             return 0.0, {
                 "passed": False,
                 "orig_pass": orig_pass,
                 "demoted_unbal": orig_pass and ts["unbal_think_turns"] > 0,
-                "demoted_max5000": orig_pass and ts["max_turn_think_chars"] > 5000,
+                "demoted_max_think": orig_pass and ts["max_turn_think_chars"] > MAX_TURN_THINK_CHARS,
+                "num_401_422_errors": n_401_422,
+                "num_python_error_turns": n_py_err,
+                "has_jwt": has_jwt,
+                "has_token_or_pl_gt20": tok_or_pl,
+                "ts": ts,
+            }
+
+        if reward_mode == "binary":
+            return 1.0, {
+                "passed": True,
+                "orig_pass": True,
+                "demoted_unbal": False,
+                "demoted_max_think": False,
+                "irrelevant_asks": 0,
+                "excess_turns": 0,
+                "hygiene_flag": False,
                 "num_401_422_errors": n_401_422,
                 "num_python_error_turns": n_py_err,
                 "has_jwt": has_jwt,
@@ -305,7 +335,7 @@ def build_round_grpo_dataset(
         ep_score = grade.get("episode_score") or {}
         num_irrelevant_asks = int(ep_score.get("num_irrelevant_asks", 0) or 0)
         amsgs = [m for m in (row.get("messages") or []) if m.get("role") == "assistant"]
-        excess_turns = max(0, len(amsgs) - 14)
+        excess_turns = max(0, len(amsgs) - 20)
 
         hygiene_flag = False
         for m in amsgs:
@@ -317,21 +347,19 @@ def build_round_grpo_dataset(
         raw_r = (
             1.0
             - 0.10 * num_irrelevant_asks
-            - 0.02 * excess_turns
+            - 0.015 * excess_turns
             - (0.10 if hygiene_flag else 0.0)
             - 0.05 * n_401_422
-            - 0.03 * n_py_err
+            - 0.03 * max(0, n_py_err - 1)
             - (0.05 if tok_or_pl else 0.0)
-            - 0.15 * ts["n_think_gt2500"]
-            - 0.06 * ts["n_think_1500_2500"]
-            - (0.08 if ts["avg_think_chars"] > 700 else 0.0)
+            - 0.05 * ts["n_think_gt4500"]
         )
-        clamped_r = round(max(0.35, min(1.00, raw_r)), 6)
+        clamped_r = round(max(SHAPED_REWARD_FLOOR, min(1.00, raw_r)), 6)
         return clamped_r, {
             "passed": True,
             "orig_pass": True,
             "demoted_unbal": False,
-            "demoted_max5000": False,
+            "demoted_max_think": False,
             "irrelevant_asks": num_irrelevant_asks,
             "excess_turns": excess_turns,
             "hygiene_flag": hygiene_flag,
@@ -367,12 +395,29 @@ def build_round_grpo_dataset(
             raw_401_422_pass_turns += diag["num_401_422_errors"]
         if diag["demoted_unbal"]:
             demoted_unbal += 1
-        if diag["demoted_max5000"]:
+        if diag["demoted_max_think"]:
             demoted_max5000 += 1
         by_task[tid].append(rc)
 
     for tid in by_task:
         by_task[tid].sort(key=lambda x: x["attempt"])
+        if reward_mode == "shaped":
+            pass_rows = [x for x in by_task[tid] if float(x["reward"]) > 0.0]
+            k_pass = len(pass_rows)
+            n_grp = len(by_task[tid])
+            if 0 < k_pass < n_grp:
+                gm_grp = statistics.mean(float(x["reward"]) for x in by_task[tid])
+                if not all(float(x["reward"]) > gm_grp + 1e-9 for x in pass_rows):
+                    safe_floor = min(0.99, max(SHAPED_REWARD_FLOOR, (k_pass - 1) / max(1, n_grp - 1) + 0.02))
+                    lo = min(float(x["reward"]) for x in pass_rows)
+                    hi = max(float(x["reward"]) for x in pass_rows)
+                    span = hi - lo
+                    for x in pass_rows:
+                        old_r = float(x["reward"])
+                        new_r = round(safe_floor + (1.0 - safe_floor) * ((old_r - lo) / span), 6) if span > 1e-12 else 1.0
+                        x["reward"] = new_r
+                        if isinstance(x.get("grade"), dict):
+                            x["grade"]["reward"] = new_r
 
     # Compute raw Pass@1, Pass@4, Pass@8 across all tasks (overall + per-category)
     raw_pass1_vals = []
@@ -493,21 +538,27 @@ def build_round_grpo_dataset(
             "bracket_leak": bracket_leak,
         }
 
-    # Dynamic Sampling (ProRL): keep ALL non-degenerate partial-pass (1-7/8) groups
-    # (+ up to 4 efficiency-variance 8/8 groups ONLY if needed to reach >=30 groups)
+    # Dynamic Sampling (ProRL): strictly drop 0/8 and 8/8 by binary pass count (1 <= n_orig_pass <= n - 1).
     partial_kept: list[dict[str, Any]] = []
-    all8_candidates: list[tuple[Any, ...]] = []
     dropped_log: list[dict[str, Any]] = []
 
     for t in all_tasks:
         gs = grp_stats(t)
         tid = str(t["task_id"])
         cat = str(t["category"])
+        n_orig = raw_orig_passes[tid]
+        n_valid = raw_valid_passes[tid]
         if gs["n_rollouts"] < 2:
             dropped_log.append({"task_id": tid, "category": cat, "reason": f"n_rollouts={gs['n_rollouts']}"})
             continue
         if gs["n_errors"] > 0:
             dropped_log.append({"task_id": tid, "category": cat, "reason": f"n_errors={gs['n_errors']}"})
+            continue
+        if n_orig == 0 or n_orig == gs["n_rollouts"]:
+            dropped_log.append({"task_id": tid, "category": cat, "reason": f"non_partial_orig_pass_{n_orig}_of_{gs['n_rollouts']}"})
+            continue
+        if n_valid == 0 or n_valid == gs["n_rollouts"]:
+            dropped_log.append({"task_id": tid, "category": cat, "reason": f"non_partial_valid_pass_{n_valid}_of_{gs['n_rollouts']}"})
             continue
         if gs["std"] <= 1e-6:
             dropped_log.append({"task_id": tid, "category": cat, "reason": "degenerate_std<=1e-6"})
@@ -526,19 +577,10 @@ def build_round_grpo_dataset(
             dropped_log.append({"task_id": tid, "category": cat, "reason": "bracket_think_leak"})
             continue
 
-        if gs["partial"]:
-            partial_kept.append(t)
-        elif gs["all8"]:
-            all8_candidates.append((cat == "normal", -gs["std"], gs["think_ratio"], tid, t))
+        partial_kept.append(t)
 
     pooled_tasks = list(partial_kept)
     added_all8 = 0
-    if len(pooled_tasks) < 30 and all8_candidates:
-        all8_candidates.sort(key=lambda x: x[:4])
-        need = min(4, 30 - len(pooled_tasks), len(all8_candidates))
-        for item in all8_candidates[:need]:
-            pooled_tasks.append(item[-1])
-            added_all8 += 1
 
     def compute_metrics(tasks_subset: list[dict[str, Any]]) -> dict[str, Any]:
         pass_chars: list[int] = []
@@ -616,18 +658,20 @@ def build_round_grpo_dataset(
             "pos_adv_hardcoded_jwt_rollouts": pos_jwt,
         }
 
-    # If pool slightly breaches fail/pass or pos/neg think guardrail due to extreme outlier groups,
-    # iteratively drop the single worst offending group (transparently logged) until guardrails hold.
+    # Neutral anti-bloat trim: drop only extreme outlier groups if anti-bloat ceilings are breached.
     trimmed_for_guardrail: list[dict[str, Any]] = []
     metrics = compute_metrics(pooled_tasks)
     while len(pooled_tasks) > 16 and (
         metrics["fail_pass_char_ratio"] > MAX_FAIL_PASS_CHAR_RATIO
         or metrics["pos_neg_turn_avg_think_ratio"] > MAX_POS_NEG_AVG_THINK_RATIO
-        or metrics["pos_neg_ep_avg_think_ratio"] > MAX_POS_NEG_AVG_THINK_RATIO
+        or metrics["pos_adv_turn_avg_think_chars"] > MAX_POS_ADV_TURN_AVG_THINK_CHARS
     ):
         if metrics["fail_pass_char_ratio"] > MAX_FAIL_PASS_CHAR_RATIO:
             worst = max(pooled_tasks, key=lambda t: grp_stats(t)["ratio"])
             reason = f"guardrail_trim_fail_pass_ratio({grp_stats(worst)['ratio']:.3f})"
+        elif metrics["pos_adv_turn_avg_think_chars"] > MAX_POS_ADV_TURN_AVG_THINK_CHARS:
+            worst = max(pooled_tasks, key=lambda t: compute_metrics([t])["pos_adv_turn_avg_think_chars"])
+            reason = "guardrail_trim_pos_think_chars"
         else:
             worst = max(pooled_tasks, key=lambda t: grp_stats(t)["think_ratio"])
             reason = f"guardrail_trim_think_ratio({grp_stats(worst)['think_ratio']:.3f})"
@@ -648,8 +692,8 @@ def build_round_grpo_dataset(
     assert metrics["pos_neg_turn_avg_think_ratio"] <= MAX_POS_NEG_AVG_THINK_RATIO, (
         f"POS/NEG turn avg_think ratio {metrics['pos_neg_turn_avg_think_ratio']} > {MAX_POS_NEG_AVG_THINK_RATIO}"
     )
-    assert metrics["pos_neg_ep_avg_think_ratio"] <= MAX_POS_NEG_AVG_THINK_RATIO, (
-        f"POS/NEG ep avg_think ratio {metrics['pos_neg_ep_avg_think_ratio']} > {MAX_POS_NEG_AVG_THINK_RATIO}"
+    assert metrics["pos_adv_turn_avg_think_chars"] <= MAX_POS_ADV_TURN_AVG_THINK_CHARS, (
+        f"POS_ADV turn avg_think chars {metrics['pos_adv_turn_avg_think_chars']} > {MAX_POS_ADV_TURN_AVG_THINK_CHARS}"
     )
     assert metrics["fail_pass_char_ratio"] <= MAX_FAIL_PASS_CHAR_RATIO, (
         f"fail/pass char ratio {metrics['fail_pass_char_ratio']} > {MAX_FAIL_PASS_CHAR_RATIO}"
@@ -658,6 +702,10 @@ def build_round_grpo_dataset(
     assert metrics["pos_adv_hardcoded_jwt_rollouts"] == 0, (
         f"Hardcoded JWTs in POS_ADV: {metrics['pos_adv_hardcoded_jwt_rollouts']}"
     )
+    for t in pooled_tasks:
+        rews = [float(x["reward"]) for x in by_task[str(t["task_id"])]]
+        gm = statistics.mean(rews)
+        assert all(r > gm + 1e-9 for r in rews if r > 0.0), f"Non-positive pass advantage in {t['task_id']}: {rews}"
 
     pooled_rollouts: list[dict[str, Any]] = []
     for t in pooled_tasks:
@@ -701,6 +749,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--round", type=int, required=True, choices=[1, 2, 3])
     parser.add_argument("--workers", type=int, default=24)
+    parser.add_argument("--reward-mode", choices=("binary", "shaped"), default="binary")
     args = parser.parse_args()
     k = args.round
 
@@ -899,6 +948,7 @@ def main() -> None:
         rollouts_path=raw_rollouts_path,
         out_dir=round_dir,
         fork_dir=FORK_DIR,
+        reward_mode=args.reward_mode,
     )
 
     # Mirror summary.json and rows.jsonl to HF dataset repo for durability & local inspection

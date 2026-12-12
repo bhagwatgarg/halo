@@ -302,6 +302,79 @@ def upload_adapter_dir(api: HfApi, local_dir: Path, repo_sub: str, commit_msg: s
         )
 
 
+def build_step_smpo_yaml(
+    *,
+    local_rft_dir: Path,
+    local_pairs: Path,
+    local_out: Path,
+    max_length: int = 32768,
+    max_prompt_length: int = 28672,
+    max_completion_length: int = 4096,
+) -> str:
+    if max_prompt_length + max_completion_length > max_length:
+        raise ValueError(
+            f"max_prompt_length ({max_prompt_length}) + max_completion_length ({max_completion_length}) > max_length ({max_length})"
+        )
+    return f"""# SMPO v3.12 — Length-Agnostic Halo Native SMPO on folded rft_v3_8_tgc (FA2 padding-free, unbiased clipping)
+
+model_name_or_path: {local_rft_dir}
+attn_implementation: flash_attention_2
+bf16: true
+use_liger_kernel: false
+
+dataset: {local_pairs}
+test_size: 0.043
+
+beta: 1.0
+loss_type: smooth_lower_bound
+use_margin_schedule: true
+initial_margin: 0.02
+target_margin: 0.25
+chosen_sft_ratio: 0.85
+lower_clip_percentile: 0.01
+min_log_prob: null
+padding_free: true
+
+max_length: {max_length}
+max_prompt_length: {max_prompt_length}
+max_completion_length: {max_completion_length}
+truncation_mode: keep_end
+
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))'
+
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+max_steps: 22
+learning_rate: 2.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 3
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+output_dir: {local_out}
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 11
+save_total_limit: 2
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+seed: 42
+"""
+
+
 def main() -> None:
     t0 = time.time()
     token = os.environ["HF_TOKEN"]
@@ -344,64 +417,11 @@ def main() -> None:
     n_pairs = sum(1 for ln in local_pairs.read_text(encoding="utf-8").splitlines() if ln.strip())
     log(f"Staged {n_pairs} surgical preference pairs -> {local_pairs}")
 
-    yaml_text = f"""# SMPO v3.12 — Length-Agnostic Halo Native SMPO on folded rft_v3_8_tgc (FA2 padding-free, unbiased clipping)
-
-model_name_or_path: {LOCAL_RFT_DIR}
-attn_implementation: flash_attention_2
-bf16: true
-use_liger_kernel: false
-
-dataset: {local_pairs}
-test_size: 0.043
-
-beta: 1.0
-loss_type: smooth_lower_bound
-use_margin_schedule: true
-initial_margin: 0.02
-target_margin: 0.25
-chosen_sft_ratio: 0.85
-lower_clip_percentile: 0.01
-min_log_prob: null
-padding_free: true
-
-max_length: 15360
-max_prompt_length: 13312
-max_completion_length: 2048
-truncation_mode: keep_end
-
-use_peft: true
-use_rslora: true
-lora_r: 32
-lora_alpha: 32
-lora_dropout: 0.0
-lora_target_modules: '.*language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))'
-
-per_device_train_batch_size: 1
-per_device_eval_batch_size: 1
-gradient_accumulation_steps: 8
-max_steps: 22
-learning_rate: 2.0e-06
-lr_scheduler_type: cosine
-warmup_steps: 3
-weight_decay: 0.0
-adam_beta2: 0.95
-max_grad_norm: 1.0
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
-
-output_dir: {LOCAL_OUT}
-eval_strategy: "no"
-save_strategy: steps
-save_steps: 11
-save_total_limit: 2
-save_only_model: true
-logging_steps: 1
-logging_first_step: true
-report_to: none
-dataloader_num_workers: 2
-seed: 42
-"""
+    yaml_text = build_step_smpo_yaml(
+        local_rft_dir=LOCAL_RFT_DIR,
+        local_pairs=local_pairs,
+        local_out=LOCAL_OUT,
+    )
     cfg_path = WORK / "step_smpo_v3_12.yaml"
     cfg_path.write_text(yaml_text, encoding="utf-8")
     shutil.copy2(cfg_path, BUCKET_LOGS_DIR / "step_smpo_v3_12.yaml")

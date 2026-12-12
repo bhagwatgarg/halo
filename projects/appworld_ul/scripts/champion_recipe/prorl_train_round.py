@@ -118,9 +118,88 @@ def parse_grpo_train_log(log_path: Path) -> dict[str, Any]:
     }
 
 
+def build_prorl_train_yaml(
+    *,
+    round_num: int,
+    base_ckpt: Path,
+    local_base_ckpt: Path,
+    local_rows: Path,
+    local_out: Path,
+    seed: int,
+    loss_type: str = "dr_grpo",
+    pg_formulation: str = "reinforce",
+    learning_rate: float = 2.5e-6,
+    max_completion_length: int = 32768,
+) -> str:
+    if loss_type not in ("dr_grpo", "dapo", "grpo"):
+        raise ValueError(f"Unsupported loss_type={loss_type!r}")
+    if pg_formulation not in ("reinforce", "prob_weighted"):
+        raise ValueError(f"Unsupported pg_formulation={pg_formulation!r}")
+    return f"""# ProRL Round {round_num} — Length-Unbiased Offline GRPO with Reference Policy Reset
+# Base & Reference Policy (pi_ref): {base_ckpt}
+
+model_name_or_path: {local_base_ckpt}
+bf16: true
+use_liger_kernel: false
+
+dataset:
+  - {local_rows}
+test_size: null
+
+assistant_message_template: "[/INST]"
+loss_type: {loss_type}
+policy_gradient_formulation: {pg_formulation}
+best_completion_emphasis: 0.0
+advantage_method: z_norm
+kl_beta: 0.05
+min_log_prob: -3.0
+drop_degenerate_groups: true
+
+max_prompt_length: 2048
+max_completion_length: {max_completion_length}
+use_chunked_grpo_logprobs: true
+
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))'
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: {learning_rate:.6e}
+lr_scheduler_type: cosine
+warmup_steps: 0.05
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+output_dir: {local_out}
+eval_strategy: "no"
+save_strategy: epoch
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+remove_unused_columns: false
+seed: {seed}
+"""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--round", type=int, required=True, choices=[1, 2, 3])
+    parser.add_argument("--loss-type", choices=("dr_grpo", "dapo", "grpo"), default="dr_grpo")
+    parser.add_argument("--pg-formulation", choices=("reinforce", "prob_weighted"), default="reinforce")
+    parser.add_argument("--learning-rate", type=float, default=2.5e-6)
+    parser.add_argument("--max-completion-length", type=int, default=32768)
+    parser.add_argument("--pos-kl-max", type=float, default=0.10)
     args = parser.parse_args()
     k = args.round
 
@@ -166,61 +245,18 @@ def main() -> None:
     shutil.copy2(rows_path, local_rows)
 
     seed = 42 + k
-    yaml_text = f"""# ProRL v3.4 Round {k} — Fixed-Loss Offline GRPO with Reference Policy Reset
-# Base & Reference Policy (pi_ref): {base_ckpt}
-
-model_name_or_path: {local_base_ckpt}
-bf16: true
-use_liger_kernel: false
-
-dataset:
-  - {local_rows}
-test_size: null
-
-assistant_message_template: "[/INST]"
-loss_type: grpo
-policy_gradient_formulation: prob_weighted
-best_completion_emphasis: auto
-advantage_method: z_norm
-kl_beta: 0.05
-min_log_prob: -3.0
-drop_degenerate_groups: true
-
-max_prompt_length: 2048
-max_completion_length: 20480
-use_chunked_grpo_logprobs: true
-
-use_peft: true
-use_rslora: true
-lora_r: 32
-lora_alpha: 32
-lora_dropout: 0.0
-lora_target_modules: '.*language_model\\.layers\\.\\d+\\.(self_attn\\.(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))'
-
-per_device_train_batch_size: 1
-gradient_accumulation_steps: 8
-num_train_epochs: 1.0
-learning_rate: 4.0e-06
-lr_scheduler_type: cosine
-warmup_steps: 0.05
-weight_decay: 0.0
-adam_beta2: 0.95
-max_grad_norm: 1.0
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
-
-output_dir: {local_out}
-eval_strategy: "no"
-save_strategy: epoch
-save_only_model: true
-logging_steps: 1
-logging_first_step: true
-report_to: none
-dataloader_num_workers: 2
-remove_unused_columns: false
-seed: {seed}
-"""
+    yaml_text = build_prorl_train_yaml(
+        round_num=k,
+        base_ckpt=base_ckpt,
+        local_base_ckpt=local_base_ckpt,
+        local_rows=local_rows,
+        local_out=local_out,
+        seed=seed,
+        loss_type=args.loss_type,
+        pg_formulation=args.pg_formulation,
+        learning_rate=args.learning_rate,
+        max_completion_length=args.max_completion_length,
+    )
     cfg_path = WORK / f"prorl_v3_4_r{k}.yaml"
     cfg_path.write_text(yaml_text, encoding="utf-8")
     shutil.copy2(cfg_path, round_dir / f"prorl_v3_4_r{k}.yaml")
@@ -291,8 +327,8 @@ seed: {seed}
 
     assert telemetry["nan_inf_count"] == 0, f"ABORT: NaN/Inf detected: {telemetry['nan_inf_steps']}"
     assert telemetry["logged_steps"] > 0, "ABORT: 0 logged training steps!"
-    assert telemetry["pos_kl_max"] is not None and telemetry["pos_kl_max"] <= 0.15, (
-        f"ABORT: pos_kl exceeded 0.15! max={telemetry['pos_kl_max']} last={telemetry['pos_kl_last']}"
+    assert telemetry["pos_kl_max"] is not None and telemetry["pos_kl_max"] <= args.pos_kl_max, (
+        f"ABORT: pos_kl exceeded {args.pos_kl_max}! max={telemetry['pos_kl_max']} last={telemetry['pos_kl_last']}"
     )
 
     # Locate saved final adapter (either checkpoint-N or local_out root)

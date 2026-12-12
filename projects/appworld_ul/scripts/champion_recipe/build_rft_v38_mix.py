@@ -40,6 +40,11 @@ TRAIN_REPO = os.environ.get("HALO_TRAIN_REPO", "livingweights/appworld-ul-train"
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
 PAGE_LIMIT_RE = re.compile(r"page_limit\s*=\s*(\d+)")
+HTTP_401_RE = re.compile(r"\b(?:HTTP\s*401|status[_\s]*code\s*[:=]\s*401|401\s+Unauthorized|ERR_UNAUTHORIZED)\b", re.IGNORECASE)
+HTTP_422_RE = re.compile(
+    r"\b(?:HTTP\s*422|status[_\s]*code\s*[:=]\s*422|422\s+Unprocessable|ERR_INVALID_PARAM|ERR_EXTRA_PARAM|ERR_SCHEMA_VALIDATION)\b",
+    re.IGNORECASE,
+)
 HTTP_ERR_RE = re.compile(
     r"\b(?:HTTP\s*(?:401|422)|status[_\s]*code\s*[:=]\s*(?:401|422)|401\s+Unauthorized|422\s+Unprocessable)\b",
     re.IGNORECASE,
@@ -49,7 +54,8 @@ REPL_ERR_RE = re.compile(
 )
 APPWORLD_ID_RE = re.compile(r"^[0-9a-f]{7}_\d+")
 
-MAX_TOTAL_TOKENS = 20480
+DEFAULT_MAX_TURNS = 26
+MAX_TOTAL_TOKENS = 32768
 SEED = 42
 
 
@@ -132,22 +138,69 @@ def count_total_tokens(tok: Any, messages: list[dict[str, Any]]) -> int:
         return sum(len(tok(str(m.get("content") or ""), add_special_tokens=False)["input_ids"]) + 8 for m in messages)
 
 
+def audit_conversation_turns(msgs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Inspect each assistant turn and its following observation to flag error and recovery turn indices."""
+    turn_audit: list[dict[str, Any]] = []
+    error_indices: list[int] = []
+    recovery_indices: list[int] = []
+    asst_idx = 0
+    for pos, m in enumerate(msgs):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        obs_text = ""
+        if pos + 1 < len(msgs) and isinstance(msgs[pos + 1], dict) and msgs[pos + 1].get("role") in ("user", "tool"):
+            obs_text = str(msgs[pos + 1].get("content") or "")
+        is_401 = bool(HTTP_401_RE.search(obs_text))
+        is_422 = bool(HTTP_422_RE.search(obs_text))
+        is_repl = bool(REPL_ERR_RE.search(obs_text)) and not is_401 and not is_422
+        if is_401:
+            status = "http_401_error"
+            error_indices.append(asst_idx)
+        elif is_422:
+            status = "http_422_error"
+            error_indices.append(asst_idx)
+        elif is_repl:
+            status = "repl_error"
+            error_indices.append(asst_idx)
+        elif error_indices and error_indices[-1] == asst_idx - 1:
+            status = "recovered"
+            recovery_indices.append(asst_idx)
+        else:
+            status = "clean"
+        turn_audit.append({"assistant_turn": asst_idx, "status": status})
+        asst_idx += 1
+
+    unrecovered = [idx for idx in error_indices if (idx + 1) not in set(recovery_indices)]
+    return {
+        "per_turn_audit": turn_audit,
+        "turn_error_indices": error_indices,
+        "recovery_turn_indices": recovery_indices,
+        "masked_assistant_turn_indices": list(error_indices),
+        "unrecovered_error_indices": unrecovered,
+        "n_http_401": sum(1 for item in turn_audit if item["status"] == "http_401_error"),
+        "n_http_422": sum(1 for item in turn_audit if item["status"] == "http_422_error"),
+        "n_repl_err": sum(1 for item in turn_audit if item["status"] == "repl_error"),
+    }
+
+
 def check_trace_hygiene(
     msgs: list[dict[str, Any]],
     tok: Any,
     *,
     hyg_repl: int = 0,
     max_turn_think_cap: int = 4500,
+    max_turns: int = DEFAULT_MAX_TURNS,
+    max_total_tokens: int = MAX_TOTAL_TOKENS,
+    allow_recovery: bool = False,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     reasons: list[str] = []
     amsgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "assistant"]
-    umsgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"]
     if not amsgs:
         return False, ["no_assistant_turns"], {}
 
     n_turns = len(amsgs)
-    if n_turns > 18:
-        reasons.append("turns_gt_18")
+    if n_turns > max_turns:
+        reasons.append(f"turns_gt_{max_turns}")
 
     think_lens: list[int] = []
     unbal = 0
@@ -188,25 +241,44 @@ def check_trace_hygiene(
     if page_gt20 > 0:
         reasons.append("page_limit_gt_20")
 
-    http_err = sum(1 for m in umsgs[1:] if HTTP_ERR_RE.search(str(m.get("content") or "")))
-    obs_repl = sum(1 for m in umsgs[1:] if REPL_ERR_RE.search(str(m.get("content") or "")))
-    eff_repl = max(obs_repl, hyg_repl)
-    if http_err > 0:
-        reasons.append("http_401_422")
-    if eff_repl > 1:
-        reasons.append("repl_errors_gt_1")
+    turn_info = audit_conversation_turns(msgs)
+    n_401 = turn_info["n_http_401"]
+    n_422 = turn_info["n_http_422"]
+    eff_repl = max(turn_info["n_repl_err"], hyg_repl)
+    if n_401 > 0:
+        reasons.append("http_401")
+    if allow_recovery:
+        if n_422 > 1:
+            reasons.append("http_422_gt_1")
+        if eff_repl > 2:
+            reasons.append("repl_errors_gt_2")
+        if turn_info["unrecovered_error_indices"]:
+            reasons.append("unrecovered_error_turn")
+    else:
+        if n_422 > 0:
+            reasons.append("http_401_422")
+        if eff_repl > 1:
+            reasons.append("repl_errors_gt_1")
 
     tot_toks = count_total_tokens(tok, msgs)
-    if tot_toks > MAX_TOTAL_TOKENS:
-        reasons.append("over_20480_tokens")
+    if tot_toks > max_total_tokens:
+        reasons.append(f"over_{max_total_tokens}_tokens")
 
+    is_recovery_trace = (n_422 > 0) or (eff_repl >= 1)
     meta = {
         "n_turns": n_turns,
         "avg_think": round(avg_think, 1),
         "max_think": max_think,
         "think_turn_ratio": round(think_turn_ratio, 3),
         "repl_errors": eff_repl,
-        "http_401_422": http_err,
+        "http_401": n_401,
+        "http_422": n_422,
+        "http_401_422": n_401 + n_422,
+        "is_recovery_trace": is_recovery_trace,
+        "turn_error_indices": turn_info["turn_error_indices"],
+        "recovery_turn_indices": turn_info["recovery_turn_indices"],
+        "masked_assistant_turn_indices": turn_info["masked_assistant_turn_indices"],
+        "per_turn_audit": turn_info["per_turn_audit"],
         "total_tokens": tot_toks,
         "asst_tokens": count_asst_tokens(tok, msgs),
     }
@@ -219,6 +291,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
     parser.add_argument("--ckpt-path", type=Path, default=None)
     parser.add_argument("--sft-train-path", type=Path, default=None)
+    parser.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
+    parser.add_argument("--max-total-tokens", type=int, default=MAX_TOTAL_TOKENS)
+    parser.add_argument(
+        "--include-recovery-fraction",
+        type=float,
+        default=0.0,
+        help="Optional fraction (0..1) of UL traces allowed to be clean 1-turn error-recovery traces (default: 0.0).",
+    )
     parser.add_argument("--local-files-only", action="store_true")
     return parser.parse_args()
 
@@ -258,7 +338,16 @@ def main() -> None:
             continue
         fresh_passing_tids.add(tid)
         hyg_repl = int((rec.get("hygiene") or {}).get("repl_errors", 0) or 0)
-        ok, reasons, meta = check_trace_hygiene(rec["messages"], tok, hyg_repl=hyg_repl, max_turn_think_cap=4500)
+        allow_rec = args.include_recovery_fraction > 0.0
+        ok, reasons, meta = check_trace_hygiene(
+            rec["messages"],
+            tok,
+            hyg_repl=hyg_repl,
+            max_turn_think_cap=4500,
+            max_turns=args.max_turns,
+            max_total_tokens=args.max_total_tokens,
+            allow_recovery=allow_rec,
+        )
         if ok:
             rank = (meta["repl_errors"], 0 if meta["max_think"] <= 3500 else 1, meta["n_turns"], meta["total_tokens"])
             row = {
@@ -269,6 +358,10 @@ def main() -> None:
                 "task_id": tid,
                 "tools": None,
                 "world_id": str(rec.get("world_id") or ""),
+                "turn_error_indices": meta["turn_error_indices"],
+                "recovery_turn_indices": meta["recovery_turn_indices"],
+                "masked_assistant_turn_indices": meta["masked_assistant_turn_indices"],
+                "per_turn_audit": meta["per_turn_audit"],
             }
             fresh_by_tid[tid].append((rank, row, meta))
         else:
@@ -276,12 +369,22 @@ def main() -> None:
                 fresh_rejects[r] += 1
 
     ul_selected: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    recovery_candidates: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     chosen_tids: set[str] = set()
     for tid in sorted(fresh_by_tid):
         fresh_by_tid[tid].sort(key=lambda x: x[0])
         _, row, meta = fresh_by_tid[tid][0]
-        ul_selected.append(("fresh_teacher", row, meta))
-        chosen_tids.add(tid)
+        if meta["is_recovery_trace"] and (meta["http_422"] > 0 or meta["repl_errors"] > 1):
+            recovery_candidates.append(("fresh_teacher_recovery", row, meta))
+        else:
+            ul_selected.append(("fresh_teacher", row, meta))
+            chosen_tids.add(tid)
+
+    if args.include_recovery_fraction > 0.0 and recovery_candidates:
+        max_rec = int((len(ul_selected) * args.include_recovery_fraction) / max(1e-6, 1.0 - args.include_recovery_fraction))
+        for origin, row, meta in recovery_candidates[: max(1, max_rec)]:
+            ul_selected.append((origin, row, meta))
+            chosen_tids.add(row["task_id"])
 
     # 2. Supplement with disjoint Platinum Teacher traces from sft_v3_3 ONLY for tasks where student failed (pass < n)
     p_72w = Path(

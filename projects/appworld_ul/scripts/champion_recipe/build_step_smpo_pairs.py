@@ -50,9 +50,38 @@ PRICE_CACHED_PER_1M = 0.006
 PRICE_OUT_PER_1M = 1.20
 DEFAULT_HARD_BUDGET_USD = 0.50
 
-MAX_PREFIX_CHARS = 35_000
+MAX_PREFIX_CHARS = 95_000
+MAX_PROMPT_TOKENS = 28672
+MAX_COMPLETION_TOKENS = 4096
 MAX_REJECTED_THINK_CHARS = 2400
 MIN_REJECTED_THINK_CHARS = 80
+
+
+def estimate_prompt_tokens(prompt_messages: list[dict[str, str]], tokenizer: object | None = None) -> int:
+    """Count exact prompt tokens when a tokenizer is supplied, else use a conservative 3-chars/token upper bound."""
+    if tokenizer is not None:
+        rendered = tokenizer.apply_chat_template(prompt_messages, tokenize=False, add_generation_prompt=True)
+        return len(tokenizer(rendered, add_special_tokens=False)["input_ids"])
+    total_chars = sum(len(str(m.get("content") or "")) + 24 for m in prompt_messages)
+    return (total_chars // 3) + 1
+
+
+def assert_prompt_within_token_budget(
+    prompt_messages: list[dict[str, str]],
+    *,
+    max_prompt_tokens: int = MAX_PROMPT_TOKENS,
+    tokenizer: object | None = None,
+    row_label: str = "",
+) -> int:
+    """Fail loud if a Step-SMPO prompt exceeds max_prompt_length so keep_end can never slice off the system prompt."""
+    toks = estimate_prompt_tokens(prompt_messages, tokenizer=tokenizer)
+    if toks > max_prompt_tokens:
+        prefix = f"{row_label}: " if row_label else ""
+        raise ValueError(
+            f"{prefix}prompt token count ({toks}) exceeds max_prompt_length ({max_prompt_tokens}); "
+            "truncation_mode='keep_end' would slice off the system prompt."
+        )
+    return toks
 
 REPL_ERR_RE = re.compile(
     r"(Traceback \(most recent call last\):|Execution failed|SyntaxError:|NameError:|TypeError:|KeyError:|"
@@ -650,6 +679,9 @@ def main() -> None:
         rt, _, rerr = extract_think_and_code(r["rejected"][0]["content"])
         assert not cerr and not rerr, f"Row {idx} hygiene failed: {cerr} / {rerr}"
         assert not META_LEAK_RE.search(r["chosen"][0]["content"]), f"Meta leak row {idx}"
+        assert_prompt_within_token_budget(
+            r["prompt"], max_prompt_tokens=MAX_PROMPT_TOKENS, row_label=f"row {idx}"
+        )
         p_lens.append(sum(len(m["content"]) for m in r["prompt"]))
         c_lens.append(max(len(r["chosen"][0]["content"]), len(r["rejected"][0]["content"])))
         ch_th_lens.append(len(ct or ""))
