@@ -93,6 +93,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.0,
         help="Deterministic fraction (0..1) of worlds requiring a blob_store table for CSV/text export coverage.",
     )
+    parser.add_argument(
+        "--dense-rows",
+        action="store_true",
+        default=False,
+        help="Expand tables to 22-38 rows across 3 date buckets and omit server-side date_from/date_to on >=50%% of dated endpoints.",
+    )
+    parser.add_argument(
+        "--companion-comms-fraction",
+        type=float,
+        default=0.0,
+        help="Deterministic fraction (0..1) of worlds equipped with a companion comms/directory app for unprompted cross-app lookup.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
 
@@ -106,6 +118,17 @@ def should_require_blob_store(world_idx: int, blob_store_fraction: float) -> boo
     if blob_store_fraction == 1.0:
         return True
     return ((world_idx * 0.6180339887498949) % 1.0) < blob_store_fraction
+
+
+def should_require_companion_comms(world_idx: int, companion_comms_fraction: float) -> bool:
+    """Deterministically decide whether world ``world_idx`` includes the companion comms/directory app."""
+    if not (0.0 <= companion_comms_fraction <= 1.0):
+        raise ValueError(f"companion_comms_fraction must be in [0, 1], got {companion_comms_fraction}")
+    if companion_comms_fraction == 0.0:
+        return False
+    if companion_comms_fraction == 1.0:
+        return True
+    return (((world_idx + 1) * 0.6180339887498949) % 1.0) < companion_comms_fraction
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -206,6 +229,10 @@ def _generate_one_world(
         target_num_apps=target_n_apps,
         cache_dir=world_cache_dir,
         strict_contract=bool(getattr(args, "strict_contract", False)),
+        dense_rows=bool(getattr(args, "dense_rows", False)),
+        attach_companion_comms=should_require_companion_comms(
+            world_idx, float(getattr(args, "companion_comms_fraction", 0.0))
+        ),
     )
     if funnel is not None:
         funnel.add_time("world_compile_s", time.monotonic() - t_w0)

@@ -1187,7 +1187,7 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
                 errs.append(
                     f"causal_two_round Round 2 confirmation must reference Round 1 secret_value {sec0!r} (or its row PK) in required_evidence_tokens or oracle read args."
                 )
-    if ctx.discovery_mode in ("hub_note_message", "relational_ranked"):
+    if ctx.discovery_mode in ("hub_note_message", "relational_ranked", "unprompted_cross_app_clue"):
         for tbl_changes in diff.values():
             for pk_s in tbl_changes:
                 if len(str(pk_s)) >= 3 and _token_in_text(str(pk_s), turn1):
@@ -1195,6 +1195,8 @@ def _connection_errors(ctx: SlotContext, cand: Candidate) -> list[str]:
                         f"discovery_mode={ctx.discovery_mode} must NOT leak raw target PK {pk_s!r} in turn1_prompt."
                     )
                     break
+        if ctx.discovery_mode == "unprompted_cross_app_clue" and "comms_directory" in turn1.lower():
+            errs.append("discovery_mode=unprompted_cross_app_clue must NOT name 'comms_directory' in turn1_prompt.")
 
     for idx_f, f in enumerate(cand.facts):
         if not isinstance(f, dict):

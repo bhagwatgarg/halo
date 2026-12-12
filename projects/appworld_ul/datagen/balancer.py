@@ -108,18 +108,21 @@ def load_prompt_discovery_weights(config_path: str | Path | None = None) -> dict
     return normalize_discovery_weights(dg["prompt_discovery_weights"])
 
 
+_VALID_DISCOVERY_MODES: tuple[str, ...] = (*ALL_DISCOVERY_MODES, "unprompted_cross_app_clue")
+
+
 def extract_discovery_mode(task: Any) -> str:
     """Safely extract canonical ``discovery_mode`` from a ``CompiledTaskSpec`` or lightweight task mock."""
     plan = getattr(task, "task_plan_ir", None)
     mode = getattr(plan, "discovery_mode", None)
-    if mode in ALL_DISCOVERY_MODES:
+    if mode in _VALID_DISCOVERY_MODES:
         return str(mode)
     coarse = getattr(task, "coarse_prompt", None)
     cmode = getattr(coarse, "discovery_mode", None)
-    if cmode in ALL_DISCOVERY_MODES:
+    if cmode in _VALID_DISCOVERY_MODES:
         return str(cmode)
     pctx = getattr(coarse, "persona_context", None)
-    if isinstance(pctx, Mapping) and pctx.get("discovery_mode") in ALL_DISCOVERY_MODES:
+    if isinstance(pctx, Mapping) and pctx.get("discovery_mode") in _VALID_DISCOVERY_MODES:
         return str(pctx["discovery_mode"])
     return "direct_named"
 

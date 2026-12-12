@@ -448,6 +448,11 @@ def _build_slot_target_card(
     var_part = f" ({eff_variant})" if eff_variant else ""
     disc_hint = {
         "hub_note_message": "Turn 1 MUST point to a cross-app note/message clue from a prose table WITHOUT naming the downstream target ID.",
+        "unprompted_cross_app_clue": (
+            "Turn 1 MUST refer to the clue or relationship group naturally (e.g. 'the amount from the recent message', "
+            "'my household contacts') WITHOUT naming the companion messaging/directory app or raw record IDs; "
+            "oracle_python MUST read `comms_directory` to resolve the clue or relationship group before acting."
+        ),
         "relational_ranked": "Turn 1 MUST identify the target by rank/filter (e.g. earliest, highest, most recent) WITHOUT naming the raw target ID.",
         "direct_named": "Turn 1 may reference the target naturally by name/item.",
     }[discovery_mode]
@@ -1169,6 +1174,23 @@ def _resolve_slot_spec(slot_key: str, slot_idx: int) -> tuple[UnifiedPerturbatio
     return slot_key, None  # type: ignore[return-value]
 
 
+def _pick_companion_discovery_mode(
+    disc_mode: DiscoveryMode,
+    *,
+    has_companion_comms: bool,
+    attempt_idx: int,
+    target_type: UnifiedPerturbationType,
+) -> DiscoveryMode:
+    """Promote eligible slots on companion-comms worlds to ``unprompted_cross_app_clue``."""
+    if not has_companion_comms or target_type == "infeasible_refuse":
+        return disc_mode
+    if disc_mode == "hub_note_message":
+        return "unprompted_cross_app_clue"
+    if disc_mode == "direct_named" and attempt_idx % 3 == 0:
+        return "unprompted_cross_app_clue"
+    return disc_mode
+
+
 def generate_coherent_tasks_for_world(
     client: ChatClient,
     world_ir: WorldIR,
@@ -1205,6 +1227,7 @@ def generate_coherent_tasks_for_world(
     excluded = set(borrowed_distractors)
     prefix = build_world_context_prefix(world_ir, exclude_apps=borrowed_distractors)
     native_apps = [a for a in world_ir.apps if a.name not in excluded]
+    has_companion_comms = any(a.name == "comms_directory" for a in native_apps)
     has_prose = any(bool(t.prose_columns and t.seed_rows) for a in native_apps for t in a.tables)
     has_p2 = any(len(t.seed_rows) > (a.page_size or world_ir.page_size or 5) for a in native_apps for t in a.tables)
     avail_kinds = list(dict.fromkeys(e.kind for a in native_apps for e in a.endpoints if is_mutating_endpoint(e)))
@@ -1303,6 +1326,13 @@ def generate_coherent_tasks_for_world(
                 use_sup = alloc.pick(lever, ("yes", "no"), s_seed + 17) == "yes"
                 picked.append((lever, "yes" if use_sup else "no", ""))
                 budget -= int(use_sup)
+
+        disc_mode = _pick_companion_discovery_mode(
+            disc_mode,
+            has_companion_comms=has_companion_comms,
+            attempt_idx=attempt_idx,
+            target_type=target_type,
+        )
 
         kwargs: dict[str, Any] = {
             "target_type": target_type,

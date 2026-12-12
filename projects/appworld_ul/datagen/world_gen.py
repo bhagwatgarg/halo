@@ -22,6 +22,7 @@ from projects.appworld_ul.compiler.schema import (
     ALL_RESPONSE_DIALECTS,
     AppIR,
     BlobStoreSpec,
+    ColumnIR,
     EndpointIR,
     OwnerProfileIR,
     StateMachineIR,
@@ -504,11 +505,12 @@ def expand_world_rows(
     min_rows: int | None = None,
     max_rows: int | None = None,
     locale: str = "en_US",
+    dense_rows: bool = False,
 ) -> WorldIR:
     """Expand every table in 1 clean Faker pass to distinct rows and shuffle row order for Page-2+ diversity."""
     copied = _clean_fill_markers(world_ir)
-    eff_min = (13 if copied.strict_contract else 8) if min_rows is None else min_rows
-    eff_max = (18 if copied.strict_contract else 10) if max_rows is None else max_rows
+    eff_min = (22 if dense_rows else (13 if copied.strict_contract else 8)) if min_rows is None else min_rows
+    eff_max = (38 if dense_rows else (18 if copied.strict_contract else 10)) if max_rows is None else max_rows
     rng = random.Random(abs(seed) * 131 + 17)
     world_now_dt = datetime.fromisoformat(copied.world_now)
     table_map = {(a.name, t.name): (a, t) for a in copied.apps for t in a.tables}
@@ -517,6 +519,7 @@ def expand_world_rows(
     unique_cols: dict[tuple[str, str], set[str]] = {}
     lte_pairs: dict[tuple[str, str], list[tuple[str, str]]] = {}
     blob_cols: dict[tuple[str, str], tuple[str, str]] = {}
+    hier_blob_tables: set[tuple[str, str]] = set()
     sm_by_tbl: dict[tuple[str, str], StateMachineIR] = {}
     for app in copied.apps:
         for sm in app.state_machines:
@@ -525,6 +528,8 @@ def expand_world_rows(
             if ep.blob_spec:
                 blob_cols[(app.name, ep.blob_spec.table)] = (ep.blob_spec.path_column, ep.blob_spec.content_column)
                 unique_cols.setdefault((app.name, ep.blob_spec.table), set()).add(ep.blob_spec.path_column)
+                if ep.blob_spec.hierarchical:
+                    hier_blob_tables.add((app.name, ep.blob_spec.table))
             for v in ep.validators:
                 if ep.table and v.kind == "unique_key" and v.field:
                     unique_cols.setdefault((app.name, ep.table), set()).add(v.field)
@@ -564,10 +569,30 @@ def expand_world_rows(
                     row[tbl.primary_key] = new_pk
                 if remap:
                     pk_remap[(app_name, tbl_name, tbl.primary_key)] = remap
-        target_count = rng.randint(eff_min, eff_max)
+        is_hier_blob = (app_name, tbl_name) in hier_blob_tables
+        if is_hier_blob and min_rows is None and max_rows is None:
+            target_count = rng.randint(20, 40)
+        else:
+            target_count = rng.randint(eff_min, eff_max)
+        owner_handle_clean = re.sub(r"[^a-z0-9_]+", "_", str(copied.owner_profile.handle or "user").strip().lower()).strip("_") or "user"
+        owner_home = f"/home/{owner_handle_clean}"
+        hier_dirs = (
+            f"{owner_home}/archive/2025",
+            f"{owner_home}/reports/q1",
+            f"{owner_home}/inbox/incoming",
+            f"{owner_home}/exports/daily",
+            owner_home,
+        )
         sm = sm_by_tbl.get((app_name, tbl_name))
         ucols = unique_cols.get((app_name, tbl_name), set())
         bpair = blob_cols.get((app_name, tbl_name))
+        if is_hier_blob and bpair:
+            pcol = bpair[0]
+            for s_idx, row in enumerate(tbl.seed_rows):
+                cur_p = str(row.get(pcol) or "").strip()
+                if not cur_p.startswith(f"{owner_home}/"):
+                    fname = cur_p.rsplit("/", 1)[-1] or f"seed_{s_idx + 1:02d}.txt"
+                    row[pcol] = f"{hier_dirs[s_idx % len(hier_dirs)]}/{fname}"
         prose_col_set = set(tbl.prose_columns) | ({tbl.prose_target_column} if tbl.prose_target_column else set())
         embedded_col_set = set(tbl.prose_embedded_fields)
         fk_cols = [c.name for c in tbl.columns if c.foreign_key]
@@ -658,8 +683,17 @@ def expand_world_rows(
             )
             existing_pks.add(template[tbl.primary_key])
 
-            created_dt = world_now_dt - timedelta(days=rng.randint(5, 40), hours=rng.randint(1, 12))
-            updated_dt = min(world_now_dt - timedelta(minutes=15), created_dt + timedelta(days=rng.randint(1, 4)))
+            if dense_rows:
+                bucket = idx % 3
+                if bucket == 0:
+                    created_dt = world_now_dt - timedelta(hours=rng.randint(2, 40))
+                elif bucket == 1:
+                    created_dt = world_now_dt - timedelta(days=rng.randint(7, 28), hours=rng.randint(1, 12))
+                else:
+                    created_dt = world_now_dt - timedelta(days=rng.randint(365, 440), hours=rng.randint(1, 12))
+            else:
+                created_dt = world_now_dt - timedelta(days=rng.randint(5, 40), hours=rng.randint(1, 12))
+            updated_dt = min(world_now_dt - timedelta(minutes=15), created_dt + timedelta(hours=rng.randint(1, 12)))
             sched_dt = (
                 world_now_dt + timedelta(days=rng.randint(2, 25))
                 if idx % 2 == 0
@@ -728,6 +762,8 @@ def expand_world_rows(
                         template[col.name] = updated_dt.isoformat()
                     elif "delivered" in low:
                         template[col.name] = (sched_dt + timedelta(hours=2)).isoformat()
+                    elif dense_rows and not any(h in low for h in _FWD_DT_HINTS):
+                        template[col.name] = created_dt.isoformat()
                     else:
                         template[col.name] = sched_dt.isoformat()
                 elif col.col_type == "enum" and col.enum_values:
@@ -743,10 +779,16 @@ def expand_world_rows(
                     low = col.name.lower()
                     col_words = set(humanize_identifier(col.name).split())
                     if bpair and col.name == bpair[0]:
-                        base_p = str(template.get(col.name) or "/docs/item.txt")
-                        cand_p = re.sub(r"(\.[A-Za-z0-9]+)?$", f"-{idx + 1}\\1", base_p, count=1)
-                        while cand_p.lower() in existing_vals[col.name]:
-                            cand_p = f"/docs/item-{idx + 10}.txt"
+                        if is_hier_blob:
+                            dprefix = hier_dirs[idx % len(hier_dirs)]
+                            cand_p = f"{dprefix}/entry_{idx + 1:03d}.txt"
+                            while cand_p.lower() in existing_vals[col.name]:
+                                cand_p = f"{dprefix}/entry_{idx + 100:03d}.txt"
+                        else:
+                            base_p = str(template.get(col.name) or "/docs/item.txt")
+                            cand_p = re.sub(r"(\.[A-Za-z0-9]+)?$", f"-{idx + 1}\\1", base_p, count=1)
+                            while cand_p.lower() in existing_vals[col.name]:
+                                cand_p = f"/docs/item-{idx + 10}.txt"
                         template[col.name] = cand_p
                     elif "email" in low:
                         person = fake_person_name(seed + idx * 17, locale=locale)
@@ -1039,6 +1081,190 @@ def normalize_summary_detail_endpoints(world_ir: WorldIR, *, max_tables_per_app:
     return copied
 
 
+def normalize_client_side_date_endpoints(world_ir: WorldIR, *, seed: int = 0) -> WorldIR:
+    """Clear server-side date_column on >= 50% of dated list/search endpoints so agents practice client-side ISO filtering."""
+    copied = world_ir.model_copy(deep=True)
+    dated_eps: list[EndpointIR] = []
+    for app in copied.apps:
+        tbl_by_name = {t.name: t for t in app.tables}
+        for ep in app.endpoints:
+            if ep.kind in ("list_paginated", "search") and ep.date_column:
+                tbl = tbl_by_name.get(ep.table)
+                if tbl and any(c.col_type == "datetime" for c in tbl.columns):
+                    dated_eps.append(ep)
+    if not dated_eps:
+        return copied
+    rng = random.Random(abs(seed) * 97 + 13)
+    indices = list(range(len(dated_eps)))
+    rng.shuffle(indices)
+    n_clear = (len(dated_eps) + 1) // 2
+    for i in indices[:n_clear]:
+        dated_eps[i].date_column = None
+    return copied
+
+
+def normalize_container_member_ids_and_auth_asymmetry(world_ir: WorldIR, *, seed: int = 0) -> WorldIR:
+    """Attach inline_member_ids on container endpoints and mark ~40% of catalog get_by_id endpoints public (requires_auth=False)."""
+    copied = world_ir.model_copy(deep=True)
+    for app in copied.apps:
+        tbl_by_name = {t.name: t for t in app.tables}
+        for ep in app.endpoints:
+            ms = ep.membership_spec
+            if not ms:
+                continue
+            container_tbl = ms.container_target_table
+            if not container_tbl and ms.table in tbl_by_name:
+                fk_col = next((c for c in tbl_by_name[ms.table].columns if c.name == ms.container_fk), None)
+                if fk_col and fk_col.foreign_key:
+                    _, container_tbl, _ = parse_foreign_key_ref(fk_col.foreign_key, app.name)
+            if not container_tbl:
+                continue
+            for cand in app.endpoints:
+                if cand.table == container_tbl and cand.kind in ("list_paginated", "search", "get_by_id"):
+                    cand.inline_member_ids = (ms.table, ms.container_fk, ms.member_fk)
+
+    # Set requires_auth=False on ~40% of read-only get_by_id endpoints on login-protected apps.
+    get_eps = [
+        ep
+        for app in copied.apps
+        if app.requires_login
+        for ep in app.endpoints
+        if ep.kind == "get_by_id" and ep.requires_auth
+    ]
+    if get_eps:
+        rng = random.Random(abs(seed) * 61 + 7)
+        order = list(range(len(get_eps)))
+        rng.shuffle(order)
+        n_public = max(1, round(len(get_eps) * 0.4))
+        for i in order[:n_public]:
+            get_eps[i].requires_auth = False
+    return copied
+
+
+def normalize_hierarchical_blob_store(world_ir: WorldIR, *, seed: int = 0) -> WorldIR:
+    """Enable hierarchical mixed dir+file listing and ~/ normalization on blob_store endpoints."""
+    del seed
+    copied = world_ir.model_copy(deep=True)
+    for app in copied.apps:
+        for ep in app.endpoints:
+            if ep.blob_spec:
+                ep.blob_spec.hierarchical = True
+    return copied
+
+
+def attach_companion_comms_directory_app(world_ir: WorldIR, *, seed: int = 0) -> WorldIR:
+    """Attach a domain-agnostic companion messaging & contact directory app with relationship-tagged records."""
+    copied = world_ir.model_copy(deep=True)
+    if any(a.name == "comms_directory" for a in copied.apps):
+        return copied
+    rng = random.Random(abs(seed) * 149 + 31)
+    world_now_dt = datetime.fromisoformat(copied.world_now)
+    owner_email = copied.owner_profile.email
+    _, email_domain = fake_org_identity(seed + 71, locale="en_US")
+    rel_values = ("colleague", "household", "external_partner", "team_member")
+
+    used_names: set[str] = set()
+    contact_rows: list[dict[str, Any]] = []
+    for i in range(10):
+        name = fake_person_name(seed + 500 + i * 19, existing=used_names)
+        used_names.add(name.lower())
+        contact_rows.append(
+            {
+                "contact_id": f"CNT_{i + 1:03d}",
+                "full_name": name,
+                "email": fake_email(name, email_domain),
+                "relationship": rel_values[i % len(rel_values)],
+                "owner_email": owner_email,
+            }
+        )
+
+    msg_rows: list[dict[str, Any]] = []
+    for i in range(8):
+        sender = contact_rows[i % len(contact_rows)]["full_name"]
+        amt = round(18.0 + rng.uniform(5.0, 95.0), 2)
+        sent_dt = world_now_dt - timedelta(days=i * 3 + 1, hours=rng.randint(1, 10))
+        msg_rows.append(
+            {
+                "message_id": f"MSG_{i + 1:03d}",
+                "sender_name": sender,
+                "sent_at": sent_dt.isoformat(),
+                "body": f"Update from {sender}: - {sender} => {amt:.2f} (ref: batch-{i + 1:02d}).",
+                "owner_email": owner_email,
+            }
+        )
+
+    companion = AppIR(
+        name="comms_directory",
+        description="Personal message inbox and relationship-tagged contact directory for cross-app lookups.",
+        domain_tags=("directory", "communications"),
+        requires_login=True,
+        tables=[
+            TableIR(
+                name="inbox_messages",
+                primary_key="message_id",
+                owner_column="owner_email",
+                prose_columns=("body",),
+                columns=[
+                    ColumnIR(name="message_id", col_type="str"),
+                    ColumnIR(name="sender_name", col_type="str"),
+                    ColumnIR(name="sent_at", col_type="datetime"),
+                    ColumnIR(name="body", col_type="str"),
+                    ColumnIR(name="owner_email", col_type="str"),
+                ],
+                seed_rows=msg_rows,
+            ),
+            TableIR(
+                name="directory_contacts",
+                primary_key="contact_id",
+                owner_column="owner_email",
+                columns=[
+                    ColumnIR(name="contact_id", col_type="str"),
+                    ColumnIR(name="full_name", col_type="str"),
+                    ColumnIR(name="email", col_type="str"),
+                    ColumnIR(name="relationship", col_type="enum", enum_values=rel_values),
+                    ColumnIR(name="owner_email", col_type="str"),
+                ],
+                seed_rows=contact_rows,
+            ),
+        ],
+        endpoints=[
+            EndpointIR(name="login", kind="login", requires_auth=False),
+            EndpointIR(
+                name="list_messages",
+                kind="list_paginated",
+                description="List inbox messages (filter timestamps client-side).",
+                table="inbox_messages",
+                search_columns=("sender_name", "body"),
+            ),
+            EndpointIR(
+                name="search_messages",
+                kind="search",
+                description="Search inbox messages by sender or message text.",
+                table="inbox_messages",
+                search_columns=("sender_name", "body"),
+            ),
+            EndpointIR(
+                name="list_directory_contacts",
+                kind="list_paginated",
+                description="List directory contacts with relationship tags.",
+                table="directory_contacts",
+                filterable_columns=("relationship",),
+                search_columns=("full_name", "email", "relationship"),
+            ),
+            EndpointIR(
+                name="search_directory_contacts",
+                kind="search",
+                description="Search directory contacts by name, email, or relationship.",
+                table="directory_contacts",
+                filterable_columns=("relationship",),
+                search_columns=("full_name", "email", "relationship"),
+            ),
+        ],
+    )
+    copied.apps.append(companion)
+    return copied
+
+
 def missing_feature_issues(world_ir: WorldIR, features: Mapping[str, bool]) -> list[str]:
     """Return a retry message for each requested world feature the built world lacks."""
     issues: list[str] = []
@@ -1092,6 +1318,8 @@ def generate_world(
     max_attempts: int = 5,
     cache_dir: Path | str | None = None,
     strict_contract: bool = False,
+    dense_rows: bool = False,
+    attach_companion_comms: bool = False,
 ) -> tuple[WorldIR, tuple[str, ...]]:
     """Generate, Faker-expand, validate, and distractor-equip a ``WorldIR`` with optional disk caching."""
     rng = random.Random(abs(seed) * 29 + 5)
@@ -1382,15 +1610,25 @@ def generate_world(
                 patched_apps.append(app.model_copy(update=ov_clean))
             else:
                 patched_apps.append(app)
+        world_pre = world_ir.model_copy(update={"apps": patched_apps})
+        if strict_contract and feat.get("require_blob_store"):
+            world_pre = normalize_hierarchical_blob_store(world_pre, seed=seed + attempt)
         world_ir = expand_world_rows(
-            world_ir.model_copy(update={"apps": patched_apps}),
+            world_pre,
             seed=seed + attempt,
             locale=prof.region.faker_locale,
+            dense_rows=dense_rows,
         )
         if strict_contract and feat.get("require_summary_detail_api") and not any(
             e.summary_fields for a in world_ir.apps for e in a.endpoints
         ):
             world_ir = normalize_summary_detail_endpoints(world_ir)
+        if dense_rows:
+            world_ir = normalize_client_side_date_endpoints(world_ir, seed=seed + attempt)
+        if strict_contract:
+            world_ir = normalize_container_member_ids_and_auth_asymmetry(world_ir, seed=seed + attempt)
+        if attach_companion_comms:
+            world_ir = attach_companion_comms_directory_app(world_ir, seed=seed + attempt)
 
         report = validate_world_ir(world_ir, min_apps=1, max_apps=5, run_runtime_smoke=True)
         extra_issues = missing_feature_issues(world_ir, feat) if attempt < max_attempts - 1 else []
