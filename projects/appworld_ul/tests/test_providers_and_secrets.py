@@ -763,3 +763,21 @@ def test_trackers_sharing_a_spend_ledger_enforce_one_cap_across_workers() -> Non
         second.record_usage(stage="s", model="m", prompt_tokens=4, pricing=pricing)
         with pytest.raises(BudgetExceededError):
             first.check_before_call()
+
+
+def test_stale_env_key_shadowing_a_different_key_file_is_warned_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "svc.key").write_text("file-key-value\n", encoding="utf-8")
+    monkeypatch.setenv("SVC_KEY", "stale-env-value")
+    kwargs = {"env_var": "SVC_KEY", "secret_file": "svc.key", "dotenv_path": tmp_path / "none.env"}
+    with caplog.at_level("WARNING"):
+        assert resolve_secret(secrets_dir=tmp_path, **kwargs) == "stale-env-value"
+    assert "SVC_KEY" in caplog.text and "svc.key" in caplog.text
+    assert "stale-env-value" not in caplog.text and "file-key-value" not in caplog.text
+
+    caplog.clear()
+    monkeypatch.setenv("SVC_KEY", "file-key-value")
+    with caplog.at_level("WARNING"):
+        resolve_secret(secrets_dir=tmp_path, **kwargs)
+    assert not caplog.text

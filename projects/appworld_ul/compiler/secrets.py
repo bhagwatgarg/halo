@@ -1,9 +1,12 @@
 """Portable secret resolution and secret-safe log redaction helpers."""
 
+import logging
 import os
 import tomllib
 from collections.abc import Iterable
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -219,9 +222,33 @@ def resolve_secret(
     if explicit_value is not None and explicit_value.strip():
         return explicit_value.strip()
 
+    def from_secrets_dir() -> str:
+        dir_raw = secrets_dir if secrets_dir is not None else os.environ.get("HALO_SECRETS_DIR")
+        if not (dir_raw and secret_file):
+            return ""
+        for resolved_dir in parse_secrets_dirs(dir_raw):
+            secret_val = _read_secret_from_file(
+                resolved_dir / secret_file,
+                env_var=env_var,
+                toml_key=toml_key,
+                toml_profile=toml_profile,
+            )
+            if secret_val:
+                return secret_val
+        return ""
+
     if env_var:
         env_val = os.environ.get(env_var, "").strip()
         if env_val:
+            file_val = from_secrets_dir()
+            if file_val and file_val != env_val:
+                logger.warning(
+                    "Using %s from the environment although %s in the secrets dir holds a different key; "
+                    "unset %s to use the file.",
+                    env_var,
+                    secret_file,
+                    env_var,
+                )
             return env_val
 
     if env_var or toml_key:
@@ -232,18 +259,9 @@ def resolve_secret(
             if toml_key and toml_key in env_map:
                 return env_map[toml_key]
 
-    dir_raw = secrets_dir if secrets_dir is not None else os.environ.get("HALO_SECRETS_DIR")
-    if dir_raw and secret_file:
-        for resolved_dir in parse_secrets_dirs(dir_raw):
-            cand_file = resolved_dir / secret_file
-            secret_val = _read_secret_from_file(
-                cand_file,
-                env_var=env_var,
-                toml_key=toml_key,
-                toml_profile=toml_profile,
-            )
-            if secret_val:
-                return secret_val
+    secret_val = from_secrets_dir()
+    if secret_val:
+        return secret_val
 
     if required:
         hints: list[str] = []
