@@ -2612,6 +2612,56 @@ def test_ssh_remote_executor_stops_remote_eval_when_watchdog_expires(
     assert stop and "docker rm -f halo-vllm halo-vllm-eval0 halo-vllm-eval1 halo-trainer" in stop[0]
 
 
+def test_cli_seed_flag_reaches_the_training_yaml(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert parse_args([]).seed == 42
+    for extra, expected in (([], 42), (["--seed", "7"], 7)):
+        rc = run_cispo_main(
+            ["--dry-run", "--topology", "4x_l40s_48gb", "--work-dir", str(tmp_path / "work"), *extra]
+        )
+        assert rc == 0
+        assert yaml.safe_load(json.loads(capsys.readouterr().out)["yaml"])["seed"] == expected
+
+
+def test_fold_adapter_chain_stacks_a_rank_64_sft_link_and_a_rank_32_cispo_link(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    base_dir = tmp_path / "base_model"
+    base_dir.mkdir()
+    for fname in ("params.json", "tekken.json", "chat_template.jinja", "tokenizer.json", "tokenizer_config.json",
+                  "special_tokens_map.json", "config.json"):
+        (base_dir / fname).write_text("{}", encoding="utf-8")
+    key = "language_model.model.layers.0.self_attn.q_proj.weight"
+    (base_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model-00001-of-00001.safetensors"}}), encoding="utf-8"
+    )
+    gen = torch.Generator().manual_seed(0)
+    w0 = torch.randn(8, 8, generator=gen)
+    safetensors_torch.save_file({key: w0}, str(base_dir / "model-00001-of-00001.safetensors"))
+
+    stem = "base_model.model.model.language_model.layers.0.self_attn.q_proj"
+    links = {}
+    for name, rank in (("v5_from_base/sft_v5_r64", 4), ("v5_from_base/cispo_v5_r64_v3/checkpoint-20", 2)):
+        adapter = tmp_path / "adapters" / name
+        adapter.mkdir(parents=True)
+        (adapter / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": rank, "use_rslora": True}), encoding="utf-8"
+        )
+        a, b = torch.randn(rank, 8, generator=gen), torch.randn(8, rank, generator=gen)
+        safetensors_torch.save_file(
+            {f"{stem}.lora_A.weight": a, f"{stem}.lora_B.weight": b}, str(adapter / "adapter_model.safetensors")
+        )
+        links[name] = (adapter, (b @ a) * (rank / math.sqrt(rank)))
+
+    out_dir = tmp_path / "merged"
+    res = fold_adapter_chain(
+        base_dir, [adapter for adapter, _ in links.values()], out_dir, adapter_labels=list(links), expected_modules=1
+    )
+    assert [link["matched"] for link in res["links"]] == [1, 1]
+    merged = safetensors_torch.load_file(str(out_dir / "model-00001-of-00001.safetensors"))[key]
+    expected = w0 + sum(delta for _, delta in links.values())
+    assert torch.allclose(merged, expected, atol=1e-5)
+
+
 def test_cli_keep_vm_flag_parses() -> None:
     assert parse_args(["--keep-vm"]).keep_vm is True
     assert parse_args([]).keep_vm is False

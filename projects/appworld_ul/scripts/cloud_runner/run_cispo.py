@@ -1887,6 +1887,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmup-steps", type=int, default=1, help="Warmup steps.")
     parser.add_argument("--beta", type=float, default=0.01, help="KL regularization beta.")
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Trainer seed; it orders the prompt sampler, so a continuation run must change it to avoid replaying the first run's prompts.",
+    )
+    parser.add_argument(
         "--adapter-chain",
         default=None,
         help="Optional sequential adapter chain preset (e.g. 'rft_v3_8_tgc') or comma-separated HF subpaths.",
@@ -1939,6 +1945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             learning_rate=args.learning_rate,
             warmup_steps=args.warmup_steps,
             beta=args.beta,
+            seed=args.seed,
         )
         summary = run_dry_run(
             spec,
@@ -1982,6 +1989,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         learning_rate=args.learning_rate,
         warmup_steps=args.warmup_steps,
         beta=args.beta,
+        seed=args.seed,
     )
     resolved_boot_vol: str | None = None
     if (args.boot_volume_id or "").lower() != "none":
