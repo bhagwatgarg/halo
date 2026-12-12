@@ -291,7 +291,11 @@ class CallBudgetTracker:
         initial_completion_tokens: int = 0,
         initial_reasoning_tokens: int = 0,
         initial_cost_usd: float = 0.0,
+        shared_spend: tuple[Any, Any] | None = None,
     ) -> None:
+        # (lock, value) proxies of a multiprocessing Manager: worker processes charge one USD ledger so the cap
+        # covers the whole run instead of each episode.
+        self._shared_spend = shared_spend
         self.max_calls = max_calls
         self.max_total_tokens = max_total_tokens
         self.max_cost_usd = max_cost_usd
@@ -307,6 +311,11 @@ class CallBudgetTracker:
         self.by_stage: dict[str, dict[str, Any]] = {}
         self.by_model: dict[str, dict[str, Any]] = {}
         self.call_log: list[dict[str, Any]] = []
+
+    @property
+    def spent_usd(self) -> float:
+        """Run-wide USD spend: the shared ledger when workers share one, else this tracker's own."""
+        return self._shared_spend[1].value if self._shared_spend is not None else self.estimated_cost_usd
 
     @property
     def total_tokens(self) -> int:
@@ -329,7 +338,7 @@ class CallBudgetTracker:
         with self._slot_freed:
             while True:
                 self._raise_if_exhausted(stage=stage, model=model)
-                committed = self.estimated_cost_usd + self._reserved_usd + worst_case_usd
+                committed = self.spent_usd + self._reserved_usd + worst_case_usd
                 if self.max_cost_usd is None or self._in_flight == 0 or committed <= self.max_cost_usd:
                     break
                 self._slot_freed.wait()
@@ -353,9 +362,9 @@ class CallBudgetTracker:
                 raise BudgetExceededError(
                     f"Token budget exhausted ({self.total_tokens}/{self.max_total_tokens} tokens) before {stage or 'call'}."
                 )
-            if self.max_cost_usd is not None and self.estimated_cost_usd >= self.max_cost_usd:
+            if self.max_cost_usd is not None and self.spent_usd >= self.max_cost_usd:
                 raise BudgetExceededError(
-                    f"USD cost budget exhausted (${self.estimated_cost_usd:.4f}/${self.max_cost_usd:.4f}) "
+                    f"USD cost budget exhausted (${self.spent_usd:.4f}/${self.max_cost_usd:.4f}) "
                     f"before {stage or 'call'}."
                 )
 
@@ -389,6 +398,10 @@ class CallBudgetTracker:
             self.completion_tokens += c_toks
             self.reasoning_tokens += r_toks
             self.estimated_cost_usd += cost
+            if self._shared_spend is not None:
+                lock, value = self._shared_spend
+                with lock:
+                    value.value += cost
 
             st_bucket = self.by_stage.setdefault(
                 stage or "unknown",

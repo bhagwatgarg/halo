@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import multiprocessing
 import random
 import sys
 import urllib.error
@@ -623,6 +625,7 @@ class _EvalWorkerPayload:
     provider_config: str | None
     secrets_dir: str | None
     budget_cap_usd: float | None
+    shared_spend: tuple[Any, Any] | None = None
     policy_reasoning_effort: str | None = None
     policy_keep_think_history: bool = False
     policy_thinking_budget: int | None = None
@@ -642,7 +645,9 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     provider_cfg_path = Path(payload.provider_config) if payload.provider_config else None
     worker_budget = (
-        CallBudgetTracker(max_cost_usd=payload.budget_cap_usd) if payload.budget_cap_usd is not None else None
+        CallBudgetTracker(max_cost_usd=payload.budget_cap_usd, shared_spend=payload.shared_spend)
+        if payload.budget_cap_usd is not None
+        else None
     )
 
     decision_gate: DecisionGate | None = None
@@ -802,6 +807,7 @@ def _build_worker_payloads(
     user_cfg: ResolvedEndpointConfig | None,
     budget: CallBudgetTracker | None,
     run_tag: str | None = None,
+    shared_spend: tuple[Any, Any] | None = None,
 ) -> list[_EvalWorkerPayload]:
     """Construct picklable worker payloads for ``ProcessPoolExecutor`` evaluation."""
     compiled_by_id = {t.task_id: t for t in compiled_tasks} if args.suite == "compiled" else {}
@@ -842,6 +848,7 @@ def _build_worker_payloads(
                 provider_config=str(args.provider_config) if args.provider_config is not None else None,
                 secrets_dir=args.secrets_dir,
                 budget_cap_usd=float(args.budget_cap_usd) if budget is not None else None,
+                shared_spend=shared_spend,
             )
         )
     return payloads
@@ -932,27 +939,30 @@ def main(argv: list[str] | None = None) -> None:
     eff_max_workers = cap_worker_concurrency(args.max_workers, worker_rss_mb=worker_rss_mb, label=args.suite)
 
     if eff_max_workers > 1:
-        payloads = _build_worker_payloads(
-            args,
-            specs,
-            compiled_tasks=compiled_tasks,
-            data_root=data_root,
-            policy_cfg=policy_cfg,
-            user_cfg=user_cfg,
-            budget=budget,
-        )
-        report = evaluate_suite(
-            (),
-            _make_mock_appworld_policy,
-            max_turns=args.max_turns,
-            output_dir=args.output_dir,
-            max_workers=eff_max_workers,
-            worker_fn=_run_eval_worker,
-            worker_payloads=payloads,
-            max_consecutive_truncated_no_code=args.max_consecutive_truncated_no_code,
-            episode_timeout_s=args.episode_timeout_s,
-            resume=bool(args.resume),
-        )
+        manager_cm = multiprocessing.get_context("spawn").Manager() if budget is not None else contextlib.nullcontext()
+        with manager_cm as manager:
+            payloads = _build_worker_payloads(
+                args,
+                specs,
+                compiled_tasks=compiled_tasks,
+                data_root=data_root,
+                policy_cfg=policy_cfg,
+                user_cfg=user_cfg,
+                budget=budget,
+                shared_spend=(manager.Lock(), manager.Value("d", 0.0)) if manager is not None else None,
+            )
+            report = evaluate_suite(
+                (),
+                _make_mock_appworld_policy,
+                max_turns=args.max_turns,
+                output_dir=args.output_dir,
+                max_workers=eff_max_workers,
+                worker_fn=_run_eval_worker,
+                worker_payloads=payloads,
+                max_consecutive_truncated_no_code=args.max_consecutive_truncated_no_code,
+                episode_timeout_s=args.episode_timeout_s,
+                resume=bool(args.resume),
+            )
         sys.stdout.write(json.dumps(report["metrics"], indent=2) + "\n")
         return
 

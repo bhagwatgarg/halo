@@ -2,6 +2,7 @@
 
 import io
 import json
+import multiprocessing
 import os
 import re
 import threading
@@ -749,3 +750,16 @@ def test_the_user_sim_provider_is_set_by_its_role_independently_of_the_teacher(
     assert (user.provider, user.model) == ("mistral", "ministral-8b-2512")
     assert teacher.provider == cfg["default_provider"]
     assert resolve_provider_config("user_sim", provider="nebius", config_path=path).provider == "nebius"
+
+
+def test_trackers_sharing_a_spend_ledger_enforce_one_cap_across_workers() -> None:
+    pricing = ModelPricing(input_usd_per_1m=1_000_000.0)
+    with multiprocessing.get_context("spawn").Manager() as manager:
+        ledger = (manager.Lock(), manager.Value("d", 0.0))
+        first = CallBudgetTracker(max_cost_usd=6.0, shared_spend=ledger)
+        second = CallBudgetTracker(max_cost_usd=6.0, shared_spend=ledger)
+        first.record_usage(stage="s", model="m", prompt_tokens=4, pricing=pricing)
+        second.check_before_call()
+        second.record_usage(stage="s", model="m", prompt_tokens=4, pricing=pricing)
+        with pytest.raises(BudgetExceededError):
+            first.check_before_call()
