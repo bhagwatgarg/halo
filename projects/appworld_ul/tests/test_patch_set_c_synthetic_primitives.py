@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +23,8 @@ from projects.appworld_ul.compiler.schema import (
     WorldIR,
 )
 from projects.appworld_ul.datagen import world_gen
+from projects.appworld_ul.datagen.balancer import extract_discovery_mode
+from projects.appworld_ul.datagen.coherent_gen import _pick_companion_discovery_mode
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -379,11 +382,6 @@ def test_primitive_d_hierarchical_blob_store_mixed_dirs_files_and_tilde_normaliz
 
 
 def test_unprompted_cross_app_clue_discovery_mode_wiring() -> None:
-    from types import SimpleNamespace
-
-    from projects.appworld_ul.datagen.balancer import extract_discovery_mode
-    from projects.appworld_ul.datagen.coherent_gen import _pick_companion_discovery_mode
-
     mock_task = SimpleNamespace(task_plan_ir=SimpleNamespace(discovery_mode="unprompted_cross_app_clue"))
     assert extract_discovery_mode(mock_task) == "unprompted_cross_app_clue"
     assert (
