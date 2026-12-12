@@ -216,7 +216,8 @@ build_eval_cmd() {
   if [[ -n "${USER_SIM_MODEL}" ]]; then
     EVAL_CMD+=(--user-sim-model "${USER_SIM_MODEL}")
   fi
-  if [[ "${LAUNCH_USER_SIM_VLLM}" == "1" ]]; then
+  # providers.yaml defaults the user-sim to thinking; the local Qwen judge must not, launched here or shared.
+  if [[ "${USER_SIM_PROVIDER}" == "local_vllm" ]]; then
     EVAL_CMD+=(--no-user-sim-enable-thinking)
   fi
   if [[ -n "${SECRETS_DIR}" ]]; then

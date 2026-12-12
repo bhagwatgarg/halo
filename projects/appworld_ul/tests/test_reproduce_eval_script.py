@@ -118,6 +118,13 @@ def test_hosted_user_sim_makes_one_small_gpu_usable() -> None:
     assert "vllm serve Qwen" not in proc.stdout and _flag(proc.stdout, "--max-model-len") == "65536"
 
 
+def test_local_vllm_user_sim_never_thinks_whoever_launched_it() -> None:
+    external = _dry("H100", 2, "--user-sim-provider", "local_vllm", "--user-sim-base-url", "http://h:9/v1").stdout
+    assert "vllm serve Qwen" not in external and "--no-user-sim-enable-thinking" in external
+    assert "--no-user-sim-enable-thinking" in _dry("H100", 2).stdout
+    assert "--no-user-sim-enable-thinking" not in _dry("H100", 2, "--user-sim-provider", "nebius").stdout
+
+
 def test_env_overrides_beat_the_plan_and_the_cli_beats_env() -> None:
     env = {"WORKERS": "6", "EPISODE_TIMEOUT_S": "1234", "POLICY_MAX_MODEL_LEN": "50000", "USER_SIM_MAX_NUM_SEQS": "9"}
     out = _dry("H100", 2, env=env).stdout
