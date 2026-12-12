@@ -509,6 +509,23 @@ def _build_user_backend(
     return DeterministicMockUserBackend()
 
 
+def warn_if_local_vllm_omits_think_history(
+    *,
+    policy_provider: str | None,
+    policy_keep_think_history: bool,
+) -> str | None:
+    """Return and log a non-fatal warning when local_vllm runs without --policy-keep-think-history."""
+    if policy_provider == "local_vllm" and not policy_keep_think_history:
+        msg = (
+            "WARNING: --policy-provider=local_vllm without --policy-keep-think-history drops prior <think> blocks "
+            "between turns (breaking train/eval parity for thinking policies and KV prefix caching)."
+        )
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+        return msg
+    return None
+
+
 def _build_policy_client(
     args: argparse.Namespace,
     policy_cfg: ResolvedEndpointConfig,
@@ -902,6 +919,10 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     policy_cfg, user_cfg, budget = _resolve_live_endpoints(args)
+    warn_if_local_vllm_omits_think_history(
+        policy_provider=policy_cfg.provider if policy_cfg is not None else args.policy_provider,
+        policy_keep_think_history=bool(getattr(args, "policy_keep_think_history", False)),
+    )
     if policy_cfg is not None and policy_cfg.keyless:
         _preflight_openai_endpoint(args.policy_base_url or policy_cfg.base_url, "Policy")
     if user_cfg is not None and user_cfg.keyless:

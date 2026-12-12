@@ -193,18 +193,19 @@ providers:
       - "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       - "deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast"
     models:
-      world_codegen: "deepseek-ai/DeepSeek-V3.1"
-      task_codegen: "deepseek-ai/DeepSeek-V3.1"
-      prose_gen: "Qwen/Qwen3-32B"
-      user_sim: "Qwen/Qwen3-32B"
-      paraphraser: "Qwen/Qwen3-32B"
-      judge: "deepseek-ai/DeepSeek-V3.1"
-      policy: "Qwen/Qwen3-32B"
+      world_codegen: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      task_codegen: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      prose_gen: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      user_sim: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      paraphraser: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      judge: "deepseek-ai/DeepSeek-V4-Pro-0813"
+      policy: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       blind_teacher: "deepseek-ai/DeepSeek-V4-Pro-0813"
-      open_baseline: "Qwen/Qwen3-32B"
+      open_baseline: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
     pricing_usd_per_1m:
       "deepseek-ai/DeepSeek-V4-Pro-0813":
         input: 0.80
+        cached_input: 0.08
         output: 2.40
       "moonshotai/Kimi-K3.1-Pro":
         input: 0.80

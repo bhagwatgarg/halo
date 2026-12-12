@@ -1066,11 +1066,11 @@ def test_vllm_reasoning_parser_and_eval_sweep_script_flags(tmp_path: Path) -> No
         assert proc.returncode == 17, (mode, proc.stderr)
         assert env_dump.read_text(encoding="utf-8") == "RP=<unset>\nLORA=\n", mode
 
-    # Verify --policy-max-tokens defaults to 2048 and wires into run_eval invocations.
+    # Verify --policy-max-tokens defaults to 4096 and wires into run_eval invocations.
     sweep_src = sweep.read_text(encoding="utf-8")
-    assert 'POLICY_MAX_TOKENS="2048"' in sweep_src
+    assert 'POLICY_MAX_TOKENS="4096"' in sweep_src
     assert '--policy-max-tokens "${POLICY_MAX_TOKENS}"' in sweep_src
-    assert "--policy-max-tokens 2048" not in sweep_src
+    assert "--policy-max-tokens 4096" not in sweep_src
 
 
 def test_sft_v3_1_reasoning_config_and_model_resolution(tmp_path: Path) -> None:

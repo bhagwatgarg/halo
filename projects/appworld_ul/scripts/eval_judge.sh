@@ -75,7 +75,7 @@ CMD=(
   --policy-model "${MODEL}"
   --policy-temperature 0.6
   --policy-top-p 0.95
-  --policy-max-tokens 2048
+  --policy-max-tokens 4096
   --seed "${SEED}"
   --episode-timeout-s 0
   --max-consecutive-truncated-no-code 3

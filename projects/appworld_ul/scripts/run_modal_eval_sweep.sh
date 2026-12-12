@@ -30,7 +30,7 @@ SEEDS=""
 MAX_WORKERS=""
 # REPL turns per dev episode; the answer-format dev scores were measured at 30.
 MAX_TURNS="30"
-POLICY_MAX_TOKENS="2048"
+POLICY_MAX_TOKENS="4096"
 CANARY_LIMIT="5"
 BUDGET_CAP_USD="0.25"
 USER_SIM_PROVIDER="nebius"
