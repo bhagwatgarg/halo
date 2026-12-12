@@ -280,10 +280,12 @@ class AppWorldULStepDriver:
         user_sim_timeout: float | None = None,
         user_sim_config_path: str | None = None,
         user_sim_secrets_dir: str | None = None,
+        turn_shaping_enabled: bool = True,
     ) -> None:
         self.reward_tiers = _as_reward_tiers(reward_tiers)
         self.max_turns = self.DEFAULT_MAX_TURNS if max_turns is None else max_turns
         self.max_observation_chars = max_observation_chars
+        self.turn_shaping_enabled = bool(turn_shaping_enabled)
         self.user_sim_backend = resolve_user_sim_backend(
             user_sim_backend=user_sim_backend,
             user_sim_mode=user_sim_mode,
@@ -335,11 +337,11 @@ class AppWorldULStepDriver:
                 "Observation:\nNo valid ```python ... ``` code block found in your response. "
                 "Respond with a Python code block using `apis` or call `apis.supervisor.complete_task(...)`."
             )
-            return obs, False, -0.05, {"no_code_block": True}
+            return obs, False, (-0.05 if self.turn_shaping_enabled else 0.0), {"no_code_block": True}
 
         result = world.execute(code)
         obs = f"Observation:\n{format_execution_observation(result, max_chars=self.max_observation_chars)}"
-        step_reward = -0.02 if result.error else 0.0
+        step_reward = (-0.02 if self.turn_shaping_enabled else 0.0) if result.error else 0.0
         info = {"execution_error": result.error} if result.error else {}
         return obs, result.completed, step_reward, info
 
@@ -412,6 +414,7 @@ if HALO_AVAILABLE:
             user_sim_timeout: float | None = None,
             user_sim_config_path: str | None = None,
             user_sim_secrets_dir: str | None = None,
+            turn_shaping_enabled: bool = True,
             **kwargs: Any,
         ) -> None:
             super().__init__(max_turns=max_turns, max_observation_chars=max_observation_chars, **kwargs)
@@ -430,6 +433,7 @@ if HALO_AVAILABLE:
                 user_sim_timeout=user_sim_timeout,
                 user_sim_config_path=user_sim_config_path,
                 user_sim_secrets_dir=user_sim_secrets_dir,
+                turn_shaping_enabled=turn_shaping_enabled,
             )
             self._driver_id_lock = threading.RLock()
             self._traj_to_driver_id: dict[int, int] = {}
@@ -559,6 +563,7 @@ else:
             user_sim_timeout: float | None = None,
             user_sim_config_path: str | None = None,
             user_sim_secrets_dir: str | None = None,
+            turn_shaping_enabled: bool = True,
         ) -> None:
             self.max_turns = self.DEFAULT_MAX_TURNS if max_turns is None else max_turns
             self.max_observation_chars = max_observation_chars
@@ -577,6 +582,7 @@ else:
                 user_sim_timeout=user_sim_timeout,
                 user_sim_config_path=user_sim_config_path,
                 user_sim_secrets_dir=user_sim_secrets_dir,
+                turn_shaping_enabled=turn_shaping_enabled,
             )
             self._trajectories: dict[int, _HostTrajectory] = {}
 

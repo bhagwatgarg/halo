@@ -5,7 +5,12 @@ from dataclasses import replace
 import pytest
 
 from projects.appworld_ul.compiler.runtime import CompiledGrade, WorldRuntime
-from projects.appworld_ul.halo_env import AppWorldULStepDriver, RewardTiers, load_reward_tiers
+from projects.appworld_ul.halo_env import (
+    AppWorldULStepDriver,
+    AppWorldULSyntheticEnvironment,
+    RewardTiers,
+    load_reward_tiers,
+)
 from projects.appworld_ul.scaffold.protocol import extract_code_block
 from projects.appworld_ul.tests.fixtures.reference_worlds import compile_reference_suite
 
@@ -101,3 +106,39 @@ def test_tiers_refuse_an_objective_outside_zero_one() -> None:
         RewardTiers(full_pass=1.2, goal_only=0.3, per_irrelevant_ask=0.02)
     with pytest.raises(ValueError):
         RewardTiers(full_pass=1.0, goal_only=0.3, per_irrelevant_ask=-0.1)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "expected_no_code", "expected_exec_err"),
+    [(True, -0.05, -0.02), (False, 0.0, 0.0)],
+    ids=["default_enabled", "disabled_pure_binary"],
+)
+def test_turn_shaping_enabled_controls_step_penalties(
+    enabled: bool, expected_no_code: float, expected_exec_err: float
+) -> None:
+    task = _normal_task()
+    driver = AppWorldULStepDriver(reward_tiers=_TIERS, max_turns=8, turn_shaping_enabled=enabled)
+    ep_id, *_ = driver.open_episode({"spec_json": task.model_dump_json()})
+    try:
+        obs_nc, done_nc, rew_nc, info_nc = driver.step_world(ep_id, "plain prose without code block")
+        assert not done_nc
+        assert info_nc == {"no_code_block": True}
+        assert "No valid" in obs_nc
+        assert rew_nc == pytest.approx(expected_no_code)
+
+        obs_err, done_err, rew_err, info_err = driver.step_world(ep_id, "```python\n1 / 0\n```")
+        assert not done_err
+        assert "execution_error" in info_err
+        assert "ZeroDivisionError" in obs_err
+        assert rew_err == pytest.approx(expected_exec_err)
+    finally:
+        driver.release(ep_id)
+
+
+def test_env_forwards_turn_shaping_enabled_to_driver() -> None:
+    env = AppWorldULSyntheticEnvironment(
+        reward_tiers=RewardTiers(full_pass=1.0, goal_only=0.0, per_irrelevant_ask=0.0),
+        max_turns=8,
+        turn_shaping_enabled=False,
+    )
+    assert env._driver.turn_shaping_enabled is False
