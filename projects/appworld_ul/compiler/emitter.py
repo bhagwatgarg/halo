@@ -610,7 +610,7 @@ class CompiledWorld:
                 visible &= {tbl.primary_key, *ep.summary_fields}
             if raw_col not in visible:
                 raise CompiledApiError("ERR_INVALID_PARAM", 422, f"Invalid sort_by column {raw_col!r}; allowed: {sorted(visible)}.")
-        if ep.kind == "blob_store":
+        if ep.kind == "blob_store" and not (ep.blob_spec and ep.blob_spec.hierarchical):
             for pk in ("prefix", "path", "src_path", "dst_path"):
                 v = args.get(pk)
                 if isinstance(v, str) and (v.strip().startswith("~") or "/~" in v):
@@ -750,6 +750,19 @@ class CompiledWorld:
                 )
         return tbl, rows
 
+    def _attach_inline_member_ids(
+        self, app_obj: CompiledApp, tbl: TableIR, ep: EndpointIR, raw_row: dict[str, Any], projected: dict[str, Any]
+    ) -> dict[str, Any]:
+        if not ep.inline_member_ids:
+            return projected
+        join_ref, container_fk, member_fk = ep.inline_member_ids
+        j_app, j_tbl = resolve_table_ref(self.world_ir, join_ref, app_obj.app_name)
+        pk_val = raw_row.get(tbl.primary_key)
+        links = self._fetch_rows(j_app, j_tbl, where={container_fk: pk_val})
+        out = dict(projected)
+        out["member_ids"] = [ch[member_fk] for ch in links if member_fk in ch]
+        return out
+
     def _paginate_and_format(self, app_obj: CompiledApp, tbl: TableIR, ep: EndpointIR, rows: list[dict[str, Any]], args: dict[str, Any]) -> Any:
         raw_pidx = args.get("page_index")
         raw_plim = args.get("page_limit")
@@ -758,7 +771,13 @@ class CompiledWorld:
         limit = max(1, min(app_ps if raw_plim is None else int(raw_plim), app_ps))
         start, end = pidx * limit, (pidx + 1) * limit
         sliced = [
-            self._project_row(tbl, r, hide_prose_embedded=ep.hide_prose_embedded, summary_fields=ep.summary_fields)
+            self._attach_inline_member_ids(
+                app_obj,
+                tbl,
+                ep,
+                r,
+                self._project_row(tbl, r, hide_prose_embedded=ep.hide_prose_embedded, summary_fields=ep.summary_fields),
+            )
             for r in rows[start:end]
         ]
         has_more = end < len(rows)
@@ -791,7 +810,9 @@ class CompiledWorld:
         hits = self._fetch_rows(app_obj.app_name, ep.table, where={tbl.primary_key: pk_val})
         if not hits:
             raise CompiledApiError("ERR_NOT_FOUND", 404, f"No record found in {app_obj.app_name}.{ep.table} for {tbl.primary_key}={pk_val!r}.", hint=f"List records from {app_obj.app_name} first.")
-        out = self._project_row(tbl, hits[0], hide_prose_embedded=ep.hide_prose_embedded)
+        out = self._attach_inline_member_ids(
+            app_obj, tbl, ep, hits[0], self._project_row(tbl, hits[0], hide_prose_embedded=ep.hide_prose_embedded)
+        )
         for nc in ep.nested_children:
             c_app, c_tbl = resolve_table_ref(self.world_ir, nc.table, app_obj.app_name)
             c_ir = self._table_ir(c_app, c_tbl)
@@ -1020,11 +1041,24 @@ class CompiledWorld:
             self._delete_row(app_obj.app_name, spec.table, existing[0][tbl.primary_key])
             return self._format_success({"removed": True, spec.container_fk: cid, spec.member_fk: mid}, app_ir=app_obj.app_ir)
 
+    def _owner_home_prefix(self) -> str:
+        raw_handle = str(self.world_ir.owner_profile.handle or "user").strip().lower()
+        clean_handle = re.sub(r"[^a-z0-9_]+", "_", raw_handle).strip("_") or "user"
+        return f"/home/{clean_handle}"
+
+    def _resolve_blob_path(self, raw_path: str, *, hierarchical: bool) -> str:
+        s = str(raw_path).strip()
+        if hierarchical and (s == "~" or s.startswith("~/")):
+            home = self._owner_home_prefix()
+            s = home if s == "~" else f"{home}/{s[2:]}"
+        return _check_safe_blob_path(s)
+
     def _exec_blob(self, app_obj: CompiledApp, ep: EndpointIR, args: dict[str, Any]) -> Any:
         spec = ep.blob_spec
         if spec is None:
             raise CompiledApiError("ERR_BAD_CONFIG", 500, f"blob_store {ep.name} missing blob_spec.")
         tbl = self._table_ir(app_obj.app_name, spec.table)
+        is_hier = bool(spec.hierarchical)
 
         def _require_blob(p: str) -> dict[str, Any]:
             hits = self._fetch_rows(app_obj.app_name, spec.table, where={spec.path_column: p})
@@ -1033,14 +1067,71 @@ class CompiledWorld:
             return hits[0]
 
         if spec.action == "list_path":
-            prefix = _check_safe_blob_path(str(args.get("prefix") or "/"))
-            return self._paginate_and_format(app_obj, tbl, ep, [r for r in self._fetch_rows(app_obj.app_name, spec.table) if str(r[spec.path_column]).startswith(prefix)], args)
+            prefix = self._resolve_blob_path(str(args.get("prefix") or "/"), hierarchical=is_hier)
+            all_rows = self._fetch_rows(app_obj.app_name, spec.table)
+            if not is_hier:
+                return self._paginate_and_format(
+                    app_obj, tbl, ep, [r for r in all_rows if str(r[spec.path_column]).startswith(prefix)], args
+                )
+            entry_type = str(args.get("entry_type") or "all").strip().lower()
+            if entry_type not in ("all", "files", "dirs"):
+                raise CompiledApiError(
+                    "ERR_INVALID_PARAM", 422, f"entry_type must be 'all', 'files', or 'dirs'; got {entry_type!r}."
+                )
+            recursive = bool(args.get("recursive", False))
+            base_dir = prefix.rstrip("/")
+            dir_prefix = "/" if not base_dir else (base_dir + "/")
+            dir_paths: set[str] = set()
+            file_entries: list[dict[str, Any]] = []
+            for r in all_rows:
+                p = str(r[spec.path_column])
+                if not p.startswith(dir_prefix):
+                    continue
+                rel = p[len(dir_prefix) :]
+                if not rel:
+                    continue
+                parts = rel.split("/")
+                if recursive:
+                    for depth in range(1, len(parts)):
+                        dir_paths.add(dir_prefix + "/".join(parts[:depth]) + "/")
+                    proj = self._project_row(tbl, r, hide_prose_embedded=ep.hide_prose_embedded, summary_fields=ep.summary_fields)
+                    file_entries.append({"entry_type": "file", **proj})
+                else:
+                    if len(parts) == 1:
+                        proj = self._project_row(tbl, r, hide_prose_embedded=ep.hide_prose_embedded, summary_fields=ep.summary_fields)
+                        file_entries.append({"entry_type": "file", **proj})
+                    else:
+                        dir_paths.add(dir_prefix + parts[0] + "/")
+            dir_entries = [{"path": dp, "entry_type": "dir"} for dp in sorted(dir_paths)]
+            if entry_type == "files":
+                combined = file_entries
+            elif entry_type == "dirs":
+                combined = dir_entries
+            else:
+                combined = dir_entries + file_entries
+            raw_pidx = args.get("page_index")
+            raw_plim = args.get("page_limit")
+            pidx = max(0, 0 if raw_pidx is None else int(raw_pidx))
+            app_ps = int(self._app_opt(app_obj.app_ir, "page_size"))
+            limit = max(1, min(app_ps if raw_plim is None else int(raw_plim), app_ps))
+            start, end = pidx * limit, (pidx + 1) * limit
+            has_more = end < len(combined)
+            return self._format_success(
+                combined[start:end],
+                app_ir=app_obj.app_ir,
+                is_list=True,
+                has_more=has_more,
+                next_page=(pidx + 1) if has_more else None,
+            )
         if spec.action == "read":
-            return self._ok_row(app_obj, tbl, ep, _require_blob(_check_safe_blob_path(str(args.get("path") or ""))))
+            return self._ok_row(
+                app_obj, tbl, ep, _require_blob(self._resolve_blob_path(str(args.get("path") or ""), hierarchical=is_hier))
+            )
 
         with self._savepoint():
             if spec.action == "write":
-                path, content = _check_safe_blob_path(str(args.get("path") or "")), str(args.get("content") or "")
+                path = self._resolve_blob_path(str(args.get("path") or ""), hierarchical=is_hier)
+                content = str(args.get("content") or "")
                 hits = self._fetch_rows(app_obj.app_name, spec.table, where={spec.path_column: path})
                 if hits:
                     upd = {spec.content_column: content, **({"updated_at": self.world_ir.world_now} if any(c.name == "updated_at" for c in tbl.columns) else {})}
@@ -1050,18 +1141,20 @@ class CompiledWorld:
                     res_row = self._insert_row(app_obj.app_name, spec.table, row_data)
                 return self._ok_row(app_obj, tbl, ep, res_row)
             if spec.action == "move":
-                src, dst = _check_safe_blob_path(str(args.get("src_path") or "")), _check_safe_blob_path(str(args.get("dst_path") or ""))
+                src = self._resolve_blob_path(str(args.get("src_path") or ""), hierarchical=is_hier)
+                dst = self._resolve_blob_path(str(args.get("dst_path") or ""), hierarchical=is_hier)
                 blob = _require_blob(src)
                 if self._fetch_rows(app_obj.app_name, spec.table, where={spec.path_column: dst}):
                     raise CompiledApiError("ERR_BLOB_EXISTS", 409, f"Destination blob {dst!r} already exists.")
                 upd = {spec.path_column: dst, **({"updated_at": self.world_ir.world_now} if any(c.name == "updated_at" for c in tbl.columns) else {})}
                 return self._ok_row(app_obj, tbl, ep, self._update_row(app_obj.app_name, spec.table, blob[tbl.primary_key], upd))
             if spec.action == "delete":
-                path = _check_safe_blob_path(str(args.get("path") or ""))
+                path = self._resolve_blob_path(str(args.get("path") or ""), hierarchical=is_hier)
                 self._delete_row(app_obj.app_name, spec.table, _require_blob(path)[tbl.primary_key])
                 return self._format_success({"deleted": True, "path": path}, app_ir=app_obj.app_ir)
             if spec.action == "attach_to_record":
-                path, target_table, target_id = _check_safe_blob_path(str(args.get("path") or "")), str(args.get("target_table") or ""), args.get("target_id")
+                path = self._resolve_blob_path(str(args.get("path") or ""), hierarchical=is_hier)
+                target_table, target_id = str(args.get("target_table") or ""), args.get("target_id")
                 blob = _require_blob(path)
                 if spec.allowed_target_tables and target_table not in spec.allowed_target_tables:
                     raise CompiledApiError("ERR_INVALID_TARGET_TABLE", 400, f"Target table {target_table!r} is not allowed for attachments.")

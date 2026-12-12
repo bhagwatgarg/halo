@@ -101,7 +101,7 @@ PerturbationOp = Literal[
 TaskCategory = Literal["normal", "underspecified", "confirmation", "infeasible", "compositional"]
 ComplexityTier = Literal["single_write", "multi_app_write", "batch_multi_row"]
 AppTopology = Literal["single_app_deep", "cross_app_read_act", "two_app_write", "three_app_chain"]
-DiscoveryMode = Literal["hub_note_message", "relational_ranked", "direct_named"]
+DiscoveryMode = Literal["hub_note_message", "relational_ranked", "direct_named", "unprompted_cross_app_clue"]
 
 ALL_COMPLEXITY_TIERS: tuple[ComplexityTier, ...] = ("single_write", "multi_app_write", "batch_multi_row")
 ALL_APP_TOPOLOGIES: tuple[AppTopology, ...] = (
@@ -403,6 +403,7 @@ class BlobStoreSpec(_StrictModel):
     attachment_table: str | None = None
     allowed_target_tables: tuple[str, ...] = ()
     target_fk_columns: dict[str, str] = Field(default_factory=dict)
+    hierarchical: bool = False
 
 
 class EndpointIR(_StrictModel):
@@ -416,6 +417,7 @@ class EndpointIR(_StrictModel):
     is_decoy: bool = False
     hide_prose_embedded: bool = True
     summary_fields: tuple[str, ...] = ()
+    inline_member_ids: tuple[str, str, str] | None = None
     filterable_columns: tuple[str, ...] = ()
     search_columns: tuple[str, ...] = ()
     tag_column: str | None = None

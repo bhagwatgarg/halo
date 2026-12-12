@@ -802,13 +802,15 @@ def _run_runtime_smoke_and_determinism(world_ir: WorldIR, report: ValidationRepo
             a1, a2 = _login_app_if_needed(cw1, app.name), _login_app_if_needed(cw2, app.name)
             eff_d = app.response_dialect or world_ir.response_dialect
             for ep in app.endpoints:
+                ea1 = a1 if ep.requires_auth else {}
+                ea2 = a2 if ep.requires_auth else {}
                 if ep.kind in ("list_paginated", "search", "aggregate_compute"):
-                    outs1.append((eff_d, cw1.apps[app.name].call(ep.name, **a1)))
-                    outs2.append((eff_d, cw2.apps[app.name].call(ep.name, **a2)))
+                    outs1.append((eff_d, cw1.apps[app.name].call(ep.name, **ea1)))
+                    outs2.append((eff_d, cw2.apps[app.name].call(ep.name, **ea2)))
                 elif ep.kind == "get_by_id" and ep.table and (rows1 := cw1._fetch_rows(app.name, ep.table)):
                     pk_c = cw1._table_ir(app.name, ep.table).primary_key
                     pk_p = _style_name(pk_c, style)
-                    r1, r2 = cw1.apps[app.name].call(ep.name, **a1, **{pk_p: rows1[0][pk_c]}), cw2.apps[app.name].call(ep.name, **a2, **{pk_p: rows1[0][pk_c]})
+                    r1, r2 = cw1.apps[app.name].call(ep.name, **ea1, **{pk_p: rows1[0][pk_c]}), cw2.apps[app.name].call(ep.name, **ea2, **{pk_p: rows1[0][pk_c]})
                     if is_api_error_result(r1):
                         report.add("GET_BY_ID_STYLED_CALL_FAILED", f"apps.{app.name}.endpoints.{ep.name}", f"get_by_id failed: {r1!r}.")
                     outs1.append((eff_d, r1))

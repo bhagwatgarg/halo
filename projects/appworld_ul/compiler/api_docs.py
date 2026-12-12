@@ -29,7 +29,7 @@ _ISO_DT_CONSTRAINT = "ISO-8601 datetime (YYYY-MM-DDTHH:MM:SS)"
 _STD_PARAMS = (
     "access_token", "page_index", "page_limit", "date_from", "date_to", "sort_by", "record_id", "group_by",
     "target_table", "target_id", "src_path", "dst_path", "action_name", "query", "tag", "prefix", "path",
-    "content", "username", "password", "email",
+    "content", "username", "password", "email", "entry_type", "recursive",
 )
 _BLOB_DOC_PARAMS: dict[str, tuple[tuple[str, str, bool, str, Any], ...]] = {
     "list_path": (("prefix", "string", False, "Directory prefix.", "/"),),
@@ -385,6 +385,24 @@ def build_api_doc(
         for name, ptype, req, desc, default in _BLOB_DOC_PARAMS.get(ep.blob_spec.action, ()):
             params.append(p_dict(name, ptype, req, desc, default))
         if ep.blob_spec.action == "list_path":
+            if ep.blob_spec.hierarchical:
+                params.append(
+                    p_dict(
+                        "entry_type",
+                        "string",
+                        False,
+                        "Filter listed entries ('all', 'files', or 'dirs').",
+                        "all",
+                        constraints=["value in ['all', 'files', 'dirs']"],
+                    )
+                )
+                params.append(p_dict("recursive", "boolean", False, "Traverse subdirectories recursively.", False))
+                h_note = (
+                    "Returns mixed directory and file entries when entry_type='all'. "
+                    "'~/' prefixes are accepted and resolved to canonical '/home/<handle>/' paths."
+                )
+                if h_note not in ep_desc:
+                    ep_desc = f"{ep_desc.rstrip()} {h_note}".strip()
             params.extend(page_params())
 
     if app_mess == "legacy_quirky" and ep.legacy_param_aliases:
@@ -421,6 +439,18 @@ def build_api_doc(
             note = f"Returns full record details ({', '.join(full_cols)})."
             if note not in ep_desc:
                 ep_desc = f"{ep_desc.rstrip()} {note}".strip()
+        if ep.kind in ("list_paginated", "search") and ep.date_column is None:
+            returned_set = set(_endpoint_returned_fields(tbl, ep))
+            if any(c.col_type == "datetime" and c.name in returned_set for c in tbl.columns):
+                resp_extra["client_side_date_filter"] = True
+                date_note = "Does not support server-side date_from/date_to; filter ISO timestamps client-side."
+                if date_note not in ep_desc:
+                    ep_desc = f"{ep_desc.rstrip()} {date_note}".strip()
+        if ep.inline_member_ids and ep.kind in ("list_paginated", "search", "get_by_id"):
+            resp_extra["inline_member_ids_field"] = "member_ids"
+            mid_note = "Includes 'member_ids' array of linked record IDs; call the item detail endpoint per ID for full attributes."
+            if mid_note not in ep_desc:
+                ep_desc = f"{ep_desc.rstrip()} {mid_note}".strip()
 
     return {
         "app_name": app_ir.name, "api_name": ep.name, "path": f"/{app_ir.name}/{ep.name}",
