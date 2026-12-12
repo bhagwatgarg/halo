@@ -368,7 +368,7 @@ def test_reproduce_eval_sh_uses_fixed_keyless_user_sim_and_disables_decision_gat
     repo_root = Path(__file__).resolve().parents[3]
     script_text = (repo_root / "projects" / "appworld_ul" / "scripts" / "reproduce_eval.sh").read_text(encoding="utf-8")
     assert "--no-decision-gate-turns" in script_text
-    assert 'USER_SIM_MODEL="${USER_SIM_MODEL:-Qwen/Qwen3-14B}"' in script_text
+    assert 'USER_SIM_MODEL="${USER_SIM_MODEL:-Qwen/Qwen3.8-27B-FP8}"' in script_text
     assert 'USER_SIM_PORT="${USER_SIM_PORT:-8001}"' in script_text
     assert 'POLICY_GPU_MEM_UTIL="${POLICY_GPU_MEM_UTIL:-0.45}"' in script_text
     assert 'USER_SIM_GPU_MEM_UTIL="${USER_SIM_GPU_MEM_UTIL:-0.45}"' in script_text

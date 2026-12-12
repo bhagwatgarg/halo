@@ -103,7 +103,7 @@ bash projects/appworld_ul/scripts/reproduce_eval.sh \
   --output-dir /tmp/appworld_ul_repro_base --report_to=none
 ```
 
-Pass `--user-sim-provider nebius` with `NEBIUS_API_KEY` for exact parity with our `DeepSeek-V4.1-Flash-1017` user simulator; by default with zero API keys, `reproduce_eval.sh` launches a fixed local `Qwen/Qwen3-14B` user-simulator server on port 8001 with `--no-decision-gate-turns` so base and candidate models are scored by the exact same user simulator. Add `--run-general` to include the 200-item general canary and UltraChat perplexity check. Full training scripts and stage recipes live in `projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md` and `projects/appworld_ul/scripts/champion_recipe/`.
+Pass `--user-sim-provider nebius` with `NEBIUS_API_KEY` for exact parity with our `DeepSeek-V4.1-Flash-1017` user simulator; by default with zero API keys, `reproduce_eval.sh` launches a fixed local `Qwen/Qwen3.8-27B-FP8` user-simulator server on port 8001 with `--no-decision-gate-turns` so base and candidate models are scored by the exact same user simulator. Add `--run-general` to include the 200-item general canary and UltraChat perplexity check. Full training scripts and stage recipes live in `projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md` and `projects/appworld_ul/scripts/champion_recipe/`.
 
 ## Third-party materials
 

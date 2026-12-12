@@ -325,7 +325,7 @@ bash projects/appworld_ul/scripts/reproduce_eval.sh \
   --model mistralai/Ministral-3-14B-Instruct-2512-BF16 \
   --seeds 0,1,2 --splits dev_ul_45,test_ul_60 \
   --output-dir /tmp/appworld_ul_repro_base --report_to=none</code></pre>
-  <p>Pass <code>--user-sim-provider nebius</code> with <code>NEBIUS_API_KEY</code> for exact parity with the <code>DeepSeek-V4.1-Flash-1017</code> user simulator; by default with zero API keys, the wrapper launches a fixed local <code>Qwen/Qwen3-14B</code> user-simulator server on port 8001 with <code>--no-decision-gate-turns</code> so base and candidate are scored by the exact same user simulator. Full training scripts live in <code>projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md</code>.</p>
+  <p>Pass <code>--user-sim-provider nebius</code> with <code>NEBIUS_API_KEY</code> for exact parity with the <code>DeepSeek-V4.1-Flash-1017</code> user simulator; by default with zero API keys, the wrapper launches a fixed local <code>Qwen/Qwen3.8-27B-FP8</code> user-simulator server on port 8001 with <code>--no-decision-gate-turns</code> so base and candidate are scored by the exact same user simulator. Full training scripts live in <code>projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md</code>.</p>
 
   <h2>6. Third-party materials</h2>
   <ul>

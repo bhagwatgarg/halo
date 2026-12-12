@@ -2,7 +2,7 @@
 # Single-command reproducible AppWorld-UL 3-seed evaluation wrapper for Halo Competition judging.
 # Writes all virtualenvs, AppWorld data, logs, and reports strictly outside the repository tree.
 #
-# Keyless judge mode (default — launches a fixed, public Qwen/Qwen3-14B user-sim on port 8001 so
+# Keyless judge mode (default — launches a fixed, public Qwen/Qwen3.8-27B-FP8 user-sim on port 8001 so
 # Base and Candidate models are always judged by the exact same user simulator with zero API keys):
 #   bash projects/appworld_ul/scripts/reproduce_eval.sh \
 #     --model livingweights/ministral-3-14b-appworld-ul \
@@ -28,7 +28,7 @@ SERVED_MODEL=""
 USER_SIM_PROVIDER=""
 USER_SIM_BASE_URL=""
 USER_SIM_PORT="${USER_SIM_PORT:-8001}"
-USER_SIM_MODEL="${USER_SIM_MODEL:-Qwen/Qwen3-14B}"
+USER_SIM_MODEL="${USER_SIM_MODEL:-Qwen/Qwen3.8-27B-FP8}"
 USER_SIM_MODEL_EXPLICIT="0"
 MAX_WORKERS="${APPWORLD_MAX_WORKERS:-16}"
 BUDGET_CAP_USD="2.00"
@@ -284,6 +284,9 @@ for split in "${SPLIT_ARR[@]}"; do
     fi
     if [[ -n "${USER_SIM_MODEL}" ]]; then
       CMD+=(--user-sim-model "${USER_SIM_MODEL}")
+    fi
+    if [[ "${LAUNCH_USER_SIM_VLLM}" == "1" ]]; then
+      CMD+=(--no-user-sim-enable-thinking)
     fi
     if [[ -n "${SECRETS_DIR}" ]]; then
       CMD+=(--secrets-dir "${SECRETS_DIR}")

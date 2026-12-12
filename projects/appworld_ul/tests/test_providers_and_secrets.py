@@ -33,7 +33,7 @@ from projects.appworld_ul.compiler.secrets import (
 )
 from projects.appworld_ul.llm.client import ChatClient
 from projects.appworld_ul.scripts.run_eval import _resolve_local_endpoints
-from projects.appworld_ul.user_sim.knowledge import PerturbedTaskSpec
+from projects.appworld_ul.user_sim.knowledge import KnowledgeItem, PerturbedTaskSpec
 from projects.appworld_ul.user_sim.simulator import LocalVLLMUserBackend, OpenAICompatibleUserBackend
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -534,6 +534,134 @@ def test_user_backend_respond_and_failover_never_call_expanduser_in_sandbox(
     assert resp.out_of_scope is True
     assert backend.provider == "jarvislabs"
     assert recorded_auth == ["Bearer nb-sandbox-token-1111", "Bearer jl-sandbox-token-2222"]
+
+
+def test_user_backend_disables_json_mode_for_qwen_and_local_vllm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """local_vllm and Qwen user-sim models must omit response_format=json_object to avoid vLLM empty '{}' bug."""
+    spec = PerturbedTaskSpec(
+        task_id="qwen_t1",
+        base_task_id="qwen_t1",
+        scenario_id="qwen_s1",
+        split="dev_train",
+        category="underspecified",
+        sub_categories=("underspecified",),
+        original_instruction="Count songs in target timeframe.",
+        perturbed_instruction="Count songs in target timeframe.",
+        knowledge_set=(
+            KnowledgeItem(
+                item_id="k1",
+                question_topic="timeframe",
+                answer="Use timeframe: in this or last year.",
+                match_keywords=("timeframe",),
+            ),
+        ),
+    )
+
+    for kwargs in (
+        {"provider": "local_vllm", "base_url": "http://127.0.0.1:8001/v1", "model": "some-local-model", "api_key": "EMPTY"},
+        {"provider": "openai", "base_url": "https://inference.cloudrift.ai/v1", "model": "Qwen/Qwen3.8-27B-FP8", "api_key": "k"},
+    ):
+        payloads: list[dict[str, object]] = []
+
+        def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0, _p: list[dict[str, object]] = payloads) -> _MockFailoverHTTPResponse:
+            del timeout
+            body = json.loads(req.data.decode("utf-8"))
+            _p.append(body)
+            if body.get("response_format") == {"type": "json_object"}:
+                content = "{}"
+            else:
+                content = json.dumps(
+                    {
+                        "reasoning": "User asked about timeframe.",
+                        "matched_item_ids": ["k1"],
+                        "matched_rule_ids": [],
+                        "matched_prohibited_ids": [],
+                        "out_of_scope": False,
+                        "response": "Use timeframe: in this or last year.",
+                    }
+                )
+            return _MockFailoverHTTPResponse(
+                {
+                    "usage": {"prompt_tokens": 25, "completion_tokens": 18},
+                    "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                }
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+        backend = OpenAICompatibleUserBackend(**kwargs)  # type: ignore[arg-type]
+        resp = backend.respond("What target timeframe should I use?", spec, frozenset())
+        assert len(payloads) == 1
+        assert "response_format" not in payloads[0]
+        assert resp.out_of_scope is False
+        assert resp.matched_item_ids == ("k1",)
+        assert "this or last year" in resp.text.lower()
+
+
+def test_user_backend_retries_without_json_mode_on_empty_json_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty '{}' guided-decoding reply must retry once with json_mode=False instead of degrading to OOS."""
+    spec = PerturbedTaskSpec(
+        task_id="empty_json_t1",
+        base_task_id="empty_json_t1",
+        scenario_id="empty_json_s1",
+        split="dev_train",
+        category="underspecified",
+        sub_categories=("underspecified",),
+        original_instruction="Count songs in target timeframe.",
+        perturbed_instruction="Count songs in target timeframe.",
+        knowledge_set=(
+            KnowledgeItem(
+                item_id="k1",
+                question_topic="timeframe",
+                answer="Use timeframe: in this or last year.",
+                match_keywords=("timeframe",),
+            ),
+        ),
+    )
+
+    payloads: list[dict[str, object]] = []
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _MockFailoverHTTPResponse:
+        del timeout
+        body = json.loads(req.data.decode("utf-8"))
+        payloads.append(body)
+        if body.get("response_format") == {"type": "json_object"}:
+            content = "{}"
+        else:
+            content = json.dumps(
+                {
+                    "reasoning": "Matched timeframe item.",
+                    "matched_item_ids": ["k1"],
+                    "matched_rule_ids": [],
+                    "matched_prohibited_ids": [],
+                    "out_of_scope": False,
+                    "response": "Use timeframe: in this or last year.",
+                }
+            )
+        return _MockFailoverHTTPResponse(
+            {
+                "usage": {"prompt_tokens": 25, "completion_tokens": 18},
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    backend = OpenAICompatibleUserBackend(
+        provider="openai",
+        base_url="https://example.invalid/v1",
+        model="custom-vllm-model",
+        api_key="k",
+    )
+    resp = backend.respond("What target timeframe should I use?", spec, frozenset())
+    assert len(payloads) == 2
+    assert payloads[0].get("response_format") == {"type": "json_object"}
+    assert "response_format" not in payloads[1]
+    assert resp.out_of_scope is False
+    assert resp.matched_item_ids == ("k1",)
+    assert "this or last year" in resp.text.lower()
 
 
 def test_reserved_calls_cannot_together_overshoot_the_usd_cap() -> None:
