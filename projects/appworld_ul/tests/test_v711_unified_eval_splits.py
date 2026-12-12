@@ -166,6 +166,59 @@ def test_dev_ul_45_and_test_ul_60_manifests_difficulty_and_disjointness() -> Non
     assert Counter(_diff(t) for t in test_m["base_task_ids"] if t in tc_ids) == {2: 10, 3: 20}
 
 
+def test_test_ul_90_manifest_balanced_superset_and_disjoint() -> None:
+    data_root = resolve_appworld_data_root()
+    payload = json.loads(DEFAULT_EVAL_MANIFESTS_PATH.read_text(encoding="utf-8"))
+    manifests = payload["manifests"]
+    assert "test_ul_90" in manifests
+
+    dev_m = manifests["dev_ul_45"]
+    test60_m = manifests["test_ul_60"]
+    test90_m = manifests["test_ul_90"]
+
+    assert test90_m["split"] == "test_combined"
+    assert test90_m["one_to_one"] is True
+    assert test90_m["difficulty_counts"] == {"easy": 30, "medium": 30, "hard": 30}
+
+    ids90 = test90_m["base_task_ids"]
+    ids60 = test60_m["base_task_ids"]
+    assert len(ids90) == 90
+    assert len(set(ids90)) == 90
+    assert ids90[:60] == ids60
+
+    sc90 = {extract_scenario_id(t) for t in ids90}
+    assert len(sc90) == 90
+
+    def _split_set(name: str) -> set[str]:
+        return {
+            ln.strip()
+            for ln in (data_root / "data" / "datasets" / f"{name}.txt").read_text().splitlines()
+            if ln.strip()
+        }
+
+    dev_ids = _split_set("dev")
+    train_ids = _split_set("train")
+    tn_ids = _split_set("test_normal")
+    tc_ids = _split_set("test_challenge")
+
+    assert set(ids90) <= (tn_ids | tc_ids)
+    assert not (set(ids90) & (dev_ids | train_ids | set(dev_m["base_task_ids"])))
+    forbidden_sc = {extract_scenario_id(t) for t in (dev_ids | train_ids | set(dev_m["base_task_ids"]))}
+    assert not (sc90 & forbidden_sc)
+
+    def _diff(tid: str) -> int:
+        return int(
+            json.loads((data_root / "data" / "tasks" / tid / "ground_truth" / "metadata.json").read_text())[
+                "difficulty"
+            ]
+        )
+
+    assert Counter(_diff(t) for t in ids90) == {1: 30, 2: 30, 3: 30}
+    assert Counter(_diff(t) for t in ids90[60:]) == {1: 20, 2: 10}
+    assert sum(1 for t in ids90 if t in tn_ids) == 45
+    assert sum(1 for t in ids90 if t in tc_ids) == 45
+
+
 def test_review_html_renderer_orca_compliant_and_js_valid(tmp_path: Path) -> None:
     data_root = resolve_appworld_data_root()
     sample_dev = [
