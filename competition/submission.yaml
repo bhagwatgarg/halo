@@ -116,7 +116,7 @@ finetune:
     --user-sim-provider nebius --max-workers 16 --seeds 0,1,2 --splits dev_ul_45,test_ul_60
     --output-dir /tmp/appworld_ul_eval --report_to=none
   eval_data: "https://huggingface.co/datasets/livingweights/appworld-ul-halo-evals"
-  post: ""
+  post: "https://x.com/skorde955/status/2132151083762069652"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -133,14 +133,14 @@ partner:
     checked simulated user replies during data generation (capped at $0.042 per million input tokens; total
     spend not recorded). Firecrawl: 22 public API documents and 3 policy runbooks for the generator's domain
     blueprints (3 billed credits, 22 cache hits).
-  url: ""
-  video: ""
+  url: "https://huggingface.co/spaces/livingweights/appworld-ul-ministral-14b"
+  video: "https://huggingface.co/spaces/livingweights/appworld-ul-ministral-14b/resolve/main/video/appworld-ul-walkthrough.mp4"
 
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
 
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/livingweights/appworld-ul-halo-trajectories"
 builds_on:
@@ -150,7 +150,7 @@ builds_on:
   - "https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1 (function-calling replay)"
   - "https://huggingface.co/datasets/allenai/tulu-3-sft-personas-instruction-following (instruction-following replay)"
   - "https://huggingface.co/datasets/openai/gsm8k (math replay)"
-writeup: ""
+writeup: "https://huggingface.co/spaces/livingweights/appworld-ul-ministral-14b"
 artifacts:
   - "competition/artifacts/eval/rft_v3_8_tgc/summary_3seed.json"
   - "competition/artifacts/eval/base_ministral_3_14b/summary_3seed.json"
