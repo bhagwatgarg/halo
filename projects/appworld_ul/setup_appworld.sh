@@ -21,7 +21,7 @@ trap 'rm -f "${HALO_CONSTRAINTS}"' EXIT
 uv export --project "${SCRIPT_DIR}/../.." --frozen --no-hashes --no-header --no-emit-project --all-extras \
     -o "${HALO_CONSTRAINTS}" >/dev/null
 uv venv --python 3.12 "${APPWORLD_VENV}"
-uv pip install --python "${APPWORLD_VENV}/bin/python" -r "${SCRIPT_DIR}/requirements-appworld.txt" \
+uv pip install --python "${APPWORLD_VENV}/bin/python" -r "${SCRIPT_DIR}/requirements-appworld.lock" \
     -c "${HALO_CONSTRAINTS}"
 
 # Hydrate Git LFS bundle files inside the venv site-packages (uv/pip git+ installs do not pull LFS objects).
