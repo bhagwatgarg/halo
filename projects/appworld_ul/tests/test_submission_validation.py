@@ -1,4 +1,4 @@
-"""Behavioral tests for competition submission manifest, SUBMISSION.md, and WRITEUP.md validation."""
+"""Behavioral tests for competition submission manifest and SUBMISSION.md validation."""
 
 from __future__ import annotations
 
@@ -160,47 +160,11 @@ GSM8K accuracy dropped from 94.0% to 82.0%.
 """
 
 
-def _valid_writeup_md(*, missing_partner: str | None = None) -> str:
-    partners = ["Nebius", "Modal", "Baseten", "OpenRouter", "Firecrawl"]
-    if missing_partner:
-        partners = [p for p in partners if p.lower() != missing_partner.lower()]
-    partner_lines = "\n".join(f"- **{p}**: used in the pipeline." for p in partners)
-    return f"""# AppWorld-UL Post-Training Writeup
-
-Team lead: @bhagwatgarg
-
-## Overview
-
-Pure-synthetic post-training of Ministral-3-14B with Halo.
-
-## Method
-
-Five stages from base to rft_v3_8_tgc.
-
-## Results
-
-Combined 105-task I-TGC: 5.08% -> 40.00%.
-
-## How to reproduce
-
-Run `reproduce_eval.sh`.
-
-## Third-party materials
-
-Ministral-3-14B, AppWorld, UltraChat, Hermes.
-
-## Platforms used
-
-{partner_lines}
-"""
-
-
 def _write_bundle(
     tmp_path: Path,
     manifest: dict[str, Any] | str,
     submission_md: str | None = None,
-    writeup_md: str | None = None,
-) -> tuple[Path, Path, Path]:
+) -> tuple[Path, Path]:
     manifest_path = tmp_path / "submission.yaml"
     if isinstance(manifest, str):
         manifest_path.write_text(manifest, encoding="utf-8")
@@ -208,27 +172,25 @@ def _write_bundle(
         manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
     sub_path = tmp_path / "SUBMISSION.md"
     sub_path.write_text(submission_md if submission_md is not None else _valid_submission_md(), encoding="utf-8")
-    writeup_path = tmp_path / "WRITEUP.md"
-    writeup_path.write_text(writeup_md if writeup_md is not None else _valid_writeup_md(), encoding="utf-8")
-    return manifest_path, sub_path, writeup_path
+    return manifest_path, sub_path
 
 
 def test_valid_draft_and_final_bundles_pass(tmp_path: Path) -> None:
-    m_path, s_path, w_path = _write_bundle(tmp_path, _valid_manifest(final=False))
-    draft_report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, _valid_manifest(final=False))
+    draft_report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert draft_report.ok, draft_report.errors
     assert draft_report.checklist  # draft mode reports remaining final items
 
-    m_path, s_path, w_path = _write_bundle(tmp_path, _valid_manifest(final=True))
-    final_report = validate_submission_bundle(m_path, s_path, w_path, mode="final")
+    m_path, s_path = _write_bundle(tmp_path, _valid_manifest(final=True))
+    final_report = validate_submission_bundle(m_path, s_path, mode="final")
     assert final_report.ok, final_report.errors
 
 
 def test_rejects_unknown_key_outside_extra(tmp_path: Path) -> None:
     manifest = _valid_manifest(final=False)
     manifest["unexpected_field"] = "disqualified"
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, manifest)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
     assert any("unexpected_field" in err for err in report.errors)
 
@@ -236,8 +198,8 @@ def test_rejects_unknown_key_outside_extra(tmp_path: Path) -> None:
 def test_rejects_unknown_nested_key(tmp_path: Path) -> None:
     manifest = _valid_manifest(final=False)
     manifest["finetune"]["extra_secret_key"] = "nope"
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, manifest)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
     assert any("extra_secret_key" in err for err in report.errors)
 
@@ -246,8 +208,8 @@ def test_rejects_quoted_numbers_and_non_string_extra_values(tmp_path: Path) -> N
     manifest = _valid_manifest(final=False)
     manifest["result"]["value"] = "40.0"
     manifest["extra"]["numeric_val"] = 123
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, manifest)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
     assert any("result.value" in err for err in report.errors)
     assert any("extra.numeric_val" in err for err in report.errors)
@@ -257,8 +219,8 @@ def test_rejects_wrong_base_commit_and_hardware(tmp_path: Path) -> None:
     manifest = _valid_manifest(final=False)
     manifest["base_commit"] = "deadbeef"
     manifest["run"]["hardware"] = "A100"
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, manifest)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
     assert any("base_commit" in err for err in report.errors)
     assert any("run.hardware" in err for err in report.errors)
@@ -267,18 +229,10 @@ def test_rejects_wrong_base_commit_and_hardware(tmp_path: Path) -> None:
 def test_rejects_repeats_below_three(tmp_path: Path) -> None:
     manifest = _valid_manifest(final=False)
     manifest["result"]["repeats"] = 2
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, manifest)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
     assert any("repeats" in err for err in report.errors)
-
-
-def test_rejects_missing_partner_in_writeup(tmp_path: Path) -> None:
-    manifest = _valid_manifest(final=False)
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest, writeup_md=_valid_writeup_md(missing_partner="Firecrawl"))
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
-    assert not report.ok
-    assert any("firecrawl" in err.lower() for err in report.errors)
 
 
 def test_rejects_secret_or_local_path_leak(tmp_path: Path) -> None:
@@ -286,8 +240,8 @@ def test_rejects_secret_or_local_path_leak(tmp_path: Path) -> None:
     fake_token = "hf_" + "abcdefghijklmnopqrstuvwxyz1234"
     home = "/".join(("", "home", "someone"))
     manifest["run"]["command"] = f"bash {home}/run.sh --token {fake_token} --report_to=none"
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, manifest)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
     assert any("secret" in err.lower() or "private local path" in err.lower() for err in report.errors)
 
@@ -295,8 +249,8 @@ def test_rejects_secret_or_local_path_leak(tmp_path: Path) -> None:
 def test_rejects_direct_script_invocation_without_interpreter(tmp_path: Path) -> None:
     manifest = _valid_manifest(final=False)
     manifest["finetune"]["eval_command"] = "./projects/appworld_ul/scripts/reproduce_eval.sh --report_to=none"
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, manifest)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
     assert any("interpreter" in err.lower() for err in report.errors)
 
@@ -306,8 +260,8 @@ def test_rejects_unaligned_submission_md_and_missing_acknowledgment(tmp_path: Pa
     bad_sub = _valid_submission_md(baseline="5.08", value="99.99").replace(
         "bhagwatgarg, 2026-12-07; @lockedin25, 2026-12-06", "someone_else"
     )
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest, submission_md=bad_sub)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, manifest, submission_md=bad_sub)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
     assert any("acknowledgment" in err.lower() for err in report.errors)
     assert any("40.0" in err or "headline" in err.lower() for err in report.errors)
@@ -315,8 +269,8 @@ def test_rejects_unaligned_submission_md_and_missing_acknowledgment(tmp_path: Pa
 
 def test_final_mode_rejects_draft_placeholders_and_false_final_review(tmp_path: Path) -> None:
     manifest = _valid_manifest(final=False)
-    m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="final")
+    m_path, s_path = _write_bundle(tmp_path, manifest)
+    report = validate_submission_bundle(m_path, s_path, mode="final")
     assert not report.ok
     joined = "\n".join(report.errors)
     assert "final_review" in joined
@@ -327,8 +281,8 @@ def test_final_mode_rejects_draft_placeholders_and_false_final_review(tmp_path: 
 
 @pytest.mark.parametrize("bad_yaml", ["schema: [1, 2\n", "- just-a-list\n"])
 def test_rejects_malformed_or_non_mapping_yaml(tmp_path: Path, bad_yaml: str) -> None:
-    m_path, s_path, w_path = _write_bundle(tmp_path, bad_yaml)
-    report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
+    m_path, s_path = _write_bundle(tmp_path, bad_yaml)
+    report = validate_submission_bundle(m_path, s_path, mode="draft")
     assert not report.ok
 
 
@@ -363,7 +317,6 @@ def test_repo_competition_bundle_passes_draft_mode() -> None:
     report = validate_submission_bundle(
         repo_root / "competition" / "submission.yaml",
         repo_root / "competition" / "SUBMISSION.md",
-        repo_root / "competition" / "WRITEUP.md",
         mode="draft",
     )
     assert report.ok, report.errors

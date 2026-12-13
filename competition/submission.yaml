@@ -141,7 +141,8 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 
 final_review: false
-trajectories: []
+trajectories:
+  - "https://huggingface.co/datasets/livingweights/appworld-ul-halo-trajectories"
 builds_on:
   - "https://github.com/StonyBrookNLP/appworld (AppWorld 0.2.0.dev0 evaluation environment, commit 42b5bcf3cd334fee33f0c37c02070a9f5807add5)"
   - "https://huggingface.co/mistralai/Ministral-3-14B-Instruct-2512-BF16 (base model)"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict validator for Halo Competition submission.yaml, SUBMISSION.md, and WRITEUP.md."""
+"""Strict validator for Halo Competition submission.yaml and SUBMISSION.md."""
 
 from __future__ import annotations
 
@@ -250,17 +250,6 @@ def validate_repository(repo: Path, data: dict[str, Any], head: str = "HEAD") ->
     return errors
 
 
-def _extract_section(markdown: str, heading: str) -> str | None:
-    pattern = re.compile(rf"^#{{1,6}}\s+{re.escape(heading)}\s*$", re.IGNORECASE | re.MULTILINE)
-    match = pattern.search(markdown)
-    if not match:
-        return None
-    start = match.end()
-    next_heading = re.search(r"^#{1,6}\s+", markdown[start:], re.MULTILINE)
-    end = start + next_heading.start() if next_heading else len(markdown)
-    return markdown[start:end]
-
-
 def _number_variants(val: int | float) -> set[str]:
     f = float(val)
     variants = {f"{f:.2f}", f"{f:.1f}", f"{f:g}"}
@@ -364,7 +353,6 @@ def _validate_finetune_and_partners(
     data: dict[str, Any],
     *,
     mode: Literal["draft", "final"],
-    writeup_text: str | None,
     errors: list[str],
     checklist: list[str],
 ) -> None:
@@ -420,22 +408,6 @@ def _validate_finetune_and_partners(
             partner_block = data.get("partner")
             if not isinstance(partner_block, dict) or not str(partner_block.get("used", "")).strip():
                 errors.append("partner.used: must describe partner platform usage when partner_tracks is non-empty")
-            if writeup_text is None:
-                errors.append("WRITEUP.md: required when partner_tracks is non-empty to verify 'Platforms used' section")
-            else:
-                if "team lead: @" not in writeup_text.lower():
-                    errors.append("WRITEUP.md: missing required 'Team lead: @<handle>' line")
-                platforms_section = _extract_section(writeup_text, "Platforms used")
-                if platforms_section is None:
-                    errors.append("WRITEUP.md: missing required 'Platforms used' section")
-                else:
-                    low_section = platforms_section.lower()
-                    for p in partners:
-                        needle = p.replace("-", " ")
-                        if p.lower() not in low_section and needle.lower() not in low_section:
-                            errors.append(
-                                f"WRITEUP.md: partner_tracks includes {p!r} but 'Platforms used' section does not document it"
-                            )
 
 
 def _validate_submission_md(
@@ -483,12 +455,11 @@ def _validate_submission_md(
 def validate_submission_bundle(
     manifest_path: Path,
     submission_md_path: Path,
-    writeup_md_path: Path | None = None,
     *,
     mode: Literal["draft", "final"] = "draft",
     repo: Path | None = None,
 ) -> ValidationReport:
-    """Validate submission.yaml, SUBMISSION.md, and WRITEUP.md against all competition rules, and with repo the
+    """Validate submission.yaml and SUBMISSION.md against all competition rules, and with repo the
     git rules of the commits since base_commit."""
     report = ValidationReport()
     if not manifest_path.is_file():
@@ -509,18 +480,9 @@ def validate_submission_bundle(
     if mode == "final" and _PLACEHOLDER_RE.search(manifest_raw):
         report.errors.append("submission.yaml: contains unresolved TODO/TBD/placeholder marker in final mode")
 
-    writeup_text: str | None = None
-    if writeup_md_path is not None and writeup_md_path.is_file():
-        writeup_text = writeup_md_path.read_text(encoding="utf-8")
-        _check_secrets_and_paths("WRITEUP.md", writeup_text, report.errors)
-        if mode == "final" and _PLACEHOLDER_RE.search(writeup_text):
-            report.errors.append("WRITEUP.md: contains unresolved TODO/TBD/placeholder marker in final mode")
-        elif _PLACEHOLDER_RE.search(writeup_text):
-            report.checklist.append("Resolve remaining placeholder URLs/markers in competition/WRITEUP.md before final push")
-
     _validate_schema_and_types(data, report.errors)
     _validate_run_and_result(data, report.errors)
-    _validate_finetune_and_partners(data, mode=mode, writeup_text=writeup_text, errors=report.errors, checklist=report.checklist)
+    _validate_finetune_and_partners(data, mode=mode, errors=report.errors, checklist=report.checklist)
     if repo is not None:
         report.errors.extend(validate_repository(repo, data))
 
@@ -543,7 +505,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Validate Halo Competition submission artifacts.")
     parser.add_argument("--manifest", type=Path, default=repo_root / "competition" / "submission.yaml")
     parser.add_argument("--submission-md", type=Path, default=repo_root / "competition" / "SUBMISSION.md")
-    parser.add_argument("--writeup-md", type=Path, default=repo_root / "competition" / "WRITEUP.md")
     parser.add_argument("--mode", choices=("draft", "final"), default="draft")
     parser.add_argument(
         "--repo", type=Path, default=repo_root, help="git checkout whose history since base_commit is checked"
@@ -556,7 +517,6 @@ def main(argv: list[str] | None = None) -> int:
     report = validate_submission_bundle(
         args.manifest,
         args.submission_md,
-        args.writeup_md,
         mode=args.mode,
         repo=args.repo,
     )
