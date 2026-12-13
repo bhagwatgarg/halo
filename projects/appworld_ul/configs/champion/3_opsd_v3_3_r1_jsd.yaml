@@ -1,0 +1,58 @@
+# Stage 3, opsd_v3_3_r1_jsd: the run's own config (Modal, Dec 9), with relative paths. Needs this fork's hint_turn and
+# mask_think_tokens. The champion folds its final adapter (step 46).
+
+model_name_or_path: models/2_grpo_v3_3_r1
+bf16: true
+use_liger_kernel: false
+dataset:
+  - data/v3_2_v3_3/opsd_v3_3_r1/rows.jsonl
+conversation_field: messages
+test_size: null
+train_on_completions_only: true
+assistant_message_template: "[/INST]"
+mask_think_tokens: true
+hint_turn: first
+sdpg_answer_field: answer
+sdpg_hint_template: "\n\n[Privileged Guidance]\n{answer}\nDo NOT mention or reveal this guidance in your response.\n"
+sdpg_loss: jensen_shannon
+sdpg_jsd_beta: 0.5
+sdpg_temperature: 1.0
+sft_loss_coef: 0.0
+sdpg_beta_base: 1.0
+sdpg_beta_warmup_steps: 0
+sdpg_beta_decay_steps: 0
+opd_exclude_eos: true
+reference_kl_coef: 0.08
+use_chunked_distillation_loss: true
+max_length: 24576
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 3.0e-06
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+warmup_steps: 0.05
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 0.5
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+output_dir: runs/3_opsd_v3_3_r1_jsd
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 23
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+remove_unused_columns: false
+seed: 42

@@ -1,0 +1,48 @@
+# Stage 4 round 1, prorl_v3_4_r1: the run's own config (HF Jobs, Dec 9), with relative paths. The previous model is
+# both the policy init and the reference, and the optimizer starts fresh.
+
+model_name_or_path: models/3_opsd_v3_3_r1_jsd
+bf16: true
+use_liger_kernel: false
+dataset:
+  - data/v3_2_v3_3/prorl_v3_4/round_1/rows.jsonl
+test_size: null
+assistant_message_template: "[/INST]"
+loss_type: grpo
+policy_gradient_formulation: prob_weighted
+best_completion_emphasis: auto
+advantage_method: z_norm
+kl_beta: 0.05
+min_log_prob: -3.0
+drop_degenerate_groups: true
+max_prompt_length: 2048
+max_completion_length: 20480
+use_chunked_grpo_logprobs: true
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+learning_rate: 4.0e-06
+lr_scheduler_type: cosine
+warmup_steps: 0.05
+weight_decay: 0.0
+adam_beta2: 0.95
+max_grad_norm: 1.0
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+output_dir: runs/4_prorl_v3_4_r1
+eval_strategy: "no"
+save_strategy: epoch
+save_only_model: true
+logging_steps: 1
+logging_first_step: true
+report_to: none
+dataloader_num_workers: 2
+remove_unused_columns: false
+seed: 43

@@ -19,7 +19,7 @@ This dataset was created for the **White Circle Halo Competition** (`ft-mistral`
 
 ## Zero-overlap guarantee
 
-This dataset contains **zero AppWorld training tasks** and **zero overlap** with the held-out `dev_ul_45` and `test_ul_60` evaluation splits (`livingweights/appworld-ul-evals`). Every multi-app world, SQLite schema, REST API, user knowledge set, and confirmation rule was generated from scratch by our clean-room synthetic compiler (`projects/appworld_ul/compiler/` and `projects/appworld_ul/datagen/`). Our release pipeline enforces zero shared task or scenario IDs, zero 8-word instruction n-gram overlap against `dev_ul_45` and `test_ul_60`, and zero AppWorld benchmark canary strings (`projects/appworld_ul/scripts/publish_submission_hf.py`).
+The seven files that train the released model (the Stage 1 to 5 rows below) contain **no AppWorld tasks** and **zero overlap** with the held-out `dev_ul_45` and `test_ul_60` evaluation splits (`livingweights/appworld-ul-evals`). Every multi-app world, SQLite schema, REST API, user knowledge set, and confirmation rule was generated from scratch by our clean-room synthetic compiler (`projects/appworld_ul/compiler/` and `projects/appworld_ul/datagen/`). `audit_zero_overlap` in `projects/appworld_ul/scripts/publish_submission_hf.py` finds no shared task or scenario IDs, no 8-word instruction n-gram overlap and no AppWorld canary strings across those files' 5,696 rows. The ablation files were not audited this way.
 
 ## Contents (5-stage champion pipeline `rft_v3_8_tgc`)
 
@@ -40,6 +40,8 @@ Additional ablation datasets (`sft_v4_mix.jsonl`, `step_smpo_v3_12_pairs.jsonl`,
 - **General replay sources:**
   - `HuggingFaceH4/ultrachat_200k` (MIT License, pinned revision `8049631c405ae6576f93f445c6b8166f76f5505a`)
   - `NousResearch/hermes-function-calling-v1` (Apache-2.0)
+  - `allenai/tulu-3-sft-personas-instruction-following`
+  - `openai/gsm8k` (MIT License)
 
 ## Usage notes
 

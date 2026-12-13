@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>AppWorld-UL: Pure-Synthetic 5-Stage Post-Training of Ministral-3-14B with Halo</title>
+<title>Teaching a 14B model when to ask and when to act</title>
 <style>
   :root {
     --bg: #0b0e14;
@@ -151,202 +151,131 @@
 </head>
 <body>
 <main>
-  <header>
-    <div class="eyebrow">White Circle Halo Competition · Post-Training Track (ft-mistral)</div>
-    <h1>Pure-Synthetic Five-Stage Post-Training of Ministral-3-14B for Interactive Tool Use Under Uncertainty</h1>
-    <div class="meta">
-      <span><strong>Team lead:</strong> @bhagwatgarg</span>
-      <span><strong>Base model:</strong> mistralai/Ministral-3-14B-Instruct-2512-BF16</span>
-      <span><strong>Champion:</strong> rft_v3_8_tgc</span>
-      <span><strong>Framework:</strong> Halo 1.3.0</span>
-    </div>
-  </header>
+<h1>Teaching a 14B model when to ask and when to act</h1>
+<p>White Circle Halo Competition · Mistral post-training track (ft-mistral)</p>
+<p>Team lead: @bhagwatgarg</p>
+<h2>Why we chose AppWorld-UL</h2>
+<p>At Living Weights we wanted to understand why enterprises hesitate to automate workflows where code already handles much of the work. In one of our training examples a user asks for a receipt because they think the bill has been settled. The expense app says it is open. The agent can check the bill itself. Only the user can decide whether to proceed.</p>
+<p>We chose AppWorld-UL for three reasons. First, a user can leave out information and supply it later. Second, the agent has to judge when to inspect the data, when to ask and when to let Python do the work. Third, even the best code agent in the paper solved only 48.6% of tasks. We wanted to see how far we could specialise a dense 14B model on the Mistral track.</p>
+<p>The original AppWorld paper describes how an agent uses Python to work across apps and how tests check the resulting state. AppWorld-UL, published at ICML 2026, adds a user who knows things the agent needs to find out. Figures 1 and 2 of that paper illustrate how changing an instruction changes the interaction.</p>
+<h2>Method</h2>
+<p>We fixed the task lists with seed 42 before generating interactions. For development we took 45 public AppWorld tasks from its development and training splits, 15 at each difficulty. For testing we took 60 from its normal and challenge test splits, with ten easy, 20 medium and 30 hard. The two lists cover 37 and 60 scenarios respectively and share no scenario. The word "train" in AppWorld's split name refers to where some of our evaluation tasks came from. We trained our agent on separately generated SQLite environments.</p>
+<p>We removed a detail, introduced a false assumption, required approval or combined those conditions. We kept clear requests to penalise unnecessary questions. We checked for leaked answers, ran original solutions on development, checked test tasks loaded and tested a refusal that required zero writes. These checks do not prove every rewritten task solvable.</p>
+<p>As a rough check, we ran GPT-5.5 through our harness. It passed 41 of 105 tasks (39.05%) on one seed. The paper's code agent scored 41.8%. The two numbers are close, but our result combines development and test. The paper used 516 tasks, a different mix of interactions and GPT-5.5 as its default user. We used DeepSeek-V4.1-Flash-1017 and penalised unnecessary questions on clear requests. We take the comparison as a check on the broad level of difficulty. It does not establish equivalent evaluations.</p>
+<h2>Training on synthetic worlds</h2>
+<p>We built 72 SQLite worlds. For each task, the generator wrote a reference program. We ran it, changed the hidden answer and ran it again. For a missing detail to matter, both choices had to work and produce different outcomes. A second model checked whether the wording gave the answer away. The mix builders screened task IDs and eight-word prompt overlaps. We do not have complete overlap reports for every mix.</p>
+<p>We trained rank-32 rsLoRA adapters with Halo 1.3.0, merging each into the weights before the next stage. Each stage's original configuration is in projects/appworld_ul/configs/champion, with only the model, data and output paths made relative.</p>
+<table>
+<thead>
+<tr>
+<th>Stage</th>
+<th>Training data</th>
+<th>Settings</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1 Supervised finetuning</td>
+<td>535 agent conversations, 3,462 general rows</td>
+<td>one epoch, learning rate 5e-5</td>
+</tr>
+<tr>
+<td>2 Offline RL</td>
+<td>168 groups of 8 attempts with mixed outcomes</td>
+<td>one epoch, token-normalised loss, drift penalty 0.05, learning rate 4e-6</td>
+</tr>
+<tr>
+<td>3 Self-distillation</td>
+<td>365 failed attempts with hints</td>
+<td>one epoch, learning rate 3e-6</td>
+</tr>
+<tr>
+<td>4 RL, three rounds</td>
+<td>three sets of 60 tasks (24, 37 and 34 groups)</td>
+<td>one epoch each, sequence-normalised loss, drift penalty 0.05, learning rate 4e-6</td>
+</tr>
+<tr>
+<td>5 Teacher rejection fine-tuning</td>
+<td>81 teacher traces, 990 general rows</td>
+<td>one epoch, learning rate 5e-6</td>
+</tr>
+</tbody>
+</table>
+<p>We made two changes to Halo. First, we kept tool output and user replies in context but restricted offline group relative policy optimisation (GRPO) loss and normalisation to the agent's turns. Second, we gave the teacher a first-turn hint and trained only on visible responses and code using generalised Jensen-Shannon divergence with equal weighting and no supervised term.</p>
+<p>Supervised fine-tuning took development from 4 to 20 of 45 on seed 0. We then sampled eight attempts on each of 300 tasks. Only 168 gave us both successes and failures to compare. We retained all 58 never-solved tasks for self-distillation. In one comparison, including answers in hints cut required-question recall from 93.8% to 68.8%. We changed the hint builder to describe what was missing. A later audit still found partial answers in 11 of 365 hints.</p>
+<p>For the next three rounds we sampled fresh attempts and reset the reference model and optimiser each time. Development rose from 23 to 27 of 45. Further rounds regressed in two training runs. We ended with teacher demonstrations on hard failures. Development stayed at 27, while test seed 0 went from 16 to 19 of 60.</p>
+<h2>Results</h2>
+<p>Task goal completion checks the outcome. Interaction-aware completion (I-TGC) also checks the questions, evidence, approval order and applicable side-effect rules.</p>
+<p>On the 45 development tasks, interaction-aware completion rose from 6.67% to 57.04%. On the 60 test tasks, it rose from 3.89% to 27.22%. GPT-5.5 scored 53.33% on development and 28.33% on test in its single run. Across the two splits together, the base model scored 5.08%, our trained model 40.00% and GPT-5.5 39.05%. The pooled score includes development.</p>
+<p>Now take just the test attempts that reached the correct outcome. Our model reached it 58 times in 180 attempts across three seeds. GPT-5.5 reached it 27 times in 60 attempts. How often did each also follow every interaction rule? We divided full passes by goal passes, pooling counts across seeds for Ministral. The models did not necessarily complete the same tasks.</p>
+<p>GPT-5.5 reached the goal more often. Our model kept a larger share of its successes once we applied the interaction checks, 49 of 58 compared with 17 of 27. The 84.5% answers a question about those 58 attempts. It cannot tell us which model handles an arbitrary request better.</p>
+<p>On seeds 0, 1 and 2 the base passed 8, 3 and 5 of 105 tasks. Our model passed 46, 39 and 41. Test counts alone were 4, 1 and 2 against 19, 13 and 17. The 630 episodes had no infrastructure errors or loop aborts.</p>
+<p>We compared five finalists on test seed 0 after the last two stages tied on development. Their scores were 19, 18, 16, 13 and 13 out of 60. Our choice used the first result, so this was not an untouched test. On seeds 1 and 2, the trained model passed 30 of 120 attempts (25.0%) and the base passed 3 (2.5%). These are different attempts on the same tasks.</p>
+<p>On 200 general checks the mean fell from 82.0% to 81.5%. IFEval rose from 64% to 74% and MMLU from 74% to 76%. GSM8K fell from 94% to 82% and BFCL from 96% to 94%. UltraChat perplexity fell from 3.919 to 2.505. Measured collateral damage rose from 7.41% to 11.11% on development and fell from 15.56% to 13.33% on test. The same model supplied demonstrations and simulated the user.</p>
+<h2>What we learnt</h2>
+<p>Keep multiple attempts together. A task the model occasionally solves gives GRPO a useful comparison. Eight failures call for another source of feedback. For the next round we want to run the same workflow with and without the missing fact. If the model writes the wrong records even with the answer in hand, train it to check the write before adding more examples of clarification.</p>
+<h2>How to reproduce</h2>
+<p>Use the competition fork of Halo 1.3.0 with the project's extensions, AppWorld 0.2.0.dev0 at 42b5bcf3cd334fee33f0c37c02070a9f5807add5 and vLLM 0.32.0 on one H200 (141 GB). The run used a 131,072-token context, up to 4,096 new tokens per turn, 30 turns, temperature 0.6, top-p 0.95 and retained reasoning history. The simulator was DeepSeek-V4.1-Flash-1017 on Nebius. The extra check on simulated replies used in data generation was off during scoring.</p>
+<p>From the fork root, with access to the checkpoint, livingweights/appworld-ul-evals and NEBIUS_API_KEY in the environment, serve each model in the upstream vLLM image and score it from the Halo image (public.ecr.aws/whitecircle/halo:hopper-1.3.0). Scoring takes about an hour per model on the reported hardware for three seeds and both splits, plus about five minutes to install AppWorld on first use.</p>
+<pre><code>docker run --gpus all --ipc=host --network host \
+  vllm/vllm-openai@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34 \
+  livingweights/ministral-3-14b-appworld-ul --config-format mistral --tokenizer-mode mistral \
+  --max-model-len 131072 --gpu-memory-utilization 0.90 --enable-prefix-caching --port 8000
 
-  <section class="kpi-grid" aria-label="Headline 3-seed metrics">
-    <div class="kpi">
-      <div class="kpi-label">Combined 105 I-TGC (3 seeds)</div>
-      <div class="kpi-val">40.00%</div>
-      <div class="kpi-sub">vs 5.08% base (+34.92pp, 7.88x; gpt-5.5: 39.05%)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">dev_ul_45 I-TGC (3 seeds)</div>
-      <div class="kpi-val">57.04%</div>
-      <div class="kpi-sub">vs 6.67% base (+50.37pp, 8.55x; I-SGC 62.16%)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Blind test_ul_60 I-TGC (3 seeds)</div>
-      <div class="kpi-val">27.22%</div>
-      <div class="kpi-sub">vs 3.89% base (+23.33pp, 7.00x; 0 errors)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">General 4-Pillar Mean</div>
-      <div class="kpi-val" style="color: var(--accent);">81.5%</div>
-      <div class="kpi-sub">vs 82.0% base (UltraChat PPL 3.919 &rarr; 2.505)</div>
-    </div>
-  </section>
-
-  <h2>1. What we built and why</h2>
-  <p>
-    Real tool-use agents rarely receive complete instructions. Users omit identifiers, request destructive mutations that require confirmation after inspection, or rely on false assumptions contradicted by database state. Across 105 real AppWorld tasks augmented with these interactive constraints (AppWorld-UL: <code>dev_ul_45</code> and strictly held-out <code>test_ul_60</code>), base <code>mistralai/Ministral-3-14B-Instruct-2512-BF16</code> achieves only <strong>5.08%</strong> Interaction-Aware Task Goal Completion (I-TGC, mean across 3 seeds). It asks unnecessary questions on clear tasks (80.0% false-positive ask rate on normal <code>dev_ul_45</code> tasks), refuses solvable tasks (43.3% normal false-positive refusal rate), or executes unverified writes.
-  </p>
-  <p>
-    We post-trained <code>Ministral-3-14B-Instruct-2512-BF16</code> with Halo 1.3.0 using <strong>zero AppWorld training data</strong>. Every training world, SQLite schema, REST endpoint, and trajectory comes from our clean-room synthetic compiler (<code>projects/appworld_ul/</code>), mixed with 4-pillar general replay. Our locked 5-stage champion <code>rft_v3_8_tgc</code> lifts 3-seed combined I-TGC from 5.08% to <strong>40.00%</strong> (7.88x) across 630 evaluation episodes with zero errors and zero loop aborts, matching <code>gpt-5.5</code> (39.05% single seed) at 14B parameters.
-  </p>
-
-  <h2>2. Halo extensions and five-stage method</h2>
-  <div class="card">
-    <p><strong>Minimal Halo 1.3.0 extensions (10 files, +313 / -27 lines over <code>f08583f6</code>):</strong></p>
-    <ul>
-      <li><code>OfflineGRPOConfig.assistant_message_template</code>: masks multi-turn offline GRPO loss and normalizers strictly to assistant turns (<code>[/INST]</code>), keeping Python REPL observations and simulated user replies in context with zero loss.</li>
-      <li><code>SelfDistillScriptArguments.{hint_turn, mask_think_tokens, sft_loss_coef}</code>: injects a leak-free failure diagnosis into Turn 1 for the teacher forward pass and applies Generalized JSD (<code>beta = 0.5</code>) only on visible code/action tokens while masking <code>&lt;think&gt;</code> spans to <code>-100</code>.</li>
-    </ul>
-  </div>
-  <ol>
-    <li><strong>Stage 1 &mdash; Platinum SFT + 4-pillar general replay (<code>sft_v3_3</code>):</strong> 72 synthetic worlds built around four domain-agnostic primitives (2-hop <code>list_* &rarr; get_*</code> discovery, discovered Round-2 safety confirmation, cross-app aggregation + CSV export, and ask-first partial infeasibility). 3,997 rows (535 Platinum UL = 61.6% assistant tokens + 3,462 general replay = 38.4% tokens), 1 epoch, <code>lr=2e-5</code>, BF16 rsLoRA <code>r=32, alpha=32</code>.</li>
-    <li><strong>Stage 2 &mdash; Concise-<code>&lt;think&gt;</code> offline GRPO (<code>grpo_v3_3_r1</code>):</strong> Pass@8 rollouts across 300 unseen synthetic tasks &rarr; 168 informative groups (1/8 to 7/8). Hard <code>reward = 0.0</code> gate on unbalanced <code>&lt;think&gt;</code> or any turn &gt; 5,000 thinking chars. 168 steps, <code>kl_beta=0.05</code>, <code>lr=4e-6</code>.</li>
-    <li><strong>Stage 3 &mdash; Masked-<code>&lt;think&gt;</code> Generalized JSD OPSD (<code>opsd_v3_3_r1_jsd</code>):</strong> 365 clean failed rollouts across 216 unseen tasks (including all 58 <code>0/8</code> Stage 2 failures). Leak-free grade-grounded diagnosis hint at Turn 1, <code>jensen_shannon</code> (<code>beta=0.5</code>), <code>mask_think_tokens=true</code>, <code>reference_kl_coef=0.08</code>, 46 steps at <code>lr=3e-6</code>.</li>
-    <li><strong>Stage 4 &mdash; Three-round mini-online ProRL (<code>prorl_v3_4_r1..r3</code>):</strong> Three disjoint shards of 60 balanced synthetic tasks (1,440 live Pass@8 episodes), folding adapters and resetting both reference policy and AdamW optimizer state after each round (<code>loss_type=grpo</code>, <code>kl_beta=0.05</code>, <code>lr=3.5e-6</code> / <code>3.0e-6</code>).</li>
-    <li><strong>Stage 5 &mdash; Targeted Teacher-RFT on 0/8 hard failures (<code>rft_v3_8_tgc</code>):</strong> 81 spotless <code>DeepSeek-V4.1-Flash-1017</code> recoveries on Stage 4's <code>0/8</code> hard synthetic failures (57.4% tokens) + 990 4-pillar general replay rows (42.6% tokens), 134 gentle SFT steps at <code>lr=5e-6</code>. Restored mean <code>&lt;think&gt;</code> depth from 254c to 543c and lifted blind <code>test_ul_60</code> from 16/60 to 19/60 on seed 0.</li>
-  </ol>
-
-  <h2>3. Verified results and slowdowns</h2>
-
-  <div class="chart-wrap">
-    <div class="chart-title">3-Seed Mean I-TGC (%) &mdash; Base Ministral-3-14B vs rft_v3_8_tgc vs gpt-5.5 (seed 0)</div>
-    <svg viewBox="0 0 760 220" width="100%" role="img" aria-label="Bar chart comparing 3-seed I-TGC across Combined 105, dev_ul_45, and blind test_ul_60">
-      <line x1="150" y1="20" x2="150" y2="180" stroke="#253047" />
-      <line x1="150" y1="180" x2="720" y2="180" stroke="#253047" />
-      <!-- Grid 0%, 20%, 40%, 60% -->
-      <text x="150" y="198" fill="#9aa7bd" font-size="11" font-family="monospace">0%</text>
-      <line x1="340" y1="20" x2="340" y2="180" stroke="#1e2738" stroke-dasharray="3,3" />
-      <text x="330" y="198" fill="#9aa7bd" font-size="11" font-family="monospace">20%</text>
-      <line x1="530" y1="20" x2="530" y2="180" stroke="#1e2738" stroke-dasharray="3,3" />
-      <text x="520" y="198" fill="#9aa7bd" font-size="11" font-family="monospace">40%</text>
-      <line x1="720" y1="20" x2="720" y2="180" stroke="#1e2738" stroke-dasharray="3,3" />
-      <text x="700" y="198" fill="#9aa7bd" font-size="11" font-family="monospace">60%</text>
-
-      <!-- Row 1: Combined 105 (scale: 9.5px per 1%) -->
-      <text x="12" y="47" fill="#e8edf5" font-size="13" font-weight="600">Combined 105</text>
-      <rect x="150" y="26" width="48.3" height="12" rx="3" fill="#64748b" />
-      <text x="204" y="36" fill="#9aa7bd" font-size="11" font-family="monospace">Base 5.08%</text>
-      <rect x="150" y="40" width="380.0" height="12" rx="3" fill="#34d399" />
-      <text x="536" y="50" fill="#34d399" font-size="11" font-family="monospace">rft_v3_8_tgc 40.00%</text>
-      <rect x="150" y="54" width="371.0" height="10" rx="3" fill="#5aa9ff" opacity="0.85" />
-      <text x="527" y="63" fill="#5aa9ff" font-size="11" font-family="monospace">gpt-5.5 39.05%</text>
-
-      <!-- Row 2: dev_ul_45 -->
-      <text x="12" y="102" fill="#e8edf5" font-size="13" font-weight="600">dev_ul_45 (45)</text>
-      <rect x="150" y="81" width="63.4" height="12" rx="3" fill="#64748b" />
-      <text x="219" y="91" fill="#9aa7bd" font-size="11" font-family="monospace">Base 6.67%</text>
-      <rect x="150" y="95" width="541.9" height="12" rx="3" fill="#34d399" />
-      <text x="696" y="105" fill="#34d399" font-size="11" font-family="monospace">57.04%</text>
-      <rect x="150" y="109" width="506.6" height="10" rx="3" fill="#5aa9ff" opacity="0.85" />
-      <text x="662" y="118" fill="#5aa9ff" font-size="11" font-family="monospace">53.33%</text>
-
-      <!-- Row 3: test_ul_60 -->
-      <text x="12" y="157" fill="#e8edf5" font-size="13" font-weight="600">Blind test_ul_60</text>
-      <rect x="150" y="136" width="37.0" height="12" rx="3" fill="#64748b" />
-      <text x="193" y="146" fill="#9aa7bd" font-size="11" font-family="monospace">Base 3.89%</text>
-      <rect x="150" y="150" width="258.6" height="12" rx="3" fill="#34d399" />
-      <text x="415" y="160" fill="#34d399" font-size="11" font-family="monospace">rft_v3_8_tgc 27.22%</text>
-      <rect x="150" y="164" width="269.1" height="10" rx="3" fill="#5aa9ff" opacity="0.85" />
-      <text x="425" y="173" fill="#5aa9ff" font-size="11" font-family="monospace">gpt-5.5 28.33%</text>
-    </svg>
-  </div>
-
-  <h3>Official 3-seed AppWorld-UL comparison (1x H200, seeds 0/1/2)</h3>
-  <table>
-    <thead>
-      <tr>
-        <th>Split and metric</th>
-        <th class="num">Base Ministral-3-14B</th>
-        <th class="num">rft_v3_8_tgc</th>
-        <th class="num">Delta</th>
-        <th class="num">gpt-5.5 (seed 0)</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr><td>Combined 105 tasks I-TGC</td><td class="num">5.08% &plusmn; 2.40%</td><td class="num good">40.00% &plusmn; 3.43%</td><td class="num good">+34.92pp (7.88x)</td><td class="num">39.05%</td></tr>
-      <tr><td>Combined 105 tasks TGC</td><td class="num">8.25%</td><td class="num good">44.13%</td><td class="num good">+35.88pp</td><td class="num">50.48%</td></tr>
-      <tr><td>dev_ul_45 I-TGC (45 tasks)</td><td class="num">6.67% &plusmn; 2.22%</td><td class="num good">57.04% &plusmn; 3.39%</td><td class="num good">+50.37pp (8.55x)</td><td class="num">53.33%</td></tr>
-      <tr><td>dev_ul_45 I-SGC (37 scenarios)</td><td class="num">7.21%</td><td class="num good">62.16%</td><td class="num good">+54.95pp</td><td class="num">51.35%</td></tr>
-      <tr><td>dev_ul_45 collateral damage (lower is better)</td><td class="num">7.41%</td><td class="num warn">11.11%</td><td class="num warn">+3.70pp (slowdown)</td><td class="num">&mdash;</td></tr>
-      <tr><td>Blind test_ul_60 I-TGC (60 tasks)</td><td class="num">3.89% &plusmn; 2.55%</td><td class="num good">27.22% &plusmn; 5.09%</td><td class="num good">+23.33pp (7.00x)</td><td class="num">28.33%</td></tr>
-      <tr><td>Blind test_ul_60 TGC</td><td class="num">6.67%</td><td class="num good">32.22%</td><td class="num good">+25.55pp</td><td class="num">45.00%</td></tr>
-      <tr><td>Blind test_ul_60 collateral damage (lower is better)</td><td class="num">15.56%</td><td class="num good">13.33%</td><td class="num good">-2.23pp</td><td class="num">11.67%</td></tr>
-    </tbody>
-  </table>
-
-  <h3>Stage-by-stage progression (seed 0) and General 4-pillar check (seed 42)</h3>
-  <table>
-    <thead>
-      <tr>
-        <th>Stage</th>
-        <th>Checkpoint</th>
-        <th class="num">dev_ul_45 I-TGC</th>
-        <th class="num">dev_ul_45 I-SGC</th>
-        <th class="num">test_ul_60 I-TGC</th>
-        <th class="num">General mean</th>
-        <th class="num">UltraChat PPL</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr><td>Base</td><td><code>Ministral-3-14B</code></td><td class="num">4/45 (8.9%)</td><td class="num">4/37 (10.8%)</td><td class="num">4/60 (6.7%)</td><td class="num">0.820</td><td class="num">3.919</td></tr>
-      <tr><td>Stage 1</td><td><code>sft_v3_3</code></td><td class="num">20/45 (44.4%)</td><td class="num">20/37 (54.1%)</td><td class="num">&mdash;</td><td class="num">0.825</td><td class="num">2.474</td></tr>
-      <tr><td>Stage 2</td><td><code>grpo_v3_3_r1</code></td><td class="num">22/45 (48.9%)</td><td class="num">20/37 (54.1%)</td><td class="num">&mdash;</td><td class="num">0.815</td><td class="num">2.495</td></tr>
-      <tr><td>Stage 3</td><td><code>opsd_v3_3_r1_jsd</code></td><td class="num">23/45 (51.1%)</td><td class="num">19/37 (51.4%)</td><td class="num">&mdash;</td><td class="num">0.840</td><td class="num">2.497</td></tr>
-      <tr><td>Stage 4</td><td><code>prorl_v3_4_r3</code></td><td class="num">27/45 (60.0%)</td><td class="num">24/37 (64.9%)</td><td class="num">16/60 (26.7%)</td><td class="num">0.815</td><td class="num">2.485</td></tr>
-      <tr><td>Stage 5</td><td><strong><code>rft_v3_8_tgc</code></strong></td><td class="num good">27/45 (60.0%)</td><td class="num good">25/37 (67.6%)</td><td class="num good">19/60 (31.7%)</td><td class="num">0.815</td><td class="num">2.505</td></tr>
-    </tbody>
-  </table>
-
-  <p>
-    <strong>Honest general-capability breakdown (seed 42, 4x50 items):</strong> IFEval <code>64.0% &rarr; 74.0%</code> (+10.0pp), MMLU <code>74.0% &rarr; 76.0%</code> (+2.0pp), <span class="warn">BFCL <code>96.0% &rarr; 94.0%</code> (-2.0pp slowdown)</span>, <span class="bad">GSM8K <code>94.0% &rarr; 82.0%</code> (-12.0pp slowdown)</span>; UltraChat <code>test_sft</code> perplexity improved from <code>3.919</code> to <code>2.505</code>.
-  </p>
-
-  <h2>4. Key ablations and independent replication</h2>
-  <ul>
-    <li><strong>GRPO before OPSD is causally required:</strong> Skipping Stage 2 RL (<code>opsd_v3_2_from_sft</code>) stalled at 18/45 with 6 loop aborts and 1,229c <code>&lt;think&gt;</code>; running RL first (<code>opsd_v3_2_r1</code>) reached 22/45 with 0 loop aborts and 326c <code>&lt;think&gt;</code>.</li>
-    <li><strong>Failure-only OPSD beats anchored OPSD:</strong> Adding 30% passing anchors (<code>opsd_v3_3_r2_anchored</code>) caused premature <code>complete_task</code> stopping and fell from 23/45 to 15/45.</li>
-    <li><strong>Independent <code>v4_clean</code> replication confirms the round-5 RL compression cliff:</strong> Rebuilding from base (<code>Base 4/45 &rarr; sft_v4 18/45 &rarr; v4_prorl_r2 21/45 &rarr; v4_opsd_jsd 22/45 &rarr; v4_opsd_prorl_r1 23/45 &rarr; v4_opsd_prorl_r3 19/45</code>) hit the exact same <code>~250c &lt;think&gt;</code> cliff at cumulative RL round 5, proving why Stage 5 gentle Teacher-RFT is necessary.</li>
-    <li><strong>Turn-level Step-SMPO beats full-trajectory SMPO:</strong> Full-trajectory <code>smpo_v3_11</code> fell to 19/45, while turn-level shared-prefix <code>step_smpo_v3_12</code> achieved 56.30% &plusmn; 2.57% on 3-seed <code>dev_ul_45</code> and 38.10% &plusmn; 0.95% combined.</li>
-  </ul>
-
-  <h2>5. How to reproduce</h2>
-  <p>Run our single-command 3-seed evaluation wrapper from the root of the fork on 1x H200 (about 25 minutes per model; writes all environments and artifacts outside the repo under <code>/tmp</code>):</p>
-<pre><code># Post-trained champion
 bash projects/appworld_ul/scripts/reproduce_eval.sh \
-  --model livingweights/ministral-3-14b-appworld-ul \
-  --seeds 0,1,2 --splits dev_ul_45,test_ul_60 \
-  --output-dir /tmp/appworld_ul_repro_champ --report_to=none
-
-# Untrained base model
-bash projects/appworld_ul/scripts/reproduce_eval.sh \
-  --model mistralai/Ministral-3-14B-Instruct-2512-BF16 \
-  --seeds 0,1,2 --splits dev_ul_45,test_ul_60 \
-  --output-dir /tmp/appworld_ul_repro_base --report_to=none</code></pre>
-  <p>Pass <code>--user-sim-provider nebius</code> with <code>NEBIUS_API_KEY</code> for exact parity with the <code>DeepSeek-V4.1-Flash-1017</code> user simulator; by default with zero API keys, the wrapper launches a fixed local <code>Qwen/Qwen3.8-27B-FP8</code> user-simulator server on port 8001 with <code>--no-decision-gate-turns</code> so base and candidate are scored by the exact same user simulator. Full training scripts live in <code>projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md</code>.</p>
-
-  <h2>6. Third-party materials</h2>
-  <ul>
-    <li>Base model: <code>mistralai/Ministral-3-14B-Instruct-2512-BF16</code> (Apache-2.0)</li>
-    <li>Training framework: White Circle Halo 1.3.0 (<code>whitecircle/halo</code>, base commit <code>f08583f65e4bb927f0f3d61d6d16daaa01ef7824</code>)</li>
-    <li>Evaluation environment: AppWorld 0.2.0.dev0 (<code>StonyBrookNLP/appworld</code>, commit <code>42b5bcf3cd334fee33f0c37c02070a9f5807add5</code>, Apache-2.0)</li>
-    <li>General replay and perplexity datasets: <code>HuggingFaceH4/ultrachat_200k</code> (MIT, revision <code>8049631c405ae6576f93f445c6b8166f76f5505a</code>), <code>NousResearch/hermes-function-calling-v1</code> (Apache-2.0), plus IFEval, MMLU, GSM8K, and BFCL canary items.</li>
-  </ul>
-
-  <h2>7. Platforms used</h2>
-  <ul>
-    <li><strong>Nebius Token Factory (<code>nebius</code>):</strong> Synthetic world/task compiler, Platinum teacher rollouts (<code>deepseek-ai/DeepSeek-V4.1-Flash-1017</code>: $33.48 for Stage 1 <code>sft_v3_3</code>, $3.54 for Stage 5 <code>rft_v3_8_tgc</code>, $0.52 for <code>step_smpo_v3_12</code>), and the evaluation user simulator (~$0.05 per 60-task split).</li>
-    <li><strong>Modal (<code>modal</code>):</strong> Stage 1 to Stage 3 Halo 1.3.0 training on 1x B200 plus 1x H100 vLLM evaluation servers and preemption-resumable parallel CPU AppWorld evaluation workers.</li>
-    <li><strong>Baseten (<code>baseten</code>):</strong> Frontier baseline evaluations (<code>DeepSeek-V4-Pro</code>, <code>gpt-oss-120b</code>, <code>GLM-5.4</code>, <code>Kimi-K3.1-Pro</code>), <code>luffy_pro_v3_19</code> preflight, and high-throughput <code>DeepSeek-V4.1-Flash-1017-Fast</code> / <code>DeepSeek-V4-Pro-0813</code> rollouts ($5.02).</li>
-    <li><strong>OpenRouter (<code>openrouter</code>):</strong> <code>liquid/d1.3-ultra</code> Stage-2 <code>DecisionGate</code> for user-simulator turn verification and per-turn rollout gating during data generation.</li>
-    <li><strong>Firecrawl (<code>firecrawl</code>):</strong> Scraped 25 public enterprise API docs and policy runbooks (22 API docs, 3 runbooks; telemetry in <code>configs/domain_blueprints_v1.json</code>) to ground our synthetic compiler's pagination, auth, and validation-error idioms.</li>
-  </ul>
-
-  <footer>
-    Team lead: @bhagwatgarg &middot; White Circle Halo Competition (<code>ft-mistral</code>) &middot; Public writeup (no sign-in required).
-  </footer>
+  --model livingweights/ministral-3-14b-appworld-ul --vllm-url http://127.0.0.1:8000/v1 \
+  --user-sim-provider nebius --max-workers 16 --seeds 0,1,2 --splits dev_ul_45,test_ul_60 \
+  --output-dir /tmp/appworld_ul_eval --report_to=none
+</code></pre>
+<p>Repeat both commands with mistralai/Ministral-3-14B-Instruct-2512-BF16 for the base. Without --vllm-url the wrapper starts vLLM itself. Use --dry-run --gpu-spec H200:141 to inspect the plan. Add --run-general for the general checks at seed 42. Omitting the simulator provider starts Qwen3.8-27B-FP8 locally. Treat that as a separate experiment. The wrapper retries infrastructure failures and invalidates the score if any remain.</p>
+<p>To repeat training, run <code>bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh /tmp/appworld_ul_chain --report_to=none</code> in the Halo image. It downloads the stage data from livingweights/appworld-ul-train, trains the seven runs in order (Stage 4 is three rounds) and merges each adapter into the next stage's base. The last stage specifies seed 42, one example per device and eight gradient accumulation steps.</p>
+<p>The task lists live in projects/appworld_ul/configs/eval_manifests.json. The training entry points are documented in projects/appworld_ul/scripts/champion_recipe/README.md. Use the fork's assistant-only offline loss and masked self-distillation extensions for stages 2 to 4. Fresh model weights require fresh attempts. The evaluation command scores saved weights. It does not reconstruct five training runs.</p>
+<h2>Third-party materials</h2>
+<p>We built on White Circle Halo, AppWorld, the two benchmark papers named above and Ministral-3-14B-Instruct-2512-BF16.</p>
+<p>Our replay records list UltraChat 200k, Hermes function calling, Tülu 3 instruction data and GSM8K. General checks used separate evaluation items from GSM8K, IFEval, MMLU, BFCL and UltraChat. The project lists the evaluation sources in configs/general_canary_sources.yaml under projects/appworld_ul.</p>
+<h2>Platforms used</h2>
+<table>
+<thead>
+<tr>
+<th>Platform</th>
+<th>What ran there and why</th>
+<th>Recorded usage</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Nebius Token Factory</td>
+<td>DeepSeek-V4.1-Flash-1017 generated worlds and demonstrations and played the user during evaluation.</td>
+<td>$33.48 for the initial pool, $3.54 for the last teacher pass, $0.52 for preference pairs and $0.03 to $0.09 per evaluated split</td>
+</tr>
+<tr>
+<td>Modal</td>
+<td>We trained stages 1 to 3 on a B200 and served evaluations on an H100 with parallel CPU workers.</td>
+<td>About $328 across early experiments</td>
+</tr>
+<tr>
+<td>Baseten</td>
+<td>We ran reference models and used DeepSeek-V4-Pro-0813 and DeepSeek-V4.1-Flash-1017-Fast for later teacher experiments.</td>
+<td>$5.02 for those teacher runs, excluding reference evaluations</td>
+</tr>
+<tr>
+<td>OpenRouter</td>
+<td>Liquid D1.3 Ultra checked simulated replies for unintended disclosures during generation.</td>
+<td>Configured cap of $0.042 per million input tokens. Aggregate usage was not recorded in the write-up.</td>
+</tr>
+<tr>
+<td>Firecrawl</td>
+<td>We collected API and policy examples for the generator's domain blueprints. We have not traced their use to the final training rows.</td>
+<td>22 API documents and three runbooks, three billed credits and 22 cache hits</td>
+</tr>
+<tr>
+<td>Hugging Face Jobs</td>
+<td>H200s ran stages 4 and 5, the rebuild and three-seed verification.</td>
+<td>About $148 in credits</td>
+</tr>
+</tbody>
+</table>
+<p>The $37.02 for the initial and final teacher data excludes training, evaluation and the other experiments.</p>
 </main>
 </body>
 </html>

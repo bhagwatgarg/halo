@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from projects.appworld_ul.scripts import validate_submission
 from projects.appworld_ul.scripts.publish_submission_hf import audit_zero_overlap
 from projects.appworld_ul.scripts.validate_submission import (
     EXPECTED_BASE_COMMIT,
     EXPECTED_MODEL,
     EXPECTED_TRACK,
+    validate_repository,
     validate_submission_bundle,
 )
 
@@ -375,3 +379,93 @@ def test_reproduce_eval_sh_uses_fixed_keyless_user_sim_and_disables_decision_gat
     # Ensure we never reuse the policy's SERVED_MODEL as the user simulator (which would bias Base vs Candidate).
     assert 'USER_SIM_MODEL="${USER_SIM_MODEL:-${SERVED_MODEL}}"' not in script_text
     assert 'USER_SIM_BASE_URL="${USER_SIM_BASE_URL:-${VLLM_URL}}"' not in script_text
+
+
+def _git(repo: Path, *args: str, email: str = "a@example.com") -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": email,
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": email,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env).stdout
+
+
+def _commit(repo: Path, files: dict[str, bytes], *, email: str = "a@example.com") -> str:
+    for rel, body in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_bytes(body)
+    _git(repo, "add", "-A", email=email)
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "c", email=email)
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+@pytest.fixture
+def fork(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
+    repo = tmp_path / "fork"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    base = _commit(repo, {"README.md": b"halo\n"})
+    _commit(repo, {"run.sh": b"echo ok\n"})
+    return repo, {"base_commit": base, "run": {"command": "bash run.sh --report_to=none"}}
+
+
+def test_repository_rules_pass_on_a_clean_fork(fork: tuple[Path, dict[str, Any]]) -> None:
+    repo, data = fork
+    assert validate_repository(repo, data) == []
+
+
+def test_repository_rejects_a_base_commit_that_is_not_an_ancestor(fork: tuple[Path, dict[str, Any]]) -> None:
+    repo, data = fork
+    _git(repo, "checkout", "-q", "--orphan", "other")
+    _commit(repo, {"x": b"x"})
+    assert "not an ancestor" in validate_repository(repo, data)[0]
+
+
+def test_repository_rejects_a_large_file_even_after_it_is_deleted(
+    fork: tuple[Path, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, data = fork
+    monkeypatch.setattr(validate_submission, "MAX_FILE_BYTES", 1000)
+    monkeypatch.setattr(validate_submission, "MAX_CHANGED_BYTES", 3000)
+    _commit(repo, {"big.bin": os.urandom(1001)})
+    assert any("over the 10 MB file limit" in e for e in validate_repository(repo, data))
+    _commit(repo, {"big.bin": os.urandom(1000)})
+    assert validate_repository(repo, data) == []
+    _commit(repo, {"big.bin": os.urandom(1000)})
+    (repo / "big.bin").unlink()
+    _commit(repo, {})
+    assert validate_repository(repo, data) == [
+        "history since base_commit adds 3,009 bytes of files, over the 100 MB limit"
+    ]
+
+
+def test_repository_rejects_symlinks_and_secret_files_and_tokens_in_history(fork: tuple[Path, dict[str, Any]]) -> None:
+    repo, data = fork
+    (repo / "link").symlink_to("run.sh")
+    _commit(repo, {"cfg/.env": b"X=1\n", "notes.txt": b"token " + b"hf_" + b"abcdefghijklmnopqrstuvwxyz1234\n"})
+    (repo / "cfg" / ".env").unlink()
+    _commit(repo, {"notes.txt": b"clean\n"})
+    errors = validate_repository(repo, data)
+    assert "link: adds a symlink" in errors
+    assert "cfg/.env: a secret file is in the history" in errors
+    assert "history since base_commit holds a secret or credential token" in errors
+
+
+def test_repository_counts_everyone_who_committed_since_base(fork: tuple[Path, dict[str, Any]]) -> None:
+    repo, data = fork
+    for i in range(3):
+        _commit(repo, {f"f{i}": b"x"}, email=f"p{i}@example.com")
+    assert validate_repository(repo, data) == []
+    _commit(repo, {"f4": b"x"}, email="p4@example.com")
+    assert any("5 people committed" in e for e in validate_repository(repo, data))
+
+
+def test_repository_rejects_a_command_whose_script_is_not_committed(fork: tuple[Path, dict[str, Any]]) -> None:
+    repo, data = fork
+    data["finetune"] = {"command": "bash train.sh --report_to=none", "eval_command": "python eval.py --report_to=none"}
+    _commit(repo, {"eval.py": b""})
+    assert validate_repository(repo, data) == ["finetune.command: train.sh is not in HEAD"]

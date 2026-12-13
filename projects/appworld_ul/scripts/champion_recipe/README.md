@@ -1,6 +1,8 @@
 # AppWorld-UL Champion Recipe Scripts (`rft_v3_8_tgc` + `step_smpo_v3_12`)
 
-Packaged entry points for the 5 missing stages of the champion post-training pipeline (see `projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md` for full hyperparameters and stage gates).
+Packaged entry points for the data and rollout steps of the champion post-training pipeline (see `projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md` for stage gates).
+
+To retrain the champion from the published rows, run `bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh WORK_DIR --report_to=none` in the Halo image: it trains each stage from its own config in `projects/appworld_ul/configs/champion/` and folds each adapter into the next stage's base with `merge_utils.py`. `prorl_train_round.py` drives a fresh ProRL round; its defaults are not the champion's settings.
 
 ## Index of Requested Components
 

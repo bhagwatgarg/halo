@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import re
 import shlex
+import subprocess
 import sys
 import urllib.parse
 from dataclasses import dataclass, field
@@ -23,6 +24,10 @@ EXPECTED_ACKNOWLEDGMENT = "bhagwatgarg, 2026-12-07; @lockedin25, 2026-12-06"
 ALLOWED_HARDWARE = frozenset({"H100", "H200", "B200", "B300", "RTX 6000 PRO"})
 ALLOWED_PARTNER_TRACKS = frozenset({"modal", "baseten", "nebius", "openrouter", "firecrawl", "lovable", "white-circle"})
 INTERPRETER_PREFIXES = frozenset({"bash", "sh", "python", "python3", "python3.12", "torchrun", "halo"})
+
+MAX_FILE_BYTES = 10 * 1024 * 1024
+MAX_CHANGED_BYTES = 100 * 1024 * 1024
+MAX_COMMITTERS = 4
 
 MAX_SUBMISSION_MD_LINES = 100
 MAX_SUBMISSION_MD_WORDS = 700
@@ -81,6 +86,7 @@ _PRIVATE_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/bhagwat/)")
 _PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|TBD_[A-Z0-9_]+|FIXME)\b|\[PLACEHOLDER\]|\[WRITEUP_URL\]|<!--")
 _X_STATUS_PATH_RE = re.compile(r"^/[A-Za-z0-9_]+/status/\d+/?$")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SECRET_FILE_RE = re.compile(r"(?:^|/)(?:\.env|[^/]+\.(?:key|pem))$")
 
 
 def _is_https_url(val: Any) -> bool:
@@ -160,6 +166,88 @@ def _check_command_hygiene(
         )
     if require_no_wandb and "--report_to=none" not in cmd and "--report_to none" not in cmd:
         errors.append(f"{field_name}: must disable external logging with --report_to=none")
+
+
+def _command_script(cmd: str) -> str | None:
+    tokens = shlex.split(cmd)
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    script = tokens[idx + 1] if idx + 1 < len(tokens) else None
+    return script if script and script.endswith((".sh", ".py")) else None
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+def validate_repository(repo: Path, data: dict[str, Any], head: str = "HEAD") -> list[str]:
+    """The git rules of AGENTS.md for the commits from base_commit to head: returns the violations.
+
+    Raises CalledProcessError when git cannot read repo or head."""
+    base = data.get("base_commit")
+    if (
+        not isinstance(base, str)
+        or subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", base, head], capture_output=True
+        ).returncode
+    ):
+        return [f"base_commit {base!r} is not an ancestor of {head}"]
+    errors: list[str] = []
+    span = f"{base}..{head}"
+
+    changed: set[str] = set()
+    for line in _git(repo, "diff", "--raw", "--no-renames", base, head).splitlines():
+        meta, path = line.split("\t", 1)
+        new_mode = meta.split()[1]
+        changed.add(path)
+        if new_mode == "120000":
+            errors.append(f"{path}: adds a symlink")
+        elif new_mode == "160000":
+            errors.append(f"{path}: adds a git submodule")
+    for line in _git(repo, "ls-tree", "-r", "-l", head).splitlines():
+        meta, path = line.split("\t", 1)
+        size = meta.split()[3]
+        if path in changed and size != "-" and int(size) > MAX_FILE_BYTES:
+            errors.append(f"{path}: {int(size):,} bytes, over the 10 MB file limit")
+
+    objects = [line.split(" ", 1)[0] for line in _git(repo, "rev-list", "--objects", span).splitlines()]
+    sizes = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "--batch-check=%(objecttype) %(objectsize)"],
+        input="\n".join(objects),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split("\n")
+    changed_bytes = sum(int(line.split()[1]) for line in sizes if line.startswith("blob "))
+    if changed_bytes > MAX_CHANGED_BYTES:
+        errors.append(f"history since base_commit adds {changed_bytes:,} bytes of files, over the 100 MB limit")
+
+    for path in _git(repo, "log", "--format=", "--name-only", span).splitlines():
+        if _SECRET_FILE_RE.search(path):
+            errors.append(f"{path}: a secret file is in the history")
+    if _SECRET_RE.search(_git(repo, "log", "-p", "--format=", span)):
+        errors.append("history since base_commit holds a secret or credential token")
+
+    committers = set(_git(repo, "log", "--format=%ae%n%ce", span).split())
+    if len(committers) > MAX_COMMITTERS:
+        errors.append(f"{len(committers)} people committed since base_commit, over the limit of {MAX_COMMITTERS}")
+
+    for field_name, section, key in (
+        ("run.command", "run", "command"),
+        ("finetune.command", "finetune", "command"),
+        ("finetune.eval_command", "finetune", "eval_command"),
+    ):
+        cmd = (data.get(section) or {}).get(key)
+        script = _command_script(cmd) if isinstance(cmd, str) and cmd.strip() else None
+        if (
+            script
+            and subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "-e", f"{head}:{script}"], capture_output=True
+            ).returncode
+        ):
+            errors.append(f"{field_name}: {script} is not in {head}")
+    return errors
 
 
 def _extract_section(markdown: str, heading: str) -> str | None:
@@ -398,8 +486,10 @@ def validate_submission_bundle(
     writeup_md_path: Path | None = None,
     *,
     mode: Literal["draft", "final"] = "draft",
+    repo: Path | None = None,
 ) -> ValidationReport:
-    """Validate submission.yaml, SUBMISSION.md, and WRITEUP.md against all competition rules."""
+    """Validate submission.yaml, SUBMISSION.md, and WRITEUP.md against all competition rules, and with repo the
+    git rules of the commits since base_commit."""
     report = ValidationReport()
     if not manifest_path.is_file():
         report.errors.append(f"Missing manifest file: {manifest_path}")
@@ -431,6 +521,8 @@ def validate_submission_bundle(
     _validate_schema_and_types(data, report.errors)
     _validate_run_and_result(data, report.errors)
     _validate_finetune_and_partners(data, mode=mode, writeup_text=writeup_text, errors=report.errors, checklist=report.checklist)
+    if repo is not None:
+        report.errors.extend(validate_repository(repo, data))
 
     if not submission_md_path.is_file():
         report.errors.append(f"Missing submission description file: {submission_md_path}")
@@ -453,6 +545,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--submission-md", type=Path, default=repo_root / "competition" / "SUBMISSION.md")
     parser.add_argument("--writeup-md", type=Path, default=repo_root / "competition" / "WRITEUP.md")
     parser.add_argument("--mode", choices=("draft", "final"), default="draft")
+    parser.add_argument(
+        "--repo", type=Path, default=repo_root, help="git checkout whose history since base_commit is checked"
+    )
     return parser.parse_args(argv)
 
 
@@ -463,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
         args.submission_md,
         args.writeup_md,
         mode=args.mode,
+        repo=args.repo,
     )
     lines: list[str] = []
     if report.errors:

@@ -51,7 +51,7 @@ Leave reasoning parsers disabled so `<think>...</think>` remains inside `message
 
 ## Training data and provenance
 
-All training trajectories and RL task pools are 100% synthetic (zero AppWorld train tasks, zero overlap with `dev_ul_45` or `test_ul_60`), paired with pinned `HuggingFaceH4/ultrachat_200k` and `NousResearch/hermes-function-calling-v1` replay. See `livingweights/appworld-ul-train` for the full dataset and `projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md` in our public Halo fork for exact hyperparameters.
+All agent trajectories and RL task pools come from synthetic SQLite worlds (no AppWorld tasks), with no task ID or 8-word instruction overlap with `dev_ul_45` or `test_ul_60`. General replay comes from `HuggingFaceH4/ultrachat_200k` (pinned revision), `NousResearch/hermes-function-calling-v1`, `allenai/tulu-3-sft-personas-instruction-following` and `openai/gsm8k`. See `livingweights/appworld-ul-train` for the full dataset, `projects/appworld_ul/configs/champion/` in our Halo fork for each stage's exact configuration, and `projects/appworld_ul/scripts/champion_recipe/train_chain.sh` to rerun all five stages.
 
 ## Limitations
 

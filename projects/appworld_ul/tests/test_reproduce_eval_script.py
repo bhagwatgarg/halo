@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -12,7 +13,9 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
+REPO = Path(__file__).resolve().parents[3]
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 SCRIPT = SCRIPTS / "reproduce_eval.sh"
 GPU = {
@@ -78,10 +81,7 @@ def test_unknown_argument_and_missing_model_exit_2() -> None:
 @pytest.mark.parametrize(
     ("profile", "count", "workers", "max_len", "shared"),
     [
-        ("L40S", 2, 3, 65536, False),
         ("A100-40", 4, 12, 131072, False),
-        ("A100-80", 1, 3, 65536, True),
-        ("H100", 1, 3, 65536, True),
         ("H100", 2, 13, 131072, False),
         ("H200", 1, 16, 131072, True),
         ("B200", 8, 16, 131072, False),
@@ -109,11 +109,18 @@ def test_dry_run_with_tensor_parallel_policy_and_separate_user_sim_gpu() -> None
 def test_dry_run_on_unusable_hardware_exits_2_with_the_remedy() -> None:
     proc = _dry("L40S", 1)
     assert proc.returncode == 2
-    assert "hosted user-sim" in proc.stderr
+    assert "need more GPU memory" in proc.stderr
 
 
-def test_hosted_user_sim_makes_one_small_gpu_usable() -> None:
-    proc = _dry("L40S", 1, "--user-sim-provider", "nebius")
+@pytest.mark.parametrize(("profile", "count"), [("L40S", 2), ("A100-80", 1), ("H100", 1)])
+def test_hardware_short_of_the_reported_context_exits_2_instead_of_shrinking_it(profile: str, count: int) -> None:
+    proc = _dry(profile, count)
+    assert proc.returncode == 2
+    assert "POLICY_MAX_MODEL_LEN" in proc.stderr and "--max-model-len 65536" not in proc.stdout
+
+
+def test_hosted_user_sim_and_an_explicit_shorter_context_make_one_small_gpu_usable() -> None:
+    proc = _dry("L40S", 1, "--user-sim-provider", "nebius", env={"POLICY_MAX_MODEL_LEN": "65536"})
     assert proc.returncode == 0, proc.stderr
     assert "vllm serve Qwen" not in proc.stdout and _flag(proc.stdout, "--max-model-len") == "65536"
 
@@ -138,6 +145,40 @@ def test_env_overrides_beat_the_plan_and_the_cli_beats_env() -> None:
 
 def test_invalid_override_exits_2_instead_of_being_ignored() -> None:
     assert _dry("H100", 2, env={"WORKERS": "0"}).returncode == 2
+
+
+def test_limit_reaches_run_eval_only_when_given() -> None:
+    assert _flag(_dry("H200", 1, "--limit", "3").stdout, "--limit") == "3"
+    assert "--limit" not in _dry("H200", 1).stdout
+
+
+def test_manifest_eval_command_runs_the_headline_setup_against_the_judges_server() -> None:
+    manifest = yaml.safe_load((REPO / "competition" / "submission.yaml").read_text(encoding="utf-8"))
+    for command in (manifest["finetune"]["eval_command"], manifest["run"]["command"]):
+        argv = shlex.split(command)
+        assert argv[:2] == ["bash", "projects/appworld_ul/scripts/reproduce_eval.sh"]
+        proc = subprocess.run(
+            ["bash", str(REPO / argv[1]), *argv[2:], "--dry-run"],
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp")},
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = proc.stdout
+        assert "vllm serve" not in out  # the judges serve the policy from the launch line
+        assert _flag(out, "--policy-base-url") == "http://127.0.0.1:8000/v1"
+        assert _flag(out, "--user-sim-provider") == "nebius" and "--user-sim-enable-thinking" not in out
+        for flag, value in (
+            ("--max-workers", "16"),
+            ("--policy-temperature", "0.6"),
+            ("--policy-top-p", "0.95"),
+            ("--policy-max-tokens", "4096"),
+            ("--max-turns", "30"),
+            ("--max-consecutive-truncated-no-code", "3"),
+        ):
+            assert _flag(out, flag) == value, flag
+        assert "--policy-keep-think-history" in out and "--no-decision-gate-turns" in out and "--limit" not in out
 
 
 @pytest.fixture
@@ -182,6 +223,7 @@ sys.exit(1 if mode == "crash_once" and calls == 1 else 0)
         "REPRODUCE_EVAL_RUN_EVAL_SCRIPT": str(fake),
         "REPRODUCE_EVAL_SKIP_PREFLIGHT_NETWORK": "1",
         "REPRODUCE_EVAL_TOOL_PYTHON": sys.executable,
+        "NEBIUS_API_KEY": "test-key",
     }
 
 
@@ -212,6 +254,13 @@ def test_clean_run_is_valid_exits_zero_and_runs_each_split_once(fake_env: dict[s
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "SCORE VALID" in proc.stdout and "INVALID" not in proc.stdout
     assert len((tmp_path / "out" / "dev_seed0" / "calls.log").read_text().splitlines()) == 1
+
+
+def test_nebius_user_sim_without_a_key_exits_2_before_any_eval(fake_env: dict[str, str], tmp_path: Path) -> None:
+    env = {k: v for k, v in fake_env.items() if k != "NEBIUS_API_KEY"}
+    proc = _real(tmp_path, env, "clean")
+    assert proc.returncode == 2
+    assert "NEBIUS_API_KEY" in proc.stderr and not (tmp_path / "out").exists()
 
 
 def test_timed_out_episode_is_rerun_once_with_fewer_workers_and_a_longer_timeout(

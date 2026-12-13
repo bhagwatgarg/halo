@@ -11,19 +11,19 @@
 ```text
 Base Model (4/45 dev, 5.1% 3-seed combined)
    │
-   ▼  Stage 1: Platinum SFT + 4-Pillar General Replay  [scripts/training/sft/sft.py]
+   ▼  Stage 1: Platinum SFT + 4-Pillar General Replay  [scripts/training/sft.py]
 sft_v3_3  (20/45 dev, 54.1% I-SGC, 0.825 Gen, PPL 2.474)
    │
-   ▼  Stage 2: Concise-<think> Error-Aware RL (GRPO / ProRL)  [scripts/training/grpo/offline_grpo.py]
+   ▼  Stage 2: Concise-<think> Error-Aware RL (GRPO / ProRL)  [scripts/training/grpo/offline.py]
 grpo_v3_3_r1  (22/45 dev, 54.1% I-SGC, 0.815 Gen)
    │
    ▼  Stage 3: Masked-<think> Generalized JSD OPSD (Failure-Only, No-Leak)  [scripts/training/distillation/self_distill.py]
 opsd_v3_3_r1_jsd  (23/45 dev, 100% TGC→I-TGC, 0.840 Gen)
    │
-   ▼  Stage 4: 3-Round Mini-Online ProRL (Ref + Optimizer Reset/Round)  [scripts/training/grpo/offline_grpo.py]
+   ▼  Stage 4: 3-Round Mini-Online ProRL (Ref + Optimizer Reset/Round)  [scripts/training/grpo/offline.py]
 prorl_v3_4_r3  (27/45 dev, 64.9% I-SGC, 16/60 blind test, 0.815 Gen, <think> compressed to 254c)
    │
-   ▼  Stage 5: Targeted Teacher-RFT on 0/8 Hard Failures + 43% General Replay  [scripts/training/sft/sft.py]
+   ▼  Stage 5: Targeted Teacher-RFT on 0/8 Hard Failures + 43% General Replay  [scripts/training/sft.py]
 rft_v3_8_tgc  ★ LOCKED CHAMPION ★
   • dev_ul_45:    27/45 (60.0%), 25/37 I-SGC (67.6% > Teacher!), 3-seed: 57.04% ± 3.39% (8.55× Base)
   • test_ul_60:   19/60 (31.7% > gpt-5.5 17/60!), 21/60 TGC, 3-seed: 27.22% ± 5.09% (7.00× Base)
@@ -66,16 +66,18 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
 
 ## 3. Exact Stage-by-Stage Recipe & Hyperparameters
 
+> **The champion's own configs** are `projects/appworld_ul/configs/champion/` (one per run, Stage 4 as three rounds), and `projects/appworld_ul/scripts/champion_recipe/train_chain.sh` reruns them in order. Where this guide and those configs differ, the configs are what trained `rft_v3_8_tgc`.
+
 > **Compute Baseline (14B BF16 on `1× H200` 141GB or `1× B200`):** Total end-to-end training + rollout time for Stages 1–5 on a new 14B model is ~**4.5–5.5 GPU-hours** (`~$25` on H200). Every stage uses **Halo 1.3.0** (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) with **rsLoRA (`use_rslora: true, r: 32, lora_alpha: 32`)** folded/merged cleanly between stages.
 
 ### Stage 1: Platinum SFT + 4-Pillar General Replay (`sft_v3_3`)
-- **Halo script:** `scripts/training/sft/sft.py`
+- **Halo script:** `scripts/training/sft.py`
 - **Dataset:** `v3_2_v3_3/sft_v3_3_train_mix/train.jsonl` (or `v3_2_v3_3/sft_v4_mix.jsonl` if you want stronger General `~0.85` right out of SFT).
 - **Why this data works:** Built around 4 domain-agnostic hard primitives (0 AppWorld references): (1) normalized `list_* → get_*` 2-hop REST discovery (`97.5%`), (2) discovered Round-2 high-impact safety confirmation (`discovered_high_impact_action`), (3) cross-app aggregation + CSV blob export, (4) compound partial-infeasibility with ask-first `wrong_user_assumption` (`0%` zero-ask refusals).
 - **Exact Hyperparameters:**
-  - `bf16: true`, `gradient_checkpointing: true`, `max_length: 16384` (drop over-long rows, NEVER truncate!)
-  - `use_peft: true`, `use_rslora: true`, `lora_r: 32`, `lora_alpha: 32`, `lora_dropout: 0.0`
-  - `learning_rate: 2.0e-5`, `lr_scheduler_type: cosine`, `warmup_ratio: 0.05`, `weight_decay: 0.0`, `adam_beta2: 0.95`
+  - `bf16: true`, `gradient_checkpointing: true`, `max_length: 20480` (drop over-long rows, NEVER truncate!)
+  - `use_peft: true`, `use_rslora: true`, `lora_r: 32`, `lora_alpha: 32`, `lora_dropout: 0.05`
+  - `learning_rate: 5.0e-5`, `lr_scheduler_type: cosine_with_min_lr` (`min_lr_rate: 0.1`), `warmup_steps: 0.05`, `weight_decay: 0.01`, `adam_beta2: 0.95`
   - `per_device_train_batch_size: 1`, `gradient_accumulation_steps: 8` (`eff_bs = 8`), `num_train_epochs: 1.0` (~`475–580` steps)
   - `report_to: none`
 - **Merge:** Fold LoRA into base weights (`PeftModel.merge_and_unload()` or exact FP32 shard fold with `280/280` verification).
@@ -95,11 +97,10 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
     - Assign hard **`reward = 0.0`** to ANY rollout with `unbalanced <think> > 0` OR `max_turn_think > 5000` chars!
     - Verify guardrail: `POS_ADV unbal_think == 0` (zero positive-advantage rollouts with runaway `<think>`!) and `pos/neg avg <think> ratio <= 0.80`.
     - Keep only **informative groups** (`1/8` to `7/8` pass rate — drop `0/8` and `8/8`; save `0/8` task IDs for Stage 3 OPSD & Stage 5 RFT!).
-- **Halo script:** `scripts/training/grpo/offline_grpo.py`
-- **Exact Hyperparameters:**
-  - `loss_type: grpo` (sequence-normalized — avoids `dapo` long-trace bias!)
-  - `advantage_weighting: prob_weighted`, `best_completion_emphasis: auto`
-  - `kl_beta: 0.05`, `learning_rate: 3.5e-6` (`cosine`), `max_grad_norm: 1.0`, `num_train_epochs: 1.0`
+- **Halo script:** `scripts/training/grpo/offline.py`
+- **Champion hyperparameters (`configs/champion/2_grpo_v3_3_r1.yaml`):**
+  - `loss_type: dapo` (the tip above recommends `grpo`, sequence-normalized, for new models)
+  - `kl_beta: 0.05`, `learning_rate: 4.0e-6` (`cosine`), `max_grad_norm: 0.5`, `num_train_epochs: 1.0`
   - `rsLoRA r=32, alpha=32`, `bf16: true`, `gradient_checkpointing: true`, `report_to: none`
   - Monitor: `0` NaNs, `positive/kl_mean ~ 0.002–0.015`, `positive/kl_max < 0.03`.
 - **Merge** Stage-2 LoRA into Stage-1 weights.
@@ -120,9 +121,9 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
     3. **Mask `<think>` tokens to `-100` (`mask_think: true`):** Lets OPSD fix ~2,000 dense code/API tokens per episode without corrupting the model's reasoning style!
 - **Halo script:** `scripts/training/distillation/self_distill.py`
 - **Exact Hyperparameters:**
-  - `loss_type: jensen_shannon`, `jsd_beta: 0.5` *(beat `reverse_kl` on `I-TGC`, `I-SGC`, `infeasible`, and `General`!)*
-  - `mask_think: true`, `ref_kl_coef: 0.08`
-  - `learning_rate: 3.0e-6` (`cosine`), `eff_bs: 8`, `num_train_epochs: 1.0` (~`32–46` steps), `max_grad_norm: 1.0`
+  - Generalized JSD with `sdpg_jsd_beta: 0.5` *(beat `reverse_kl` on `I-TGC`, `I-SGC`, `infeasible`, and `General`!)*, `sft_loss_coef: 0.0`
+  - `hint_turn: first`, `mask_think_tokens: true`, `reference_kl_coef: 0.08`, `max_length: 24576`
+  - `learning_rate: 3.0e-6` (`cosine_with_min_lr`, `min_lr_rate: 0.1`), `eff_bs: 8`, `num_train_epochs: 1.0` (`46` steps), `max_grad_norm: 0.5`
   - `rsLoRA r=32, alpha=32`, `bf16: true`, `gradient_checkpointing: true`, `report_to: none`
 - **Merge** Stage-3 LoRA into Stage-2 weights.
 - **Expected Checkpoint Gate (`dev_ul_45`):** `~22–24/45`, high precision & General rebound (`+1–2.5pp`), `0` unbalanced `<think>`, note `MAX_TURNS` may rise slightly (`5–7`) — Stage 4 ProRL will immediately clean that up!
@@ -136,9 +137,9 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
 - **Per-Round Loop (Repeat `R = 1, 2, 3` — STOP EARLY if stopping signals trigger!):**
   1. **Fold/Merge** previous round's LoRA into base weights (`projects/appworld_ul/scripts/champion_recipe/merge_utils.py`) → this becomes BOTH the new policy init AND the **fresh reference policy `π_ref`**!
   2. **Live `Pass@8` rollouts** (`projects/appworld_ul/scripts/champion_recipe/prorl_rollout_round.py`, `60–75 × 8 = 480–600` eps on `1× H200`, `workers=32`, `~28–32 min`) → apply `<think>` conciseness gate (`unbal==0`, `max_turn_think<=5000`, standalone rescorer at `projects/appworld_ul/scripts/champion_recipe/rescore_prorl_think_gate.py`) → keep `~25–45` informative groups.
-  3. **Train 1 epoch (`projects/appworld_ul/scripts/champion_recipe/prorl_train_round.py` → `scripts/training/grpo/offline.py`)** with **fresh AdamW**:
+  3. **Train 1 epoch (`projects/appworld_ul/scripts/champion_recipe/prorl_train_round.py` → `scripts/training/grpo/offline.py`)** with **fresh AdamW** (that driver's defaults are not the champion's; the champion rounds are `configs/champion/4_prorl_v3_4_r{1,2,3}.yaml`):
      - `loss_type: grpo`, `advantage_weighting: prob_weighted`, `best_completion_emphasis: auto`
-     - `kl_beta: 0.05`, `learning_rate: 3.5e-6` (`R1–R2`), `3.0e-6` (`R3`), `rsLoRA r=32, alpha=32`, `report_to: none`
+     - `kl_beta: 0.05`, `learning_rate: 4.0e-6` (all three rounds; seeds `43`, `44`, `45`), `rsLoRA r=32, alpha=32`, `report_to: none`
   4. **Eval `dev_ul_45` after each round** and check the **Early Stopping Rules** below!
 - **STOPPING RULE (CRITICAL!):**
   - Stop ProRL as soon as **cumulative RL rounds = 3–4**, OR fresh synthetic **`Pass@1 > 60%`**, OR mean **`<think>` drops below `~300` chars**! Pushing to cumulative RL round 5 compressed `<think>` to `~250c` and regressed BOTH `v3` (`27 → 24`) and `v4` (`23 → 19`).
@@ -155,10 +156,10 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
   2. Run `Pass@2` with your strong teacher (`projects/appworld_ul/scripts/champion_recipe/rft_v38_teacher_rollout.py`, `DeepSeek-V4.1-Flash-1017` on Nebius, `~$3.50` total with prompt caching!).
   3. **Strict Platinum Filter + Mix Builder (`projects/appworld_ul/scripts/champion_recipe/build_rft_v38_mix.py`):** Keep ONLY spotless passes (`I-TGC=1, TGC=1`, `0` or `≤1` REPL errs, `0` HTTP 401/422, balanced `<think>` `~400–600c`, `≤18` turns) → `~80` Platinum UL traces (`~57%` assistant tokens).
   4. **General Replay Anchor:** Mix with `~990` 4-pillar General replay rows (`~43%` assistant tokens) — critical to prevent General forgetting!
-- **Halo script:** `scripts/training/sft/sft.py`
+- **Halo script:** `scripts/training/sft.py`
 - **Exact Hyperparameters:**
   - Base = merged Stage-4 checkpoint (`prorl_v3_4_r3`).
-  - **`learning_rate: 5.0e-6`** (`cosine` to `0`, `warmup_ratio: 0.05` — **4× gentler than Stage-1 SFT!**)
+  - **`learning_rate: 5.0e-6`** (`cosine_with_min_lr`, `min_lr_rate: 0.1`, `warmup_steps: 0.05` — **10× gentler than Stage-1 SFT!**), `max_length: 20480`, `weight_decay: 0.01`, `seed: 42`
   - `eff_bs: 8`, `num_train_epochs: 1.0` (~`134` steps), `rsLoRA r=32, alpha=32`, `bf16: true`, `report_to: none`
 - **Why it works:** Injects brand-new multi-app DB solving skills on `0/8` tasks, **restores `<think>` depth (`254c → 543c`)**, holds General flat (`0.815`), and generalizes cleanly to blind `test_ul_60` (`19/60`, first 14B compositional solve `1/6`, `0` loop aborts across 630 episodes)!
 
@@ -195,7 +196,7 @@ If you're running this exact recipe on **Qwen3 / Qwen3.5, Llama 3/4, Gemma 3/4, 
    - **Reuse directly:** `sft_v3_3_train_mix/train.jsonl` (or `sft_v4_mix.jsonl`), `rft_v3_8_tgc_mix.jsonl`, and all compiled **task pools** (`all_300.jsonl`, `opsd_tasks.jsonl`, `prorl_v3_4/tasks/round_{1..3}.jsonl`).
    - **Re-roll on-policy with YOUR model:** Stage 2 GRPO/ProRL Pass@8, Stage 3 OPSD Pass@2 failures, Stage 4 ProRL Pass@8, Stage 6 Step-SMPO failure prefixes.
 4. **Scale Learning Rate with Model Size:**
-   - **7B–14B:** Exact LRs above (`SFT 2e-5`, `ProRL 3–3.5e-6`, `OPSD 3e-6`, `RFT 5e-6`, `Step-SMPO 2e-6`).
+   - **7B–14B:** Exact LRs above (`SFT 5e-5`, `ProRL 4e-6`, `OPSD 3e-6`, `RFT 5e-6`, `Step-SMPO 2e-6`).
    - **24B–32B+:** Cut LRs by `~0.6–0.7×` (`SFT 1.2e-5`, `ProRL 2e-6`, `OPSD 2e-6`, `RFT 3e-6`).
    - **Smaller (4B–8B):** Keep LRs at `1.0–1.3×`, watch General replay closely (`40–45%` tokens).
 5. **Preserve General Capabilities (`38–45%` 4-pillar replay):**

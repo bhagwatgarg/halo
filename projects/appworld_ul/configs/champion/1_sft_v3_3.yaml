@@ -1,0 +1,47 @@
+# Stage 1, sft_v3_3: the run's own config (Modal, Dec 9), with relative paths. train_chain.sh runs it from its work dir.
+
+model_name_or_path: mistralai/Ministral-3-14B-Instruct-2512-BF16
+bf16: true
+use_liger_kernel: false
+dataset:
+  - data/v3_2_v3_3/sft_v3_3_train_mix/train.jsonl
+conversation_field: messages
+tools_field: tools
+test_size: 0.05
+train_on_completions_only: true
+train_on_last_assistant_only: false
+assistant_message_template: "[/INST]"
+use_peft: true
+use_rslora: true
+lora_r: 32
+lora_alpha: 32
+lora_dropout: 0.05
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+learning_rate: 5.0e-05
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+warmup_steps: 0.05
+weight_decay: 0.01
+adam_beta2: 0.95
+max_grad_norm: 1.0
+max_length: 20480
+packing: false
+eval_packing: false
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+dataloader_num_workers: 4
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+num_train_epochs: 1.0
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+output_dir: runs/1_sft_v3_3
+logging_steps: 1
+logging_first_step: true
+report_to: none
+seed: 42

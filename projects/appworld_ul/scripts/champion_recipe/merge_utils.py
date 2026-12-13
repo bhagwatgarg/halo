@@ -9,6 +9,7 @@ temp-dir -> os.rename (with shards-first fallback).
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -507,3 +508,18 @@ def extract_fork_code(token: str, fork_dir: Path) -> None:
     with tarfile.open(tar_path, "r:gz") as tf:
         tf.extractall(fork_dir)
     log(f"Extracted fork code to {fork_dir} on host {socket.gethostname()}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Fold rsLoRA adapters, in order, into a BF16 safetensors checkpoint.")
+    parser.add_argument("--base", type=Path, required=True, help="checkpoint directory holding the base shards")
+    parser.add_argument(
+        "--adapter", type=Path, action="append", required=True, help="adapter directory; repeat in order"
+    )
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    sequential_merge_safetensors(args.base, args.adapter, args.out)
+
+
+if __name__ == "__main__":
+    main()

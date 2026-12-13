@@ -29,12 +29,9 @@ def _gpus(profile: str, count: int) -> list[Gpu]:
 
 # (profile, gpu count) -> (policy GPUs, TP, max_model_len, user-sim GPUs, shared, workers, timeout)
 LOCAL_USER_SIM_TABLE = {
-    ("L40S", 2): ((0,), 1, 65536, (1,), False, 3, 1560),
-    ("L40S", 4): ((0,), 1, 65536, (1,), False, 3, 1560),
+    ("L40S", 4): ((0, 1), 2, 131072, (2,), False, 15, 1140),
     ("A100-40", 4): ((0, 1), 2, 131072, (2,), False, 12, 900),
-    ("A100-80", 1): ((0,), 1, 65536, (0,), True, 3, 900),
     ("A100-80", 2): ((0,), 1, 131072, (1,), False, 13, 900),
-    ("H100", 1): ((0,), 1, 65536, (0,), True, 3, 900),
     ("H100", 2): ((0,), 1, 131072, (1,), False, 13, 900),
     ("H100", 8): ((0,), 1, 131072, (1,), False, 13, 900),
     ("H200", 1): ((0,), 1, 131072, (0,), True, 16, 900),
@@ -53,6 +50,30 @@ def test_sizing_table_with_a_local_user_sim(profile: str, count: int) -> None:
     assert (plan.workers, plan.episode_timeout_s) == (workers, timeout)
 
 
+# Hardware that cannot hold the reported 131072-token context runs only with an explicit, shorter POLICY_MAX_MODEL_LEN.
+SHORT_CONTEXT_TABLE = {
+    ("L40S", 2): ((0,), 1, 65536, (1,), False, 3, 1560),
+    ("A100-80", 1): ((0,), 1, 65536, (0,), True, 3, 900),
+    ("H100", 1): ((0,), 1, 65536, (0,), True, 3, 900),
+}
+
+
+@pytest.mark.parametrize(("profile", "count"), list(SHORT_CONTEXT_TABLE))
+def test_a_shorter_context_than_reported_is_refused_unless_set_explicitly(profile: str, count: int) -> None:
+    with pytest.raises(PlanError, match="POLICY_MAX_MODEL_LEN lowers the context"):
+        plan_eval(_gpus(profile, count), policy_weight_gib=POLICY_GIB)
+    plan = plan_eval(_gpus(profile, count), policy_weight_gib=POLICY_GIB, overrides={"POLICY_MAX_MODEL_LEN": "65536"})
+    p_gpus, tp, max_len, u_gpus, shared, workers, timeout = SHORT_CONTEXT_TABLE[(profile, count)]
+    assert (plan.policy_gpus, plan.policy_tp, plan.policy_max_model_len) == (p_gpus, tp, max_len)
+    assert (plan.user_sim_gpus, plan.shared_gpu) == (u_gpus, shared)
+    assert (plan.workers, plan.episode_timeout_s) == (workers, timeout)
+
+
+def test_a_memory_override_that_shrinks_the_kv_cache_below_the_context_is_refused() -> None:
+    with pytest.raises(PlanError, match="below max_model_len 131,072"):
+        plan_eval(_gpus("H100", 2), policy_weight_gib=POLICY_GIB, overrides={"POLICY_GPU_MEM_UTIL": "0.5"})
+
+
 @pytest.mark.parametrize(("profile", "count"), list(LOCAL_USER_SIM_TABLE))
 def test_every_plan_leaves_room_for_the_context_and_stays_inside_gpu_memory(profile: str, count: int) -> None:
     plan = plan_eval(_gpus(profile, count), policy_weight_gib=POLICY_GIB)
@@ -68,7 +89,7 @@ def test_every_plan_leaves_room_for_the_context_and_stays_inside_gpu_memory(prof
 
 def test_48gb_l40s_policy_gpu_gets_few_workers_because_kv_not_compute_is_the_limit() -> None:
     """Measured on 4x L40S: 16 workers hit 83% KV and 27/45 timeouts, 8 workers still queued; KV caps at ~3."""
-    plan = plan_eval(_gpus("L40S", 4), policy_weight_gib=POLICY_GIB)
+    plan = plan_eval(_gpus("L40S", 4), policy_weight_gib=POLICY_GIB, overrides={"POLICY_MAX_MODEL_LEN": "65536"})
     assert plan.workers <= 4
     assert plan.episode_timeout_s >= 1500  # 30 turns at the measured ~20 s/turn with headroom
 
@@ -89,7 +110,7 @@ def test_policy_that_needs_two_gpus_uses_tensor_parallel() -> None:
 @pytest.mark.parametrize(
     ("profile", "count", "message"),
     [
-        ("L40S", 1, "do not fit on one"),
+        ("L40S", 1, "need more GPU memory"),
         ("A100-40", 1, "need more GPU memory"),
         ("A100-40", 2, "cannot host the policy"),
     ],
@@ -134,7 +155,7 @@ def test_invalid_overrides_are_rejected_not_ignored(overrides: dict[str, str]) -
 
 
 def test_every_decision_is_explained() -> None:
-    text = plan_eval(_gpus("H100", 1), policy_weight_gib=POLICY_GIB).describe()
+    text = plan_eval(_gpus("H200", 1), policy_weight_gib=POLICY_GIB).describe()
     for needle in ("one GPU hosts both servers", "max_model_len", "workers", "timeout", "per seed"):
         assert needle in text
 
@@ -171,4 +192,4 @@ def test_cli_prints_shell_assignments_and_the_workers_flag_beats_the_env() -> No
 def test_cli_exits_2_with_the_reason_when_hardware_cannot_host_the_run() -> None:
     proc = _cli("--gpu-spec", "NVIDIA L40S:45")
     assert proc.returncode == 2
-    assert "hosted user-sim" in proc.stderr
+    assert "need more GPU memory" in proc.stderr

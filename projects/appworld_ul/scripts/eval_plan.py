@@ -25,7 +25,9 @@ SHARED_GPU_MEM_UTIL = 0.92  # Combined budget when both servers share one GPU.
 RUNTIME_OVERHEAD_GIB = 3.0  # CUDA context, activations and graphs per vLLM instance.
 POLICY_KV_BYTES_PER_TOKEN = 160 * KIB  # Ministral-3-14B: 46 GiB of KV held 301,632 tokens.
 USER_SIM_KV_BYTES_PER_TOKEN = 256 * KIB  # Conservative Qwen3.8-27B-class estimate (64 layers, 8 KV heads, 128 dim).
-POLICY_LEN_STEPS = (131072, 65536)  # Multi-turn contexts reach 20-40k tokens; 65536 ran clean on L40S.
+# The reported runs served 131072 tokens and champion prompts reach ~74k, so a shorter context changes the result:
+# only an explicit POLICY_MAX_MODEL_LEN may lower it.
+POLICY_MAX_MODEL_LEN = 131072
 USER_SIM_LEN_STEPS = (32768, 16384, 8192)  # User-sim prompts average 1.2k tokens.
 DEFAULT_USER_SIM_WEIGHT_GIB = 27.0  # Qwen3.8-27B-FP8.
 SHARED_USER_SIM_KV_FRACTION = 0.25
@@ -267,13 +269,17 @@ def plan_eval(
     if not policy_local:
         return _plan_external_policy(gpus, user_sim_local, user_sim_weight_gib, ov)
     reasons: list[str] = []
-    min_policy_tokens = POLICY_LEN_STEPS[-1]
+    max_len_ov = _positive_int(ov, "POLICY_MAX_MODEL_LEN")
+    min_policy_tokens = max_len_ov or POLICY_MAX_MODEL_LEN
+    shorter_context_hint = (
+        "" if max_len_ov else " (POLICY_MAX_MODEL_LEN lowers the context, which is not the reported setup)"
+    )
     min_user_tokens = USER_SIM_LEN_STEPS[-1]
 
     tp_p = _smallest_tp(gpus, policy_weight_gib, min_policy_tokens, POLICY_KV_BYTES_PER_TOKEN)
     if tp_p is None:
         raise PlanError(
-            f"policy weights ({policy_weight_gib:.1f} GiB) leave under {min_policy_tokens:,} KV tokens on {len(gpus)}x {gpus[0].name} ({gpus[0].mem_gib:.0f} GiB): need more GPU memory"
+            f"policy weights ({policy_weight_gib:.1f} GiB) leave under {min_policy_tokens:,} KV tokens on {len(gpus)}x {gpus[0].name} ({gpus[0].mem_gib:.0f} GiB): need more GPU memory{shorter_context_hint}"
         )
     policy_gpus = tuple(g.index for g in gpus[:tp_p])
     policy_mem = min(g.mem_gib for g in gpus[:tp_p])
@@ -306,7 +312,7 @@ def plan_eval(
                 raise PlanError(
                     f"policy ({policy_weight_gib:.1f} GiB) and local user-sim ({user_sim_weight_gib:.1f} GiB) do not fit on one {mem:.0f} GiB GPU "
                     f"({max(budget, 0.0):.1f} GiB of KV left, {min_pair:.1f} needed): add a GPU or use a hosted user-sim "
-                    "(--user-sim-provider / --user-sim-base-url)"
+                    f"(--user-sim-provider / --user-sim-base-url){shorter_context_hint}"
                 )
             min_user_gib = min_user_tokens * USER_SIM_KV_BYTES_PER_TOKEN / GIB
             user_kv_gib = max(min_user_gib, SHARED_USER_SIM_KV_FRACTION * budget)
@@ -319,7 +325,7 @@ def plan_eval(
         else:
             raise PlanError(
                 f"{len(gpus)} GPU(s) cannot host the policy (TP={tp_p}) plus a local user-sim: add GPUs or use a hosted "
-                "user-sim (--user-sim-provider / --user-sim-base-url)"
+                f"user-sim (--user-sim-provider / --user-sim-base-url){shorter_context_hint}"
             )
 
     util_ov = _util_override(ov, "POLICY_GPU_MEM_UTIL")
@@ -332,13 +338,14 @@ def plan_eval(
         reasons.append(f"USER_SIM_GPU_MEM_UTIL override {util_ov}")
 
     kv_tokens = _kv_tokens(policy_mem, policy_util, policy_weight_gib, tp_p, POLICY_KV_BYTES_PER_TOKEN)
-    max_len_ov = _positive_int(ov, "POLICY_MAX_MODEL_LEN")
-    if max_len_ov is not None:
-        max_len = max_len_ov
-        reasons.append(f"POLICY_MAX_MODEL_LEN override {max_len}")
-    else:
-        max_len = _largest_len_step(POLICY_LEN_STEPS, kv_tokens)
-        reasons.append(f"max_model_len {max_len} is the largest step the ~{kv_tokens:,}-token KV cache holds")
+    max_len = min_policy_tokens
+    if kv_tokens < max_len:
+        raise PlanError(
+            f"the policy KV cache holds ~{kv_tokens:,} tokens at gpu_mem_util {policy_util}, below max_model_len {max_len:,}{shorter_context_hint}"
+        )
+    reasons.append(
+        f"POLICY_MAX_MODEL_LEN override {max_len}" if max_len_ov else f"max_model_len {max_len}, the reported setup"
+    )
 
     workers_ov = _positive_int(ov, "WORKERS")
     if workers_ov is not None:

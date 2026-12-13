@@ -32,6 +32,7 @@ Options: --model <hf-repo-or-dir> (required)  --seeds 0,1,2  --splits dev_ul_45,
   --vllm-url URL  --vllm-port N  --served-model NAME  --user-sim-provider P  --user-sim-base-url URL
   --user-sim-port N  --user-sim-model M  --max-workers N  --episode-timeout-s N  --budget-cap-usd X
   --secrets-dir DIR  --run-general  --gpu-spec "NAME:GiB,..."  --dry-run (print the plan and commands, launch nothing)
+  --limit N (first N tasks of each split: a smoke test, never a reported score)
 USAGE
 }
 
@@ -54,6 +55,7 @@ SECRETS_DIR=""
 RUN_GENERAL="0"
 SKIP_POLICY_VLLM_LAUNCH="0"
 DRY_RUN="0"
+LIMIT=""
 GPU_SPEC="${REPRODUCE_EVAL_GPU_SPEC:-}"
 VLLM_START_TIMEOUT_S="${VLLM_START_TIMEOUT_S:-900}"
 
@@ -85,6 +87,7 @@ while [[ $# -gt 0 ]]; do
     --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
     --secrets-dir) SECRETS_DIR="$2"; shift 2 ;;
     --run-general) RUN_GENERAL="1"; shift 1 ;;
+    --limit) LIMIT="$2"; shift 2 ;;
     --report_to=none|--report_to)
       if [[ "$1" == "--report_to" ]]; then shift 2; else shift 1; fi
       ;;
@@ -223,6 +226,9 @@ build_eval_cmd() {
   if [[ -n "${SECRETS_DIR}" ]]; then
     EVAL_CMD+=(--secrets-dir "${SECRETS_DIR}")
   fi
+  if [[ -n "${LIMIT}" ]]; then
+    EVAL_CMD+=(--limit "${LIMIT}")
+  fi
 }
 
 IFS=',' read -r -a SPLIT_ARR <<< "${SPLITS}"
@@ -241,6 +247,11 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   done
   echo "[dry-run] a failed or timed-out episode is rerun once with $(( PLAN_WORKERS > 1 ? PLAN_WORKERS / 2 : 1 )) worker(s) and a $(( PLAN_EPISODE_TIMEOUT_S * 2 ))s timeout"
   exit 0
+fi
+
+if [[ "${USER_SIM_PROVIDER}" == "nebius" && -z "${NEBIUS_API_KEY:-}" && -z "${SECRETS_DIR}" ]]; then
+  echo "ERROR: --user-sim-provider nebius needs NEBIUS_API_KEY in the environment (or --secrets-dir holding nebius.key)." >&2
+  exit 2
 fi
 
 mkdir -p "${OUTPUT_DIR}"

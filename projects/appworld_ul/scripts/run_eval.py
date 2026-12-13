@@ -528,6 +528,12 @@ def warn_if_local_vllm_omits_think_history(
     return None
 
 
+def policy_request_timeout_s(episode_timeout_s: float) -> float | None:
+    """The policy request timeout: the episode's, so a slow but valid long generation is not cut and resampled by a
+    shorter client timeout. None (the provider default) when episodes have no timeout."""
+    return float(episode_timeout_s) if episode_timeout_s > 0 else None
+
+
 def _build_policy_client(
     args: argparse.Namespace,
     policy_cfg: ResolvedEndpointConfig,
@@ -542,6 +548,7 @@ def _build_policy_client(
         top_p=getattr(args, "policy_top_p", None),
         seed=getattr(args, "seed", None),
         max_tokens=getattr(args, "policy_max_tokens", None),
+        timeout=policy_request_timeout_s(args.episode_timeout_s),
         config_path=args.provider_config,
         secrets_dir=args.secrets_dir,
         budget=budget,
@@ -695,6 +702,7 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
             top_p=payload.policy_top_p,
             seed=payload.seed,
             max_tokens=payload.policy_max_tokens,
+            timeout=policy_request_timeout_s(payload.episode_timeout_s),
             config_path=provider_cfg_path,
             secrets_dir=payload.secrets_dir,
             budget=worker_budget,

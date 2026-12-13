@@ -6,7 +6,7 @@
 - Model: `mistralai/Ministral-3-14B-Instruct-2512-BF16`
 - Best-use tracks: `nebius`, `modal`, `baseten`, `openrouter`, `firecrawl`
 - Team lead: `@bhagwatgarg`
-- Branch of the public fork that holds the final code: `work`
+- Branch of the public fork that holds the final code: `final-submission-ft-mistral`
 
 ## What changed and why
 
@@ -25,11 +25,14 @@ Combined 105-task I-TGC rose from 5.08% with SD 2.40% to 40.00% with SD 3.43%, a
 
 ## How to reproduce
 
+Serve the model on 1x H200 in the upstream vLLM image, then score it from the Halo image (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`) with your own `NEBIUS_API_KEY` for the user simulator:
+
 ```bash
-bash projects/appworld_ul/scripts/reproduce_eval.sh --model livingweights/ministral-3-14b-appworld-ul --seeds 0,1,2 --splits dev_ul_45,test_ul_60 --output-dir /tmp/appworld_ul_repro --report_to=none
+docker run --gpus all --ipc=host --network host vllm/vllm-openai@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34 livingweights/ministral-3-14b-appworld-ul --config-format mistral --tokenizer-mode mistral --max-model-len 131072 --gpu-memory-utilization 0.90 --enable-prefix-caching --port 8000
+bash projects/appworld_ul/scripts/reproduce_eval.sh --model livingweights/ministral-3-14b-appworld-ul --vllm-url http://127.0.0.1:8000/v1 --user-sim-provider nebius --max-workers 16 --seeds 0,1,2 --splits dev_ul_45,test_ul_60 --output-dir /tmp/appworld_ul_eval --report_to=none
 ```
 
-This command needs 1x H200 and takes about 25 minutes for 3 seeds across both splits. Run it with `--model mistralai/Ministral-3-14B-Instruct-2512-BF16` for the base model. Retraining Stages 2 to 4 requires this fork's `halo/` additions (`OfflineGRPOConfig.assistant_message_template` and `SelfDistillScriptArguments.{hint_turn, mask_think_tokens, sft_loss_coef}`), because stock Halo refuses those keys at load.
+For the base model, serve and pass `mistralai/Ministral-3-14B-Instruct-2512-BF16` instead. Scoring takes about an hour for 3 seeds across both splits, plus about 5 minutes to install AppWorld on first use. `bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh /tmp/appworld_ul_chain --report_to=none` retrains all five stages from `projects/appworld_ul/configs/champion/`. Stages 2 to 4 need this fork's `halo/` additions (`OfflineGRPOConfig.assistant_message_template` and `SelfDistillScriptArguments.{hint_turn, mask_think_tokens, sft_loss_coef}`), because stock Halo refuses those keys at load.
 
 ## What it builds on
 
@@ -39,7 +42,7 @@ This command needs 1x H200 and takes about 25 minutes for 3 seeds across both sp
 
 ## Limits
 
-GSM8K accuracy dropped from 94.0% to 82.0% and BFCL dipped from 96.0% to 94.0% on the 50-item general canary. Collateral damage on `dev_ul_45` rose from 7.41% to 11.11% because the base model aborted 43.3% of normal tasks before writing state. Exact headline numbers use `--user-sim-provider nebius` with Nebius `DeepSeek-V4.1-Flash-1017` as the user simulator; by default with zero API keys, `reproduce_eval.sh` launches a fixed local `Qwen/Qwen3.8-27B-FP8` user-sim server on port 8001 with `--no-decision-gate-turns` so base and candidate are judged identically.
+GSM8K accuracy dropped from 94.0% to 82.0% and BFCL dipped from 96.0% to 94.0% on the 50-item general canary. Collateral damage on `dev_ul_45` rose from 7.41% to 11.11% because the base model aborted 43.3% of normal tasks before writing state. The reported numbers use Nebius `DeepSeek-V4.1-Flash-1017` as the user simulator, so scoring needs `NEBIUS_API_KEY`. Without keys, `--user-sim-provider local_vllm` serves a fixed local `Qwen/Qwen3.8-27B-FP8` user simulator instead; it judges base and candidate alike but is not the reported setup.
 
 ## Acknowledgment
 

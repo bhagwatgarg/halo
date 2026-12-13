@@ -278,6 +278,67 @@ def test_eval_worker_builds_policy_before_world(tmp_path: Path, monkeypatch: pyt
     assert opened is False
 
 
+@pytest.mark.parametrize(("episode_timeout_s", "expected"), [(900.0, 900.0), (0.0, None)])
+def test_eval_worker_gives_the_policy_request_the_episode_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, episode_timeout_s: float, expected: float | None
+) -> None:
+    seen: dict[str, object] = {}
+
+    def _capture_policy(*_args: object, **kwargs: object) -> object:
+        seen.update(kwargs)
+        raise RuntimeError("captured")
+
+    monkeypatch.setattr(run_eval, "OpenAICompatiblePolicyBackend", _capture_policy)
+    spec = PerturbedTaskSpec(
+        task_id="t1",
+        base_task_id="b1",
+        scenario_id="s1",
+        split="dev",
+        category="normal",
+        sub_categories=(),
+        original_instruction="orig",
+        perturbed_instruction="orig",
+    )
+    payload = run_eval._EvalWorkerPayload(
+        index=0,
+        suite="appworld",
+        spec=spec,
+        compiled_task_json=None,
+        data_root=str(tmp_path),
+        experiment_name="exp",
+        max_turns=1,
+        output_dir=str(tmp_path),
+        policy_provider="local_vllm",
+        policy_base_url="http://localhost:8000/v1",
+        policy_model="base",
+        policy_keyless=True,
+        policy_enable_thinking=None,
+        user_provider=None,
+        user_base_url=None,
+        user_model=None,
+        user_keyless=True,
+        user_enable_thinking=None,
+        decision_gate_turns=False,
+        provider_config=None,
+        secrets_dir=None,
+        budget_cap_usd=None,
+        episode_timeout_s=episode_timeout_s,
+    )
+    with pytest.raises(RuntimeError, match="captured"):
+        run_eval._run_eval_worker(0, payload)
+    assert seen["timeout"] == expected
+
+
+def test_sequential_policy_client_request_timeout_is_the_episode_timeout() -> None:
+    args = run_eval.parse_args(
+        ["--policy-base-url", "http://localhost:8000/v1", "--policy-model", "m", "--episode-timeout-s", "900"]
+    )
+    policy_cfg, _, budget = run_eval._resolve_live_endpoints(args)
+    assert policy_cfg is not None
+    client = run_eval._build_policy_client(args, policy_cfg, budget)
+    assert client._client.timeout_s == 900.0
+
+
 def test_sweep_and_judge_scripts_use_ram_capped_default_workers() -> None:
     repo = Path(__file__).resolve().parents[3]
     for name in ("run_modal_eval_sweep.sh", "eval_judge.sh"):
