@@ -42,6 +42,20 @@ The command downloads these files at a pinned revision of this repository, with 
 
 SFT rows carry `messages`, `source`, `category`, `task_id`, `world_id` and `tools` (the tool declarations of a function-calling row). Offline GRPO rows carry `prompt`, `completions`, `rewards` and `task_id`. Self-distillation rows carry the failed attempt's `messages`, its `reward` and `answer`, the guidance the teacher copy of the model reads in its first turn and the student does not.
 
+## Builders
+
+The builders are in the submission's fork:
+
+| Stage | File | Builder | Commit |
+|---|---|---|---|
+| 1 SFT | `v3_2_v3_3/sft_v3_3_train_mix/train.jsonl` | `projects/appworld_ul/scripts/build_train_mix.py --from-train-jsonl` over the synthetic episodes of `build_sft_data.sh` and the public replay | `46888cdd`, read from a temporary folder that was not kept |
+| 2 Offline GRPO | `v3_2_v3_3/grpo_v3_3_r1/rows.jsonl` | `projects/appworld_ul/scripts/build_offline_grpo_rows.py` over the Stage 1 model's rollouts | `ef03c959` |
+| 3 Self-distillation | `v3_2_v3_3/opsd_v3_3_r1/rows.jsonl` | `projects/appworld_ul/scripts/build_offline_opsd_rows.py` over the Stage 2 model's failed rollouts | `ef03c959` |
+| 4 ProRL rounds 1-3 | `v3_2_v3_3/prorl_v3_4/round_{1,2,3}/rows.jsonl` | `build_round_shards.py`, then `prorl_rollout_round.py` (rollouts and the think-gate rescoring) in `scripts/champion_recipe/` | Not recorded: the rows were built on Dec 9 and the scripts were first committed at `18060c73` (Dec 11) |
+| 5 Teacher RFT | `v3_2_v3_3/rft_v3_8_tgc_mix.jsonl` | `rft_v38_teacher_rollout.py`, then `build_rft_v38_mix.py` in `scripts/champion_recipe/` | Not recorded: the file was built on Dec 10 and the scripts were first committed at `18060c73` (Dec 11) |
+
+The published files are the exact training data, and `train_chain.sh` trains on them. `build_dataset_all.sh` regenerates the pipeline (the earlier v3 mix), not those bytes. The Stage 1 mix cannot be rebuilt byte for byte, because its input was a temporary folder that was not kept. The builders draw from LLM providers and sample rollouts, so a rerun of any stage makes new rows, not the same file.
+
 ## How the data was made
 
 All agent data is synthetic. A clean-room compiler (`projects/appworld_ul/compiler/` and `projects/appworld_ul/datagen/` in the submission's fork) generates multi-app SQLite worlds, their REST APIs, a user with private knowledge and the tasks, and a checker grades each episode on the database state it leaves. No AppWorld task, world or database is in this dataset. AppWorld itself is used only for evaluation, in [`livingweights/appworld-ul-halo-evals`](https://huggingface.co/datasets/livingweights/appworld-ul-halo-evals).

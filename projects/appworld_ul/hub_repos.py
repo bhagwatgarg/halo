@@ -9,7 +9,7 @@ import sys
 from collections.abc import Sequence
 
 TRAIN_REPO = "livingweights/appworld-ul-halo-train"
-TRAIN_REVISION = "d2a141a9006f728f1b54c38da6d924297eef77a8"
+TRAIN_REVISION = "70e1404facbaae569fa62a6fcb5cb23fa9442729"
 EVALS_REPO = "livingweights/appworld-ul-halo-evals"
 EVALS_REVISION = "e15735a3b7592fa74953a2c08856767cd399baa9"
 MODEL_REPO = "livingweights/ministral-3-14b-appworld-ul"

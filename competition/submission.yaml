@@ -104,7 +104,7 @@ finetune:
   command: >-
     bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh /tmp/appworld_ul_chain --report_to=none
   dataset: "https://huggingface.co/datasets/livingweights/appworld-ul-halo-train"
-  dataset_code: "projects/appworld_ul/scripts/build_dataset_all.sh"
+  dataset_code: "projects/appworld_ul/scripts/champion_recipe/README.md"
   generated_with:
     - "nebius: deepseek-ai/DeepSeek-V4.1-Flash-1017"
     - "openrouter: liquid/d1.3-ultra"
@@ -181,10 +181,17 @@ notes: >-
   refuses those recipe keys loudly at config load. The chain command runs the five stages in order
   (configs/champion, Stage 4 as three rounds) and folds each LoRA adapter into the next stage's base. It downloads
   its seven stage files from livingweights/appworld-ul-halo-train at revision
-  d2a141a9006f728f1b54c38da6d924297eef77a8; eval_command downloads dev_ul_45 and test_ul_60 from
+  70e1404facbaae569fa62a6fcb5cb23fa9442729; eval_command downloads dev_ul_45 and test_ul_60 from
   livingweights/appworld-ul-halo-evals at revision e15735a3b7592fa74953a2c08856767cd399baa9, which also holds
   every scored run behind result (per-episode logs and user-simulator traces). Both revisions are pinned in
-  projects/appworld_ul/hub_repos.py, and a missing file fails the download. Evaluation serves the policy in the upstream vLLM image and
+  projects/appworld_ul/hub_repos.py, and a missing file fails the download. The published files are the exact
+  training data. Their builders, by stage: Stage 1 build_train_mix.py --from-train-jsonl at commit 46888cdd;
+  Stage 2 build_offline_grpo_rows.py and Stage 3 build_offline_opsd_rows.py at ef03c959; Stage 4
+  build_round_shards.py and prorl_rollout_round.py, and Stage 5 rft_v38_teacher_rollout.py and build_rft_v38_mix.py
+  (scripts/champion_recipe/), whose generating commit was not recorded: the rows predate those scripts' first
+  commit, 18060c73. finetune.dataset_code points at the table in scripts/champion_recipe/README.md.
+  build_dataset_all.sh regenerates the pipeline (the earlier v3 mix), not those exact bytes, and the Stage 1 SFT
+  mix, built at 46888cdd from a temporary folder that was not kept, cannot be rebuilt byte for byte. Evaluation serves the policy in the upstream vLLM image and
   runs eval_command in the Halo image against it, with the judges' own NEBIUS_API_KEY for the user simulator
   (eval_command exits 2 without it): docker run --gpus all --ipc=host --network host
   vllm/vllm-openai@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34

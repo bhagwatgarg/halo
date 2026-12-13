@@ -1,8 +1,20 @@
-# AppWorld-UL Champion Recipe Scripts (`rft_v3_8_tgc` + `step_smpo_v3_12`)
+# AppWorld-UL Champion Recipe Scripts (`rft_v3_8_tgc`)
 
-Packaged entry points for the data and rollout steps of the champion post-training pipeline (see `projects/appworld_ul/CHAMPION_RECIPE_GUIDE.md` for stage gates).
+Packaged entry points for the data and rollout steps of the champion post-training pipeline.
 
 To retrain the champion from the published rows, run `bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh WORK_DIR --report_to=none` in the Halo image: it trains each stage from its own config in `projects/appworld_ul/configs/champion/` and folds each adapter into the next stage's base with `merge_utils.py`. `prorl_train_round.py` drives a fresh ProRL round; its defaults are not the champion's settings.
+
+## Where each training file came from
+
+| Stage | File in `livingweights/appworld-ul-halo-train` | Builder | Commit |
+|---|---|---|---|
+| 1 SFT | `v3_2_v3_3/sft_v3_3_train_mix/train.jsonl` | `projects/appworld_ul/scripts/build_train_mix.py --from-train-jsonl` over the synthetic episodes of `build_sft_data.sh` and the public replay | `46888cdd`, read from a temporary folder that was not kept |
+| 2 Offline GRPO | `v3_2_v3_3/grpo_v3_3_r1/rows.jsonl` | `projects/appworld_ul/scripts/build_offline_grpo_rows.py` over the Stage 1 model's rollouts | `ef03c959` |
+| 3 Self-distillation | `v3_2_v3_3/opsd_v3_3_r1/rows.jsonl` | `projects/appworld_ul/scripts/build_offline_opsd_rows.py` over the Stage 2 model's failed rollouts | `ef03c959` |
+| 4 ProRL rounds 1-3 | `v3_2_v3_3/prorl_v3_4/round_{1,2,3}/rows.jsonl` | `build_round_shards.py`, then `prorl_rollout_round.py` (rollouts and the think-gate rescoring) in `scripts/champion_recipe/` | Not recorded: the rows were built on Dec 9 and the scripts were first committed at `18060c73` (Dec 11) |
+| 5 Teacher RFT | `v3_2_v3_3/rft_v3_8_tgc_mix.jsonl` | `rft_v38_teacher_rollout.py`, then `build_rft_v38_mix.py` in `scripts/champion_recipe/` | Not recorded: the file was built on Dec 10 and the scripts were first committed at `18060c73` (Dec 11) |
+
+The published files are the exact training data, and `train_chain.sh` trains on them. `build_dataset_all.sh` regenerates the pipeline (the earlier v3 mix), not those bytes. The Stage 1 mix cannot be rebuilt byte for byte, because its input was a temporary folder that was not kept. The builders draw from LLM providers and sample rollouts, so a rerun of any stage makes new rows, not the same file.
 
 ## Index of Requested Components
 
@@ -10,7 +22,7 @@ To retrain the champion from the published rows, run `bash projects/appworld_ul/
 |---|---|---|---|
 | **1 & 4** | **ProRL Pass@8 Rollout Driver + Hard `<think>` Gate + Training** | `prorl_rollout_round.py`, `rescore_prorl_think_gate.py`, `prorl_train_round.py`, `build_round_shards.py`, `merge_utils.py` | `python3 projects/appworld_ul/scripts/champion_recipe/prorl_rollout_round.py --round {1,2,3} --workers 24`<br>`python3 projects/appworld_ul/scripts/champion_recipe/rescore_prorl_think_gate.py --tasks <tasks.jsonl> --rollouts <rollouts.jsonl> --out-dir <out>`<br>`python3 projects/appworld_ul/scripts/champion_recipe/prorl_train_round.py --round {1,2,3}`<br>`python3 projects/appworld_ul/scripts/champion_recipe/build_round_shards.py --out-dir <out>` |
 | **2** | **Targeted Teacher-RFT Mix Builder + Teacher Rollout Driver** | `build_rft_v38_mix.py`, `rft_v38_teacher_rollout.py` | `python3 projects/appworld_ul/scripts/champion_recipe/rft_v38_teacher_rollout.py`<br>`python3 projects/appworld_ul/scripts/champion_recipe/build_rft_v38_mix.py --work-dir <dir> --tokenizer <hf_id_or_path>` |
-| **3** | **Turn-Level Shared-Prefix Step-SMPO Pair Builder + Trainer** | `build_step_smpo_pairs.py`, `train_step_smpo_v312.py` | `python3 projects/appworld_ul/scripts/champion_recipe/build_step_smpo_pairs.py --raw-dir <rollouts_dir> --out-dir <out>`<br>`python3 projects/appworld_ul/scripts/champion_recipe/train_step_smpo_v312.py` |
+| **3** | **Turn-Level Shared-Prefix Step-SMPO Pair Builder + Trainer** (a later experiment; the submitted model does not use it) | `build_step_smpo_pairs.py`, `train_step_smpo_v312.py` | `python3 projects/appworld_ul/scripts/champion_recipe/build_step_smpo_pairs.py --raw-dir <rollouts_dir> --out-dir <out>`<br>`python3 projects/appworld_ul/scripts/champion_recipe/train_step_smpo_v312.py` |
 | **5** | **General Eval Driver (BFCL+GSM8K+MMLU+IFEval + UltraChat NLL/PPL)** | `eval_general_driver.py` | `python3 projects/appworld_ul/scripts/champion_recipe/eval_general_driver.py --ckpt-dir <merged_model> --out-dir <out> --served-model <name>` |
 
 ## Exact Hard `<think>` Gate & Ratio-Balancing Line Numbers
