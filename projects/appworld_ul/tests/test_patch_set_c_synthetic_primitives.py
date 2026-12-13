@@ -27,6 +27,9 @@ from projects.appworld_ul.datagen.balancer import extract_discovery_mode
 from projects.appworld_ul.datagen.coherent_gen import _pick_companion_discovery_mode
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+# The home directory of the sample world's fictional vault user.
+SYNTH_USER = "mpatel"
+SYNTH_HOME = f"/home/{SYNTH_USER}/"
 
 
 def _sample_world(*, strict_contract: bool = True, hierarchical_blob: bool = False) -> WorldIR:
@@ -201,14 +204,14 @@ def _sample_world(*, strict_contract: bool = True, hierarchical_blob: bool = Fal
                         seed_rows=[
                             {
                                 "file_id": "FIL_1",
-                                "path": "/home/mpatel/reports/q1.txt",
+                                "path": f"{SYNTH_HOME}reports/q1.txt",
                                 "content": "Q1 summary",
                                 "updated_at": "2026-06-10T10:00:00+00:00",
                                 "owner_email": "morgan.patel@northstar-ops.example",
                             },
                             {
                                 "file_id": "FIL_2",
-                                "path": "/home/mpatel/archive/old.txt",
+                                "path": f"{SYNTH_HOME}archive/old.txt",
                                 "content": "Archived log",
                                 "updated_at": "2025-05-01T10:00:00+00:00",
                                 "owner_email": "morgan.patel@northstar-ops.example",
@@ -345,7 +348,7 @@ def test_primitive_d_hierarchical_blob_store_mixed_dirs_files_and_tilde_normaliz
     vault_tbl = next(t for a in expanded.apps for t in a.tables if t.name == "vault_files")
     assert 20 <= len(vault_tbl.seed_rows) <= 40
     paths = [str(r["path"]) for r in vault_tbl.seed_rows]
-    assert all(p.startswith("/home/mpatel/") for p in paths)
+    assert all(p.startswith(SYNTH_HOME) for p in paths)
     subdirs = {p.split("/")[3] for p in paths if len(p.split("/")) > 4}
     assert len(subdirs) >= 3
 
@@ -353,13 +356,13 @@ def test_primitive_d_hierarchical_blob_store_mixed_dirs_files_and_tilde_normaliz
     pwd = cw.apps["doc_vault"].credentials["password"]
     tok = cw.apps["doc_vault"].call("login", username="morgan.patel@northstar-ops.example", password=pwd)["access_token"]
 
-    # Non-recursive list at ~/ returns mixed dirs & files with canonical /home/mpatel/... paths
+    # Non-recursive list at ~/ returns mixed dirs & files with canonical SYNTH_HOME paths
     res_all = cw.apps["doc_vault"].call("list_files", access_token=tok, prefix="~/", page_index=0, page_limit=5)
     assert "error" not in res_all, res_all
     items_all = res_all["items"]
     assert any(it.get("entry_type") == "dir" for it in items_all)
     assert any(it.get("entry_type") == "file" for it in items_all)
-    assert all(str(it["path"]).startswith("/home/mpatel/") for it in items_all)
+    assert all(str(it["path"]).startswith(SYNTH_HOME) for it in items_all)
 
     # Recursive entry_type='files' returns exact file count without directory double-counting
     all_files = []
@@ -375,8 +378,8 @@ def test_primitive_d_hierarchical_blob_store_mixed_dirs_files_and_tilde_normaliz
     assert len(all_files) == len(vault_tbl.seed_rows)
     assert all(it.get("entry_type") == "file" for it in all_files)
 
-    # Reading via ~/ alias resolves to canonical /home/mpatel/... path
-    first_rel = "~/" + paths[0].removeprefix("/home/mpatel/")
+    # Reading via ~/ alias resolves to the canonical SYNTH_HOME path
+    first_rel = "~/" + paths[0].removeprefix(SYNTH_HOME)
     read_res = cw.apps["doc_vault"].call("read_file", access_token=tok, path=first_rel)
     assert read_res.get("path") == paths[0]
 

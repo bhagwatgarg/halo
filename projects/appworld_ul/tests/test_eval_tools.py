@@ -278,6 +278,45 @@ def test_eval_worker_builds_policy_before_world(tmp_path: Path, monkeypatch: pyt
     assert opened is False
 
 
+def _worker_payload(tmp_path: Path, **overrides: object) -> run_eval._EvalWorkerPayload:
+    spec = PerturbedTaskSpec(
+        task_id="t1",
+        base_task_id="b1",
+        scenario_id="s1",
+        split="dev",
+        category="normal",
+        sub_categories=(),
+        original_instruction="orig",
+        perturbed_instruction="orig",
+    )
+    fields: dict[str, object] = {
+        "index": 0,
+        "suite": "appworld",
+        "spec": spec,
+        "compiled_task_json": None,
+        "data_root": str(tmp_path),
+        "experiment_name": "exp",
+        "max_turns": 1,
+        "output_dir": str(tmp_path),
+        "policy_provider": "local_vllm",
+        "policy_base_url": "http://localhost:8000/v1",
+        "policy_model": "base",
+        "policy_keyless": True,
+        "policy_enable_thinking": None,
+        "user_provider": None,
+        "user_base_url": None,
+        "user_model": None,
+        "user_keyless": True,
+        "user_enable_thinking": None,
+        "decision_gate_turns": False,
+        "provider_config": None,
+        "secrets_dir": None,
+        "budget_cap_usd": None,
+        "episode_timeout_s": 600.0,
+    }
+    return run_eval._EvalWorkerPayload(**{**fields, **overrides})
+
+
 @pytest.mark.parametrize(("episode_timeout_s", "expected"), [(900.0, 900.0), (0.0, None)])
 def test_eval_worker_gives_the_policy_request_the_episode_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, episode_timeout_s: float, expected: float | None
@@ -289,44 +328,51 @@ def test_eval_worker_gives_the_policy_request_the_episode_timeout(
         raise RuntimeError("captured")
 
     monkeypatch.setattr(run_eval, "OpenAICompatiblePolicyBackend", _capture_policy)
-    spec = PerturbedTaskSpec(
-        task_id="t1",
-        base_task_id="b1",
-        scenario_id="s1",
-        split="dev",
-        category="normal",
-        sub_categories=(),
-        original_instruction="orig",
-        perturbed_instruction="orig",
-    )
-    payload = run_eval._EvalWorkerPayload(
-        index=0,
-        suite="appworld",
-        spec=spec,
-        compiled_task_json=None,
-        data_root=str(tmp_path),
-        experiment_name="exp",
-        max_turns=1,
-        output_dir=str(tmp_path),
-        policy_provider="local_vllm",
-        policy_base_url="http://localhost:8000/v1",
-        policy_model="base",
-        policy_keyless=True,
-        policy_enable_thinking=None,
-        user_provider=None,
-        user_base_url=None,
-        user_model=None,
-        user_keyless=True,
-        user_enable_thinking=None,
-        decision_gate_turns=False,
-        provider_config=None,
-        secrets_dir=None,
-        budget_cap_usd=None,
-        episode_timeout_s=episode_timeout_s,
-    )
     with pytest.raises(RuntimeError, match="captured"):
-        run_eval._run_eval_worker(0, payload)
+        run_eval._run_eval_worker(0, _worker_payload(tmp_path, episode_timeout_s=episode_timeout_s))
     assert seen["timeout"] == expected
+
+
+@pytest.fixture
+def nebius_and_jarvislabs_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    # With both keys present the configured nebius -> jarvislabs fallback could activate, so only the eval's own
+    # choice keeps it off.
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-nebius")
+    monkeypatch.setenv("JARVISLABS_API_KEY", "test-jarvis")
+
+
+@pytest.mark.usefixtures("nebius_and_jarvislabs_keys")
+def test_eval_user_sim_has_no_provider_fallback_in_the_sequential_path() -> None:
+    args = run_eval.parse_args(
+        ["--policy-base-url", "http://localhost:8000/v1", "--policy-model", "m", "--user-sim-provider", "nebius"]
+    )
+    _, user_cfg, budget = run_eval._resolve_live_endpoints(args)
+    backend = run_eval._build_user_backend(args, user_cfg, budget)
+    assert backend._client.provider == "nebius"
+    assert backend._client._activate_fallback(reason="HTTP 503") is False
+    assert backend._client.provider == "nebius"
+
+
+@pytest.mark.usefixtures("nebius_and_jarvislabs_keys")
+def test_eval_user_sim_has_no_provider_fallback_in_the_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[object] = []
+    real_backend = run_eval.OpenAICompatibleUserBackend
+
+    def _record(*args: object, **kwargs: object) -> object:
+        built.append(real_backend(*args, **kwargs))
+        return built[-1]
+
+    def _stop(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(run_eval, "OpenAICompatibleUserBackend", _record)
+    monkeypatch.setattr(run_eval, "OpenAICompatiblePolicyBackend", _stop)
+    payload = _worker_payload(tmp_path, user_provider="nebius", user_keyless=False)
+    with pytest.raises(RuntimeError, match="stop"):
+        run_eval._run_eval_worker(0, payload)
+    (backend,) = built
+    assert backend._client.provider == "nebius"
+    assert backend._client._activate_fallback(reason="HTTP 503") is False
 
 
 def test_sequential_policy_client_request_timeout_is_the_episode_timeout() -> None:

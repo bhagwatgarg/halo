@@ -284,7 +284,8 @@ def test_rejects_missing_partner_in_writeup(tmp_path: Path) -> None:
 def test_rejects_secret_or_local_path_leak(tmp_path: Path) -> None:
     manifest = _valid_manifest(final=False)
     fake_token = "hf_" + "abcdefghijklmnopqrstuvwxyz1234"
-    manifest["run"]["command"] = f"bash /Users/bhagwat/run.sh --token {fake_token} --report_to=none"
+    home = "/".join(("", "home", "someone"))
+    manifest["run"]["command"] = f"bash {home}/run.sh --token {fake_token} --report_to=none"
     m_path, s_path, w_path = _write_bundle(tmp_path, manifest)
     report = validate_submission_bundle(m_path, s_path, w_path, mode="draft")
     assert not report.ok

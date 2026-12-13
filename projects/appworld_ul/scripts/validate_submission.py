@@ -82,7 +82,7 @@ _SECRET_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|"
     r"AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+(?!EMPTY|YOUR_|<|\$\{?)[A-Za-z0-9._-]{24,})"
 )
-_PRIVATE_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/bhagwat/)")
+_PRIVATE_PATH_RE = re.compile(r"(?:/Users/|/home/)[A-Za-z0-9._-]+/")
 _PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|TBD_[A-Z0-9_]+|FIXME)\b|\[PLACEHOLDER\]|\[WRITEUP_URL\]|<!--")
 _X_STATUS_PATH_RE = re.compile(r"^/[A-Za-z0-9_]+/status/\d+/?$")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
@@ -134,7 +134,7 @@ def _check_secrets_and_paths(label: str, text: str, errors: list[str]) -> None:
     if _SECRET_RE.search(text):
         errors.append(f"{label}: potential secret or credential token detected")
     if _PRIVATE_PATH_RE.search(text):
-        errors.append(f"{label}: private local path (/Users/... or /home/bhagwat/...) detected")
+        errors.append(f"{label}: private local path (a home directory under /Users or /home) detected")
 
 
 def _check_command_hygiene(

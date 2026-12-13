@@ -653,7 +653,7 @@ if ! sudo docker info 2>/dev/null | grep -qi nvidia; then
   log "Installing nvidia-container-toolkit..."
   curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
   curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \\
-    sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \\
+    sed 's#^deb #deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] #' | \\
     sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
   sudo apt-get update -qq && sudo apt-get install -y -qq nvidia-container-toolkit
   sudo nvidia-ctk runtime configure --runtime=docker
@@ -687,7 +687,7 @@ if [ -n "$PID_V" ]; then
   wait $PID_V || {{ log "Failed pulling $VLLM_IMAGE"; echo 1 > "$WORK_DIR/run.rc"; echo 1 > "$DONE_FILE"; exit 1; }}
 fi
 
-# 3. Start long-lived trainer container and install minimal env deps (NO mistral-common!).
+# 3. Start long-lived trainer container and install minimal env deps (NO mistral_common!).
 cleanup_containers
 sudo docker run -d --name halo-trainer --gpus all --network=host --ipc=host --shm-size=64g \\
   --env-file "$WORK_DIR/.env.secrets" \\
@@ -709,7 +709,7 @@ sudo docker run -d --name halo-trainer --gpus all --network=host --ipc=host --sh
   -v "$HOST_WORK_DIR:$WORK_DIR" \\
   "$TRAINER_IMAGE" sleep infinity
 
-log "Installing trainer pip packages (excluding mistral-common)..."
+log "Installing trainer pip packages (excluding mistral_common)..."
 sudo docker exec halo-trainer bash -lc "if command -v uv >/dev/null 2>&1; then uv pip install --system -q {pip_pkgs}; else pip install -q {pip_pkgs}; fi" \\
   || {{ echo 1 > "$WORK_DIR/run.rc"; echo 1 > "$DONE_FILE"; exit 1; }}
 
@@ -1011,7 +1011,7 @@ if ! sudo docker info 2>/dev/null | grep -qi nvidia; then
   log "Installing nvidia-container-toolkit..."
   curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
   curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \\
-    sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \\
+    sed 's#^deb #deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] #' | \\
     sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
   sudo apt-get update -qq && sudo apt-get install -y -qq nvidia-container-toolkit
   sudo nvidia-ctk runtime configure --runtime=docker

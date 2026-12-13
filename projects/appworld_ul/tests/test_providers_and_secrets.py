@@ -47,6 +47,35 @@ _FORBIDDEN_PROD_MODEL_OR_HOST_RE = re.compile(
     re.IGNORECASE,
 )
 _PERSONAL_PATH_RE = re.compile(r"(?:/home/|/Users/)[A-Za-z0-9._-]+/")
+# A launcher's own loopback and the public sources it installs from are not provider endpoints: they are removed
+# before the checks, and every provider host and model id stays forbidden.
+_ALLOWED_PROD_URL_RE = re.compile(
+    r"https?://(?:127\.0\.0\.1|localhost|huggingface\.co|github\.com/StonyBrookNLP/appworld/"
+    r"|media\.githubusercontent\.com/media/StonyBrookNLP/appworld/|nvidia\.github\.io/libnvidia-container/)",
+    re.IGNORECASE,
+)
+_LOOPBACK_RE = re.compile(r"127\.0\.0\.1")
+
+
+def _hardcoded_hits(line: str) -> tuple[bool, bool]:
+    """(has a forbidden URL, names a forbidden model or provider host) for one source line."""
+    line = _LOOPBACK_RE.sub("", _ALLOWED_PROD_URL_RE.sub("", line))
+    return bool(_FORBIDDEN_PROD_URL_RE.search(line)), bool(_FORBIDDEN_PROD_MODEL_OR_HOST_RE.search(line))
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ('BASE = "https://api.tokenfactory.nebius.com/v1"', (True, True)),
+        ('URL = "https://example.com/v1"', (True, False)),
+        ('MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"', (False, True)),
+        ('wait("http://127.0.0.1:8000/v1")', (False, False)),
+        ('pip("appworld @ https://github.com/StonyBrookNLP/appworld/archive/abc.tar.gz")', (False, False)),
+        ('get("https://github.com/someone/else.tar.gz")', (True, False)),
+    ],
+)
+def test_hardcoded_scan_allows_loopback_and_pinned_sources_only(line: str, expected: tuple[bool, bool]) -> None:
+    assert _hardcoded_hits(line) == expected
 
 
 def test_zero_hardcoded_urls_models_and_personal_paths_in_project() -> None:
@@ -62,9 +91,10 @@ def test_zero_hardcoded_urls_models_and_personal_paths_in_project() -> None:
             continue
         text = path.read_text(encoding="utf-8")
         for idx, line in enumerate(text.splitlines(), 1):
-            if _FORBIDDEN_PROD_URL_RE.search(line):
+            has_url, has_model_or_host = _hardcoded_hits(line)
+            if has_url:
                 url_hits.append(f"{path.relative_to(PROJECT_ROOT)}:{idx}: {line.strip()}")
-            if _FORBIDDEN_PROD_MODEL_OR_HOST_RE.search(line):
+            if has_model_or_host:
                 model_hits.append(f"{path.relative_to(PROJECT_ROOT)}:{idx}: {line.strip()}")
 
     assert not url_hits, f"Hardcoded URLs found in production Python files: {url_hits}"

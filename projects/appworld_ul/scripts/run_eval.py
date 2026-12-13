@@ -507,6 +507,8 @@ def _build_user_backend(
             decision_gate=decision_gate,
             trace_path=trace_path,
             enable_thinking=getattr(args, "user_sim_enable_thinking", None),
+            # A scored user simulator never fails over: another provider would change the measurement silently.
+            fallback_provider="",
         )
     return DeterministicMockUserBackend()
 
@@ -682,6 +684,7 @@ def _run_eval_worker(idx: int, payload: _EvalWorkerPayload) -> dict[str, Any]:
             decision_gate=decision_gate,
             trace_path=out_dir / "usersim_traces.jsonl",
             enable_thinking=payload.user_enable_thinking,
+            fallback_provider="",
         )
     else:
         user_backend = DeterministicMockUserBackend()

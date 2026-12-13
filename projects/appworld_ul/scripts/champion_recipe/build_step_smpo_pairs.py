@@ -2,7 +2,7 @@
 """Build turn-level shared-prefix preference pairs for Step-SMPO (step_smpo_v3_12).
 
 Mines single-turn failure points from existing on-policy pure-synthetic rollouts ($0 GPU rollouts!),
-generates verified corrected single-turn chosen responses via Nebius DeepSeek-V4.1-Flash-1017
+generates verified corrected single-turn chosen responses via the Nebius blind_teacher model of providers.yaml
 (hard spend cap <= $0.60, temp=0.3), enforces strict AST + <think> + zero-meta-leak + behavioral
 contrast gates, and outputs exact Halo SMPO JSONL ({prompt, chosen, rejected}).
 """
@@ -27,6 +27,10 @@ from pathlib import Path
 
 from huggingface_hub import hf_hub_download
 
+REPO_ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPO_ROOT))
+from projects.appworld_ul.compiler.providers import resolve_provider_config  # noqa: E402
+
 DEFAULT_RAW_DIR = Path(os.environ.get("HALO_SMPO_RAW_DIR", "/tmp/smpo_v3_11/raw_rollouts"))
 DEFAULT_OUT_DIR = Path(os.environ.get("HALO_SMPO_OUT_DIR", "/tmp/step_smpo_v3_12"))
 EVALS_REPO = os.environ.get("HALO_EVALS_REPO", "livingweights/appworld-ul-evals")
@@ -43,11 +47,6 @@ SOURCES = [
     "v4_r1_rollouts.jsonl",
 ]
 
-NEBIUS_URL = "https://api.tokenfactory.nebius.com/v1/chat/completions"
-DEFAULT_NEBIUS_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-PRICE_IN_PER_1M = 0.30
-PRICE_CACHED_PER_1M = 0.006
-PRICE_OUT_PER_1M = 1.20
 DEFAULT_HARD_BUDGET_USD = 0.50
 
 MAX_PREFIX_CHARS = 95_000
@@ -476,7 +475,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build turn-level shared-prefix Step-SMPO preference pairs.")
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--model", default=DEFAULT_NEBIUS_MODEL)
+    parser.add_argument("--model", default=None, help="Nebius model; default: providers.yaml blind_teacher")
     parser.add_argument("--hard-budget-usd", type=float, default=DEFAULT_HARD_BUDGET_USD)
     return parser.parse_args()
 
@@ -488,8 +487,12 @@ def main() -> None:
     out_meta = out_dir / "step_smpo_v3_12_pairs_meta.jsonl"
     out_summary = out_dir / "step_smpo_v3_12_pairs_summary.json"
 
-    api_key = os.environ.get("NEBIUS_API_KEY", "").strip()
-    assert api_key, "NEBIUS_API_KEY missing!"
+    teacher = resolve_provider_config("blind_teacher", provider="nebius", model=args.model, require_api_key=True)
+    api_key, pricing = teacher.api_key, teacher.pricing
+    chat_url = f"{teacher.base_url.rstrip('/')}/chat/completions"
+    cached_price = (
+        pricing.input_usd_per_1m if pricing.cached_input_usd_per_1m is None else pricing.cached_input_usd_per_1m
+    )
 
     dev_p = hf_hub_download(EVALS_REPO, "v3_2_v3_3/dev_ul_45.jsonl", repo_type="dataset")
     test_p = hf_hub_download(EVALS_REPO, "v3_2_v3_3/test_ul_60.jsonl", repo_type="dataset")
@@ -537,7 +540,7 @@ def main() -> None:
         req_msgs = [dict(m) for m in cand["prefix"]]
         req_msgs[-1]["content"] = req_msgs[-1]["content"] + build_repair_directive(cand)
         payload = {
-            "model": args.model,
+            "model": teacher.model,
             "messages": req_msgs,
             "temperature": 0.3,
             "max_tokens": 1100,
@@ -556,7 +559,7 @@ def main() -> None:
                     state["stop"] = True
                     return cand, None, "budget_cap"
             try:
-                req = urllib.request.Request(NEBIUS_URL, data=body, headers=headers, method="POST")
+                req = urllib.request.Request(chat_url, data=body, headers=headers, method="POST")
                 with urllib.request.urlopen(req, timeout=90) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 usage = data.get("usage") or {}
@@ -566,9 +569,9 @@ def main() -> None:
                 cached = int(ptd.get("cached_tokens") or 0)
                 uncached = max(0, pt - cached)
                 call_cost = (
-                    (uncached / 1_000_000.0) * PRICE_IN_PER_1M
-                    + (cached / 1_000_000.0) * PRICE_CACHED_PER_1M
-                    + (ct / 1_000_000.0) * PRICE_OUT_PER_1M
+                    (uncached / 1_000_000.0) * pricing.input_usd_per_1m
+                    + (cached / 1_000_000.0) * cached_price
+                    + (ct / 1_000_000.0) * pricing.output_usd_per_1m
                 )
                 with lock:
                     state["calls"] += 1

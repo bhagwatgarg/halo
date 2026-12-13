@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Step 2: Collect spotless compact Teacher solutions with <think> on HF cpu-upgrade ($0 GPU).
 
-Runs projects/appworld_ul/scripts/rollout.py with Nebius Teacher (deepseek-ai/DeepSeek-V4.1-Flash-1017,
+Runs projects/appworld_ul/scripts/rollout.py with the Nebius teacher (providers.yaml blind_teacher,
 --enable-thinking, teacher_suffix_v4_r2.txt) across the mined pure-synthetic hard failure tasks
 (Pass@2, temp 0.6, max_turns 22, max_cost_usd 4.0, workers 16, --resume).
 """
