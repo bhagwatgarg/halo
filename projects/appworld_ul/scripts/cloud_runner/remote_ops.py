@@ -1069,6 +1069,7 @@ def _cmd_download(args: argparse.Namespace) -> int:
             repo_id=_DEFAULTS["evals_repo"],
             filename=_DEFAULTS["dev_ul_45_path"],
             repo_type="dataset",
+            revision=_DEFAULTS["evals_revision"],
             token=token,
         )
         shutil.copy2(dl, dev_path)

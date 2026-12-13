@@ -24,6 +24,9 @@ import torch
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from safetensors.torch import load_file, save_file
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from projects.appworld_ul.hub_repos import TRAIN_REPO, TRAIN_REVISION  # noqa: E402
+
 BASE_DIR = Path(os.environ.get("HALO_BASE_MODEL_DIR", "/models/base"))
 BUCKET_ROOT = Path(os.environ.get("HALO_BUCKET_ROOT", "/mnt/halo"))
 CKPT_ROOT = BUCKET_ROOT / "checkpoints"
@@ -31,8 +34,6 @@ PRORL_CKPT_ROOT = CKPT_ROOT / "prorl_v3_4"
 SIBLING_GRPO_MERGED = CKPT_ROOT / "grpo-v3-3-r1-merged"
 
 ADAPTERS_REPO = os.environ.get("HALO_ADAPTERS_REPO", "livingweights/appworld-ul-v3-adapters")
-TRAIN_REPO = os.environ.get("HALO_TRAIN_REPO", "livingweights/appworld-ul-train")
-EVALS_REPO = os.environ.get("HALO_EVALS_REPO", "livingweights/appworld-ul-evals")
 BUCKET_ID = os.environ.get("HALO_BUCKET_ID", "sinisterbandit01/halo-runs")
 
 MISTRAL_SERVING_FILES = (
@@ -494,6 +495,7 @@ def extract_fork_code(token: str, fork_dir: Path) -> None:
         tar_path = hf_hub_download(
             repo_id=TRAIN_REPO,
             repo_type="dataset",
+            revision=TRAIN_REVISION,
             filename="v3_2_v3_3/code/halo_code_ef03c959.tar.gz",
             token=token,
         )

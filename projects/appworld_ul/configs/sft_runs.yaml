@@ -47,7 +47,7 @@ runs:
 # One entry per built mix. Shares are of the final rows; the synthetic rows hold the rest.
 default_mix: v3
 mixes:
-  # livingweights/appworld-ul-train sft revision a785c7844a941b68fa8f864590c3ab01bdffbb7f.
+  # Earlier experiment dataset, sft revision a785c7844a941b68fa8f864590c3ab01bdffbb7f.
   hub_a785c784:
     runs: [sft_final_7b969fe4, batch4]
     replay_fraction: 0.25

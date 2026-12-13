@@ -39,7 +39,6 @@ USAGE
 MODEL=""
 SEEDS="0,1,2"
 SPLITS="dev_ul_45,test_ul_60"
-EVALS_REPO="${APPWORLD_EVALS_REPO:-livingweights/appworld-ul-evals}"
 OUTPUT_DIR="${TMPDIR:-/tmp}/appworld_ul_repro"
 VLLM_URL="${VLLM_SERVER_URL:-}"
 VLLM_PORT="${VLLM_PORT:-8000}"
@@ -70,7 +69,6 @@ while [[ $# -gt 0 ]]; do
     --seeds=*) SEEDS="${1#*=}"; shift 1 ;;
     --splits) SPLITS="$2"; shift 2 ;;
     --splits=*) SPLITS="${1#*=}"; shift 1 ;;
-    --evals-repo) EVALS_REPO="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     --output-dir=*) OUTPUT_DIR="${1#*=}"; shift 1 ;;
     --vllm-url) VLLM_URL="$2"; SKIP_POLICY_VLLM_LAUNCH="1"; shift 2 ;;
@@ -106,6 +104,8 @@ if ! command -v "${PLAN_PY}" >/dev/null 2>&1 || ! "${PLAN_PY}" -c 'import sys; s
   echo "ERROR: the planning helpers need python3 >= 3.9 on PATH (or REPRODUCE_EVAL_TOOL_PYTHON); ${PLAN_PY} is missing or too old." >&2
   exit 1
 fi
+read -r EVALS_REPO EVALS_REVISION < <("${PLAN_PY}" "${REPO_ROOT}/projects/appworld_ul/hub_repos.py" evals)
+read -r PINNED_MODEL_REPO PINNED_MODEL_REVISION < <("${PLAN_PY}" "${REPO_ROOT}/projects/appworld_ul/hub_repos.py" model)
 
 SERVED_MODEL="${SERVED_MODEL:-${MODEL}}"
 ENV_ROOT="${APPWORLD_REPRO_ENV_ROOT:-${TMPDIR:-/tmp}/appworld_ul_repro_env}"
@@ -169,6 +169,9 @@ if [[ "${SKIP_POLICY_VLLM_LAUNCH}" == "0" ]]; then
   if [[ "${PLAN_POLICY_TP}" -gt 1 ]]; then
     POLICY_VLLM_CMD+=(--tensor-parallel-size "${PLAN_POLICY_TP}")
   fi
+  if [[ "${MODEL}" == "${PINNED_MODEL_REPO}" ]]; then
+    POLICY_VLLM_CMD+=(--revision "${PINNED_MODEL_REVISION}")
+  fi
   if echo "${MODEL}" | grep -qi "ministral"; then
     POLICY_VLLM_CMD+=(--config-format mistral --tokenizer-mode mistral)
   fi
@@ -193,7 +196,7 @@ build_eval_cmd() {
   local split="$1" seed="$2" workers="$3" timeout_s="$4"
   EVAL_CMD=(
     "${PYTHON_BIN}" "${RUN_EVAL_SCRIPT}"
-    --overlay-jsonl "hf://datasets/${EVALS_REPO}/v3_2_v3_3/${split}.jsonl"
+    --overlay-jsonl "hf://datasets/${EVALS_REPO}@${EVALS_REVISION}/v3_2_v3_3/${split}.jsonl"
     --policy-provider local_vllm
     --policy-base-url "${VLLM_URL}"
     --policy-model "${SERVED_MODEL}"
@@ -257,7 +260,8 @@ fi
 mkdir -p "${OUTPUT_DIR}"
 
 # 4. Host preflight: disk, ports, model and eval data reachable (each network call is bounded).
-PREFLIGHT_ARGS=(check --output-dir "${OUTPUT_DIR}" --evals-repo "${EVALS_REPO}" --splits "${SPLITS}")
+PREFLIGHT_ARGS=(check --output-dir "${OUTPUT_DIR}" --evals-repo "${EVALS_REPO}" --evals-revision "${EVALS_REVISION}"
+  --splits "${SPLITS}")
 if [[ ! -x "${APPWORLD_VENV}/bin/python" ]] || [[ ! -d "${APPWORLD_DATA_ROOT}/data/tasks" ]]; then
   PREFLIGHT_ARGS+=(--env-root "${ENV_ROOT}")
 fi

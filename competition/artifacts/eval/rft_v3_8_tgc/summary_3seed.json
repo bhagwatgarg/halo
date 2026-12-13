@@ -1,0 +1,24 @@
+{
+  "valid": true,
+  "invalid_reasons": [],
+  "splits": {
+    "dev_ul_45": {
+      "seeds": 3,
+      "i_tgc_mean_pct": 57.04,
+      "i_tgc_sd_pct": 3.39,
+      "tgc_mean_pct": 60.0
+    },
+    "test_ul_60": {
+      "seeds": 3,
+      "i_tgc_mean_pct": 27.22,
+      "i_tgc_sd_pct": 5.09,
+      "tgc_mean_pct": 32.22
+    }
+  },
+  "combined": {
+    "tasks_per_seed": 105,
+    "seeds": 3,
+    "i_tgc_mean_pct": 40.0,
+    "i_tgc_sd_pct": 3.43
+  }
+}

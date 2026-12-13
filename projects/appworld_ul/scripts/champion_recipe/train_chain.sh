@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Retrains the champion rft_v3_8_tgc from the base model: each stage's own config (configs/champion/) on the rows that
-# stage trained on (livingweights/appworld-ul-train), its rsLoRA adapter folded into the model the next stage starts
-# from. Run it inside the Halo 1.3.0 image with this checkout at /workspace (stages 2-4 need this fork's halo/).
+# stage trained on (the data repo at the revision hub_repos.py pins), its rsLoRA adapter folded into the model the next
+# stage starts from. Run it in the Halo 1.3.0 image with this checkout at /workspace (stages 2-4 need the fork's halo/).
 # Usage: bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh WORK_DIR [trainer args for every stage]
 #   e.g. `... /scratch/chain --max_steps=2 --gradient_accumulation_steps=1 --eval_strategy=no` for a smoke test.
 # The final model is WORK_DIR/models/5_rft_v3_8_tgc.
@@ -10,7 +10,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 CONFIGS="${REPO_ROOT}/projects/appworld_ul/configs/champion"
 BASE_MODEL="mistralai/Ministral-3-14B-Instruct-2512-BF16"
-TRAIN_REPO="${HALO_TRAIN_REPO:-livingweights/appworld-ul-train}"
+read -r TRAIN_REPO TRAIN_REVISION < <(python3 "${REPO_ROOT}/projects/appworld_ul/hub_repos.py" train)
 STAGES=(
   "1_sft_v3_3 scripts/training/sft.py"
   "2_grpo_v3_3_r1 scripts/training/grpo/offline.py"
@@ -32,7 +32,7 @@ cd "${WORK}"
 
 # The configs name their data relative to WORK, under the dataset repo's own layout.
 mapfile -t DATA_FILES < <(sed -n 's#^  - data/##p' "${CONFIGS}"/*.yaml | sort -u)
-hf download "${TRAIN_REPO}" --repo-type dataset --local-dir data "${DATA_FILES[@]}"
+hf download "${TRAIN_REPO}" --repo-type dataset --revision "${TRAIN_REVISION}" --local-dir data "${DATA_FILES[@]}"
 prev="$(hf download "${BASE_MODEL}" --quiet)"
 
 for entry in "${STAGES[@]}"; do

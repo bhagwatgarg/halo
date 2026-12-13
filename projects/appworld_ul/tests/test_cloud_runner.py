@@ -1080,7 +1080,7 @@ def test_execution_mode_auto_always_selects_ssh_and_explicit_cloudinit_stays_ava
 
 def test_cloudinit_yaml_valid_under_60kib_and_merges_with_ubuntu_base() -> None:
     ref = CloudInitBundleRef(
-        repo_id="livingweights/appworld-ul-evals",
+        repo_id="org/evals",
         repo_type="dataset",
         bundle_prefix="v5_from_base/cispo_v5_r64_v2/bundle",
         live_prefix="v5_from_base/cispo_v5_r64_v2/live",
@@ -1171,7 +1171,7 @@ def test_secret_free_bundle_tarball_rejects_leaked_secrets_and_private_repo_chec
         upload_cloudinit_bundle_to_hf(
             hf_api=_FakeHfApi(private=False),
             repo_root=tmp_path,
-            evals_repo="livingweights/appworld-ul-evals",
+            evals_repo="org/evals",
             bundle_prefix="v5_from_base/cispo_v5_r64_v2/bundle",
             live_prefix="v5_from_base/cispo_v5_r64_v2/live",
             yaml_text="loss_type: cispo\n",
@@ -1182,7 +1182,7 @@ def test_secret_free_bundle_tarball_rejects_leaked_secrets_and_private_repo_chec
     ref = upload_cloudinit_bundle_to_hf(
         hf_api=private_api,
         repo_root=tmp_path,
-        evals_repo="livingweights/appworld-ul-evals",
+        evals_repo="org/evals",
         bundle_prefix="v5_from_base/cispo_v5_r64_v2/bundle",
         live_prefix="v5_from_base/cispo_v5_r64_v2/live",
         yaml_text="loss_type: cispo\n",
@@ -1374,7 +1374,7 @@ def test_run_live_cloudinit_terminates_verifies_empty_obeys_max_attempts_1_and_c
 
     def fake_uploader(**_kwargs: Any) -> CloudInitBundleRef:
         return CloudInitBundleRef(
-            repo_id="livingweights/appworld-ul-evals",
+            repo_id="org/evals",
             repo_type="dataset",
             bundle_prefix="v5_from_base/cispo_v5_r64_v2/bundle",
             live_prefix="v5_from_base/cispo_v5_r64_v2/live",
@@ -1421,7 +1421,7 @@ def test_run_live_sigterm_triggers_terminate_and_verify_and_removes_active_run_j
 
     def fake_uploader(**_kwargs: Any) -> CloudInitBundleRef:
         return CloudInitBundleRef(
-            repo_id="livingweights/appworld-ul-evals",
+            repo_id="org/evals",
             repo_type="dataset",
             bundle_prefix="v5/bundle",
             live_prefix="v5/live",

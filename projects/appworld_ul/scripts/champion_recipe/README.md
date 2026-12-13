@@ -41,5 +41,5 @@ python projects/appworld_ul/scripts/chat_loss_eval.py \
 
 ## Portability Notes (Porting to Nemotron / Qwen / Llama)
 
-- All bucket/work/repo/tokenizer paths accept environment overrides (`HALO_WORK_DIR`, `HALO_BUCKET_ROOT`, `HALO_BASE_MODEL_DIR`, `HALO_TOKENIZER`, `HALO_ADAPTERS_REPO`, `HALO_TRAIN_REPO`, `HALO_EVALS_REPO`) or CLI flags.
+- All bucket/work/tokenizer paths and the adapters repo accept environment overrides (`HALO_WORK_DIR`, `HALO_BUCKET_ROOT`, `HALO_BASE_MODEL_DIR`, `HALO_TOKENIZER`, `HALO_ADAPTERS_REPO`) or CLI flags. The training-data and eval repos, with the revisions the code reads, are pinned in `projects/appworld_ul/hub_repos.py`.
 - Remove Ministral-specific vLLM flags (`--config-format mistral --tokenizer-mode mistral`) and update `lora_target_modules`, `assistant_message_template`, and `MISTRAL_SERVING_FILES` / `280`-module assertions when targeting non-Ministral architectures.

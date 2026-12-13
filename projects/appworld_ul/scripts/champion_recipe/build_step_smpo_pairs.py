@@ -30,10 +30,10 @@ from huggingface_hub import hf_hub_download
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT))
 from projects.appworld_ul.compiler.providers import resolve_provider_config  # noqa: E402
+from projects.appworld_ul.hub_repos import EVALS_REPO, EVALS_REVISION  # noqa: E402
 
 DEFAULT_RAW_DIR = Path(os.environ.get("HALO_SMPO_RAW_DIR", "/tmp/smpo_v3_11/raw_rollouts"))
 DEFAULT_OUT_DIR = Path(os.environ.get("HALO_SMPO_OUT_DIR", "/tmp/step_smpo_v3_12"))
-EVALS_REPO = os.environ.get("HALO_EVALS_REPO", "livingweights/appworld-ul-evals")
 
 SOURCES = [
     "v39_rollouts.jsonl",
@@ -494,8 +494,8 @@ def main() -> None:
         pricing.input_usd_per_1m if pricing.cached_input_usd_per_1m is None else pricing.cached_input_usd_per_1m
     )
 
-    dev_p = hf_hub_download(EVALS_REPO, "v3_2_v3_3/dev_ul_45.jsonl", repo_type="dataset")
-    test_p = hf_hub_download(EVALS_REPO, "v3_2_v3_3/test_ul_60.jsonl", repo_type="dataset")
+    dev_p = hf_hub_download(EVALS_REPO, "v3_2_v3_3/dev_ul_45.jsonl", repo_type="dataset", revision=EVALS_REVISION)
+    test_p = hf_hub_download(EVALS_REPO, "v3_2_v3_3/test_ul_60.jsonl", repo_type="dataset", revision=EVALS_REVISION)
     locked_ids, locked_base = set(), set()
     for p in (dev_p, test_p):
         for ln in Path(p).read_text(encoding="utf-8").splitlines():

@@ -1,6 +1,6 @@
 # AppWorld-UL: Interactive Tool-Use Under Uncertainty & Compiler v2
 
-Clean-room synthetic SQLite world/task compiler (`compiler/`), knowledge-bounded user simulator (`user_sim/`), Halo 1.3.0 `EnvironmentBase` adapter (`halo_env.py`), and strictly held-out AppWorld `dev` overlay evaluator (`appworld_ul/`).
+Clean-room synthetic SQLite world/task compiler (`compiler/`), knowledge-bounded user simulator (`user_sim/`), Halo 1.3.0 `EnvironmentBase` adapter (`halo_env.py`), and an AppWorld `dev` overlay evaluator on held-out splits (`appworld_ul/`).
 
 ## Provider & Secret Setup
 
@@ -25,7 +25,7 @@ PYTHON=projects/appworld_ul/.venv/bin/python bash projects/appworld_ul/scripts/b
 
 The config lists every build run with its folder, commit, seed, worlds and cost cap, the replay sources at pinned revisions, and the length settings. Each mix names its runs and its row shares, so a published revision rebuilds byte for byte:
 
-| Mix | Hub revision of `livingweights/appworld-ul-train` | Synthetic runs | UltraChat | Function calling |
+| Mix | Revision of the earlier, unpublished experiment dataset | Synthetic runs | UltraChat | Function calling |
 |---|---|---|---|---|
 | `hub_a785c784` | `a785c7844a941b68fa8f864590c3ab01bdffbb7f` | `sft_final_7b969fe4`, `batch4` | 25% | none |
 | `hub_28550d17` | `28550d1778cc96989e68e2261c64c1ffb25723f3` | the answer-format reruns of both | 25% | none |
@@ -40,12 +40,7 @@ The command runs three steps:
 - It runs `build_train_mix.sh --mix NAME` over the mix's runs.
 - It runs `review_dataset.py`, which writes a review page beside the mix.
 
-Nothing is merged or edited by hand. Loading the private dataset needs Hugging Face access to it:
-
-```python
-from datasets import load_dataset
-sft = load_dataset("livingweights/appworld-ul-train", "sft", revision="28550d1778cc96989e68e2261c64c1ffb25723f3")
-```
+Nothing is merged or edited by hand. These v3 mixes are earlier experiments; the submitted model's stage files live in `livingweights/appworld-ul-halo-train` at the revision pinned in `hub_repos.py`, which `scripts/champion_recipe/train_chain.sh` downloads.
 
 | Command | What it does | Output |
 |---|---|---|
@@ -125,7 +120,7 @@ Each call stops its Modal app on exit. `gpu_guard.py --budget-usd USD --usd-per-
 
 ### Cheap evals
 
-- Finished eval results live in the private HF dataset `livingweights/appworld-ul-evals`. A model, seed and setting already there is not rerun.
+- The submission's eval splits and its scored runs live in `livingweights/appworld-ul-halo-evals`, pinned in `hub_repos.py`. A model, seed and setting already scored is not rerun.
 - One vLLM server holds all the adapters at once: `run_modal_eval_sweep.sh --lora-modules "a=/mnt/halo/runs/.../checkpoint-N,b=..." --models a,b` serves them together and scores each in turn. The list reaches the server as `APPWORLD_VLLM_LORA_MODULES`.
 - `APPWORLD_VLLM_GPU` picks the server's Modal GPU, by default `H100`: the 14B model, its adapters and the 128k context (`APPWORLD_VLLM_MAX_MODEL_LEN`, default 131072) fit in 80 GB, and an eval mostly waits on the local AppWorld workers. Training stays on B200. Give `gpu_guard.py` the matching `--usd-per-hour`.
 - `--seed` (default 42) runs one pass. Ask for `--seeds 0,1,2` only to compare models closer than the seed-to-seed spread.

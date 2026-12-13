@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from projects.appworld_ul.hub_repos import EVALS_REPO, EVALS_REVISION, MODEL_REPO, MODEL_REVISION
+
 REPO = Path(__file__).resolve().parents[3]
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 SCRIPT = SCRIPTS / "reproduce_eval.sh"
@@ -101,6 +103,16 @@ def test_dry_run_prints_a_safe_plan_for_each_gpu_profile_and_launches_nothing(
     assert "--no-decision-gate-turns" in out and "--policy-max-tokens 4096" in out
 
 
+def test_self_served_submission_model_is_pinned_and_any_other_model_is_not() -> None:
+    env = {"REPRODUCE_EVAL_GPU_SPEC": _spec("H200", 1)}
+    pinned = _run(["--model", MODEL_REPO, "--dry-run", "--splits", "dev_ul_45", "--seeds", "0"], env=env)
+    assert pinned.returncode == 0, pinned.stderr
+    assert _flag(pinned.stdout, "--revision") == MODEL_REVISION
+    other = _dry("H200", 1)
+    assert other.returncode == 0, other.stderr
+    assert "--revision" not in other.stdout
+
+
 def test_dry_run_with_tensor_parallel_policy_and_separate_user_sim_gpu() -> None:
     out = _dry("A100-40", 4).stdout
     assert "policy GPUs=0,1" in out and "--tensor-parallel-size 2" in out and "user-sim GPUs=2" in out
@@ -179,6 +191,12 @@ def test_manifest_eval_command_runs_the_headline_setup_against_the_judges_server
         ):
             assert _flag(out, flag) == value, flag
         assert "--policy-keep-think-history" in out and "--no-decision-gate-turns" in out and "--limit" not in out
+        overlays = re.findall(r"--overlay-jsonl (\S+)", out)
+        assert overlays == [
+            f"hf://datasets/{EVALS_REPO}@{EVALS_REVISION}/v3_2_v3_3/{split}.jsonl"
+            for split in ("dev_ul_45", "test_ul_60")
+            for _seed in range(3)
+        ]
 
 
 @pytest.fixture

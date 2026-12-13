@@ -94,8 +94,8 @@ def check_model(model: str, urlopen: Urlopen = urllib.request.urlopen) -> str | 
     return None
 
 
-def check_hf_file(repo: str, filename: str, urlopen: Urlopen = urllib.request.urlopen) -> str | None:
-    url = f"{hf_endpoint()}/datasets/{repo}/resolve/main/{filename}"
+def check_hf_file(repo: str, revision: str, filename: str, urlopen: Urlopen = urllib.request.urlopen) -> str | None:
+    url = f"{hf_endpoint()}/datasets/{repo}/resolve/{revision}/{filename}"
     try:
         _hf_request(url, urlopen, method="HEAD")
     except urllib.error.HTTPError as exc:
@@ -114,6 +114,7 @@ def run_checks(
     ports: Sequence[int],
     model: str | None,
     evals_repo: str,
+    evals_revision: str,
     splits: Sequence[str],
     network: bool,
     urlopen: Urlopen = urllib.request.urlopen,
@@ -127,7 +128,7 @@ def run_checks(
     if network:
         if model is not None:
             errors.append(check_model(model, urlopen))
-        errors += [check_hf_file(evals_repo, f"v3_2_v3_3/{s}.jsonl", urlopen) for s in splits]
+        errors += [check_hf_file(evals_repo, evals_revision, f"v3_2_v3_3/{s}.jsonl", urlopen) for s in splits]
     return [e for e in errors if e]
 
 
@@ -143,6 +144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_c.add_argument("--port", type=int, action="append", default=[])
     p_c.add_argument("--model", default=None, help="checked only when the policy is served locally")
     p_c.add_argument("--evals-repo", required=True)
+    p_c.add_argument("--evals-revision", required=True)
     p_c.add_argument("--splits", required=True)
     p_c.add_argument("--no-network", action="store_true")
     args = parser.parse_args(argv)
@@ -162,6 +164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ports=args.port,
         model=args.model,
         evals_repo=args.evals_repo,
+        evals_revision=args.evals_revision,
         splits=[s for s in args.splits.split(",") if s],
         network=not args.no_network,
     )

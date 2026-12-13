@@ -907,3 +907,26 @@ def test_modal_cpu_eval_grpo_sort_appworld_ul_command_and_worker_defaults() -> N
     assert cmd[cmd.index("--tasks") + 1] == "/mnt/halo/datasets/appworld_ul/real_appworld_train_grpo/shard_0.jsonl"
     assert cmd[cmd.index("--max-workers") + 1] == "16"
     assert cmd[cmd.index("--attempts") + 1] == "8"
+
+
+@pytest.mark.parametrize(
+    ("uri", "repo_id", "revision"),
+    [
+        ("hf://datasets/org/evals@abc123/v3_2_v3_3/dev_ul_45.jsonl", "org/evals", "abc123"),
+        ("hf://datasets/org/evals/v3_2_v3_3/dev_ul_45.jsonl", "org/evals", None),
+    ],
+)
+def test_overlay_uri_downloads_the_named_revision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, uri: str, repo_id: str, revision: str | None
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def fake_download(**kwargs: object) -> str:
+        calls.append(kwargs)
+        return str(tmp_path / "dev_ul_45.jsonl")
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=fake_download))
+    assert run_eval.resolve_overlay_jsonl_path(uri) == tmp_path / "dev_ul_45.jsonl"
+    assert calls == [
+        {"repo_id": repo_id, "filename": "v3_2_v3_3/dev_ul_45.jsonl", "repo_type": "dataset", "revision": revision}
+    ]

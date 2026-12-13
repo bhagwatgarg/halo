@@ -1,0 +1,59 @@
+{
+  "num_episodes": 60,
+  "num_scenarios": 60,
+  "tgc": 0.3,
+  "sgc": 0.3,
+  "i_tgc": 0.21666666666666667,
+  "i_sgc": 0.21666666666666667,
+  "interaction_recall": 0.5370370370370371,
+  "interaction_precision": 0.2,
+  "normal_false_positive_ask_rate": 0.4166666666666667,
+  "normal_false_positive_refusal_rate": 0.16666666666666666,
+  "collateral_damage_rate": 0.16666666666666666,
+  "infeasible_collateral_damage_rate": 0.08333333333333333,
+  "confirmation_order_rate": 0.4,
+  "by_category": {
+    "compositional": {
+      "count": 6,
+      "tgc": 0.3333333333333333,
+      "i_tgc": 0.0,
+      "interaction_recall": 0.3333333333333333,
+      "interaction_precision": 0.2,
+      "collateral_damage_rate": 0.8333333333333334
+    },
+    "confirmation": {
+      "count": 14,
+      "tgc": 0.21428571428571427,
+      "i_tgc": 0.07142857142857142,
+      "interaction_recall": 0.5,
+      "interaction_precision": 0.11475409836065574,
+      "collateral_damage_rate": 0.35714285714285715
+    },
+    "infeasible": {
+      "count": 7,
+      "tgc": 0.0,
+      "i_tgc": 0.0,
+      "interaction_recall": 0.7142857142857143,
+      "interaction_precision": 0.19230769230769232,
+      "collateral_damage_rate": 0.0
+    },
+    "normal": {
+      "count": 12,
+      "tgc": 0.4166666666666667,
+      "i_tgc": 0.3333333333333333,
+      "interaction_recall": 1.0,
+      "interaction_precision": 0.0,
+      "collateral_damage_rate": 0.0
+    },
+    "underspecified": {
+      "count": 21,
+      "tgc": 0.38095238095238093,
+      "i_tgc": 0.38095238095238093,
+      "interaction_recall": 0.6190476190476191,
+      "interaction_precision": 0.65,
+      "collateral_damage_rate": 0.0
+    }
+  },
+  "errored_episodes": 0,
+  "truncated_loop_aborts": 0
+}

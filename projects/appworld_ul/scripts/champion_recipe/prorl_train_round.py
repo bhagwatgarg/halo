@@ -30,7 +30,6 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from merge_utils import (  # noqa: E402
     BUCKET_ROOT,
-    EVALS_REPO,
     PRORL_CKPT_ROOT,
     atomic_persist_merged_dir,
     extract_fork_code,
@@ -40,6 +39,8 @@ from merge_utils import (  # noqa: E402
     stage_checkpoint_locally,
     upload_adapter_safely,
 )
+
+from projects.appworld_ul.hub_repos import EVALS_REPO  # noqa: E402
 
 WORK = Path(os.environ.get("HALO_WORK_DIR", "/tmp/work"))
 FORK_DIR = WORK / "fork"

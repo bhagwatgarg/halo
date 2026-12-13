@@ -319,18 +319,23 @@ def load_eval_manifest(
 
 
 def resolve_overlay_jsonl_path(uri_or_path: str) -> Path:
-    """Resolve a local overlay JSONL path or ``hf://datasets/<repo>/<path>`` URI."""
+    """Resolve a local overlay JSONL path or ``hf://datasets/<owner>/<repo>[@<revision>]/<path>`` URI."""
     raw = str(uri_or_path).strip()
     if raw.startswith("hf://datasets/"):
         rest = raw[len("hf://datasets/") :].strip("/")
         parts = rest.split("/", 2)
         if len(parts) < 3:
-            raise ValueError(f"Invalid HF dataset URI {raw!r}; expected hf://datasets/<owner>/<repo>/<filename>")
-        repo_id = f"{parts[0]}/{parts[1]}"
-        filename = parts[2]
+            raise ValueError(
+                f"Invalid HF dataset URI {raw!r}; expected hf://datasets/<owner>/<repo>[@<revision>]/<filename>"
+            )
+        repo_name, _, revision = parts[1].partition("@")
         from huggingface_hub import hf_hub_download  # noqa: PLC0415
 
-        return Path(hf_hub_download(repo_id=repo_id, filename=filename, repo_type="dataset"))
+        return Path(
+            hf_hub_download(
+                repo_id=f"{parts[0]}/{repo_name}", filename=parts[2], repo_type="dataset", revision=revision or None
+            )
+        )
     p = Path(raw).expanduser()
     if not p.is_file():
         raise FileNotFoundError(f"Overlay JSONL file not found: {p}")

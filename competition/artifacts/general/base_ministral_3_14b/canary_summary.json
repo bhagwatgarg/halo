@@ -1,0 +1,38 @@
+{
+  "provider": "local_vllm",
+  "model": "base",
+  "base_url": "https://admin-33490--halo-appworld-ul-ministral3-14b-serve-vllm-eval.us-east.modal.run/v1",
+  "seed": 42,
+  "sample": "/home/bhagwat/orca/workspaces/halo-private/shipworm/projects/appworld_ul/eval/data/general_canary_v1.json",
+  "sample_version": 1,
+  "areas": {
+    "ifeval": {
+      "n": 50,
+      "correct": 32,
+      "accuracy": 0.64,
+      "request_errors": 0
+    },
+    "mmlu": {
+      "n": 50,
+      "correct": 37,
+      "accuracy": 0.74,
+      "request_errors": 0
+    },
+    "gsm8k": {
+      "n": 50,
+      "correct": 47,
+      "accuracy": 0.94,
+      "request_errors": 0
+    },
+    "bfcl": {
+      "n": 50,
+      "correct": 48,
+      "accuracy": 0.96,
+      "request_errors": 0
+    }
+  },
+  "prompt_tokens": 21053,
+  "completion_tokens": 44183,
+  "estimated_cost_usd": 0.0,
+  "mean_accuracy": 0.82
+}

@@ -12,7 +12,7 @@ We chose AppWorld-UL for three reasons. First, a user can leave out information 
 The original AppWorld paper describes how an agent uses Python to work across apps and how tests check the resulting state. AppWorld-UL, published at ICML 2026, adds a user who knows things the agent needs to find out. Figures 1 and 2 of that paper illustrate how changing an instruction changes the interaction.
 
 ## Method
-We fixed the task lists with seed 42 before generating interactions. For development we took 45 public AppWorld tasks from its development and training splits, 15 at each difficulty. For testing we took 60 from its normal and challenge test splits, with ten easy, 20 medium and 30 hard. The two lists cover 37 and 60 scenarios respectively and share no scenario. The word "train" in AppWorld's split name refers to where some of our evaluation tasks came from. We trained our agent on separately generated SQLite environments.
+We fixed the task lists with seed 42 before generating interactions. For development we took 45 public AppWorld tasks from its development and training splits, 15 at each difficulty. For testing we took 60 from its normal and challenge test splits, with ten easy, 20 medium and 30 hard. The two lists cover 37 and 60 scenarios respectively and share no scenario. The second list is the held-out test set (test_ul_60), never used for training or tuning; its seed-0 results were used once to choose between two final candidates. The word "train" in AppWorld's split name refers to where some of our evaluation tasks came from. We trained our agent on separately generated SQLite environments.
 
 We removed a detail, introduced a false assumption, required approval or combined those conditions. We kept clear requests to penalise unnecessary questions. We checked for leaked answers, ran original solutions on development, checked test tasks loaded and tested a refusal that required zero writes. These checks do not prove every rewritten task solvable.
 
@@ -56,14 +56,15 @@ On 200 general checks the mean fell from 82.0% to 81.5%. IFEval rose from 64% to
 Keep multiple attempts together. A task the model occasionally solves gives GRPO a useful comparison. Eight failures call for another source of feedback. For the next round we want to run the same workflow with and without the missing fact. If the model writes the wrong records even with the answer in hand, train it to check the write before adding more examples of clarification.
 
 ## How to reproduce
-Use the competition fork of Halo 1.3.0 with the project's extensions, AppWorld 0.2.0.dev0 at 42b5bcf3cd334fee33f0c37c02070a9f5807add5 and vLLM 0.32.0 on one H200 (141 GB). The run used a 131,072-token context, up to 4,096 new tokens per turn, 30 turns, temperature 0.6, top-p 0.95 and retained reasoning history. The simulator was DeepSeek-V4.1-Flash-1017 on Nebius. The extra check on simulated replies used in data generation was off during scoring.
+Use the competition fork of Halo 1.3.0 with the project's extensions, AppWorld 0.2.0.dev0 at 42b5bcf3cd334fee33f0c37c02070a9f5807add5 and vLLM 0.32.0 on one H200 (141 GB). The run used a 131,072-token context, up to 4,096 new tokens per turn, 30 turns, temperature 0.6, top-p 0.95 and retained reasoning history. The simulator was DeepSeek-V4.1-Flash-1017 on Nebius. The extra check on simulated replies used in data generation was off during scoring, except in the base model's earlier dev_ul_45 seed-0 run, whose logs are in the evals dataset.
 
-From the fork root, with access to the checkpoint, livingweights/appworld-ul-evals and NEBIUS_API_KEY in the environment, serve each model in the upstream vLLM image and score it from the Halo image (public.ecr.aws/whitecircle/halo:hopper-1.3.0). Scoring takes about an hour per model on the reported hardware for three seeds and both splits, plus about five minutes to install AppWorld on first use.
+From the fork root, with access to the checkpoint, livingweights/appworld-ul-halo-evals and NEBIUS_API_KEY in the environment, serve each model in the upstream vLLM image and score it from the Halo image (public.ecr.aws/whitecircle/halo:hopper-1.3.0). Scoring takes about an hour per model on the reported hardware for three seeds and both splits, plus about five minutes to install AppWorld on first use.
 
 ```
 docker run --gpus all --ipc=host --network host \
   vllm/vllm-openai@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34 \
-  livingweights/ministral-3-14b-appworld-ul --config-format mistral --tokenizer-mode mistral \
+  livingweights/ministral-3-14b-appworld-ul --revision 20de203b1127e7fc07c79704590772eb4d62e9d5 \
+  --config-format mistral --tokenizer-mode mistral \
   --max-model-len 131072 --gpu-memory-utilization 0.90 --enable-prefix-caching --port 8000
 
 bash projects/appworld_ul/scripts/reproduce_eval.sh \
@@ -74,7 +75,7 @@ bash projects/appworld_ul/scripts/reproduce_eval.sh \
 
 Repeat both commands with mistralai/Ministral-3-14B-Instruct-2512-BF16 for the base. Without --vllm-url the wrapper starts vLLM itself. Use --dry-run --gpu-spec H200:141 to inspect the plan. Add --run-general for the general checks at seed 42. Omitting the simulator provider starts Qwen3.8-27B-FP8 locally. Treat that as a separate experiment. The wrapper retries infrastructure failures and invalidates the score if any remain.
 
-To repeat training, run `bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh /tmp/appworld_ul_chain --report_to=none` in the Halo image. It downloads the stage data from livingweights/appworld-ul-train, trains the seven runs in order (Stage 4 is three rounds) and merges each adapter into the next stage's base. The last stage specifies seed 42, one example per device and eight gradient accumulation steps.
+To repeat training, run `bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh /tmp/appworld_ul_chain --report_to=none` in the Halo image. It downloads the stage data from livingweights/appworld-ul-halo-train, trains the seven runs in order (Stage 4 is three rounds) and merges each adapter into the next stage's base. The last stage specifies seed 42, one example per device and eight gradient accumulation steps.
 
 The task lists live in projects/appworld_ul/configs/eval_manifests.json. The training entry points are documented in projects/appworld_ul/scripts/champion_recipe/README.md. Use the fork's assistant-only offline loss and masked self-distillation extensions for stages 2 to 4. Fresh model weights require fresh attempts. The evaluation command scores saved weights. It does not reconstruct five training runs.
 

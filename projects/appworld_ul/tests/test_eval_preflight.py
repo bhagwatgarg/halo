@@ -95,7 +95,7 @@ def test_every_network_call_is_bounded_by_the_preflight_timeout() -> None:
         return _Resp({})
 
     pf.check_model("org/model", urlopen=spy)
-    pf.check_hf_file("org/evals", "v3_2_v3_3/dev_ul_45.jsonl", urlopen=spy)
+    pf.check_hf_file("org/evals", "abc123", "v3_2_v3_3/dev_ul_45.jsonl", urlopen=spy)
     assert seen == [pf.NETWORK_TIMEOUT_S, pf.NETWORK_TIMEOUT_S]
 
 
@@ -110,7 +110,19 @@ def test_run_checks_collects_every_failure_and_skips_the_network_on_request(tmp_
         "ports": [],
         "model": "org/model",
         "evals_repo": "o/e",
+        "evals_revision": "abc123",
         "splits": ["a", "b"],
     }
     assert pf.run_checks(network=False, urlopen=offline, **kwargs) == []
     assert len(pf.run_checks(network=True, urlopen=offline, **kwargs)) == 3  # model + two eval files
+
+
+def test_eval_file_check_requests_the_pinned_revision_and_never_main() -> None:
+    urls: list[str] = []
+
+    def spy(req: Any, timeout: float) -> _Resp:
+        urls.append(req.full_url)
+        return _Resp({})
+
+    assert pf.check_hf_file("org/evals", "abc123", "v3_2_v3_3/dev_ul_45.jsonl", urlopen=spy) is None
+    assert urls == ["https://huggingface.co/datasets/org/evals/resolve/abc123/v3_2_v3_3/dev_ul_45.jsonl"]

@@ -25,9 +25,9 @@ description: >-
   general replay, concise-think offline GRPO, masked-think Generalized JSD self-distillation (OPSD),
   three-round mini-online ProRL with per-round reference and optimizer resets, and gentle targeted
   teacher-RFT on 0/8 hard failures. Lifts 3-seed Interaction-Aware Task Goal Completion (I-TGC) across 105
-  real AppWorld-UL tasks (dev_ul_45 and strictly held-out test_ul_60) from 5.08% to 40.00% (7.88x) with zero
-  errored episodes and zero loop aborts across 630 episodes, while holding 4-pillar general capability mean
-  at 81.5% vs 82.0% base.
+  real AppWorld-UL tasks from 5.08% to 40.00% (7.88x) with zero errored episodes and zero loop aborts across
+  630 episodes, while holding 4-pillar general capability mean at 81.5% vs 82.0% base. The 105 tasks are
+  dev_ul_45 and the held-out test set (test_ul_60), never used for training or tuning; its seed-0 results were used once to choose between two final candidates.
 
 base_commit: "f08583f65e4bb927f0f3d61d6d16daaa01ef7824"
 
@@ -61,7 +61,9 @@ result:
     Training seed 42 (Stage 5; Stage 4 rounds use 43, 44, 45). Evaluation: 1x H200 (141 GB), policy on vLLM 0.32.0
     (--config-format mistral --tokenizer-mode mistral --max-model-len 131072 --gpu-memory-utilization 0.90
     --enable-prefix-caching), temp=0.6, top_p=0.95, max_tokens=4096, max_turns=30, keep_think_history=true,
-    16 parallel episodes, decision gate off, eval seeds 0, 1, 2 (630 total episodes across base and champion,
+    16 parallel episodes, decision gate off (except the base model's dev_ul_45 seed-0 run, scored earlier with
+    the OpenRouter liquid/d1.3-ultra user-reply gate on and a $0.15 budget cap on hardware that was not
+    recorded; its logs are in the evals dataset), eval seeds 0, 1, 2 (630 total episodes across base and champion,
     0 errors, 0 loop aborts); user simulator: Nebius deepseek-ai/DeepSeek-V4.1-Flash-1017 with thinking on.
     General canary and UltraChat perplexity evaluated at seed 42.
   points:
@@ -71,9 +73,9 @@ result:
     - {label: "dev_ul_45 TGC (3-seed mean, seeds 0/1/2)", baseline: 10.37, value: 60.0}
     - {label: "dev_ul_45 I-SGC across 37 scenarios (3-seed mean)", baseline: 7.21, value: 62.16}
     - {label: "dev_ul_45 collateral damage rate (3-seed mean, lower is better, slowdown)", baseline: 7.41, value: 11.11}
-    - {label: "test_ul_60 blind I-TGC (3-seed mean, seeds 0/1/2)", baseline: 3.89, value: 27.22}
-    - {label: "test_ul_60 blind TGC (3-seed mean, seeds 0/1/2)", baseline: 6.67, value: 32.22}
-    - {label: "test_ul_60 blind collateral damage rate (3-seed mean, lower is better)", baseline: 15.56, value: 13.33}
+    - {label: "test_ul_60 held-out I-TGC (3-seed mean, seeds 0/1/2)", baseline: 3.89, value: 27.22}
+    - {label: "test_ul_60 held-out TGC (3-seed mean, seeds 0/1/2)", baseline: 6.67, value: 32.22}
+    - {label: "test_ul_60 held-out collateral damage rate (3-seed mean, lower is better)", baseline: 15.56, value: 13.33}
     - {label: "General canary 4-pillar mean accuracy (200 items, seed 42, slowdown)", baseline: 82.0, value: 81.5}
     - {label: "General canary IFEval accuracy (50 items, seed 42)", baseline: 64.0, value: 74.0}
     - {label: "General canary MMLU accuracy (50 items, seed 42)", baseline: 74.0, value: 76.0}
@@ -101,7 +103,7 @@ finetune:
   recipe: "projects/appworld_ul/configs/champion/5_rft_v3_8_tgc.yaml"
   command: >-
     bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh /tmp/appworld_ul_chain --report_to=none
-  dataset: "https://huggingface.co/datasets/livingweights/appworld-ul-train"
+  dataset: "https://huggingface.co/datasets/livingweights/appworld-ul-halo-train"
   dataset_code: "projects/appworld_ul/scripts/build_dataset_all.sh"
   generated_with:
     - "nebius: deepseek-ai/DeepSeek-V4.1-Flash-1017"
@@ -113,7 +115,7 @@ finetune:
     --model livingweights/ministral-3-14b-appworld-ul --vllm-url http://127.0.0.1:8000/v1
     --user-sim-provider nebius --max-workers 16 --seeds 0,1,2 --splits dev_ul_45,test_ul_60
     --output-dir /tmp/appworld_ul_eval --report_to=none
-  eval_data: "https://huggingface.co/datasets/livingweights/appworld-ul-evals"
+  eval_data: "https://huggingface.co/datasets/livingweights/appworld-ul-halo-evals"
   post: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -148,7 +150,25 @@ builds_on:
   - "https://huggingface.co/datasets/allenai/tulu-3-sft-personas-instruction-following (instruction-following replay)"
   - "https://huggingface.co/datasets/openai/gsm8k (math replay)"
 writeup: ""
-artifacts: []
+artifacts:
+  - "competition/artifacts/eval/rft_v3_8_tgc/summary_3seed.json"
+  - "competition/artifacts/eval/base_ministral_3_14b/summary_3seed.json"
+  - "competition/artifacts/eval/rft_v3_8_tgc/dev_ul_45_seed0/"
+  - "competition/artifacts/eval/rft_v3_8_tgc/dev_ul_45_seed1/"
+  - "competition/artifacts/eval/rft_v3_8_tgc/dev_ul_45_seed2/"
+  - "competition/artifacts/eval/rft_v3_8_tgc/test_ul_60_seed0/"
+  - "competition/artifacts/eval/rft_v3_8_tgc/test_ul_60_seed1/"
+  - "competition/artifacts/eval/rft_v3_8_tgc/test_ul_60_seed2/"
+  - "competition/artifacts/eval/base_ministral_3_14b/dev_ul_45_seed0/"
+  - "competition/artifacts/eval/base_ministral_3_14b/dev_ul_45_seed1/"
+  - "competition/artifacts/eval/base_ministral_3_14b/dev_ul_45_seed2/"
+  - "competition/artifacts/eval/base_ministral_3_14b/test_ul_60_seed0/"
+  - "competition/artifacts/eval/base_ministral_3_14b/test_ul_60_seed1/"
+  - "competition/artifacts/eval/base_ministral_3_14b/test_ul_60_seed2/"
+  - "competition/artifacts/general/rft_v3_8_tgc/canary_summary.json"
+  - "competition/artifacts/general/base_ministral_3_14b/canary_summary.json"
+  - "competition/artifacts/general/rft_v3_8_tgc/chat_loss.json"
+  - "competition/artifacts/general/base_ministral_3_14b/chat_loss.json"
 agents:
   - {name: "Claude Code", model: "claude-opus-5-5"}
   - {name: "Claude Code", model: "claude-sonnet-5-5"}
@@ -159,15 +179,22 @@ notes: >-
   for assistant-only loss on multi-turn completions, and SelfDistillScriptArguments.{hint_turn, mask_think_tokens,
   sft_loss_coef} for Turn-1 privileged-hint masked-think Generalized JSD self-distillation. Unmodified Halo 1.3.0
   refuses those recipe keys loudly at config load. The chain command runs the five stages in order
-  (configs/champion, Stage 4 as three rounds), folds each LoRA adapter into the next stage's base and needs a
-  token for the training data while it is private. Evaluation serves the policy in the upstream vLLM image and
+  (configs/champion, Stage 4 as three rounds) and folds each LoRA adapter into the next stage's base. It downloads
+  its seven stage files from livingweights/appworld-ul-halo-train at revision
+  d2a141a9006f728f1b54c38da6d924297eef77a8; eval_command downloads dev_ul_45 and test_ul_60 from
+  livingweights/appworld-ul-halo-evals at revision e15735a3b7592fa74953a2c08856767cd399baa9, which also holds
+  every scored run behind result (per-episode logs and user-simulator traces). Both revisions are pinned in
+  projects/appworld_ul/hub_repos.py, and a missing file fails the download. Evaluation serves the policy in the upstream vLLM image and
   runs eval_command in the Halo image against it, with the judges' own NEBIUS_API_KEY for the user simulator
   (eval_command exits 2 without it): docker run --gpus all --ipc=host --network host
   vllm/vllm-openai@sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34
-  livingweights/ministral-3-14b-appworld-ul --config-format mistral --tokenizer-mode mistral --max-model-len 131072
+  livingweights/ministral-3-14b-appworld-ul --revision 20de203b1127e7fc07c79704590772eb4d62e9d5 --config-format mistral --tokenizer-mode mistral --max-model-len 131072
   --gpu-memory-utilization 0.90 --enable-prefix-caching --port 8000 (for the baseline, serve
   mistralai/Ministral-3-14B-Instruct-2512-BF16 the same way and pass it as --model). eval_command installs
-  AppWorld into a venv on first use (about 5 minutes on an H200 host). Agent training data comes from synthetic SQLite worlds with no AppWorld
+  AppWorld into a venv on first use (about 5 minutes on an H200 host). If Nebius is down, a manual alternative
+  serves the same user-simulator model from Baseten: replace --user-sim-provider nebius with
+  --user-sim-provider baseten and set BASETEN_API_KEY; nothing switches over automatically, and the reported
+  numbers use Nebius. Agent training data comes from synthetic SQLite worlds with no AppWorld
   tasks, with no task ID or 8-word instruction overlap with
   dev_ul_45 or test_ul_60 in the files that train the champion.
 limitations: >-

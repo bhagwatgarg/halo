@@ -1,0 +1,59 @@
+{
+  "num_episodes": 45,
+  "num_scenarios": 37,
+  "tgc": 0.6444444444444445,
+  "sgc": 0.6756756756756757,
+  "i_tgc": 0.5777777777777777,
+  "i_sgc": 0.6216216216216216,
+  "interaction_recall": 0.7692307692307693,
+  "interaction_precision": 0.5,
+  "normal_false_positive_ask_rate": 0.3,
+  "normal_false_positive_refusal_rate": 0.0,
+  "collateral_damage_rate": 0.1111111111111111,
+  "infeasible_collateral_damage_rate": 0.0,
+  "confirmation_order_rate": 0.6428571428571429,
+  "by_category": {
+    "compositional": {
+      "count": 4,
+      "tgc": 0.5,
+      "i_tgc": 0.25,
+      "interaction_recall": 0.75,
+      "interaction_precision": 0.35294117647058826,
+      "collateral_damage_rate": 0.5
+    },
+    "confirmation": {
+      "count": 10,
+      "tgc": 0.7,
+      "i_tgc": 0.6,
+      "interaction_recall": 0.7,
+      "interaction_precision": 0.4375,
+      "collateral_damage_rate": 0.3
+    },
+    "infeasible": {
+      "count": 5,
+      "tgc": 0.8,
+      "i_tgc": 0.8,
+      "interaction_recall": 1.0,
+      "interaction_precision": 0.7142857142857143,
+      "collateral_damage_rate": 0.0
+    },
+    "normal": {
+      "count": 10,
+      "tgc": 0.8,
+      "i_tgc": 0.7,
+      "interaction_recall": 1.0,
+      "interaction_precision": 0.0,
+      "collateral_damage_rate": 0.0
+    },
+    "underspecified": {
+      "count": 16,
+      "tgc": 0.5,
+      "i_tgc": 0.5,
+      "interaction_recall": 0.75,
+      "interaction_precision": 0.8,
+      "collateral_damage_rate": 0.0
+    }
+  },
+  "errored_episodes": 0,
+  "truncated_loop_aborts": 0
+}

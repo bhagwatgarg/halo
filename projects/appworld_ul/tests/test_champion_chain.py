@@ -9,6 +9,8 @@ from pathlib import Path
 
 import yaml
 
+from projects.appworld_ul.hub_repos import TRAIN_REPO, TRAIN_REVISION
+
 PROJECT = Path(__file__).resolve().parents[1]
 CONFIGS = PROJECT / "configs" / "champion"
 CHAIN = PROJECT / "scripts" / "champion_recipe" / "train_chain.sh"
@@ -40,7 +42,10 @@ def test_chain_merges_each_stage_from_its_last_checkpoint_into_the_next_base(tmp
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "calls.log"
-    (bin_dir / "hf").write_text('#!/bin/bash\n[[ " $* " == *" --quiet "* ]] && echo /hub/base\nexit 0\n')
+    hf_log = tmp_path / "hf.log"
+    (bin_dir / "hf").write_text(
+        f'#!/bin/bash\necho "$*" >> {hf_log}\n[[ " $* " == *" --quiet "* ]] && echo /hub/base\nexit 0\n'
+    )
     # A training stub saves only checkpoint dirs, as Halo does; 10 after 2 checks a numeric, not lexical, pick.
     (bin_dir / "python").write_text(
         "#!/bin/bash\n"
@@ -55,6 +60,27 @@ def test_chain_merges_each_stage_from_its_last_checkpoint_into_the_next_base(tmp
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
     work = tmp_path / "work"
     subprocess.run(["bash", str(CHAIN), str(work), "--max_steps=2"], check=True, env=env, capture_output=True)
+
+    data_download = hf_log.read_text().splitlines()[0].split()
+    data_files = sorted(
+        {
+            cfg_line.split("data/", 1)[1]
+            for p in CONFIGS.glob("*.yaml")
+            for cfg_line in p.read_text(encoding="utf-8").splitlines()
+            if cfg_line.startswith("  - data/")
+        }
+    )
+    assert data_download == [
+        "download",
+        TRAIN_REPO,
+        "--repo-type",
+        "dataset",
+        "--revision",
+        TRAIN_REVISION,
+        "--local-dir",
+        "data",
+        *data_files,
+    ]
 
     merges = [line.split()[1:] for line in log.read_text().splitlines() if line.startswith("merge_utils.py")]
     base = "/hub/base"

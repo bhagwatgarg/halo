@@ -8,13 +8,16 @@ from pathlib import Path
 
 import yaml
 
+from projects.appworld_ul.hub_repos import EVALS_REPO, EVALS_REVISION
+
 DEFAULTS_YAML = Path(__file__).resolve().parent / "defaults.yaml"
 
 
 @lru_cache(maxsize=1)
 def load_runner_defaults() -> dict[str, str]:
-    """Load runner endpoint, image, and provider defaults from ``defaults.yaml``."""
-    return {str(k): str(v) for k, v in yaml.safe_load(DEFAULTS_YAML.read_text(encoding="utf-8")).items()}
+    """Load runner endpoint, image, and provider defaults from ``defaults.yaml``, plus the pinned evals repo."""
+    defaults = {str(k): str(v) for k, v in yaml.safe_load(DEFAULTS_YAML.read_text(encoding="utf-8")).items()}
+    return {**defaults, "evals_repo": EVALS_REPO, "evals_revision": EVALS_REVISION}
 
 
 def local_endpoint(port: int, *, host: str | None = None, path: str = "") -> str:

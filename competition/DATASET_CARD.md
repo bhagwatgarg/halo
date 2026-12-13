@@ -1,48 +1,70 @@
 ---
+license: apache-2.0
 language:
 - en
-license: apache-2.0
 task_categories:
 - text-generation
 tags:
-- halo
 - white-circle-halo-competition
-- synthetic-data
+- halo
+- synthetic
 - tool-use
+- multi-turn
 - appworld-ul
-- multi-turn-rl
+pretty_name: AppWorld-UL Halo training data
+size_categories:
+- 1K<n<10K
 ---
 
-# AppWorld-UL Pure-Synthetic Training Dataset (`livingweights/appworld-ul-train`)
+# AppWorld-UL Halo training data
 
-This dataset was created for the **White Circle Halo Competition** (`ft-mistral` track) to post-train `mistralai/Ministral-3-14B-Instruct-2512-BF16` with **Halo 1.3.0** for interactive multi-app tool use under uncertainty.
+This dataset was made for the **White Circle Halo Competition** (`ft-mistral` track). It holds every row that trains [`livingweights/ministral-3-14b-appworld-ul`](https://huggingface.co/livingweights/ministral-3-14b-appworld-ul) from `mistralai/Ministral-3-14B-Instruct-2512-BF16`. Each stage was trained with [Halo](https://github.com/whitecircle/halo) (the competition fork of Halo 1.3.0) as BF16 rsLoRA, and each adapter was folded into the model the next stage starts from.
 
-## Zero-overlap guarantee
+The repository holds exactly the seven files the training command reads and nothing else:
 
-The seven files that train the released model (the Stage 1 to 5 rows below) contain **no AppWorld tasks** and **zero overlap** with the held-out `dev_ul_45` and `test_ul_60` evaluation splits (`livingweights/appworld-ul-evals`). Every multi-app world, SQLite schema, REST API, user knowledge set, and confirmation rule was generated from scratch by our clean-room synthetic compiler (`projects/appworld_ul/compiler/` and `projects/appworld_ul/datagen/`). `audit_zero_overlap` in `projects/appworld_ul/scripts/publish_submission_hf.py` finds no shared task or scenario IDs, no 8-word instruction n-gram overlap and no AppWorld canary strings across those files' 5,696 rows. The ablation files were not audited this way.
+```bash
+bash projects/appworld_ul/scripts/champion_recipe/train_chain.sh WORK_DIR --report_to=none
+```
 
-## Contents (5-stage champion pipeline `rft_v3_8_tgc`)
+The command downloads these files at a pinned revision of this repository, with the same relative paths, and trains the stage configs in `projects/appworld_ul/configs/champion/`.
 
-| Stage | Path in repo | Rows / Tasks | Description |
-|---|---|---:|---|
-| Stage 1 SFT | `v3_2_v3_3/sft_v3_3_train_mix/train.jsonl` | 3,997 rows | 535 Platinum synthetic traces (61.6% assistant tokens) + 3,462 4-pillar general replay rows (38.4% assistant tokens) |
-| Stage 2 GRPO | `v3_2_v3_3/grpo_v3_3_tasks/all_300.jsonl` & `grpo_v3_3_r1/rows.jsonl` | 300 tasks / 168 groups | Unseen synthetic tasks and Pass@8 on-policy rollouts filtered by the hard `<think>` conciseness gate |
-| Stage 3 OPSD | `v3_2_v3_3/opsd_v3_3_r1/opsd_tasks.jsonl` & `rows.jsonl` | 216 tasks / 365 failures | Leak-free failure-only self-distillation rows (including all 58 `0/8` Stage 2 hard failures) |
-| Stage 4 ProRL | `v3_2_v3_3/prorl_v3_4/tasks/round_{1,2,3}.jsonl` & `round_{1,2,3}/rows.jsonl` | 3 x 60 tasks | Three disjoint 6-behavior balanced synthetic shards and on-policy Pass@8 rollouts |
-| Stage 5 RFT | `v3_2_v3_3/rft_v3_8_tgc_mix.jsonl` | 1,071 rows | 81 spotless Platinum `DeepSeek-V4.1-Flash-1017` recoveries on `0/8` hard failures (57.4% tokens) + 990 general replay rows (42.6% tokens) |
+## Files
 
-Additional ablation datasets (`sft_v4_mix.jsonl`, `step_smpo_v3_12_pairs.jsonl`, `v5_from_base/`) are included for reproducibility.
+| Stage | File | Rows | Halo trainer | What it is | Rows written by |
+|---|---|---:|---|---|---|
+| 1 SFT | `v3_2_v3_3/sft_v3_3_train_mix/train.jsonl` | 3,997 | `scripts/training/sft.py` | 535 synthetic multi-turn tool-use episodes plus 3,462 general replay rows (1,583 GSM8K, 1,070 UltraChat, 493 Tulu-3 instruction following, 316 Hermes function calling) | Synthetic episodes: DeepSeek-V4.1-Flash-1017 teacher and user simulator; replay: the public sources below |
+| 2 Offline GRPO | `v3_2_v3_3/grpo_v3_3_r1/rows.jsonl` | 168 | `scripts/training/grpo/offline.py` | Groups of 8 on-policy attempts per synthetic task, with their rewards, keeping groups with mixed outcomes | The Stage 1 model (policy), DeepSeek-V4.1-Flash-1017 (user simulator) |
+| 3 Self-distillation | `v3_2_v3_3/opsd_v3_3_r1/rows.jsonl` | 365 | `scripts/training/distillation/self_distill.py` | The Stage 2 model's own failed attempts on synthetic tasks, distilled from a copy of the model that sees privileged guidance | The Stage 2 model, DeepSeek-V4.1-Flash-1017 (user simulator) |
+| 4 ProRL round 1 | `v3_2_v3_3/prorl_v3_4/round_1/rows.jsonl` | 24 | `scripts/training/grpo/offline.py` | Groups of 8 on-policy attempts on a disjoint shard of synthetic tasks | The Stage 3 model, DeepSeek-V4.1-Flash-1017 (user simulator) |
+| 4 ProRL round 2 | `v3_2_v3_3/prorl_v3_4/round_2/rows.jsonl` | 37 | `scripts/training/grpo/offline.py` | The same, on the next shard | The round 1 model, DeepSeek-V4.1-Flash-1017 (user simulator) |
+| 4 ProRL round 3 | `v3_2_v3_3/prorl_v3_4/round_3/rows.jsonl` | 34 | `scripts/training/grpo/offline.py` | The same, on the last shard | The round 2 model, DeepSeek-V4.1-Flash-1017 (user simulator) |
+| 5 Teacher RFT | `v3_2_v3_3/rft_v3_8_tgc_mix.jsonl` | 1,071 | `scripts/training/sft.py` | 81 teacher episodes on synthetic tasks the Stage 4 model failed 8 of 8 times, plus 990 general replay rows (524 GSM8K, 246 UltraChat, 101 Tulu-3, 119 Hermes) | Episodes: DeepSeek-V4.1-Flash-1017 teacher and user simulator; replay: the public sources below |
 
-## Synthetic generation models and third-party replay sources
+SFT rows carry `messages`, `source`, `category`, `task_id`, `world_id` and `tools` (the tool declarations of a function-calling row). Offline GRPO rows carry `prompt`, `completions`, `rewards` and `task_id`. Self-distillation rows carry the failed attempt's `messages`, its `reward` and `answer`, the guidance the teacher copy of the model reads in its first turn and the student does not.
 
-- **Synthetic compiler and teacher rollouts:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` (Nebius Token Factory), `liquid/d1.3-ultra` (OpenRouter DecisionGate), plus `deepseek-ai/DeepSeek-V4-Pro-0813` and `deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast` (Baseten) for `v5` ablations.
-- **API idiom grounding:** 25 public enterprise API docs and policy runbooks scraped with Firecrawl into `projects/appworld_ul/configs/domain_blueprints_v1.json`.
-- **General replay sources:**
-  - `HuggingFaceH4/ultrachat_200k` (MIT License, pinned revision `8049631c405ae6576f93f445c6b8166f76f5505a`)
-  - `NousResearch/hermes-function-calling-v1` (Apache-2.0)
-  - `allenai/tulu-3-sft-personas-instruction-following`
-  - `openai/gsm8k` (MIT License)
+## How the data was made
 
-## Usage notes
+All agent data is synthetic. A clean-room compiler (`projects/appworld_ul/compiler/` and `projects/appworld_ul/datagen/` in the submission's fork) generates multi-app SQLite worlds, their REST APIs, a user with private knowledge and the tasks, and a checker grades each episode on the database state it leaves. No AppWorld task, world or database is in this dataset. AppWorld itself is used only for evaluation, in [`livingweights/appworld-ul-halo-evals`](https://huggingface.co/datasets/livingweights/appworld-ul-halo-evals).
 
-Models other than `Ministral-3-14B` can reuse the Stage 1 SFT mix, Stage 5 RFT mix, and all compiled task pools directly, but should collect fresh on-policy rollouts for Stages 2, 3, and 4 rather than reusing Ministral-3's on-policy GRPO/OPSD trajectories.
+Generator models:
+
+- `deepseek-ai/DeepSeek-V4.1-Flash-1017` on Nebius Token Factory: compiled the worlds and tasks, wrote the teacher episodes of Stages 1 and 5 and played the user in every rollout.
+- `liquid/d1.3-ultra` on OpenRouter: the decision gate that checked simulated user replies for disclosures the user should not make, during Stage 1 data generation.
+- The policy checkpoints of Stages 1 to 4 (Ministral-3-14B fine-tunes): the on-policy attempts of Stages 2 to 4.
+
+Firecrawl fetched 22 public API documents and 3 policy runbooks that seed the compiler's domain blueprints; no fetched text is in the rows.
+
+## Overlap with the evaluation
+
+The training rows share no task ID, scenario ID or 8-word instruction run with the `dev_ul_45` and `test_ul_60` evaluation splits, and contain no AppWorld canary string. `test_ul_60` was never used for training or tuning; its seed-0 results were used once to choose between two final candidates.
+
+## Licenses
+
+The synthetic rows are released under Apache-2.0. Replay rows keep the license of their source:
+
+| Source | License |
+|---|---|
+| [`HuggingFaceH4/ultrachat_200k`](https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k) (`train_sft`) | MIT |
+| [`NousResearch/hermes-function-calling-v1`](https://huggingface.co/datasets/NousResearch/hermes-function-calling-v1) | Apache-2.0 |
+| [`allenai/tulu-3-sft-personas-instruction-following`](https://huggingface.co/datasets/allenai/tulu-3-sft-personas-instruction-following) | ODC-BY-1.0 |
+| [`openai/gsm8k`](https://huggingface.co/datasets/openai/gsm8k) (`main`, train split) | MIT |

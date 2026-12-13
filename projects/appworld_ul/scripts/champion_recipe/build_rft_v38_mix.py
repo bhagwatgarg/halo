@@ -31,11 +31,11 @@ from transformers import AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO_ROOT))
+from projects.appworld_ul.hub_repos import TRAIN_REPO, TRAIN_REVISION  # noqa: E402
 from projects.appworld_ul.scaffold.protocol import has_unbalanced_think_tags  # noqa: E402
 
 DEFAULT_TOKENIZER = os.environ.get("HALO_TOKENIZER", "mistralai/Ministral-3-14B-Instruct-2512-BF16")
 DEFAULT_WORK_DIR = Path(os.environ.get("HALO_RFT_WORK_DIR", "/tmp/rft_v3_8_tgc"))
-TRAIN_REPO = os.environ.get("HALO_TRAIN_REPO", "livingweights/appworld-ul-train")
 
 THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
@@ -392,6 +392,7 @@ def main() -> None:
             TRAIN_REPO,
             "v3_2_v3_3/sft_v3_3_raw_72w/sft_filtered_all.jsonl",
             repo_type="dataset",
+            revision=TRAIN_REVISION,
             local_files_only=args.local_files_only,
         )
     )
@@ -400,6 +401,7 @@ def main() -> None:
             TRAIN_REPO,
             "v3_2_v3_3/sft_v3_3_r2_retry/sft_filtered.jsonl",
             repo_type="dataset",
+            revision=TRAIN_REVISION,
             local_files_only=args.local_files_only,
         )
     )

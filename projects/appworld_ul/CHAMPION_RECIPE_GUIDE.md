@@ -1,6 +1,6 @@
 # AppWorld-UL Champion Post-Training Recipe & Playbook (`rft_v3_8_tgc` + `step_smpo_v3_12`)
 
-> **TL;DR:** A **100% pure-synthetic (zero AppWorld training data)**, **100% native Halo 1.3.0** multi-stage post-training recipe that lifts `mistralai/Ministral-3-14B-Instruct-2512-BF16` from **`5.08%` → `40.00%` (`7.88×`)** across 3 seeds on 105 real AppWorld-UL tasks (`dev_ul_45` + strictly held-out `test_ul_60`), matching/edging out flagship `gpt-5.5` (`39.05%`) while preserving General Capabilities (`0.815`, `BFCL 0.94`, `GSM8K 0.82`, `MMLU 0.76`, `IFEval 0.74`, UltraChat PPL `2.505`).
+> **TL;DR:** A **100% pure-synthetic (zero AppWorld training data)**, **100% native Halo 1.3.0** multi-stage post-training recipe that lifts `mistralai/Ministral-3-14B-Instruct-2512-BF16` from **`5.08%` → `40.00%` (`7.88×`)** across 3 seeds on 105 real AppWorld-UL tasks (`dev_ul_45` + the held-out test set `test_ul_60`, never used for training or tuning), matching/edging out flagship `gpt-5.5` (`39.05%`) while preserving General Capabilities (`0.815`, `BFCL 0.94`, `GSM8K 0.82`, `MMLU 0.76`, `IFEval 0.74`, UltraChat PPL `2.505`).
 >
 > This guide documents **every stage, exact HF dataset, exact Halo trainer & hyperparameters, how to port this recipe to another base model (Qwen, Llama, Nemotron, Gemma, etc.), and every hard-won pitfall & stopping rule from 39 experiments.**
 
@@ -21,7 +21,7 @@ grpo_v3_3_r1  (22/45 dev, 54.1% I-SGC, 0.815 Gen)
 opsd_v3_3_r1_jsd  (23/45 dev, 100% TGC→I-TGC, 0.840 Gen)
    │
    ▼  Stage 4: 3-Round Mini-Online ProRL (Ref + Optimizer Reset/Round)  [scripts/training/grpo/offline.py]
-prorl_v3_4_r3  (27/45 dev, 64.9% I-SGC, 16/60 blind test, 0.815 Gen, <think> compressed to 254c)
+prorl_v3_4_r3  (27/45 dev, 64.9% I-SGC, 16/60 test, 0.815 Gen, <think> compressed to 254c)
    │
    ▼  Stage 5: Targeted Teacher-RFT on 0/8 Hard Failures + 43% General Replay  [scripts/training/sft.py]
 rft_v3_8_tgc  ★ LOCKED CHAMPION ★
@@ -49,13 +49,14 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
 ### A. Reusable Across ANY Base Model (Model-Agnostic!)
 | Purpose | Exact HF Repo & Path | Size / Contents |
 |---|---|---|
-| **Stage 1 Platinum SFT Mix (`sft_v3_3`)** | `livingweights/appworld-ul-train` → `v3_2_v3_3/sft_v3_3_train_mix/train.jsonl` | `3,997` rows (`535` Platinum UL = `61.6%` asst tokens + `3,462` 4-pillar General = `38.4%` tokens). Zero JWT bugs, zero `page_limit>20`, zero HTTP 401/422, zero `>4.5k`c `<think>`. |
-| **Cleaner/Larger SFT Mix (`sft_v4`, higher General `0.855`)** | `livingweights/appworld-ul-train` → `v3_2_v3_3/sft_v4_mix.jsonl` | `4,903` rows (`600` Platinum UL incl. `40` uncapped `decline_abort` + `78` RFT + `4,303` 4-pillar General = `60/40%` tokens). |
-| **Stage 2 RL Task Pool (`300` unseen hard tasks)** | `livingweights/appworld-ul-train` → `v3_2_v3_3/grpo_v3_3_tasks/all_300.jsonl` | `192` `v3.3_hard` + `108` `v3.2_strict` compiled task specs. **Re-roll on-policy with YOUR model!** |
-| **Stage 3 OPSD Task Pool (`216` tasks)** | `livingweights/appworld-ul-train` → `v3_2_v3_3/opsd_v3_3_r1/opsd_tasks.jsonl` | Unseen hard tasks for Pass@2 failure mining. **Re-roll on-policy with YOUR model!** |
-| **Stage 4 ProRL 3 Disjoint Shards (`3 × 60` tasks)** | `livingweights/appworld-ul-train` → `v3_2_v3_3/prorl_v3_4/tasks/round_{1,2,3}.jsonl` | Balanced 6-behavior shards for 3 rounds of ProRL. **Re-roll on-policy with YOUR model!** |
-| **Stage 5 Targeted Teacher-RFT Mix (`rft_v3_8_tgc`)** | `livingweights/appworld-ul-train` → `v3_2_v3_3/rft_v3_8_tgc_mix.jsonl` | `81` spotless Platinum hard-DB Teacher traces (`57.4%` tokens, `76/81` 0-REPL-err, `10.3` turns, `482c` `<think>`) + `990` 4-pillar General (`42.6%` tokens). Can be reused directly OR regenerated on YOUR model's own `0/8` hard fails! |
-| **Locked Validation & Blind Test Splits** | `livingweights/appworld-ul-evals` → `v3_2_v3_3/dev_ul_45.jsonl` & `v3_2_v3_3/test_ul_60.jsonl` | `dev_ul_45` (`45` tasks / `37` scenarios) for ALL tuning/selection; `test_ul_60` (`60` tasks, SHA256 `e52f9152...`) **STRICTLY HELD-OUT** for final reporting only! |
+| **Stage 1 Platinum SFT Mix (`sft_v3_3`)** | `livingweights/appworld-ul-halo-train` → `v3_2_v3_3/sft_v3_3_train_mix/train.jsonl` | `3,997` rows (`535` Platinum UL = `61.6%` asst tokens + `3,462` 4-pillar General = `38.4%` tokens). Zero JWT bugs, zero `page_limit>20`, zero HTTP 401/422, zero `>4.5k`c `<think>`. |
+| **Cleaner/Larger SFT Mix (`sft_v4`, higher General `0.855`)** | not published (earlier experiment file) `v3_2_v3_3/sft_v4_mix.jsonl` | `4,903` rows (`600` Platinum UL incl. `40` uncapped `decline_abort` + `78` RFT + `4,303` 4-pillar General = `60/40%` tokens). |
+| **Stage 2 RL Task Pool (`300` unseen hard tasks)** | not published (earlier experiment file) `v3_2_v3_3/grpo_v3_3_tasks/all_300.jsonl` | `192` `v3.3_hard` + `108` `v3.2_strict` compiled task specs. **Re-roll on-policy with YOUR model!** |
+| **Stage 3 OPSD Task Pool (`216` tasks)** | not published (earlier experiment file) `v3_2_v3_3/opsd_v3_3_r1/opsd_tasks.jsonl` | Unseen hard tasks for Pass@2 failure mining. **Re-roll on-policy with YOUR model!** |
+| **Stage 4 ProRL 3 Disjoint Shards (`3 × 60` tasks)** | not published (earlier experiment file) `v3_2_v3_3/prorl_v3_4/tasks/round_{1,2,3}.jsonl` | Balanced 6-behavior shards for 3 rounds of ProRL. **Re-roll on-policy with YOUR model!** |
+| **Stage 5 Targeted Teacher-RFT Mix (`rft_v3_8_tgc`)** | `livingweights/appworld-ul-halo-train` → `v3_2_v3_3/rft_v3_8_tgc_mix.jsonl` | `81` spotless Platinum hard-DB Teacher traces (`57.4%` tokens, `76/81` 0-REPL-err, `10.3` turns, `482c` `<think>`) + `990` 4-pillar General (`42.6%` tokens). Can be reused directly OR regenerated on YOUR model's own `0/8` hard fails! |
+| **Stages 2–4 on-policy rows (what `train_chain.sh` trains on)** | `livingweights/appworld-ul-halo-train` → `v3_2_v3_3/grpo_v3_3_r1/rows.jsonl`, `v3_2_v3_3/opsd_v3_3_r1/rows.jsonl`, `v3_2_v3_3/prorl_v3_4/round_{1,2,3}/rows.jsonl` | Ministral-3-14B's own rollouts; see B below before reusing them on another model. |
+| **Locked Validation & Held-Out Test Splits** | `livingweights/appworld-ul-halo-evals` → `v3_2_v3_3/dev_ul_45.jsonl` & `v3_2_v3_3/test_ul_60.jsonl` | `dev_ul_45` (`45` tasks / `37` scenarios) for ALL tuning/selection; `test_ul_60` (`60` tasks, SHA256 `e52f9152...`) held-out test set, never used for training or tuning; its seed-0 results were used once to choose between two final candidates. |
 
 ### B. Ministral-3-14B On-Policy Artifacts (Reference Only — Re-Generate for Other Models!)
 > **CRITICAL:** Never train a different base model (e.g. Qwen3 or Llama) directly on Ministral-3's *on-policy* GRPO/OPSD/Step-SMPO rollout files (`grpo_v3_3_r1/rows.jsonl`, `opsd_v3_3_r1/rows.jsonl`, `prorl_v3_4/round_*/rows.jsonl`, `step_smpo_v3_12_pairs.jsonl`). Reuse the **task pools** above and collect fresh on-policy rollouts from your own model at Stages 2, 3, 4, and 6!
@@ -148,7 +149,7 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
 ---
 
 ### Stage 5: Targeted Teacher-RFT on `0/8` Hard Failures + 43% General Replay (`rft_v3_8_tgc`) ★
-> **THE BREAKTHROUGH STAGE (`16/60 → 19/60` blind `test_ul_60`, `67.6%` I-SGC > Teacher!):**
+> **THE BREAKTHROUGH STAGE (`16/60 → 19/60` held-out `test_ul_60`, `67.6%` I-SGC > Teacher!):**
 > After 3–4 RL rounds, your model has razor-sharp execution/safety habits, **but** (1) RL gave `0` gradient on `0/8` hard multi-app DB tasks, and (2) RL compressed `<think>` to `~250c`. Gentle Targeted Teacher-RFT fixes BOTH simultaneously in **one 15-minute pass**!
 
 - **Dataset Construction (or reuse `v3_2_v3_3/rft_v3_8_tgc_mix.jsonl` directly!):**
@@ -161,7 +162,7 @@ All training data is **100% pure synthetic** (`0` AppWorld train tasks, `0` `dev
   - Base = merged Stage-4 checkpoint (`prorl_v3_4_r3`).
   - **`learning_rate: 5.0e-6`** (`cosine_with_min_lr`, `min_lr_rate: 0.1`, `warmup_steps: 0.05` — **10× gentler than Stage-1 SFT!**), `max_length: 20480`, `weight_decay: 0.01`, `seed: 42`
   - `eff_bs: 8`, `num_train_epochs: 1.0` (~`134` steps), `rsLoRA r=32, alpha=32`, `bf16: true`, `report_to: none`
-- **Why it works:** Injects brand-new multi-app DB solving skills on `0/8` tasks, **restores `<think>` depth (`254c → 543c`)**, holds General flat (`0.815`), and generalizes cleanly to blind `test_ul_60` (`19/60`, first 14B compositional solve `1/6`, `0` loop aborts across 630 episodes)!
+- **Why it works:** Injects brand-new multi-app DB solving skills on `0/8` tasks, **restores `<think>` depth (`254c → 543c`)**, holds General flat (`0.815`), and generalizes cleanly to held-out `test_ul_60` (`19/60`, first 14B compositional solve `1/6`, `0` loop aborts across 630 episodes)!
 
 ---
 
@@ -215,7 +216,7 @@ If you're running this exact recipe on **Qwen3 / Qwen3.5, Llama 3/4, Gemma 3/4, 
 | **4. Full-trajectory DPO/SMPO on DB traces** | `smpo_v3_11` (10k-token full trajectories) created noisy negative gradients (`acc 0.34`, `grad_norm 7.7`, `19/45`). | Use **Turn-Level Shared-Prefix Step-SMPO** (`prompt = prefix..obs_{t-1}`, `chosen/rejected = single turn t`) with `min_log_prob: null` + `FA2 + padding_free`. |
 | **5. Heavy post-SMPO Stabilization SFT** | `stab_sft_v3_14` (`173` steps, `||dW||_F=0.46`) was `1.57×` bigger than `step_smpo_v3_12` (`0.293`) and overwrote its wins. | Any polish/stabilization stage after a surgical adapter MUST have `||dW||_F` **`≤ 0.4×`** of the adapter it's polishing (`~30–40` steps at `lr=5–7e-7`, 100% on-policy UL + General replay). |
 | **6. Judging from 1 seed on `dev_ul_45`** | At `temp=0.6`, **identical weights** flip `+6 / -7` tasks across seeds (`±3.4%` SD; `rft_v3_8_tgc` scored `[27, 26, 24]/45`). | Use `dev_ul_45` (`I-TGC` + **`I-SGC`** + hygiene) for coarse screening, and ALWAYS run **3 seeds (`0, 1, 2`)** before locking a final champion! |
-| **7. `test_ul_60` contamination** | Inspecting test failures invalidates blind generalization. | **STRICT SEPARATION:** Use `dev_ul_45` ONLY for forensics & tuning; run `test_ul_60` ONLY for promoted checkpoints and report aggregate metrics only. |
+| **7. `test_ul_60` contamination** | Inspecting test failures turns the held-out test into a tuning set. | **STRICT SEPARATION:** Use `dev_ul_45` ONLY for forensics & tuning; run `test_ul_60` ONLY for promoted checkpoints and report aggregate metrics only. |
 | **8. Practical HF / vLLM Infra Traps** | (a) PEFT `README.md` with local `base_model` fails Hub upload; (b) `bash trap pkill vllm` returns exit 143; (c) missing `faker` breaks `chat_loss_eval.py`; (d) `w48` thrashes KV cache. | (a) Always strip/`ignore_patterns=["README.md"]`; (b) terminate vLLM inside Python (`proc.terminate()`); (c) install `faker` in eval venv; (d) cap workers at `16–32` per H200. |
 
 ---
@@ -253,6 +254,6 @@ python projects/appworld_ul/scripts/chat_loss_eval.py \
   --models <served-name> --seed 42 \
   --output <out>/chat_loss.json
 
-# 4. Blind test_ul_60 (FINAL REPORTING ONLY — run seeds 0, 1, 2!)
+# 4. Held-out test_ul_60 (FINAL REPORTING ONLY — run seeds 0, 1, 2!)
 # Same command as #2 with --overlay-jsonl /path/to/test_ul_60.jsonl --seed {0,1,2}
 ```

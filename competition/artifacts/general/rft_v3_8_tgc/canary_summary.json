@@ -1,0 +1,38 @@
+{
+  "provider": "local_vllm",
+  "model": "rft_v3_8_tgc",
+  "base_url": "http://127.0.0.1:8000/v1",
+  "seed": 42,
+  "sample": "/tmp/work/fork/projects/appworld_ul/eval/data/general_canary_v1.json",
+  "sample_version": 1,
+  "areas": {
+    "ifeval": {
+      "n": 50,
+      "correct": 37,
+      "accuracy": 0.74,
+      "request_errors": 0
+    },
+    "mmlu": {
+      "n": 50,
+      "correct": 38,
+      "accuracy": 0.76,
+      "request_errors": 0
+    },
+    "gsm8k": {
+      "n": 50,
+      "correct": 41,
+      "accuracy": 0.82,
+      "request_errors": 0
+    },
+    "bfcl": {
+      "n": 50,
+      "correct": 47,
+      "accuracy": 0.94,
+      "request_errors": 0
+    }
+  },
+  "prompt_tokens": 21053,
+  "completion_tokens": 20156,
+  "estimated_cost_usd": 0.0,
+  "mean_accuracy": 0.815
+}

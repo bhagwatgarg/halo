@@ -51,7 +51,7 @@ def _valid_manifest(*, final: bool = False) -> dict[str, Any]:
             "points": [
                 {"label": "Combined 105 tasks I-TGC (3-seed mean)", "baseline": 5.08, "value": 40.0},
                 {"label": "dev_ul_45 I-TGC (3-seed mean)", "baseline": 6.67, "value": 57.04},
-                {"label": "test_ul_60 blind I-TGC (3-seed mean)", "baseline": 3.89, "value": 27.22},
+                {"label": "test_ul_60 I-TGC (3-seed mean)", "baseline": 3.89, "value": 27.22},
                 {"label": "General canary GSM8K accuracy (seed 42, slowdown)", "baseline": 94.0, "value": 82.0},
             ],
         },
@@ -74,9 +74,9 @@ def _valid_manifest(*, final: bool = False) -> dict[str, Any]:
                 "--report_to=none --seed=42"
             ),
             "dataset": (
-                "https://huggingface.co/datasets/livingweights/appworld-ul-train"
+                "https://huggingface.co/datasets/livingweights/appworld-ul-halo-train"
                 if final
-                else "TBD_PUBLIC_HF_DATASET (staging: livingweights/appworld-ul-train)"
+                else "TBD_PUBLIC_HF_DATASET (staging: livingweights/appworld-ul-halo-train)"
             ),
             "dataset_code": "projects/appworld_ul/scripts/build_dataset_all.sh",
             "generated_with": [
@@ -89,9 +89,9 @@ def _valid_manifest(*, final: bool = False) -> dict[str, Any]:
                 "--output-dir /tmp/appworld_ul_eval --report_to=none"
             ),
             "eval_data": (
-                "https://huggingface.co/datasets/livingweights/appworld-ul-evals"
+                "https://huggingface.co/datasets/livingweights/appworld-ul-halo-evals"
                 if final
-                else "TBD_PUBLIC_HF_EVALS (staging: livingweights/appworld-ul-evals)"
+                else "TBD_PUBLIC_HF_EVALS (staging: livingweights/appworld-ul-halo-evals)"
             ),
             "post": "https://x.com/bhagwatgarg/status/1234567890123456789" if final else "",
         },

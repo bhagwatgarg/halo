@@ -36,6 +36,9 @@ from huggingface_hub import HfApi, snapshot_download
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from projects.appworld_ul.hub_repos import EVALS_REPO  # noqa: E402
+
 BUCKET_ROOT = Path(os.environ.get("HALO_BUCKET_ROOT", "/mnt/halo"))
 MERGED_BUCKET_DIR = BUCKET_ROOT / "checkpoints" / "prorl_v3_4" / "round_3_merged"
 CODE_BUCKET_TAR = Path(os.environ.get("HALO_CODE_TAR", str(BUCKET_ROOT / "cispo_v3_5" / "halo_code_65648d1b.tar.gz")))
@@ -52,7 +55,6 @@ FORK_DIR = WORK / "fork"
 LOCAL_OUT = WORK / "train_out_step_smpo_v312"
 
 ADAPTERS_REPO = os.environ.get("HALO_ADAPTERS_REPO", "livingweights/appworld-ul-v3-adapters")
-EVALS_REPO = os.environ.get("HALO_EVALS_REPO", "livingweights/appworld-ul-evals")
 RFT_ADAPTER_SUB = "v3_3/rft_v3_8_tgc"
 
 MISTRAL_SERVING_FILES = (

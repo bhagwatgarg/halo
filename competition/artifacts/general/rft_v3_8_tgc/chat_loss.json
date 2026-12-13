@@ -1,0 +1,14 @@
+{
+  "dataset": "HuggingFaceH4/ultrachat_200k",
+  "split": "test_sft",
+  "revision": "8049631c405ae6576f93f445c6b8166f76f5505a",
+  "seed": 42,
+  "rows": 200,
+  "models": {
+    "rft_v3_8_tgc": {
+      "assistant_tokens": 178862,
+      "mean_nll": 0.9184,
+      "perplexity": 2.505
+    }
+  }
+}
